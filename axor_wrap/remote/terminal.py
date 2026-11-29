@@ -1,0 +1,138 @@
+"""Typing into the terminal an agent runs in, through the terminal's own API.
+
+A backend finds "its" pane from the anchors a hook recorded (``WEZTERM_PANE``
+…), types text and keys into it, reads its screen, and opens new panes. Phase
+1.0 ships WezTerm (``wezterm cli``); tmux, kitty, iTerm2 and the PTY wrapper
+for every other terminal follow the same interface (docs/mobile-app-v0.2.md
+§3.7).
+
+Every external call goes through ``run`` (argv list, no shell), so tests drive
+a backend without the terminal installed.
+"""
+from __future__ import annotations
+
+import shutil
+import subprocess
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
+from typing import Any, Protocol
+
+Runner = Callable[[Sequence[str], dict[str, str] | None], str]
+
+# key name (protocol) -> the bytes a terminal receives for it
+KEY_BYTES = {
+    "esc": "\x1b", "enter": "\r", "tab": "\t", "shift_tab": "\x1b[Z",
+    "up": "\x1b[A", "down": "\x1b[B", "right": "\x1b[C", "left": "\x1b[D",
+    "ctrl_c": "\x03", "backspace": "\x7f", "y": "y", "n": "n",
+    **{str(i): str(i) for i in range(1, 10)},
+}
+
+
+class TerminalError(RuntimeError):
+    """The terminal refused or is not reachable."""
+
+
+@dataclass(frozen=True)
+class Pane:
+    backend: str
+    ref: str                       # the backend's own id for the pane
+    env: tuple[tuple[str, str], ...] = ()   # what its CLI needs to reach it
+
+
+class Backend(Protocol):
+    name: str
+
+    def available(self) -> bool: ...
+    def detect(self, anchors: dict[str, str]) -> Pane | None: ...
+    def send_text(self, pane: Pane, text: str) -> None: ...
+    def send_keys(self, pane: Pane, keys: Sequence[str]) -> None: ...
+    def screen(self, pane: Pane) -> str: ...
+    def spawn(self, cwd: str, argv: Sequence[str], env: dict[str, str]) -> Pane: ...
+
+
+def default_runner(argv: Sequence[str], env: dict[str, str] | None = None) -> str:
+    import os
+
+    full = {**os.environ, **(env or {})}
+    try:
+        out = subprocess.run(list(argv), capture_output=True, text=True, timeout=10,
+                             env=full, check=False)
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise TerminalError(f"{argv[0]}: {exc}") from exc
+    if out.returncode != 0:
+        raise TerminalError(f"{' '.join(argv[:3])}: {out.stderr.strip()[:300] or out.returncode}")
+    return out.stdout
+
+
+class WezTerm:
+    """``wezterm cli`` talks to the running WezTerm (its mux) over a unix
+    socket: found by ``WEZTERM_UNIX_SOCKET`` — which a pane's own processes
+    inherit and the hook records — or, outside WezTerm, the running GUI."""
+
+    name = "wezterm"
+
+    def __init__(self, run: Runner = default_runner, binary: str = "wezterm",
+                 spawn_where: str = "tab") -> None:
+        self._run = run
+        self._bin = binary
+        self._where = spawn_where
+
+    def available(self) -> bool:
+        return shutil.which(self._bin) is not None
+
+    def detect(self, anchors: dict[str, str]) -> Pane | None:
+        pane = anchors.get("WEZTERM_PANE", "")
+        if not pane.isdigit():
+            return None
+        sock = anchors.get("WEZTERM_UNIX_SOCKET", "")
+        return Pane(self.name, pane, (("WEZTERM_UNIX_SOCKET", sock),) if sock else ())
+
+    def _cli(self, pane: Pane | None, *args: str) -> str:
+        return self._run([self._bin, "cli", *args], dict(pane.env) if pane else None)
+
+    def send_text(self, pane: Pane, text: str) -> None:
+        # without --no-paste the text goes in as a bracketed paste: a
+        # multi-line message stays one message instead of submitting per line
+        self._cli(pane, "send-text", "--pane-id", pane.ref, "--", text)
+
+    def send_keys(self, pane: Pane, keys: Sequence[str]) -> None:
+        data = "".join(KEY_BYTES[k] for k in keys)
+        self._cli(pane, "send-text", "--pane-id", pane.ref, "--no-paste", "--", data)
+
+    def screen(self, pane: Pane) -> str:
+        return self._cli(pane, "get-text", "--pane-id", pane.ref)
+
+    def alive(self, pane: Pane) -> bool:
+        import json
+
+        try:
+            panes = json.loads(self._cli(pane, "list", "--format", "json") or "[]")
+        except (TerminalError, ValueError):
+            return False
+        return any(str(p.get("pane_id")) == pane.ref for p in panes if isinstance(p, dict))
+
+    def spawn(self, cwd: str, argv: Sequence[str], env: dict[str, str]) -> Pane:
+        # `wezterm cli spawn` takes no environment of its own: the program is
+        # started through env(1) so a profile's CLAUDE_CONFIG_DIR reaches it
+        prog = ["env", *(f"{k}={v}" for k, v in env.items()), *argv] if env else list(argv)
+        where = ["--new-window"] if self._where == "window" else []
+        out = self._cli(None, "spawn", *where, "--cwd", cwd, "--", *prog).strip()
+        if not out.isdigit():
+            raise TerminalError(f"wezterm cli spawn answered {out[:80]!r}, not a pane id")
+        return Pane(self.name, out)
+
+
+def backends(run: Runner = default_runner, settings: dict[str, Any] | None = None) -> list[Any]:
+    """The backends this host can use, in the order a session's anchors are
+    tried (docs/mobile-app-v0.2.md §3.7.5: multiplexer before terminal —
+    tmux and the PTY wrapper arrive in phase 1.1)."""
+    settings = settings or {}
+    return [WezTerm(run, spawn_where=str(settings.get("where") or "tab"))]
+
+
+def find_pane(anchors: dict[str, str], available: Sequence[Any]) -> Pane | None:
+    for backend in available:
+        pane = backend.detect(anchors)
+        if pane is not None:
+            return pane
+    return None

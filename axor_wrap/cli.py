@@ -42,6 +42,7 @@ def main(argv: list[str] | None = None) -> int:
         "connect": _cmd_connect,
         "disconnect": _cmd_disconnect,
         "worker": _cmd_worker,
+        "host": _cmd_host,
     }[args.command]
     return handler(args)
 
@@ -83,6 +84,9 @@ def _build_parser() -> argparse.ArgumentParser:
                                              "from the Control Plane's UI (a skill eval)")
     p_worker.add_argument("--repo", type=Path, default=Path.cwd(),
                           help="the repository the jobs run in (default: here)")
+    p_host = sub.add_parser("host", help="this laptop's terminal agents on your phone: "
+                                         "watch and type into them from the Control Plane")
+    p_host.add_argument("action", nargs="?", choices=["run", "status"], default="run")
 
     # coding-agent CLIs (axor_wrap.agents)
     p_hook = sub.add_parser("hook", help="hook command run by a coding-agent CLI (reads stdin)")
@@ -227,6 +231,12 @@ def _print_skill_report(report: dict) -> None:
         print(f"     {f['axor']}")
     if not report["findings"]:
         print("nothing here asks the agent to run, fetch, send or change anything")
+
+
+def _cmd_host(args: argparse.Namespace) -> int:
+    from axor_wrap.remote import host
+
+    return host.status() if args.action == "status" else host.main()
 
 
 def _cmd_worker(args: argparse.Namespace) -> int:
