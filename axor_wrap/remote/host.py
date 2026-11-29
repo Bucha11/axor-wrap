@@ -212,7 +212,11 @@ class Host:
         if not self.backends:
             raise ValueError("no terminal this host can open (phase 1.0: WezTerm)")
         argv = [binary] + ([command["prompt"]] if command.get("prompt") else [])
-        self.backends[0].spawn(cwd, argv, prof["env"])
+        backend = self.backends[0]
+        with self._lock:
+            via = next((p for p in self.panes.values() if p.backend == backend.name and p.env),
+                       None)
+        backend.spawn(cwd, argv, prof["env"], via=via)
 
     def poll_inbox(self) -> list[dict[str, Any]]:
         got = self.http("GET", f"/v1/remote/hosts/{self.machine}/inbox"

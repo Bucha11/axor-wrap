@@ -310,3 +310,16 @@ def test_the_host_types_what_the_owner_sent() -> None:
     plane.posted.clear()
     host.tick()
     assert not [f for f in plane.posted if f["type"] == "screen"]
+
+
+def test_a_new_session_opens_through_a_known_panes_socket() -> None:
+    """A host started outside WezTerm has no socket of its own to reach it by."""
+    registry.record(_event(), ENV)
+    run = _Runner({"spawn": "9"})
+    host = _host(_Plane([{"seq": 1, "type": "spawn", "agent": "codex", "cwd": "/home/ada/api",
+                          "prompt": "", "profile": None}]), run)
+    host.snapshot()
+    host.poll_inbox()
+    (argv, env), = [c for c in run.calls if c[0][2] == "spawn"]
+    assert env == {"WEZTERM_UNIX_SOCKET": "/run/wez/sock"}
+    assert argv[-1] == "codex"

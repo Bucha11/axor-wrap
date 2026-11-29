@@ -47,7 +47,8 @@ class Backend(Protocol):
     def send_text(self, pane: Pane, text: str) -> None: ...
     def send_keys(self, pane: Pane, keys: Sequence[str]) -> None: ...
     def screen(self, pane: Pane) -> str: ...
-    def spawn(self, cwd: str, argv: Sequence[str], env: dict[str, str]) -> Pane: ...
+    def spawn(self, cwd: str, argv: Sequence[str], env: dict[str, str],
+              via: Pane | None = None) -> Pane: ...
 
 
 def default_runner(argv: Sequence[str], env: dict[str, str] | None = None) -> str:
@@ -116,10 +117,12 @@ class WezTerm:
         # started through env(1) so a profile's CLAUDE_CONFIG_DIR reaches it
         prog = ["env", *(f"{k}={v}" for k, v in env.items()), *argv] if env else list(argv)
         where = ["--new-window"] if self._where == "window" else []
-        out = self._cli(None, "spawn", *where, "--cwd", cwd, "--", *prog).strip()
+        # through a known pane's socket: a host started outside WezTerm
+        # (launchd, another terminal) has none of its own to find the GUI by
+        out = self._cli(via, "spawn", *where, "--cwd", cwd, "--", *prog).strip()
         if not out.isdigit():
             raise TerminalError(f"wezterm cli spawn answered {out[:80]!r}, not a pane id")
-        return Pane(self.name, out)
+        return Pane(self.name, out, via.env if via else ())
 
 
 def backends(run: Runner = default_runner, settings: dict[str, Any] | None = None) -> list[Any]:
