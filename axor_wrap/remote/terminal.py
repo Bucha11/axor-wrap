@@ -112,7 +112,8 @@ class WezTerm:
             return False
         return any(str(p.get("pane_id")) == pane.ref for p in panes if isinstance(p, dict))
 
-    def spawn(self, cwd: str, argv: Sequence[str], env: dict[str, str]) -> Pane:
+    def spawn(self, cwd: str, argv: Sequence[str], env: dict[str, str],
+              via: Pane | None = None) -> Pane:
         # `wezterm cli spawn` takes no environment of its own: the program is
         # started through env(1) so a profile's CLAUDE_CONFIG_DIR reaches it
         prog = ["env", *(f"{k}={v}" for k, v in env.items()), *argv] if env else list(argv)
