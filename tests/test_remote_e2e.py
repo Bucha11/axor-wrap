@@ -283,3 +283,33 @@ def test_pairing_refuses_a_wrong_code_and_a_no(tmp_path: Path) -> None:
     assert out is None
     assert plane.decisions == [("p-1", "rejected"), ("p-2", "rejected")]
     assert Devices().load() == {}
+
+
+def test_a_device_paired_while_the_host_runs_gets_the_whole_picture(tmp_path: Path) -> None:
+    """Found end to end: the sessions went out before anything was paired,
+    and a device paired later never got them."""
+    _session(tmp_path)
+    plane = Plane()
+    host = _host(plane, Runner())
+    host.tick()                                   # nothing paired yet: nothing sent
+    phone = Phone(host.host_key.public_b64())
+    Devices().add(Device(id=phone.id, label="iPhone", pub=phone.pub))
+    plane.posted.clear()
+    host.tick()
+    kinds = [f["type"] for f in phone.read(plane.posted)]
+    assert kinds == ["sessions", "chat"]
+
+
+def test_history_of_a_session_without_a_transcript_still_answers(tmp_path: Path) -> None:
+    """Found end to end: the phone waited for a chat frame that never came."""
+    registry.record(parse_event("claude-code", {"hook_event_name": "Stop", "session_id": "s2",
+                                                "cwd": "/w"}), {"HOME": "/h"})
+    plane = Plane()
+    host = _host(plane, Runner())
+    phone = Phone(host.host_key.public_b64())
+    Devices().add(Device(id=phone.id, label="iPhone", pub=phone.pub))
+    host.snapshot()
+    plane.commands = [phone.send({"type": "history", "session": "claude-code:s2"})]
+    host.poll_inbox()
+    chat = [f for f in phone.read(plane.posted) if f["type"] == "chat"]
+    assert chat == [{"type": "chat", "session": "claude-code:s2", "events": [], "reset": True}]

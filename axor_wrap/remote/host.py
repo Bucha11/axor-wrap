@@ -91,6 +91,7 @@ class Host:
         self._keys: dict[tuple[str, str], bytes] = {}     # (device id, pub) -> pair key
         self._counter = e2e.Counter()
         self._last_devices: tuple[bool, list[dict[str, Any]]] | None = None
+        self._seen_devices: set[str] = set()
 
     # ── the plane ────────────────────────────────────────────────────────────
     def heartbeat(self) -> None:
@@ -173,6 +174,13 @@ class Host:
         """One round: what changed since the last, as frames (posted)."""
         sessions = self.snapshot()
         frames: list[dict[str, Any]] = []
+        paired = set(self._paired())
+        if paired - self._seen_devices:
+            # a device just paired: everything goes out again, so it starts
+            # with the whole picture (sessions, each chat from the top)
+            self._last_snapshot = None
+            self.readers.clear()
+        self._seen_devices = paired
         wire = [{k: v for k, v in s.items() if not k.startswith("_")} for s in sessions]
         terminals = self.terminals()
         if (wire, terminals) != self._last_snapshot:
@@ -362,10 +370,11 @@ class Host:
         if session is None or session["profile"] is None:
             return []
         out: list[dict[str, Any]] = []
-        if session.get("_transcript"):
-            events = Reader(session["_transcript"], session["agent"]).read()
-            out.append({"type": "chat", "session": sid, "events": events[-1000:],
-                        "reset": True})
+        # always a chat frame, empty when there is no transcript yet: it is
+        # how the phone knows the history it asked for has come
+        events = Reader(session["_transcript"], session["agent"]).read() \
+            if session.get("_transcript") else []
+        out.append({"type": "chat", "session": sid, "events": events[-1000:], "reset": True})
         if pane is not None:
             try:
                 out.append({"type": "screen", "session": sid,
