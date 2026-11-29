@@ -126,12 +126,84 @@ class WezTerm:
         return Pane(self.name, out, via.env if via else ())
 
 
+class Pty:
+    """A session started through ``axor-wrap session`` (axor_wrap.remote.session):
+    its wrapper listens on the unix socket the agent got as ``AXOR_SESSION``.
+    The most direct channel there is — the bytes go straight into the pty — so
+    it is tried before any multiplexer or terminal."""
+
+    name = "pty"
+
+    def __init__(self, connect: Callable[[str], Any] | None = None, timeout: float = 5.0) -> None:
+        self._connect = connect or self._unix
+        self._timeout = timeout
+
+    def _unix(self, path: str) -> Any:  # noqa: ANN401 - a socket
+        import socket
+
+        conn = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        conn.settimeout(self._timeout)
+        conn.connect(path)
+        return conn
+
+    def available(self) -> bool:
+        return True
+
+    def detect(self, anchors: dict[str, str]) -> Pane | None:
+        import os
+
+        path = anchors.get("AXOR_SESSION", "")
+        return Pane(self.name, path) if path and os.path.exists(path) else None
+
+    def _ask(self, pane: Pane, request: dict[str, Any]) -> dict[str, Any]:
+        import json
+
+        try:
+            conn = self._connect(pane.ref)
+            try:
+                conn.sendall((json.dumps(request) + "\n").encode())
+                buf = b""
+                while not buf.endswith(b"\n"):
+                    chunk = conn.recv(1 << 20)
+                    if not chunk:
+                        break
+                    buf += chunk
+            finally:
+                conn.close()
+            reply = json.loads(buf)
+        except (OSError, ValueError) as exc:
+            raise TerminalError(f"session wrapper at {pane.ref}: {exc}") from exc
+        if not reply.get("ok"):
+            raise TerminalError(str(reply.get("error") or "the session wrapper refused"))
+        return reply
+
+    def send_text(self, pane: Pane, text: str) -> None:
+        self._ask(pane, {"op": "paste", "text": text})
+
+    def send_keys(self, pane: Pane, keys: Sequence[str]) -> None:
+        self._ask(pane, {"op": "keys", "data": "".join(KEY_BYTES[k] for k in keys)})
+
+    def screen(self, pane: Pane) -> str:
+        return str(self._ask(pane, {"op": "screen"}).get("text") or "")
+
+    def alive(self, pane: Pane) -> bool:
+        try:
+            self._ask(pane, {"op": "ping"})
+        except TerminalError:
+            return False
+        return True
+
+    def spawn(self, cwd: str, argv: Sequence[str], env: dict[str, str],
+              via: Pane | None = None) -> Pane:
+        raise TerminalError("a wrapped session is opened inside a terminal, not by the wrapper")
+
+
 def backends(run: Runner = default_runner, settings: dict[str, Any] | None = None) -> list[Any]:
     """The backends this host can use, in the order a session's anchors are
     tried (docs/mobile-app-v0.2.md §3.7.5: multiplexer before terminal —
     tmux and the PTY wrapper arrive in phase 1.1)."""
     settings = settings or {}
-    return [WezTerm(run, spawn_where=str(settings.get("where") or "tab"))]
+    return [Pty(), WezTerm(run, spawn_where=str(settings.get("where") or "tab"))]
 
 
 def find_pane(anchors: dict[str, str], available: Sequence[Any]) -> Pane | None:

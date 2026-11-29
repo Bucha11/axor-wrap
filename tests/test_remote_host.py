@@ -182,7 +182,8 @@ def test_a_codex_rollout_reads_as_chat(tmp_path: Path) -> None:
 class _Runner:
     def __init__(self, answers: dict[str, str] | None = None) -> None:
         self.calls: list[tuple[list[str], dict | None]] = []
-        self.answers = answers or {}
+        # a live WezTerm with pane 7 open, unless a test says otherwise
+        self.answers = {"list": '[{"pane_id": 7}]', **(answers or {})}
 
     def __call__(self, argv: list[str], env: dict | None = None) -> str:
         self.calls.append((list(argv), env))
@@ -297,7 +298,7 @@ def test_the_host_types_what_the_owner_sent() -> None:
     assert [(r["ref"], r["ok"]) for r in results] == [
         (1, True), (2, True), (3, False), (4, True), (5, True), (6, False)]
     assert host.inbox_after == 6
-    sent = [argv[2:] for argv, _ in run.calls]
+    sent = [argv[2:] for argv, _ in run.calls if argv[2] != "list"]
     assert sent[0] == ["send-text", "--pane-id", "7", "--", "run it"]
     assert sent[1] == ["send-text", "--pane-id", "7", "--no-paste", "--", "\r"]
     assert sent[2] == ["send-text", "--pane-id", "7", "--no-paste", "--", "\x1b"]
@@ -323,3 +324,18 @@ def test_a_new_session_opens_through_a_known_panes_socket() -> None:
     (argv, env), = [c for c in run.calls if c[0][2] == "spawn"]
     assert env == {"WEZTERM_UNIX_SOCKET": "/run/wez/sock"}
     assert argv[-1] == "codex"
+
+
+def test_a_closed_pane_turns_its_session_read_only() -> None:
+    """The tab was closed: typing would go nowhere, so the phone is told."""
+    registry.record(_event(), ENV)
+    run = _Runner()
+    clock = [100.0]
+    host = Host(_Plane(), machine="h-test", backends=[terminal.WezTerm(run)],
+                load_profiles=lambda: None, clock=lambda: clock[0])
+    assert host.snapshot()[0]["controllable"]
+    run.answers["list"] = "[]"
+    assert host.snapshot()[0]["controllable"]           # trusted for ALIVE_TTL_S…
+    clock[0] += 11
+    (s,) = host.snapshot()
+    assert (s["controllable"], s["terminal"]) == (False, "")   # …then read-only

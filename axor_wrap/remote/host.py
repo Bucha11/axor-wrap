@@ -30,6 +30,7 @@ from axor_wrap.remote import profiles, registry, terminal
 from axor_wrap.remote.transcript import Reader
 
 HEARTBEAT_S = 15.0
+ALIVE_TTL_S = 10.0     # how long "this pane still answers" is trusted
 TICK_S = 1.0
 INBOX_WAIT_S = 20
 MAX_FRAMES = 200
@@ -71,6 +72,7 @@ class Host:
         self.screens: dict[str, str] = {}
         self._last_snapshot: list[dict[str, Any]] | None = None
         self.inbox_after = 0
+        self._alive: dict[terminal.Pane, tuple[float, bool]] = {}
 
     # ── the plane ────────────────────────────────────────────────────────────
     def heartbeat(self) -> None:
@@ -93,8 +95,7 @@ class Host:
             agent = rec.get("agent") or "claude-code"
             prof = profiles.resolve(agent, rec.get("profile_inputs") or {}, configured)
             anchors = rec.get("terminal") or {}
-            pane = terminal.find_pane(anchors, self.backends) \
-                if rec.get("status") != "ended" else None
+            pane = self._live_pane(anchors) if rec.get("status") != "ended" else None
             sid = rec["id"]
             if pane is not None:
                 panes[sid] = pane
@@ -117,6 +118,26 @@ class Host:
             self.panes, self.spawn_env = panes, envs
             self.sessions = {s["id"]: s for s in out}
         return out
+
+    def _live_pane(self, anchors: dict[str, str]) -> terminal.Pane | None:
+        """The best channel that still answers (docs/mobile-app-v0.2.md
+        §3.7.5): backends are tried in priority order, and one whose pane is
+        gone — the tab closed, the multiplexer restarted — gives way to the
+        next, down to read-only. Checked at most every ALIVE_TTL_S."""
+        now = self._clock()
+        for backend in self.backends:
+            pane = backend.detect(anchors)
+            if pane is None:
+                continue
+            check = getattr(backend, "alive", None)
+            if check is None:
+                return pane
+            seen = self._alive.get(pane)
+            if seen is None or now - seen[0] > ALIVE_TTL_S:
+                seen = self._alive[pane] = (now, bool(check(pane)))
+            if seen[1]:
+                return pane
+        return None
 
     def tick(self) -> list[dict[str, Any]]:
         """One round: what changed since the last, as frames (posted)."""
@@ -290,6 +311,40 @@ def main(argv: Sequence[str] = ()) -> int:
     except KeyboardInterrupt:
         return 0
     return 0
+
+
+def doctor() -> int:
+    """What this laptop can do for the phone, and what to change: `axor-wrap host doctor`."""
+    from axor_wrap import connection
+    from axor_wrap.remote import shim
+
+    ok = True
+    url = connection.plane_url()
+    print(f"plane      {url or 'NOT CONNECTED — axor-wrap connect <plane> --key <key>'}")
+    ok &= bool(url and connection.ingest_key())
+    for b in terminal.backends():
+        state = "ready" if b.available() else "not found"
+        hint = getattr(b, "hint", lambda: "")()
+        print(f"terminal   {b.name:<10} {state}{'  — ' + hint if hint else ''}")
+    try:
+        import pyte  # noqa: F401
+        print("screen     pyte installed: the terminal view is a real screen")
+    except ImportError:
+        print("screen     pyte missing: the terminal view is the output's tail — "
+              "pip install 'axor-wrap[remote]' for a real screen")
+    bin_dir = shim.shim_dir()
+    shims = sorted(p.name for p in (bin_dir.glob("*") if bin_dir.is_dir() else []))
+    on_path = str(bin_dir) in os.environ.get("PATH", "").split(os.pathsep)
+    print(f"shim       {', '.join(shims) or 'none'}"
+          + ("" if not shims or on_path else "  — not on PATH in this shell yet: open a new one"))
+    configured = profiles.load()
+    print(f"profiles   {profiles.config_path()}: "
+          f"{'none (every session is default)' if configured is None else len(configured)}")
+    seen = registry.load_all()
+    print(f"sessions   {len(seen)} recorded in {registry.sessions_dir()}"
+          + ("" if seen else " — run an agent once with axor hooks installed "
+                             "(axor-wrap agents install claude-code --user)"))
+    return 0 if ok else 1
 
 
 def status() -> int:
