@@ -161,7 +161,8 @@ def resolve(agent: str, ins: dict[str, str],
             ins = {**ins, "account_email": email}
     for p in configured:
         if _matches(p.get("match") or {}, agent, ins):
-            return {"name": p["name"], "color": p.get("color"), "env": spawn_env(p)}
+            return {"name": p["name"], "color": p.get("color"), "env": spawn_env(p),
+                    "notify": p.get("notify")}
     return None
 
 
@@ -186,3 +187,20 @@ def by_name(name: str | None, configured: list[dict[str, Any]] | None) -> dict[s
             else None
     p = next((p for p in configured if p.get("name") == name), None)
     return {"name": p["name"], "color": p.get("color"), "env": spawn_env(p)} if p else None
+
+
+def notify_now(window: Any, now_minutes: int) -> bool:  # noqa: ANN401 - profile JSON
+    """Whether a profile's ``"notify": "09:00-19:00"`` window is open at
+    ``now_minutes`` (minutes since local midnight). No window: always. A window
+    that wraps midnight ("22:00-08:00") works too; a malformed one never mutes."""
+    if not isinstance(window, str) or "-" not in window:
+        return True
+    try:
+        start, end = (int(h) * 60 + int(m) for h, m in
+                      (part.strip().split(":") for part in window.split("-", 1)))
+    except ValueError:
+        return True
+    if start == end:
+        return True
+    return start <= now_minutes < end if start < end else (now_minutes >= start
+                                                           or now_minutes < end)

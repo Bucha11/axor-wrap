@@ -18,6 +18,7 @@ Phase 1.0 — what it is and is not yet:
 from __future__ import annotations
 
 import hashlib
+from urllib.parse import quote
 import os
 import socket
 import sys
@@ -92,6 +93,11 @@ class Host:
         self._counter = e2e.Counter()
         self._last_devices: tuple[bool, list[dict[str, Any]]] | None = None
         self._seen_devices: set[str] = set()
+        # the status each session had at the last tick: a push goes out when
+        # one turns to waiting / permission, not while it stays there
+        self._statuses: dict[str, str] | None = None
+        self._local_minutes: Callable[[], int] = lambda: (
+            time.localtime().tm_hour * 60 + time.localtime().tm_min)
 
     # ── the plane ────────────────────────────────────────────────────────────
     def heartbeat(self) -> None:
@@ -128,6 +134,7 @@ class Host:
                 "title": os.path.basename((rec.get("cwd") or "").rstrip("/")) or sid,
                 "profile": prof["name"] if prof else None,
                 "profile_color": prof["color"] if prof else None,
+                "_notify": prof.get("notify") if prof else None,
                 "status": rec.get("status") or "unknown",
                 "last_tool": rec.get("last_tool", ""),
                 "terminal": pane.backend if pane else "",
@@ -181,6 +188,7 @@ class Host:
             self._last_snapshot = None
             self.readers.clear()
         self._seen_devices = paired
+        self._notify_turns(sessions)
         wire = [{k: v for k, v in s.items() if not k.startswith("_")} for s in sessions]
         terminals = self.terminals()
         if (wire, terminals) != self._last_snapshot:
@@ -213,6 +221,46 @@ class Host:
                 self.screens[sid] = text
                 frames.append({"type": "screen", "session": sid, "text": text})
         return self.emit(frames)
+
+    # ── push: a session turned to wait for its person ────────────────────────
+    _NOTICE = {"waiting": ("session_waiting", "Ждёт вас"),
+               "permission": ("session_permission", "Ждёт разрешения")}
+
+    def _notify_turns(self, sessions: list[dict[str, Any]]) -> None:
+        now = {s["id"]: s["status"] for s in sessions}
+        before, self._statuses = self._statuses, now
+        if before is None or self.plaintext:
+            return       # the first look is not a change; the clear mode has no keys
+        for s in sessions:
+            status = s["status"]
+            if status not in self._NOTICE or before.get(s["id"]) == status \
+                    or s["profile"] is None:
+                continue
+            if not profiles.notify_now(s.get("_notify"), self._local_minutes()):
+                continue                    # the profile's quiet hours
+            self.notify(s, status)
+
+    def notify(self, session: dict[str, Any], status: str) -> int:
+        """Ask the plane to push to each paired device; what session it is
+        goes sealed for that device alone (docs/push-v0.1.md)."""
+        kind, words = self._NOTICE[status]
+        tag = "s:" + hashlib.sha256(f"{self.machine}|{session['id']}".encode()).hexdigest()[:16]
+        inner = {"title": f"{words} · {session['title']}"[:80],
+                 "body": " · ".join(x for x in (session.get("profile"), session["agent"],
+                                                session.get("last_tool")) if x)[:120],
+                 "url": f"/#/sessions/{self.machine}/{quote(session['id'], safe='')}",
+                 "tag": tag}
+        sent = 0
+        for device in self._paired().values():
+            sealed = self.seal_for(device, inner)
+            try:
+                self.http("POST", f"/v1/remote/hosts/{self.machine}/notify", {
+                    "device": device.id, "kind": kind, "tag": tag,
+                    "sealed": {k: sealed[k] for k in ("n", "nonce", "ct")}})
+                sent += 1
+            except Exception as exc:  # noqa: BLE001 - a push is never worth stopping for
+                _say(f"push to {device.label or device.id}: {exc}")
+        return sent
 
     # ── who may see it ───────────────────────────────────────────────────────
     def _paired(self) -> dict[str, devices_mod.Device]:

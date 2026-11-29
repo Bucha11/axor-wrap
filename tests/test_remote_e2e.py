@@ -92,6 +92,7 @@ class Plane:
         self.commands: list[dict] = []
         self.pairings: list[dict] = []
         self.decisions: list[tuple[str, str]] = []
+        self.notices: list[dict] = []
 
     def __call__(self, method: str, path: str, body: dict | None) -> dict:
         if path.endswith("/up"):
@@ -103,6 +104,9 @@ class Plane:
         if "/pairings?" in path:
             out, self.pairings = self.pairings, []
             return {"requests": out}
+        if path.endswith("/notify"):
+            self.notices.append(body)
+            return {"devices": 1}
         if path.endswith("/decision"):
             self.decisions.append((path.split("/")[-2], body["status"]))
             return {}
@@ -313,3 +317,57 @@ def test_history_of_a_session_without_a_transcript_still_answers(tmp_path: Path)
     host.poll_inbox()
     chat = [f for f in phone.read(plane.posted) if f["type"] == "chat"]
     assert chat == [{"type": "chat", "session": "claude-code:s2", "events": [], "reset": True}]
+
+
+
+# ── push (docs/push-v0.1.md) ─────────────────────────────────────────────────
+def _turn(tmp_path: Path, kind: str, message: str = "") -> None:
+    registry.record(parse_event("claude-code", {"hook_event_name": kind, "session_id": "s1",
+                                                "cwd": "/w/api"}),
+                    {"HOME": "/h", "WEZTERM_PANE": "7"}, message=message)
+
+
+def test_a_session_that_turns_to_wait_pushes_a_notice_only_its_phone_reads(
+        tmp_path: Path) -> None:
+    _turn(tmp_path, "UserPromptSubmit")
+    plane = Plane()
+    host = _host(plane, Runner())
+    phone = Phone(host.host_key.public_b64())
+    Devices().add(Device(id=phone.id, label="iPhone", pub=phone.pub))
+    host.tick()                                  # the first look: no notice
+    assert plane.notices == []
+    _turn(tmp_path, "Notification", "Claude needs your permission to use Bash")
+    host.tick()
+    (notice,) = plane.notices
+    assert (notice["device"], notice["kind"]) == (phone.id, "session_permission")
+    assert "api" not in json.dumps(notice)       # the plane sees no session, no repo
+    inner = e2e.open_sealed(phone.key, e2e.H2D, MACHINE, phone.id,
+                            {**notice["sealed"], "to": phone.id})
+    assert inner["title"] == "Ждёт разрешения · api"
+    assert inner["url"] == "/#/sessions/h-test/claude-code%3As1"
+    host.tick()                                  # still waiting: said once
+    assert len(plane.notices) == 1
+    _turn(tmp_path, "Stop")
+    host.tick()
+    assert [n["kind"] for n in plane.notices] == ["session_permission", "session_waiting"]
+
+
+def test_a_profiles_quiet_hours_hold_its_notices(tmp_path: Path) -> None:
+    (tmp_path / "profiles.json").write_text(json.dumps({"profiles": [
+        {"name": "Работа", "match": {"home": "/h"}, "notify": "09:00-19:00"}]}))
+    from axor_wrap.remote import profiles
+
+    _turn(tmp_path, "UserPromptSubmit")
+    plane = Plane()
+    host = Host(plane, machine=MACHINE, backends=[Wez(Runner())], load_profiles=profiles.load,
+                plaintext=False)
+    host._local_minutes = lambda: 22 * 60          # 22:00, after hours  # noqa: SLF001
+    phone = Phone(host.host_key.public_b64())
+    Devices().add(Device(id=phone.id, label="iPhone", pub=phone.pub))
+    host.tick()
+    _turn(tmp_path, "Stop")
+    host.tick()
+    assert plane.notices == []
+    assert profiles.notify_now("22:00-08:00", 23 * 60) and profiles.notify_now("22:00-08:00", 60)
+    assert not profiles.notify_now("22:00-08:00", 12 * 60)
+    assert profiles.notify_now("nonsense", 0)    # a broken window never mutes
