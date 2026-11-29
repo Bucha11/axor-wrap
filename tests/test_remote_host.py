@@ -232,8 +232,15 @@ class _Plane:
         return {}
 
 
+class _Wez(terminal.WezTerm):
+    """WezTerm, installed (the runner stands in for it)."""
+
+    def available(self) -> bool:
+        return True
+
+
 def _host(plane: _Plane, run: _Runner, profiles_list: list | None = None) -> Host:
-    return Host(plane, machine="h-test", backends=[terminal.WezTerm(run)],
+    return Host(plane, machine="h-test", backends=[_Wez(run)],
                 load_profiles=lambda: profiles_list, isdir=lambda p: p == "/home/ada/api")
 
 
@@ -339,3 +346,32 @@ def test_a_closed_pane_turns_its_session_read_only() -> None:
     clock[0] += 11
     (s,) = host.snapshot()
     assert (s["controllable"], s["terminal"]) == (False, "")   # …then read-only
+
+
+def test_the_record_kinds_a_real_claude_transcript_holds_are_skipped(tmp_path: Path) -> None:
+    """Seen in a real Claude Code transcript (2026-11): besides user/assistant
+    lines it writes attachment, ai-title, last-prompt, mode, queue-operation,
+    system, tools-used, cost-state … and thinking blocks. None is chat."""
+    t = tmp_path / "real-shape.jsonl"
+    _jsonl(t, [
+        {"type": "attachment", "attachment": {"type": "file"}},
+        {"type": "ai-title", "title": "Mobile app"},
+        {"type": "last-prompt", "prompt": "x"},
+        {"type": "mode", "mode": "auto"},
+        {"type": "queue-operation", "operation": "enqueue"},
+        {"type": "system", "content": "hook ran"},
+        {"type": "tools-used", "tools": ["Bash"]},
+        {"type": "cost-state", "usd": 1},
+        {"type": "user", "uuid": "u1", "message": {"role": "user", "content": [
+            {"type": "text", "text": "давай дальше"}]}},
+        {"type": "assistant", "uuid": "a1", "message": {"role": "assistant", "content": [
+            {"type": "thinking", "thinking": "plan", "signature": "…"},
+            {"type": "tool_use", "id": "t1", "name": "Read",
+             "input": {"file_path": "/repo/a.py"}}]}},
+        {"type": "user", "uuid": "u2", "message": {"role": "user", "content": [
+            {"type": "tool_result", "tool_use_id": "t1",
+             "content": [{"type": "text", "text": "print(1)"}]}]}},
+    ])
+    events = Reader(str(t), "claude-code").read()
+    assert [(e["role"], e["text"]) for e in events] == [
+        ("user", "давай дальше"), ("tool", "Read: /repo/a.py"), ("tool_result", "print(1)")]

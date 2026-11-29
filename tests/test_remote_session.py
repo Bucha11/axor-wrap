@@ -215,3 +215,18 @@ def test_the_shim_leaves_a_foreign_file_alone(tmp_path: Path) -> None:
     with pytest.raises(FileExistsError):
         shim.install("claude-code", home=tmp_path)
     assert mine.read_text() == "#!/bin/sh\necho mine\n"
+
+
+def test_no_socket_means_a_plain_agent_never_no_agent(tmp_path: Path) -> None:
+    """The socket cannot be made (here: a path past the unix limit) — the
+    person still gets their agent, only without the phone."""
+    real = tmp_path / "real"
+    _fake_agent(real)
+    env = {**os.environ, "PATH": f"{real}{os.pathsep}{os.environ['PATH']}",
+           "AXOR_PTY_DIR": str(tmp_path / ("x" * 120))}
+    env.pop("AXOR_SESSION", None)
+    out = subprocess.run([sys.executable, "-m", "axor_wrap.cli", "session", "claude-code",
+                          "--", "hi"], env=env, capture_output=True, text=True, timeout=30)
+    assert out.returncode == 0
+    assert "REAL claude hi session=none" in out.stdout
+    assert "no remote control for this session" in out.stderr

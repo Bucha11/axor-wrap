@@ -1,0 +1,137 @@
+"""Where a session started from the phone opens on the laptop.
+
+docs/mobile-app-v0.2.md §3.7.6. Two kinds of target:
+
+* **native** backends (WezTerm, tmux, kitty, iTerm2) open a pane and can type
+  into it themselves: the agent runs as is;
+* **openers** (Terminal.app, Ghostty, Alacritty, a custom command) only open a
+  window: the agent runs inside ``axor-wrap session``, so it is typed into
+  through the wrapper's socket. Either way, a session opened from the phone is
+  always one the phone can drive.
+
+Choice, first that applies: the terminal the phone asked for → the one in
+``~/.axor/host.json`` (``{"spawn": {"terminal": "ghostty", "where": "tab",
+"command": "my-term --cwd {cwd} -e {argv}"}}``) → the terminal of the session
+used most recently → the first native backend that opens a pane on its own →
+the first opener found.
+"""
+from __future__ import annotations
+
+import json
+import os
+import sys
+from collections.abc import Sequence
+from pathlib import Path
+from typing import Any
+
+from axor_wrap.remote import terminal
+from axor_wrap.remote.term_spawners import Alacritty, CustomCommand, Ghostty, TerminalApp
+
+ENV_CONFIG = "AXOR_HOST_CONFIG"
+OPENER_ORDER = ("ghostty", "alacritty", "terminal_app")
+# a session's anchors -> the opener of the terminal it runs in
+_BY_TERM_PROGRAM = {"Apple_Terminal": "terminal_app", "ghostty": "ghostty"}
+
+
+def config_path() -> Path:
+    return Path(os.environ.get(ENV_CONFIG) or Path.home() / ".axor" / "host.json")
+
+
+def settings() -> dict[str, Any]:
+    try:
+        data = json.loads(config_path().read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    spawn = data.get("spawn") if isinstance(data, dict) else None
+    return spawn if isinstance(spawn, dict) else {}
+
+
+def openers(conf: dict[str, Any] | None = None) -> dict[str, Any]:
+    conf = settings() if conf is None else conf
+    out: dict[str, Any] = {"ghostty": Ghostty(), "alacritty": Alacritty(),
+                           "terminal_app": TerminalApp()}
+    template = conf.get("command")
+    if isinstance(template, str) and template.strip():
+        try:
+            out["custom"] = CustomCommand(template)
+        except terminal.TerminalError:
+            pass
+    return out
+
+
+def wrapped(agent: str, argv: Sequence[str]) -> list[str]:
+    """The agent inside the PTY wrapper, run by this very interpreter."""
+    return [sys.executable, "-m", "axor_wrap.cli", "session", agent, "--", *argv[1:]]
+
+
+def _opens_alone(backend: Any) -> bool:  # noqa: ANN401
+    """A native backend that can open a pane with no pane to go through."""
+    if backend.name == "kitty":
+        return False                      # remote control needs a window's socket
+    if backend.name == "iterm2":
+        return Path("/Applications/iTerm.app").exists()
+    return backend.name in ("wezterm", "tmux")
+
+
+def available(backends: Sequence[Any], conf: dict[str, Any] | None = None,
+              panes: Sequence[terminal.Pane] = ()) -> list[str]:
+    """What the phone may offer: native backends that can open a pane now,
+    and the openers found on this machine."""
+    have = {p.backend for p in panes}
+    names = [b.name for b in backends if b.name != "pty" and b.available()
+             and (_opens_alone(b) or b.name in have)]
+    names += [n for n, o in openers(conf).items() if o.available()]
+    return names
+
+
+class Spawner:
+    def __init__(self, backends: Sequence[Any], conf: dict[str, Any] | None = None,
+                 opener_map: dict[str, Any] | None = None) -> None:
+        self.backends = [b for b in backends if b.name != "pty"]
+        self.conf = settings() if conf is None else conf
+        self.openers = openers(self.conf) if opener_map is None else opener_map
+
+    def _native(self, name: str) -> Any | None:  # noqa: ANN401
+        return next((b for b in self.backends if b.name == name and b.available()), None)
+
+    def choose(self, asked: str | None, recent: Sequence[tuple[terminal.Pane | None,
+                                                               dict[str, str]]]) -> str:
+        """The target's name. ``recent``: (pane, anchors) of known sessions,
+        most recently used first."""
+        for name in (asked, self.conf.get("terminal")):
+            if name and name != "auto":
+                if self._native(name) is None and not (
+                        name in self.openers and self.openers[name].available()):
+                    raise terminal.TerminalError(f"terminal {name!r} is not available here")
+                return name
+        for pane, anchors in recent:
+            if pane is not None and pane.backend != "pty" and self._native(pane.backend):
+                return pane.backend
+            opener = _BY_TERM_PROGRAM.get(anchors.get("TERM_PROGRAM", ""))
+            if anchors.get("ALACRITTY_WINDOW_ID"):
+                opener = "alacritty"
+            if opener and opener in self.openers and self.openers[opener].available():
+                return opener
+        for b in self.backends:
+            if b.available() and _opens_alone(b):
+                return b.name
+        for name in OPENER_ORDER:
+            if name in self.openers and self.openers[name].available():
+                return name
+        if "custom" in self.openers:
+            return "custom"
+        raise terminal.TerminalError(
+            "no terminal to open a session in — set one in ~/.axor/host.json "
+            '({"spawn": {"terminal": "…"}}) or see `axor-wrap host doctor`')
+
+    def spawn(self, name: str, agent: str, cwd: str, argv: Sequence[str], env: dict[str, str],
+              panes: Sequence[terminal.Pane]) -> None:
+        native = self._native(name)
+        if native is not None:
+            via = next((p for p in panes if p.backend == name), None)
+            if name == "kitty" and via is None:
+                raise terminal.TerminalError("kitty opens a tab only next to an open kitty "
+                                             "window with remote control on")
+            native.spawn(cwd, list(argv), env, via=via)
+            return
+        self.openers[name].open(cwd, wrapped(agent, argv), env)

@@ -47,7 +47,6 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
-from axor_wrap.remote import registry
 
 ENV_SESSION = "AXOR_SESSION"
 LOCAL_QUIET_S = 1.5
@@ -59,7 +58,19 @@ _ANSI = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\
 
 
 def pty_dir() -> Path:
-    return registry.base_dir() / "pty"
+    """Short, private, per user — where the sidecar's sockets live too. A unix
+    socket path has a hard limit (104 bytes on macOS, 108 on Linux); under a
+    long home directory ~/.axor/host/pty overran it and the wrapper died."""
+    import tempfile
+
+    explicit = os.environ.get("AXOR_PTY_DIR")
+    if explicit:
+        return Path(explicit)
+    base = os.environ.get("XDG_RUNTIME_DIR") or tempfile.gettempdir()
+    return Path(base) / f"axor-{os.getuid()}" / "pty"
+
+
+MAX_SOCK = 100                    # under every platform's sun_path limit
 
 
 def shim_dir() -> Path:
@@ -144,10 +155,13 @@ class Session:
         self.argv = list(argv)
         self.stdin = sys.stdin.fileno() if stdin is None else stdin
         self.stdout = sys.stdout.fileno() if stdout is None else stdout
-        folder = pty_dir()
-        folder.mkdir(parents=True, exist_ok=True, mode=0o700)
-        os.chmod(folder, 0o700)
-        self.sock_path = sock_path or str(folder / f"{os.getpid()}-{secrets.token_hex(4)}.sock")
+        if sock_path is None:
+            folder = pty_dir()
+            folder.mkdir(parents=True, exist_ok=True, mode=0o700)
+            os.chmod(folder, 0o700)
+            os.chmod(folder.parent, 0o700)
+            sock_path = str(folder / f"{secrets.token_hex(4)}.sock")
+        self.sock_path = sock_path
         self.env = {**(env if env is not None else os.environ), ENV_SESSION: self.sock_path}
         self.paste_mode = False
         self.last_local = 0.0
@@ -256,16 +270,27 @@ class Session:
             self.paste_mode = False
 
     # ── the loop ─────────────────────────────────────────────────────────────
-    def run(self) -> int:
-        self._spawn()
+    def listen(self) -> socket.socket:
+        """The socket the host types through. Raises OSError when it cannot be
+        made — the caller then runs the agent plainly (main)."""
+        if len(os.fsencode(self.sock_path)) > MAX_SOCK:
+            raise OSError(errno.ENAMETOOLONG, f"socket path too long: {self.sock_path}")
         listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         old_umask = os.umask(0o177)
         try:
             listener.bind(self.sock_path)
+        except OSError:
+            listener.close()
+            raise
         finally:
             os.umask(old_umask)
         listener.listen(4)
         listener.setblocking(False)
+        return listener
+
+    def run(self, listener: socket.socket | None = None) -> int:
+        listener = listener or self.listen()
+        self._spawn()
         sel = selectors.DefaultSelector()
         sel.register(self.master, selectors.EVENT_READ, "child")
         sel.register(listener, selectors.EVENT_READ, "listener")
@@ -346,5 +371,13 @@ def main(agent: str, args: Sequence[str]) -> int:
     if os.environ.get(ENV_SESSION):
         # already inside a wrapper (a nested shell, the shim twice): no second one
         os.execv(binary, [binary, *args])
-    code = Session([binary, *args]).run()
+    session = Session([binary, *args])
+    try:
+        listener = session.listen()
+    except OSError as exc:
+        # never stand between the person and their agent: run it plainly
+        print(f"axor-wrap session: no remote control for this session ({exc})",
+              file=sys.stderr)
+        os.execv(binary, [binary, *args])
+    code = session.run(listener)
     return code if code >= 0 else 128 - code

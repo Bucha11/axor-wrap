@@ -200,10 +200,17 @@ class Pty:
 
 def backends(run: Runner = default_runner, settings: dict[str, Any] | None = None) -> list[Any]:
     """The backends this host can use, in the order a session's anchors are
-    tried (docs/mobile-app-v0.2.md §3.7.5: multiplexer before terminal —
-    tmux and the PTY wrapper arrive in phase 1.1)."""
+    tried (docs/mobile-app-v0.2.md §3.7.5)."""
+    from axor_wrap.remote.term_iterm import ITerm2
+    from axor_wrap.remote.term_kitty import Kitty
+    from axor_wrap.remote.term_tmux import Tmux
+
     settings = settings or {}
-    return [Pty(), WezTerm(run, spawn_where=str(settings.get("where") or "tab"))]
+    where = str(settings.get("where") or "tab")
+    # priority: the wrapper's own socket, then a multiplexer (tmux inside
+    # WezTerm is addressed as tmux), then the terminal itself
+    return [Pty(), Tmux(run), WezTerm(run, spawn_where=where), Kitty(run, spawn_where=where),
+            ITerm2(run)]
 
 
 def find_pane(anchors: dict[str, str], available: Sequence[Any]) -> Pane | None:

@@ -26,7 +26,7 @@ import time
 from collections.abc import Callable, Sequence
 from typing import Any
 
-from axor_wrap.remote import profiles, registry, terminal
+from axor_wrap.remote import profiles, registry, spawn, terminal
 from axor_wrap.remote.transcript import Reader
 
 HEARTBEAT_S = 15.0
@@ -54,7 +54,8 @@ class Host:
                  load_profiles: Callable[[], list[dict[str, Any]] | None] = profiles.load,
                  load_sessions: Callable[[], list[dict[str, Any]]] = registry.load_all,
                  isdir: Callable[[str], bool] = os.path.isdir,
-                 clock: Callable[[], float] = time.time) -> None:
+                 clock: Callable[[], float] = time.time,
+                 spawner: spawn.Spawner | None = None) -> None:
         self.http = http
         self.machine = machine or machine_id()
         self.backends = list(backends) if backends is not None else [
@@ -70,9 +71,13 @@ class Host:
         self.readers: dict[str, Reader] = {}
         self.watching: set[str] = set()
         self.screens: dict[str, str] = {}
-        self._last_snapshot: list[dict[str, Any]] | None = None
+        self._last_snapshot: tuple[list[dict[str, Any]], list[str]] | None = None
         self.inbox_after = 0
         self._alive: dict[terminal.Pane, tuple[float, bool]] = {}
+        self.spawner = spawner or spawn.Spawner(self.backends)
+        # (pane, anchors) of the sessions here, most recently used first
+        self.recent: list[tuple[terminal.Pane | None, dict[str, str]]] = []
+        self._terminals: tuple[float, list[str]] = (0.0, [])
 
     # ── the plane ────────────────────────────────────────────────────────────
     def heartbeat(self) -> None:
@@ -91,12 +96,14 @@ class Host:
         out = []
         panes: dict[str, terminal.Pane] = {}
         envs: dict[str, dict[str, str]] = {}
+        recent: list[tuple[terminal.Pane | None, dict[str, str]]] = []
         for rec in self._load_sessions():
             agent = rec.get("agent") or "claude-code"
             prof = profiles.resolve(agent, rec.get("profile_inputs") or {}, configured)
             anchors = rec.get("terminal") or {}
             pane = self._live_pane(anchors) if rec.get("status") != "ended" else None
             sid = rec["id"]
+            recent.append((pane, anchors))
             if pane is not None:
                 panes[sid] = pane
             if prof is not None:
@@ -115,7 +122,7 @@ class Host:
                 "_transcript": rec.get("transcript_path", ""),
             })
         with self._lock:
-            self.panes, self.spawn_env = panes, envs
+            self.panes, self.spawn_env, self.recent = panes, envs, recent
             self.sessions = {s["id"]: s for s in out}
         return out
 
@@ -139,14 +146,25 @@ class Host:
                 return pane
         return None
 
+    def terminals(self) -> list[str]:
+        """What a new session can open in, for the phone to offer (every 30 s)."""
+        now = self._clock()
+        if now - self._terminals[0] > 30 or not self._terminals[0]:
+            with self._lock:
+                panes = list(self.panes.values())
+            self._terminals = (now, spawn.available(self.backends, self.spawner.conf, panes)
+                               if hasattr(self.spawner, "conf") else [])
+        return self._terminals[1]
+
     def tick(self) -> list[dict[str, Any]]:
         """One round: what changed since the last, as frames (posted)."""
         sessions = self.snapshot()
         frames: list[dict[str, Any]] = []
         wire = [{k: v for k, v in s.items() if not k.startswith("_")} for s in sessions]
-        if wire != self._last_snapshot:
-            frames.append({"type": "sessions", "sessions": wire})
-            self._last_snapshot = wire
+        terminals = self.terminals()
+        if (wire, terminals) != self._last_snapshot:
+            frames.append({"type": "sessions", "sessions": wire, "terminals": terminals})
+            self._last_snapshot = (wire, terminals)
         live = set()
         for s in sessions:
             live.add(s["id"])
@@ -230,14 +248,12 @@ class Host:
         prof = profiles.by_name(command.get("profile"), self._load_profiles())
         if prof is None:
             raise ValueError(f"no profile named {command.get('profile')!r} on this machine")
-        if not self.backends:
-            raise ValueError("no terminal this host can open (phase 1.0: WezTerm)")
         argv = [binary] + ([command["prompt"]] if command.get("prompt") else [])
-        backend = self.backends[0]
         with self._lock:
-            via = next((p for p in self.panes.values() if p.backend == backend.name and p.env),
-                       None)
-        backend.spawn(cwd, argv, prof["env"], via=via)
+            recent, panes = list(self.recent), list(self.panes.values())
+        asked = command.get("terminal") if isinstance(command.get("terminal"), str) else None
+        name = self.spawner.choose(asked, recent)
+        self.spawner.spawn(name, str(agent), cwd, argv, prof["env"], panes)
 
     def poll_inbox(self) -> list[dict[str, Any]]:
         got = self.http("GET", f"/v1/remote/hosts/{self.machine}/inbox"
