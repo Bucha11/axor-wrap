@@ -37,6 +37,14 @@ def config_path() -> Path:
     return Path(os.environ.get(ENV_CONFIG) or Path.home() / ".axor" / "host.json")
 
 
+def settings_root() -> dict[str, Any]:
+    try:
+        data = json.loads(config_path().read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
 def settings() -> dict[str, Any]:
     try:
         data = json.loads(config_path().read_text(encoding="utf-8"))

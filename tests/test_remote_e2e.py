@@ -1,0 +1,285 @@
+"""Phase 1.2: what a paired device sees is sealed for it alone, and the plane
+can neither read it nor forge a command (docs/remote-sessions-e2e-v0.1.md).
+
+The phone here is played by the same e2e functions, from the device's side.
+"""
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+
+pytest.importorskip("cryptography")
+
+from axor_wrap.agents.events import parse_event  # noqa: E402
+from axor_wrap.remote import e2e, registry, terminal  # noqa: E402
+from axor_wrap.remote.devices import Device, Devices, HostKey  # noqa: E402
+from axor_wrap.remote.host import Host  # noqa: E402
+from axor_wrap.remote.pairing import pair  # noqa: E402
+
+VECTORS = json.loads((Path(__file__).parent / "fixtures" / "remote-e2e-v1.json").read_text())
+MACHINE = "h-test"
+
+
+# ── the primitives, pinned ───────────────────────────────────────────────────
+def _priv_from_jwk(jwk: dict) -> object:
+    return e2e.private_from_int(int.from_bytes(e2e.b64d(jwk["d"]), "big"))
+
+
+def test_the_vectors_the_browser_is_checked_against_still_hold() -> None:
+    v = VECTORS
+    host, dev = _priv_from_jwk(v["host_private_jwk"]), _priv_from_jwk(v["device_private_jwk"])
+    assert e2e.b64e(e2e.public_raw(host)) == v["host_pub"]
+    assert e2e.b64e(e2e.public_raw(dev)) == v["device_pub"]
+    secret = e2e.shared_secret(host, v["device_pub"])
+    assert e2e.b64e(secret) == v["shared_secret"] == e2e.b64e(e2e.shared_secret(dev, v["host_pub"]))
+    key = e2e.pair_key(secret, v["machine_id"], v["device_id"])
+    assert e2e.b64e(key) == v["pair_key"]
+    for f in v["frames"]:
+        sealed = e2e.seal(key, f["direction"], v["machine_id"], v["device_id"], f["n"],
+                          f["message"], nonce=e2e.b64d(f["nonce"]))
+        assert sealed["ct"] == f["ct"]
+        assert e2e.open_sealed(key, f["direction"], v["machine_id"], v["device_id"],
+                               sealed) == f["message"]
+    p = v["pairing"]
+    assert e2e.pair_proof(p["code"], v["machine_id"], v["device_id"], v["device_pub"]) \
+        == p["proof"]
+    assert e2e.sas(v["host_pub"], v["device_pub"]) == p["sas"]
+
+
+def test_a_frame_moved_replayed_or_touched_does_not_open() -> None:
+    key = bytes(32)
+    sealed = e2e.seal(key, e2e.D2H, MACHINE, "d-1", 5, {"type": "text", "text": "ls"})
+    for direction, machine, device, frame in [
+        (e2e.H2D, MACHINE, "d-1", sealed),                      # turned around
+        (e2e.D2H, "h-other", "d-1", sealed),                    # another laptop
+        (e2e.D2H, MACHINE, "d-2", sealed),                      # another device
+        (e2e.D2H, MACHINE, "d-1", {**sealed, "n": 6}),          # another counter
+        (e2e.D2H, MACHINE, "d-1", {**sealed, "ct": sealed["ct"][:-2] + "AA"}),
+    ]:
+        with pytest.raises(e2e.E2EError):
+            e2e.open_sealed(key, direction, machine, device, frame)
+
+
+# ── a laptop and a phone ─────────────────────────────────────────────────────
+@pytest.fixture(autouse=True)
+def _dirs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv(registry.ENV_DIR, str(tmp_path / "host"))
+    monkeypatch.setenv("AXOR_PROFILES", str(tmp_path / "profiles.json"))
+
+
+class Phone:
+    def __init__(self, host_pub: str, device_id: str = "d-0123456789abcdef") -> None:
+        self.id = device_id
+        self.priv = e2e.new_private()
+        self.pub = e2e.b64e(e2e.public_raw(self.priv))
+        self.key = e2e.pair_key(e2e.shared_secret(self.priv, host_pub), MACHINE, device_id)
+        self.n = e2e.Counter()
+
+    def send(self, message: dict, seq: int = 1) -> dict:
+        return {"type": "sealed", "from": self.id, "seq": seq,
+                **e2e.seal(self.key, e2e.D2H, MACHINE, self.id, self.n.next(), message)}
+
+    def read(self, posted: list[dict]) -> list[dict]:
+        return [e2e.open_sealed(self.key, e2e.H2D, MACHINE, self.id, f)
+                for f in posted if f["type"] == "sealed" and f["to"] == self.id]
+
+
+class Plane:
+    def __init__(self) -> None:
+        self.posted: list[dict] = []
+        self.commands: list[dict] = []
+        self.pairings: list[dict] = []
+        self.decisions: list[tuple[str, str]] = []
+
+    def __call__(self, method: str, path: str, body: dict | None) -> dict:
+        if path.endswith("/up"):
+            self.posted.extend(body["frames"])
+            return {}
+        if "/inbox" in path:
+            out, self.commands = self.commands, []
+            return {"commands": out, "next": 0}
+        if "/pairings?" in path:
+            out, self.pairings = self.pairings, []
+            return {"requests": out}
+        if path.endswith("/decision"):
+            self.decisions.append((path.split("/")[-2], body["status"]))
+            return {}
+        return {}
+
+
+class Wez(terminal.WezTerm):
+    def available(self) -> bool:
+        return True
+
+
+class Runner:
+    def __init__(self) -> None:
+        self.calls: list[list[str]] = []
+
+    def __call__(self, argv: list[str], env: dict | None = None) -> str:
+        self.calls.append(list(argv))
+        return {"list": '[{"pane_id": 7}]', "get-text": "$ screen"}.get(argv[2], "")
+
+
+def _session(tmp_path: Path) -> None:
+    t = tmp_path / "s.jsonl"
+    t.write_text(json.dumps({"type": "user", "uuid": "u1", "message": {
+        "role": "user", "content": "the secret plan"}}) + "\n")
+    registry.record(parse_event("claude-code", {
+        "hook_event_name": "Stop", "session_id": "s1", "cwd": "/w",
+        "transcript_path": str(t)}), {"HOME": "/h", "WEZTERM_PANE": "7"})
+
+
+def typed(run: Runner) -> int:
+    return len([c for c in run.calls if c[2] == "send-text"])
+
+
+def _host(plane: Plane, run: Runner) -> Host:
+    return Host(plane, machine=MACHINE, backends=[Wez(run)], load_profiles=lambda: None,
+                plaintext=False)
+
+
+def test_with_nothing_paired_nothing_leaves(tmp_path: Path) -> None:
+    _session(tmp_path)
+    plane = Plane()
+    _host(plane, Runner()).tick()
+    assert plane.posted == [{"type": "devices", "sealed": True, "devices": []}]
+
+
+def test_a_paired_phone_reads_what_the_plane_cannot(tmp_path: Path) -> None:
+    _session(tmp_path)
+    plane = Plane()
+    host = _host(plane, Runner())
+    phone = Phone(host.host_key.public_b64())
+    Devices().add(Device(id=phone.id, label="iPhone", pub=phone.pub))
+    host.tick()
+    assert "the secret plan" not in json.dumps(plane.posted)        # the plane's view
+    assert plane.posted[0] == {"type": "devices", "sealed": True, "devices": [
+        {"id": phone.id, "label": "iPhone", "rights": "view", "allow_spawn": False,
+         "kind": "browser"}]}
+    frames = phone.read(plane.posted)
+    assert [f["type"] for f in frames] == ["sessions", "chat"]
+    assert frames[1]["events"][0]["text"] == "the secret plan"
+    # another device's key opens nothing
+    stranger = Phone(host.host_key.public_b64(), "d-fedcba9876543210")
+    with pytest.raises(e2e.E2EError):
+        e2e.open_sealed(stranger.key, e2e.H2D, MACHINE, phone.id, plane.posted[1])
+
+
+def test_a_watching_device_cannot_type_until_the_laptop_says_so(tmp_path: Path) -> None:
+    _session(tmp_path)
+    plane, run = Plane(), Runner()
+    host = _host(plane, run)
+    phone = Phone(host.host_key.public_b64())
+    Devices().add(Device(id=phone.id, label="iPhone", pub=phone.pub))
+    host.snapshot()
+    plane.commands = [phone.send({"type": "text", "session": "claude-code:s1",
+                                  "text": "rm -rf ~"}, seq=1)]
+    host.poll_inbox()
+    (result,) = [f for f in phone.read(plane.posted) if f["type"] == "result"]
+    assert not result["ok"] and "grant" in result["error"]
+    assert not [c for c in run.calls if c[2] == "send-text"]
+
+    Devices().grant(phone.id, "control")
+    plane.posted.clear()
+    plane.commands = [phone.send({"type": "text", "session": "claude-code:s1",
+                                  "text": "run the tests"}, seq=2)]
+    host.poll_inbox()
+    assert [f for f in phone.read(plane.posted) if f["type"] == "result"][0]["ok"]
+    assert ["wezterm", "cli", "send-text", "--pane-id", "7", "--", "run the tests"] in run.calls
+    # spawning needs its own flag
+    plane.posted.clear()
+    plane.commands = [phone.send({"type": "spawn", "agent": "claude-code", "cwd": "/w"}, 3)]
+    host.poll_inbox()
+    assert not phone.read(plane.posted)[0]["ok"]
+
+
+def test_the_plane_cannot_replay_forge_or_speak_for_a_revoked_device(tmp_path: Path) -> None:
+    _session(tmp_path)
+    plane, run = Plane(), Runner()
+    host = _host(plane, run)
+    phone = Phone(host.host_key.public_b64())
+    Devices().add(Device(id=phone.id, label="iPhone", pub=phone.pub, rights="control"))
+    host.snapshot()
+    envelope = phone.send({"type": "keys", "session": "claude-code:s1", "keys": ["esc"]})
+    plane.commands = [envelope]
+    host.poll_inbox()
+    sent = typed(run)
+    plane.commands = [envelope]                                     # replayed
+    plane.commands.append({**phone.send({"type": "keys", "session": "claude-code:s1",
+                                         "keys": ["enter"]}), "ct": "AAAA" * 8})  # forged
+    plane.commands.append({"type": "text", "session": "claude-code:s1", "text": "x"})  # clear
+    plane.posted.clear()
+    host.poll_inbox()
+    assert typed(run) == sent and plane.posted == []
+    # the counter is on disk: a restarted host refuses the old frame too
+    again = _host(plane, run)
+    again.snapshot()
+    plane.commands = [envelope]
+    again.poll_inbox()
+    assert typed(run) == sent
+    # revoked: no answer at all, and no content sealed for it any more
+    Devices().revoke(phone.id)
+    plane.posted.clear()
+    plane.commands = [phone.send({"type": "keys", "session": "claude-code:s1",
+                                  "keys": ["esc"]})]
+    host.poll_inbox()
+    host.tick()
+    assert typed(run) == sent
+    assert [f["type"] for f in plane.posted] == ["devices"]
+
+
+def test_sync_and_history_come_from_the_laptop_not_the_plane(tmp_path: Path) -> None:
+    _session(tmp_path)
+    plane = Plane()
+    host = _host(plane, Runner())
+    phone = Phone(host.host_key.public_b64())
+    Devices().add(Device(id=phone.id, label="iPhone", pub=phone.pub))
+    host.tick()
+    plane.posted.clear()
+    plane.commands = [phone.send({"type": "sync"}, 1),
+                      phone.send({"type": "history", "session": "claude-code:s1"}, 2)]
+    host.poll_inbox()
+    got = phone.read(plane.posted)
+    kinds = [f["type"] for f in got]
+    assert kinds == ["sessions", "result", "chat", "screen", "result"]
+    assert got[2]["reset"] and got[2]["events"][0]["text"] == "the secret plan"
+    assert got[3]["text"] == "$ screen"
+
+
+# ── pairing ──────────────────────────────────────────────────────────────────
+def _request(phone: Phone, code: str, pid: str = "p-1", proof: str | None = None) -> dict:
+    return {"pairing_id": pid, "device_id": phone.id, "device_pub": phone.pub,
+            "label": "iPhone",
+            "proof": proof or e2e.pair_proof(code, MACHINE, phone.id, phone.pub)}
+
+
+def test_pairing_takes_the_code_and_the_persons_yes(tmp_path: Path) -> None:
+    key = HostKey()
+    phone = Phone(key.public_b64())
+    plane = Plane()
+    asked: list[str] = []
+    plane.pairings = [_request(phone, "CODE123456")]
+    device = pair(plane, MACHINE, "https://plane", host_key=key, code="CODE123456",
+                  ask=lambda q: asked.append(q) or "y", say=lambda _s: None)
+    assert device is not None and device.id == phone.id and device.rights == "view"
+    assert plane.decisions == [("p-1", "approved")]
+    assert e2e.sas(key.public_b64(), phone.pub) in asked[0]
+    assert Devices().load()[phone.id].pub == phone.pub
+
+
+def test_pairing_refuses_a_wrong_code_and_a_no(tmp_path: Path) -> None:
+    key = HostKey()
+    phone = Phone(key.public_b64())
+    plane = Plane()
+    clock = iter(range(0, 10_000, 100))
+    plane.pairings = [_request(phone, "WRONGCODE1", pid="p-1"),
+                      _request(phone, "CODE123456", pid="p-2")]
+    out = pair(plane, MACHINE, "https://plane", host_key=key, code="CODE123456",
+               ask=lambda _q: "n", say=lambda _s: None, clock=lambda: next(clock),
+               window=250)
+    assert out is None
+    assert plane.decisions == [("p-1", "rejected"), ("p-2", "rejected")]
+    assert Devices().load() == {}

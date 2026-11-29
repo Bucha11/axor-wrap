@@ -87,7 +87,15 @@ def _build_parser() -> argparse.ArgumentParser:
                           help="the repository the jobs run in (default: here)")
     p_host = sub.add_parser("host", help="this laptop's terminal agents on your phone: "
                                          "watch and type into them from the Control Plane")
-    p_host.add_argument("action", nargs="?", choices=["run", "status", "doctor"], default="run")
+    p_host.add_argument("action", nargs="?", default="run",
+                        choices=["run", "status", "doctor", "pair", "devices"])
+    p_host.add_argument("rest", nargs="*", help="devices: [grant <id> view|control | "
+                                                "revoke <id>]")
+    p_host.add_argument("--allow-spawn", action="store_true",
+                        help="devices grant … control: may also open new sessions")
+    p_host.add_argument("--url", default=None,
+                        help="pair: the plane's address as the phone reaches it "
+                             "(default: the one this machine reports to)")
     p_session = sub.add_parser("session", help="run Claude Code / Codex so your phone can type "
                                                "into it, in any terminal (axor-wrap host)")
     p_session.add_argument("agent", choices=["claude-code", "codex"])
@@ -274,6 +282,10 @@ def _cmd_host(args: argparse.Namespace) -> int:
 
     if args.action == "doctor":
         return host.doctor()
+    if args.action == "pair":
+        return host.pair_main(args.url)
+    if args.action == "devices":
+        return host.devices_main(args.rest, allow_spawn=args.allow_spawn)
     return host.status() if args.action == "status" else host.main()
 
 

@@ -26,7 +26,8 @@ import time
 from collections.abc import Callable, Sequence
 from typing import Any
 
-from axor_wrap.remote import profiles, registry, spawn, terminal
+from axor_wrap.remote import devices as devices_mod
+from axor_wrap.remote import e2e, profiles, registry, spawn, terminal
 from axor_wrap.remote.transcript import Reader
 
 HEARTBEAT_S = 15.0
@@ -55,7 +56,10 @@ class Host:
                  load_sessions: Callable[[], list[dict[str, Any]]] = registry.load_all,
                  isdir: Callable[[str], bool] = os.path.isdir,
                  clock: Callable[[], float] = time.time,
-                 spawner: spawn.Spawner | None = None) -> None:
+                 spawner: spawn.Spawner | None = None,
+                 devices: devices_mod.Devices | None = None,
+                 host_key: devices_mod.HostKey | None = None,
+                 plaintext: bool | None = None) -> None:
         self.http = http
         self.machine = machine or machine_id()
         self.backends = list(backends) if backends is not None else [
@@ -78,6 +82,15 @@ class Host:
         # (pane, anchors) of the sessions here, most recently used first
         self.recent: list[tuple[terminal.Pane | None, dict[str, str]]] = []
         self._terminals: tuple[float, list[str]] = (0.0, [])
+        # phase 1.2: everything a paired device sees is sealed for it alone
+        # (docs/remote-sessions-e2e-v0.1.md); the clear protocol is a dev mode
+        self.devices = devices or devices_mod.Devices()
+        self.host_key = host_key or devices_mod.HostKey()
+        self.plaintext = bool(spawn.settings_root().get("plaintext")) if plaintext is None \
+            else plaintext
+        self._keys: dict[tuple[str, str], bytes] = {}     # (device id, pub) -> pair key
+        self._counter = e2e.Counter()
+        self._last_devices: tuple[bool, list[dict[str, Any]]] | None = None
 
     # ── the plane ────────────────────────────────────────────────────────────
     def heartbeat(self) -> None:
@@ -191,9 +204,43 @@ class Host:
             if text != self.screens.get(sid):
                 self.screens[sid] = text
                 frames.append({"type": "screen", "session": sid, "text": text})
-        if frames:
-            self.post(frames)
-        return frames
+        return self.emit(frames)
+
+    # ── who may see it ───────────────────────────────────────────────────────
+    def _paired(self) -> dict[str, devices_mod.Device]:
+        return {} if self.plaintext else self.devices.load()
+
+    def _pair_key(self, device: devices_mod.Device) -> bytes:
+        cache = (device.id, device.pub)
+        key = self._keys.get(cache)
+        if key is None:
+            secret = e2e.shared_secret(self.host_key.private(), device.pub)
+            key = self._keys[cache] = e2e.pair_key(secret, self.machine, device.id)
+        return key
+
+    def seal_for(self, device: devices_mod.Device, frame: dict[str, Any]) -> dict[str, Any]:
+        return {"type": "sealed", "to": device.id,
+                **e2e.seal(self._pair_key(device), e2e.H2D, self.machine, device.id,
+                           self._counter.next(), frame)}
+
+    def emit(self, frames: list[dict[str, Any]],
+             only: devices_mod.Device | None = None) -> list[dict[str, Any]]:
+        """Post frames: in the clear in dev mode, else sealed for each paired
+        device (or ``only`` one); with none paired, no content at all."""
+        out: list[dict[str, Any]] = []
+        if self.plaintext:
+            out = list(frames)
+        else:
+            paired = self._paired()
+            state = (True, sorted((d.public() for d in paired.values()), key=lambda d: d["id"]))
+            if state != self._last_devices:
+                out.append({"type": "devices", "sealed": True, "devices": state[1]})
+                self._last_devices = state
+            targets = [only] if only is not None else list(paired.values())
+            out += [self.seal_for(d, f) for d in targets for f in frames]
+        if out:
+            self.post(out)
+        return out
 
     # ── what the owner typed ─────────────────────────────────────────────────
     def _backend(self, pane: terminal.Pane) -> Any:  # noqa: ANN401
@@ -258,11 +305,74 @@ class Host:
     def poll_inbox(self) -> list[dict[str, Any]]:
         got = self.http("GET", f"/v1/remote/hosts/{self.machine}/inbox"
                                f"?after={self.inbox_after}&wait={INBOX_WAIT_S}", None)
-        results = [self.handle(c) for c in got.get("commands") or []]
+        results: list[dict[str, Any]] = []
+        for command in got.get("commands") or []:
+            if command.get("type") == "sealed":
+                results += self._sealed_command(command)
+            elif self.plaintext:
+                results.append(self.handle(command))
+            # else: a clear command while encrypting — the plane should not
+            # have relayed it; it is not carried out
         self.inbox_after = int(got.get("next") or 0)
-        if results:
+        if results and self.plaintext:
             self.post(results)
         return results
+
+    def _sealed_command(self, envelope: dict[str, Any]) -> list[dict[str, Any]]:
+        """Open a paired device's command, check its counter and its rights,
+        carry it out; what goes back is sealed for that device alone."""
+        paired = self._paired()
+        device = paired.get(str(envelope.get("from") or ""))
+        if device is None:
+            return []                       # revoked or never paired: no answer
+        try:
+            command = e2e.open_sealed(self._pair_key(device), e2e.D2H, self.machine,
+                                      device.id, envelope)
+        except e2e.E2EError as exc:
+            _say(f"dropped a frame from {device.label or device.id}: {exc}")
+            return []
+        if not self.devices.accept_counter(device.id, int(envelope["n"])):
+            _say(f"dropped a replayed frame from {device.label or device.id}")
+            return []
+        seq = envelope.get("seq", 0)
+        kind = str(command.get("type") or "")
+        if not device.may(kind):
+            grant = "control --allow-spawn" if kind == "spawn" else "control"
+            frames = [{"type": "result", "ref": seq, "ok": False,
+                       "error": f"this device may not {kind} here — on the laptop: "
+                                f"axor-wrap host devices grant {device.id} {grant}"}]
+            return self.emit(frames, only=device)
+        if kind == "sync":
+            self._last_devices = None
+            frames = [{"type": "sessions", "terminals": self.terminals(),
+                       "sessions": [{k: v for k, v in s.items() if not k.startswith("_")}
+                                    for s in self.snapshot()]},
+                      {"type": "result", "ref": seq, "ok": True, "error": None}]
+        elif kind == "history":
+            frames = self._history(str(command.get("session") or ""))
+            frames.append({"type": "result", "ref": seq, "ok": True, "error": None})
+        else:
+            frames = [self.handle({**command, "seq": seq})]
+        return self.emit(frames, only=device)
+
+    def _history(self, sid: str) -> list[dict[str, Any]]:
+        with self._lock:
+            session = self.sessions.get(sid)
+            pane = self.panes.get(sid)
+        if session is None or session["profile"] is None:
+            return []
+        out: list[dict[str, Any]] = []
+        if session.get("_transcript"):
+            events = Reader(session["_transcript"], session["agent"]).read()
+            out.append({"type": "chat", "session": sid, "events": events[-1000:],
+                        "reset": True})
+        if pane is not None:
+            try:
+                out.append({"type": "screen", "session": sid,
+                            "text": self._backend(pane).screen(pane)})
+            except terminal.TerminalError:
+                pass
+        return out
 
     # ── the loop ─────────────────────────────────────────────────────────────
     def run(self, stop: threading.Event | None = None) -> None:
@@ -327,6 +437,57 @@ def main(argv: Sequence[str] = ()) -> int:
     except KeyboardInterrupt:
         return 0
     return 0
+
+
+def pair_main(url: str | None = None) -> int:
+    from axor_wrap import connection
+    from axor_wrap.remote import pairing
+    from axor_wrap.worker import http_client
+
+    plane, key = connection.plane_url(), connection.ingest_key()
+    if not plane or not key:
+        _say("not connected — run `axor-wrap connect <plane-url> --key <key>` first")
+        return 2
+    http = http_client(plane, key)
+    host = Host(http, backends=[])
+    host.heartbeat()          # the plane binds this machine to your account first
+    try:
+        device = pairing.pair(http, host.machine, url or plane)
+    except KeyboardInterrupt:
+        return 130
+    return 0 if device else 1
+
+
+def devices_main(rest: Sequence[str], *, allow_spawn: bool = False) -> int:
+    from axor_wrap.remote import pairing
+
+    store = devices_mod.Devices()
+    if not rest:
+        return pairing.list_devices(store)
+    action, *args = rest
+    try:
+        if action == "revoke" and len(args) == 1:
+            if not store.revoke(args[0]):
+                print(f"no device {args[0]}", file=sys.stderr)
+                return 1
+            print(f"revoked {args[0]}: it sees and sends nothing from now on")
+            return 0
+        if action == "grant" and len(args) == 2:
+            d = store.grant(args[0], args[1], allow_spawn=allow_spawn)
+            print(f"{d.id} ({d.label}): {d.rights}{' + spawn' if d.allow_spawn else ''}")
+            if d.kind == "browser" and d.rights == "control":
+                print("note: a browser's code comes from the plane — a plane you do not "
+                      "control could act as this device (docs/mobile-app-v0.2.md §8.3)")
+            return 0
+    except KeyError:
+        print(f"no device {args[0]}", file=sys.stderr)
+        return 1
+    except ValueError as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
+    print("usage: axor-wrap host devices [grant <id> view|control [--allow-spawn] | "
+          "revoke <id>]", file=sys.stderr)
+    return 2
 
 
 def doctor() -> int:

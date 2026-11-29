@@ -240,7 +240,7 @@ class _Wez(terminal.WezTerm):
 
 
 def _host(plane: _Plane, run: _Runner, profiles_list: list | None = None) -> Host:
-    return Host(plane, machine="h-test", backends=[_Wez(run)],
+    return Host(plane, machine="h-test", backends=[_Wez(run)], plaintext=True,
                 load_profiles=lambda: profiles_list, isdir=lambda p: p == "/home/ada/api")
 
 
@@ -339,7 +339,7 @@ def test_a_closed_pane_turns_its_session_read_only() -> None:
     run = _Runner()
     clock = [100.0]
     host = Host(_Plane(), machine="h-test", backends=[terminal.WezTerm(run)],
-                load_profiles=lambda: None, clock=lambda: clock[0])
+                load_profiles=lambda: None, clock=lambda: clock[0], plaintext=True)
     assert host.snapshot()[0]["controllable"]
     run.answers["list"] = "[]"
     assert host.snapshot()[0]["controllable"]           # trusted for ALIVE_TTL_S…
