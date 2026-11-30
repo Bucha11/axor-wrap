@@ -109,6 +109,10 @@ class Devices:
     def add(self, device: Device) -> None:
         with _LOCK:
             all_ = self.load()
+            old = all_.get(device.id)
+            if old is not None and old.pub == device.pub:
+                # paired again with the same key: its old frames stay refused
+                device.last_n = max(device.last_n, old.last_n)
             all_[device.id] = device
             self.save(all_)
 

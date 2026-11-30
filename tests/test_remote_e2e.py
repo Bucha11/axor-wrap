@@ -371,3 +371,20 @@ def test_a_profiles_quiet_hours_hold_its_notices(tmp_path: Path) -> None:
     assert profiles.notify_now("22:00-08:00", 23 * 60) and profiles.notify_now("22:00-08:00", 60)
     assert not profiles.notify_now("22:00-08:00", 12 * 60)
     assert profiles.notify_now("nonsense", 0)    # a broken window never mutes
+
+
+def test_pairing_the_same_key_again_does_not_reopen_its_old_frames(tmp_path: Path) -> None:
+    _session(tmp_path)
+    plane, run = Plane(), Runner()
+    host = _host(plane, run)
+    phone = Phone(host.host_key.public_b64())
+    Devices().add(Device(id=phone.id, label="iPhone", pub=phone.pub, rights="control"))
+    host.snapshot()
+    envelope = phone.send({"type": "keys", "session": "claude-code:s1", "keys": ["esc"]})
+    plane.commands = [envelope]
+    host.poll_inbox()
+    sent = typed(run)
+    Devices().add(Device(id=phone.id, label="iPhone", pub=phone.pub, rights="control"))
+    plane.commands = [envelope]
+    host.poll_inbox()
+    assert typed(run) == sent
