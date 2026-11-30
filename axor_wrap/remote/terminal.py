@@ -28,8 +28,30 @@ KEY_BYTES = {
 }
 
 
+# what a pane runs once its agent is gone: typing there would go to a shell
+SHELLS = frozenset({"sh", "bash", "zsh", "fish", "dash", "ksh", "mksh", "tcsh", "csh", "ash",
+                    "nu", "xonsh", "elvish", "pwsh", "login"})
+
+
 class TerminalError(RuntimeError):
     """The terminal refused or is not reachable."""
+
+
+def is_shell(command: str) -> bool:
+    """``-zsh``, ``/bin/bash``, ``fish``: a shell, not an agent."""
+    return command.strip().rsplit("/", 1)[-1].lstrip("-") in SHELLS
+
+
+def foreground_on_tty(run: Runner, tty: str) -> str:
+    """The command in the foreground of ``tty`` (``ps`` marks its process
+    group with ``+``); "" when there is none to see."""
+    if not tty:
+        return ""
+    for line in run(["ps", "-o", "stat=,comm=", "-t", tty], None).splitlines():
+        stat, _, comm = line.strip().partition(" ")
+        if "+" in stat:
+            return comm.strip()
+    return ""
 
 
 @dataclass(frozen=True)
@@ -112,6 +134,17 @@ class WezTerm:
             return False
         return any(str(p.get("pane_id")) == pane.ref for p in panes if isinstance(p, dict))
 
+    def foreground(self, pane: Pane) -> str:
+        import json
+
+        try:
+            panes = json.loads(self._cli(pane, "list", "--format", "json") or "[]")
+        except ValueError as exc:
+            raise TerminalError(f"wezterm cli list: {exc}") from exc
+        tty = next((str(p.get("tty_name") or "") for p in panes
+                    if isinstance(p, dict) and str(p.get("pane_id")) == pane.ref), "")
+        return foreground_on_tty(self._run, tty)
+
     def spawn(self, cwd: str, argv: Sequence[str], env: dict[str, str],
               via: Pane | None = None) -> Pane:
         # `wezterm cli spawn` takes no environment of its own: the program is
@@ -192,6 +225,11 @@ class Pty:
         except TerminalError:
             return False
         return True
+
+    def foreground(self, pane: Pane) -> str:
+        # the wrapper lives exactly as long as its agent: an answer is enough
+        self._ask(pane, {"op": "ping"})
+        return "agent"
 
     def spawn(self, cwd: str, argv: Sequence[str], env: dict[str, str],
               via: Pane | None = None) -> Pane:

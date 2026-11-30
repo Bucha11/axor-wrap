@@ -78,6 +78,10 @@ class Tmux:
             return False
         return out.strip() == pane.ref
 
+    def foreground(self, pane: Pane) -> str:
+        return self._tmux(self.socket(pane), "display-message", "-p", "-t", pane.ref,
+                          "#{pane_current_command}").strip()
+
     def spawn(self, cwd: str, argv: Sequence[str], env: dict[str, str],
               via: Pane | None = None) -> Pane:
         sock = self.socket(via)

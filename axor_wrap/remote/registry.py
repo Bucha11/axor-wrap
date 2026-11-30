@@ -106,6 +106,22 @@ def record(event: HookEvent, env: dict[str, str], *, message: str = "",
         "started": old.get("started", ts),
         "updated": ts,
     }
+    return path if _write(path, rec) else None
+
+
+def end(agent: str, session_id: str, *, now: float | None = None) -> None:
+    """Mark a session ended that ended without a word: its agent died (no
+    SessionEnd hook ran), and its pane runs something else now."""
+    path = _path(agent, session_id)
+    try:
+        rec = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return
+    rec.update(status="ended", last_tool="", updated=time.time() if now is None else now)
+    _write(path, rec)
+
+
+def _write(path: Path, rec: dict[str, Any]) -> bool:
     fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".rec-")
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
@@ -115,8 +131,8 @@ def record(event: HookEvent, env: dict[str, str], *, message: str = "",
     except OSError:
         with contextlib.suppress(OSError):
             os.unlink(tmp)
-        return None
-    return path
+        return False
+    return True
 
 
 def load_all(*, max_age: float = 24 * 3600, ended_keep: float = 600,

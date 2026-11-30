@@ -138,7 +138,8 @@ class Runner:
 
     def __call__(self, argv: list[str], env: dict | None = None) -> str:
         self.calls.append(list(argv))
-        return {"list": '[{"pane_id": 7}]', "get-text": "$ screen"}.get(argv[2], "")
+        return {"list": '[{"pane_id": 7, "tty_name": "/dev/pts/7"}]', "get-text": "$ screen",
+                "stat=,comm=": "Ss -zsh\nS+ claude\n"}.get(argv[2], "")
 
 
 def _session(tmp_path: Path) -> None:

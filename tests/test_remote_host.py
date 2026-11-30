@@ -182,8 +182,9 @@ def test_a_codex_rollout_reads_as_chat(tmp_path: Path) -> None:
 class _Runner:
     def __init__(self, answers: dict[str, str] | None = None) -> None:
         self.calls: list[tuple[list[str], dict | None]] = []
-        # a live WezTerm with pane 7 open, unless a test says otherwise
-        self.answers = {"list": '[{"pane_id": 7}]', **(answers or {})}
+        # a live WezTerm with pane 7 open, the agent in front, unless a test says otherwise
+        self.answers = {"list": '[{"pane_id": 7, "tty_name": "/dev/pts/7"}]',
+                        "stat=,comm=": "Ss   -zsh\nSl+  claude\n", **(answers or {})}
 
     def __call__(self, argv: list[str], env: dict | None = None) -> str:
         self.calls.append((list(argv), env))
@@ -305,7 +306,7 @@ def test_the_host_types_what_the_owner_sent() -> None:
     assert [(r["ref"], r["ok"]) for r in results] == [
         (1, True), (2, True), (3, False), (4, True), (5, True), (6, False)]
     assert host.inbox_after == 6
-    sent = [argv[2:] for argv, _ in run.calls if argv[2] != "list"]
+    sent = [argv[2:] for argv, _ in run.calls if argv[0] == "wezterm" and argv[2] != "list"]
     assert sent[0] == ["send-text", "--pane-id", "7", "--", "run it"]
     assert sent[1] == ["send-text", "--pane-id", "7", "--no-paste", "--", "\r"]
     assert sent[2] == ["send-text", "--pane-id", "7", "--no-paste", "--", "\x1b"]
@@ -403,3 +404,29 @@ def test_the_plaintext_mode_says_so_loudly(capsys: pytest.CaptureFixture[str]) -
     Host(_Plane(), machine="h-test", backends=[], plaintext=False,
          load_profiles=lambda: None).run(stop)
     assert "WARNING" not in capsys.readouterr().err
+
+
+def test_typing_waits_for_proof_the_agent_still_runs_in_the_pane() -> None:
+    """The agent died without a SessionEnd hook (or the pane id went to a new
+    program): what the phone typed must not land in the shell left behind."""
+    registry.record(_event(), ENV)
+    run = _Runner({"stat=,comm=": "Ss+  -zsh\n"})            # only the shell is left
+    plane = _Plane([{"seq": 1, "type": "text", "session": "claude-code:s1", "text": "rm -rf ~"},
+                    {"seq": 2, "type": "keys", "session": "claude-code:s1", "keys": ["enter"]}])
+    host = _host(plane, run)
+    host.snapshot()
+    results = host.poll_inbox()
+    assert [r["ok"] for r in results] == [False, False]
+    assert "no longer runs" in results[0]["error"]
+    assert not [a for a, _ in run.calls if a[2] == "send-text"]
+    (s,) = host.snapshot()
+    assert (s["status"], s["controllable"]) == ("ended", False)
+
+
+def test_a_pane_the_terminal_cannot_vouch_for_is_not_typed_into() -> None:
+    from axor_wrap.remote.terminal import Pane
+
+    run = _Runner({"list": '[{"pane_id": 7}]'})               # no tty to look at
+    assert not Host._agent_runs(terminal.WezTerm(run), Pane("wezterm", "7"))  # noqa: SLF001
+    assert not Host._agent_runs(object(), Pane("x", "1"))                     # noqa: SLF001
+    assert Host._agent_runs(terminal.WezTerm(_Runner()), Pane("wezterm", "7"))  # noqa: SLF001

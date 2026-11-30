@@ -19,7 +19,14 @@ import shlex
 import shutil
 from collections.abc import Sequence
 
-from axor_wrap.remote.terminal import KEY_BYTES, Pane, Runner, TerminalError, default_runner
+from axor_wrap.remote.terminal import (
+    KEY_BYTES,
+    Pane,
+    Runner,
+    TerminalError,
+    default_runner,
+    foreground_on_tty,
+)
 
 _UUID = re.compile(r"[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}")
 PASTE_START, PASTE_END = "\x1b[200~", "\x1b[201~"
@@ -49,6 +56,7 @@ def _in_session(*action: str) -> list[str]:
 
 WRITE_SCRIPT = _in_session("tell s to write text (item 2 of argv) newline no", 'return ""')
 CONTENTS_SCRIPT = _in_session("return contents of s")
+TTY_SCRIPT = _in_session("return tty of s")
 SPAWN_SCRIPT = [
     "on run argv",
     'tell application "iTerm2"',
@@ -105,6 +113,9 @@ class ITerm2:
         except TerminalError:
             return False
         return True
+
+    def foreground(self, pane: Pane) -> str:
+        return foreground_on_tty(self._run, self._osa(TTY_SCRIPT, pane.ref).strip())
 
     def spawn(self, cwd: str, argv: Sequence[str], env: dict[str, str],
               via: Pane | None = None) -> Pane:

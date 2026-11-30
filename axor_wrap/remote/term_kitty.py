@@ -72,6 +72,19 @@ class Kitty:
             return False
         return True
 
+    def foreground(self, pane: Pane) -> str:
+        import json
+
+        try:
+            tree = json.loads(self._at(pane, "ls", "--match", f"id:{pane.ref}") or "[]")
+        except ValueError as exc:
+            raise TerminalError(f"kitten @ ls: {exc}") from exc
+        for win in (w for o in tree for t in o.get("tabs", []) for w in t.get("windows", [])):
+            if str(win.get("id")) == pane.ref:
+                procs = win.get("foreground_processes") or [{}]
+                return str((procs[0].get("cmdline") or [""])[0])
+        return ""
+
     def spawn(self, cwd: str, argv: Sequence[str], env: dict[str, str],
               via: Pane | None = None) -> Pane:
         if via is None or not self.listen(via):

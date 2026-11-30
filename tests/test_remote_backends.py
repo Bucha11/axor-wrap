@@ -5,6 +5,7 @@ installed). tmux also gets a real contract test against a private server.
 """
 from __future__ import annotations
 
+import json
 import shutil
 import subprocess
 import time
@@ -299,6 +300,7 @@ def test_tmux_contract_against_a_real_server(tmp_path: Path, request: pytest.Fix
     want = f"spawned-ok v w in {tmp_path}"
     assert _until(lambda: want in tmux.screen(new)), tmux.screen(new)
     assert not tmux.alive(Pane("tmux", "%999", pane.env))
+    assert terminal.is_shell(tmux.foreground(pane))      # sh in front: no agent there
 
 
 def test_tmux_keeps_a_trailing_semicolon() -> None:
@@ -310,3 +312,27 @@ def test_tmux_keeps_a_trailing_semicolon() -> None:
     assert run.calls[0] == ["tmux", "set-buffer", "-b", "axor-3", "--", "hello\\;"]
     assert run.calls[2] == ["tmux", "new-window", "-P", "-F", "#{pane_id}", "-c", "/w\\;",
                             "-e", "A=b\\;", "--", "claude", "do it\\;"]
+
+
+def test_each_backend_names_the_program_in_front_of_its_pane() -> None:
+    assert terminal.is_shell("-zsh") and terminal.is_shell("/bin/bash")
+    assert not terminal.is_shell("claude") and not terminal.is_shell("2.0.14")
+    ps = "Ss   -zsh\nSl+  claude\n"
+    assert terminal.foreground_on_tty(_Runner(ps), "/dev/pts/3") == "claude"
+    assert terminal.foreground_on_tty(_Runner("Ss -zsh\n"), "/dev/pts/3") == ""
+
+    run = _Runner("node\n")
+    assert Tmux(run).foreground(Pane("tmux", "%3", (("TMUX_SOCKET", SOCK),))) == "node"
+    assert run.calls == [["tmux", "-S", SOCK, "display-message", "-p", "-t", "%3",
+                          "#{pane_current_command}"]]
+
+    tree = [{"tabs": [{"windows": [
+        {"id": 3, "foreground_processes": [{"cmdline": ["/bin/zsh", "-l"]}]},
+        {"id": 4, "foreground_processes": [{"cmdline": ["claude", "--resume"]}]}]}]}]
+    run = _Runner(json.dumps(tree))
+    assert Kitty(run).foreground(Pane("kitty", "4", (("KITTY_LISTEN_ON", LISTEN),))) == "claude"
+    assert run.calls == [["kitten", "@", "--to", LISTEN, "ls", "--match", "id:4"]]
+
+    run = _Runner("/dev/ttys003\n", ps)
+    assert ITerm2(run).foreground(Pane("iterm2", UUID)) == "claude"
+    assert run.calls[1] == ["ps", "-o", "stat=,comm=", "-t", "/dev/ttys003"]

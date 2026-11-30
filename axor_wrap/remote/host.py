@@ -330,6 +330,13 @@ class Host:
         if pane is None or session is None or session["profile"] is None:
             raise ValueError("this session cannot be typed into from here")
         backend = self._backend(pane)
+        if kind in ("text", "keys") and not self._agent_runs(backend, pane):
+            # the agent died without a SessionEnd hook, or the pane id went to
+            # another program: typing now would land in whatever runs there
+            registry.end(session["agent"], session["session_id"])
+            with self._lock:
+                self.panes.pop(sid, None)
+            raise ValueError("the agent no longer runs in that terminal — nothing was typed")
         if kind == "text":
             backend.send_text(pane, str(command.get("text") or ""))
             if command.get("submit", True):
@@ -341,6 +348,19 @@ class Host:
             backend.send_keys(pane, keys)
         else:
             raise ValueError(f"unknown command {kind!r}")
+
+    @staticmethod
+    def _agent_runs(backend: Any, pane: terminal.Pane) -> bool:  # noqa: ANN401
+        """Whether the pane's foreground program is still the agent, as far
+        as the terminal can tell; a shell there, or no answer, is a no."""
+        check = getattr(backend, "foreground", None)
+        if check is None:
+            return False
+        try:
+            command = check(pane)
+        except terminal.TerminalError:
+            return False
+        return bool(command) and not terminal.is_shell(command)
 
     def _spawn(self, command: dict[str, Any]) -> None:
         agent = command.get("agent")
