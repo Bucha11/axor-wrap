@@ -227,8 +227,8 @@ class Host:
         return self.emit(frames)
 
     # ── push: a session turned to wait for its person ────────────────────────
-    _NOTICE = {"waiting": ("session_waiting", "Ждёт вас"),
-               "permission": ("session_permission", "Ждёт разрешения")}
+    _NOTICE = {"waiting": ("session_waiting", "Waits for you"),
+               "permission": ("session_permission", "Asks for permission")}
 
     def _notify_turns(self, sessions: list[dict[str, Any]]) -> None:
         now = {s["id"]: s["status"] for s in sessions}
