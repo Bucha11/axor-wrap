@@ -2,9 +2,14 @@
 
 Started by hand in a repository, it stays in the foreground: it tells the
 Control Plane it is on line (a heartbeat with the agents it can run), asks for
-the jobs its owner queued for it, and runs them one at a time — a skill eval
-today: the coding agent with the skill and without it, a few times each, judged
-by the task's "done when" command, the report posted back to the plane.
+the jobs its owner queued for it, and runs them one at a time: a skill eval —
+the coding agent with the skill and without it, a few times each, judged by the
+task's "done when" command, the report posted back to the plane — or a tree of
+agents, run as `axor-wrap tree run` runs an axor.tree.yaml, which shows itself
+under Agents → agent trees as it goes.
+
+It says in its heartbeat which kinds of job it runs, and takes no other: a job
+of a kind it does not know is left on the plane, never claimed.
 
 It runs only what its owner queued. The plane offers a machine nothing else —
 a job is a coding agent with permissions bypassed and a shell command, and no
@@ -17,6 +22,7 @@ the run in progress: a run cannot be interrupted halfway.
 """
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import hashlib
 import json
@@ -28,6 +34,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+import uuid
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -37,6 +44,7 @@ KEEPALIVE_S = 60.0
 _TIMEOUT_S = 30.0
 AGENT_BINARIES = {"claude-code": "claude", "codex": "codex"}
 _INSTALL_HINT = "pip install 'axor-wrap[eval]'"
+KINDS = ("skill_eval", "tree_run")
 
 
 class WorkerError(RuntimeError):
@@ -82,6 +90,15 @@ def agents_here() -> list[str]:
     return [name for name, binary in AGENT_BINARIES.items() if shutil.which(binary)]
 
 
+def kinds_here() -> list[str]:
+    """The kinds of job this worker runs: a tree always, a skill eval with axor-eval."""
+    try:
+        import axor_eval.skills  # noqa: F401
+    except ImportError:
+        return ["tree_run"]
+    return list(KINDS)
+
+
 def _say(text: str) -> None:
     print(text, file=sys.stderr, flush=True)
 
@@ -109,6 +126,32 @@ def run_skill_eval(job: dict, root: Path, report_trial: Callable[[Any], None],
     return post_to_plane(to_json(spec, results), plane_url, key)
 
 
+def run_tree_job(job: dict, root: Path, plane_url: str, key: str, *,
+                 on_start: Callable[[str, int], None] = lambda _id, _total: None) -> str:
+    """Run one tree job here, as `axor-wrap tree run` would — the same plan
+    check first; the tree run's id. ``on_start`` gets that id and the number of
+    agent runs before the first node starts."""
+    from axor_wrap.agents.tree import TreeSpecError, parse_tree, plan_check, run_tree
+
+    spec = parse_tree(job["spec"])
+    if any(n.command for n in spec.nodes):
+        # the plane never queues one; a tree from the UI is Claude Code or Codex
+        raise TreeSpecError("a queued tree runs Claude Code or Codex, never a command")
+    blocked = plan_check(spec, plane_url, key)
+    if blocked:
+        raise TreeSpecError(blocked)
+    tree_run = f"tree-{uuid.uuid4().hex[:8]}"
+    on_start(tree_run, sum(n.count for n in spec.nodes))
+    run = asyncio.run(run_tree(spec, str(root), plane_url=plane_url, tree_run=tree_run))
+    outcomes = run.report["nodes"]
+    if any(o.get("status") == "stopped" for outs in outcomes.values() for o in outs):
+        raise Cancelled
+    failed = [n for n, outs in outcomes.items() if any(o.get("status") != "ok" for o in outs)]
+    if failed:
+        raise RuntimeError(f"not every node completed: {', '.join(failed)}")
+    return tree_run
+
+
 @contextlib.contextmanager
 def _trial_env():  # noqa: ANN202
     """The trial runs inherit the repository's hooks in their copy: told they
@@ -129,6 +172,8 @@ def _trial_env():  # noqa: ANN202
 class Worker:
     def __init__(self, http: Http, root: Path, *, plane_url: str, key: str,
                  run: Callable[..., str] = run_skill_eval,
+                 run_tree: Callable[..., str] = run_tree_job,
+                 kinds: list[str] | None = None,
                  sleep: Callable[[float], None] = time.sleep) -> None:
         self.http = http
         self.root = root
@@ -136,7 +181,10 @@ class Worker:
         self.plane_url = plane_url
         self.key = key
         self.run = run
+        self.run_tree = run_tree
+        self.kinds = kinds_here() if kinds is None else kinds
         self.sleep = sleep
+        self._passed: set[str] = set()
 
     def heartbeat(self) -> None:
         from axor_wrap.agents.repo import repo_identity
@@ -144,10 +192,20 @@ class Worker:
         _, label = repo_identity(str(self.root))
         self.http("POST", "/v1/machines/heartbeat", {
             "machine_id": self.machine, "host": socket.gethostname(), "repo": label,
-            "agents": agents_here()})
+            "agents": agents_here(), "jobs": self.kinds})
 
     def jobs(self) -> list[dict]:
-        return list(self.http("GET", f"/v1/machines/{self.machine}/jobs", None).get("jobs", []))
+        """The jobs queued here of a kind this worker runs; any other is left
+        where it is, said once."""
+        out = []
+        for job in self.http("GET", f"/v1/machines/{self.machine}/jobs", None).get("jobs", []):
+            kind = job.get("kind") or "skill_eval"
+            if kind in self.kinds:
+                out.append(job)
+            elif job.get("job_id") not in self._passed:
+                self._passed.add(job.get("job_id"))
+                _say(f"\n· job {job.get('job_id')}: a {kind} job — not one this worker runs; left queued")
+        return out
 
     def _path(self, job_id: str, what: str) -> str:
         return f"/v1/machines/{self.machine}/jobs/{job_id}/{what}"
@@ -156,12 +214,21 @@ class Worker:
         """Claim and run one job; its end state."""
         job_id = job["job_id"]
         spec = job.get("spec") or {}
-        _say(f"\n▶ job {job_id} from {job.get('created_by') or 'you'}: skill eval")
-        _say(f"  skills: {', '.join(spec.get('skills', []))} · agent {spec.get('agent')} · "
-             f"{spec.get('trials')} times each")
-        for t in spec.get("tasks", []):
-            _say(f"  task: {t.get('prompt')}")
-            _say(f"  done when: {t.get('check')}")
+        tree = job.get("kind") == "tree_run"
+        _say(f"\n▶ job {job_id} from {job.get('created_by') or 'you'}: "
+             f"{'a tree of agents' if tree else 'skill eval'}")
+        if tree:
+            _say(f"  task: {spec.get('task')}")
+            for name, node in (spec.get("nodes") or {}).items():
+                _say(f"  {name}: {node.get('agent')}{'/' + node['model'] if node.get('model') else ''}"
+                     f"{' ×' + str(node['count']) if node.get('count', 1) != 1 else ''}"
+                     f"{', read-only' if node.get('access') == 'read' else ''}")
+        else:
+            _say(f"  skills: {', '.join(spec.get('skills', []))} · agent {spec.get('agent')} · "
+                 f"{spec.get('trials')} times each")
+            for t in spec.get("tasks", []):
+                _say(f"  task: {t.get('prompt')}")
+                _say(f"  done when: {t.get('check')}")
         try:
             self.http("POST", self._path(job_id, "claim"), {})
         except WorkerError as exc:
@@ -175,6 +242,8 @@ class Worker:
             with lock:
                 progress = {"done": state["done"], "total": state["total"],
                             "solved": state["solved"]}
+                if state.get("tree_run"):
+                    progress["tree_run"] = state["tree_run"]
             if current:
                 progress["current"] = current
             try:
@@ -209,11 +278,20 @@ class Worker:
                 state["total"] = total
             send()
 
+        def on_tree(tree_run: str, total: int) -> None:
+            with lock:
+                state["tree_run"], state["total"] = tree_run, total
+            _say(f"  tree {tree_run} — under Agents → agent trees as it goes")
+            send()
+
         end, eval_id, error = "failed", None, ""
         try:
-            with _trial_env():
-                eval_id = self.run(job, self.root, on_trial, self.plane_url, self.key,
-                                   on_start=on_start)
+            if tree:
+                self.run_tree(job, self.root, self.plane_url, self.key, on_start=on_tree)
+            else:
+                with _trial_env():
+                    eval_id = self.run(job, self.root, on_trial, self.plane_url, self.key,
+                                       on_start=on_start)
             end = "done"
         except Cancelled:
             end, error = "cancelled", "cancelled from the Control Plane"
@@ -252,14 +330,12 @@ def main(root: Path) -> int:
         _say("error: this machine is not connected — run `axor-wrap connect <plane url> "
              "--key <key>` first (the key from the plane's Connect page)")
         return 2
-    try:
-        import axor_eval.skills  # noqa: F401
-    except ImportError:
-        _say(f"error: running skill evals needs axor-eval — {_INSTALL_HINT}")
-        return 2
     worker = Worker(http_client(url, key), root, plane_url=url, key=key)
     _say(f"axor-wrap worker · {root.resolve()} · machine {worker.machine}")
-    _say(f"on {url} — queue a job from Skills → Does a skill help? · Ctrl-C to stop")
+    _say(f"on {url} — queue a job from Agents → agent trees → New tree run, or "
+         "Skills → Does a skill help? · Ctrl-C to stop")
+    if "skill_eval" not in worker.kinds:
+        _say(f"note: skill evals need axor-eval ({_INSTALL_HINT}) — this worker runs trees")
     if not agents_here():
         _say("warning: neither `claude` nor `codex` is on PATH: a job here would fail")
     try:

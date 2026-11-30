@@ -1,0 +1,9 @@
+{
+  "task": "Add rate limiting to the auth module",
+  "nodes": {
+    "plan": {"agent": "claude-code", "model": "claude-fable-5-2", "out": "plan"},
+    "read": {"agent": "codex", "model": "luna", "count": 5, "access": "read", "out": "findings",
+             "shard": "plan.questions"},
+    "impl": {"agent": "claude-code", "model": "claude-opus-5-5"}
+  }
+}
