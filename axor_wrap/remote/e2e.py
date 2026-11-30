@@ -1,7 +1,9 @@
 """End-to-end encryption between this laptop and its owner's paired devices.
 
-The control plane relays what passes between them and can read none of it,
-nor forge it. Spec: the control plane's docs/remote-sessions-e2e-v0.1.md
+The control plane relays what passes between them: a relay or backend that
+is compromised can read none of it, nor forge it. Not so a plane that serves
+altered code: the pairing page and the browser's code come from the plane,
+so whoever controls what it serves controls the browser's end. Spec: the control plane's docs/remote-sessions-e2e-v0.1.md
 (with test vectors in test-vectors/remote-e2e-v1.json, which the browser
 implementation is checked against).
 

@@ -1,4 +1,4 @@
-"""Phase 1.2: what a paired device sees is sealed for it alone, and the plane
+"""Phase 1.2: what a paired device sees is sealed for it alone, and the relay
 can neither read it nor forge a command (docs/remote-sessions-e2e-v0.1.md).
 
 The phone here is played by the same e2e functions, from the device's side.
