@@ -48,13 +48,38 @@ class HostKey:
     def private(self) -> Any:  # noqa: ANN401
         if self._key is None:
             try:
-                data = json.loads(self.path.read_text(encoding="utf-8"))
-                self._key = e2e.private_from_pem(data["private_pem"])
-            except (OSError, ValueError, KeyError):
-                self._key = e2e.new_private()
-                _write_private(self.path, {"private_pem": e2e.private_to_pem(self._key),
-                                           "created": time.time()})
+                self._key = self._read()
+            except FileNotFoundError:
+                self._key = self._make()
         return self._key
+
+    def _read(self) -> Any:  # noqa: ANN401
+        try:
+            data = json.loads(self.path.read_text(encoding="utf-8"))
+            return e2e.private_from_pem(data["private_pem"])
+        except FileNotFoundError:
+            raise
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            # never a new key in its place: every paired device would be lost
+            raise RuntimeError(f"cannot read this laptop's key {self.path}: {exc} — fix it, "
+                               "or remove it and pair every device again") from exc
+
+    def _make(self) -> Any:  # noqa: ANN401
+        key = e2e.new_private()
+        self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        fd, tmp = tempfile.mkstemp(dir=self.path.parent, prefix=".tmp-")   # 0600
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump({"private_pem": e2e.private_to_pem(key), "created": time.time()}, f,
+                          indent=1)
+            # a link, not a replace: it fails when the file exists, so a
+            # second process starting at the same time keeps the first one's key
+            os.link(tmp, self.path)
+        except FileExistsError:
+            return self._read()
+        finally:
+            os.unlink(tmp)
+        return key
 
     def public_b64(self) -> str:
         return e2e.b64e(e2e.public_raw(self.private()))

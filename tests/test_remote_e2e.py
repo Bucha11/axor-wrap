@@ -409,3 +409,21 @@ def test_a_change_waits_for_another_process_holding_the_devices_file(tmp_path: P
     revoking.join(5)
     assert store.load() == {}
     assert oct(store.path.with_name(store.path.name + ".lock").stat().st_mode & 0o777) == "0o600"
+
+
+def test_the_laptops_key_is_made_once_and_never_silently_replaced(tmp_path: Path) -> None:
+    first = HostKey()
+    pub = first.public_b64()
+    assert oct(first.path.stat().st_mode & 0o777) == "0o600"
+    assert HostKey().public_b64() == pub
+    # another process wrote its key first: that one is kept
+    late = HostKey()
+    late.path.unlink()
+    winner = e2e.new_private()
+    late.path.write_text(json.dumps({"private_pem": e2e.private_to_pem(winner)}))
+    assert e2e.public_raw(late._make()) == e2e.public_raw(winner)  # noqa: SLF001
+    # a key that does not read is an error, not a new key
+    late.path.write_text("{broken")
+    with pytest.raises(RuntimeError, match="cannot read"):
+        HostKey().private()
+    assert late.path.read_text() == "{broken"
