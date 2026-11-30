@@ -16,8 +16,9 @@ import hmac
 import json
 import os
 import secrets
+import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 VERSION = "axor-remote-v1"
@@ -175,7 +176,10 @@ class Counter:
     """Microseconds since the epoch, never repeating, never going back."""
 
     last: int = 0
+    # the host seals from its tick and its inbox thread at once
+    _lock: threading.Lock = field(default_factory=threading.Lock, repr=False, compare=False)
 
     def next(self) -> int:
-        self.last = max(time.time_ns() // 1000, self.last + 1)
-        return self.last
+        with self._lock:
+            self.last = max(time.time_ns() // 1000, self.last + 1)
+            return self.last

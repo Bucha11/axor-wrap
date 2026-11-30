@@ -427,3 +427,26 @@ def test_the_laptops_key_is_made_once_and_never_silently_replaced(tmp_path: Path
     with pytest.raises(RuntimeError, match="cannot read"):
         HostKey().private()
     assert late.path.read_text() == "{broken"
+
+
+def test_the_counter_never_repeats_across_threads() -> None:
+    """The host seals from its tick and its inbox thread at once."""
+    import sys
+    import threading
+
+    interval = sys.getswitchinterval()
+    sys.setswitchinterval(1e-6)
+    counter, got = e2e.Counter(), []
+
+    def run() -> None:
+        got.extend(counter.next() for _ in range(20_000))
+
+    threads = [threading.Thread(target=run) for _ in range(8)]
+    try:
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+    finally:
+        sys.setswitchinterval(interval)
+    assert len(set(got)) == len(got)
