@@ -1,5 +1,26 @@
 # Changelog
 
+## 0.4.3 — 2026-11-30
+
+### Added
+
+- **Remote sessions: this laptop's terminal agents on the owner's phone.**
+  `axor-wrap host` reports Claude Code and Codex sessions (chat, the screen,
+  whether one waits for its person) to the control plane, and carries out
+  what a paired device sends: read, answer a prompt, type, open a new session.
+  It works with WezTerm, tmux, kitty and iTerm2, and `axor-wrap session` reaches
+  an agent started in a plain terminal. Needs `pip install 'axor-wrap[remote]'`
+  and a plane from 0.7.10.
+- **End-to-end encryption with paired devices.** `axor-wrap host pair` shows
+  a QR code; the laptop checks the phone's proof and asks its person to confirm
+  a short code shown on both screens. Everything after that is sealed per
+  device (ECDH P-256, HKDF, AES-GCM), with the direction, machine, device and a
+  counter bound in; the plane relays it and cannot read or forge it.
+- **Rights stay on the laptop.** A device starts with view only;
+  `axor-wrap host devices grant <id> control [--allow-spawn]` and `revoke`
+  change that, and a revoke holds at once.
+- **Push** when a session turns to wait for its person, sealed for each device.
+
 ## 0.4.2 — 2026-11-28
 
 ### Fixed
