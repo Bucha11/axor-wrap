@@ -1,0 +1,432 @@
+"""`axor-wrap host`: a laptop's terminal agents, reported and typed into.
+
+No terminal and no plane here: the WezTerm backend runs against a recorded
+runner, the plane is a list of what was posted.
+"""
+from __future__ import annotations
+
+import io
+import json
+import sys
+from pathlib import Path
+
+import pytest
+
+from axor_wrap.agents.events import parse_event
+from axor_wrap.remote import profiles, registry, terminal
+from axor_wrap.remote.host import Host
+from axor_wrap.remote.transcript import Reader
+
+
+@pytest.fixture(autouse=True)
+def _dirs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    monkeypatch.setenv(registry.ENV_DIR, str(tmp_path / "host"))
+    monkeypatch.setenv(profiles.ENV_FILE, str(tmp_path / "profiles.json"))
+    return tmp_path
+
+
+def _event(kind: str = "UserPromptSubmit", session: str = "s1", **extra: object) -> object:
+    return parse_event("claude-code", {"hook_event_name": kind, "session_id": session,
+                                       "cwd": "/home/ada/api",
+                                       "transcript_path": extra.pop("transcript", ""),
+                                       **extra})
+
+
+ENV = {"HOME": "/home/ada", "WEZTERM_PANE": "7", "WEZTERM_UNIX_SOCKET": "/run/wez/sock",
+       "TERM_PROGRAM": "WezTerm", "CLAUDE_CONFIG_DIR": "/home/ada/.claude-work",
+       "ANTHROPIC_API_KEY": "sk-ant-very-secret"}
+
+
+# ── the registry the hooks keep ──────────────────────────────────────────────
+def test_a_hook_leaves_word_of_its_session_without_the_secret() -> None:
+    path = registry.record(_event(), ENV, now=100.0)
+    assert path is not None
+    raw = path.read_text()
+    assert "sk-ant-very-secret" not in raw
+    (rec,) = registry.load_all(now=101.0)
+    assert (rec["id"], rec["status"], rec["cwd"]) == ("claude-code:s1", "working", "/home/ada/api")
+    assert rec["terminal"]["WEZTERM_PANE"] == "7"
+    assert rec["profile_inputs"]["claude_config_dir"] == "/home/ada/.claude-work"
+    assert len(rec["profile_inputs"]["anthropic_key_fp"]) == 8
+
+
+def test_status_follows_the_session() -> None:
+    registry.record(_event("PreToolUse", tool_name="Bash"), ENV, now=1.0)
+    assert registry.load_all(now=2.0)[0]["last_tool"] == "Bash"
+    registry.record(_event("Notification"), ENV, message="permission_prompt Claude needs "
+                    "your permission to use Bash", now=3.0)
+    assert registry.load_all(now=4.0)[0]["status"] == "permission"
+    registry.record(_event("Stop"), ENV, now=5.0)
+    rec = registry.load_all(now=6.0)[0]
+    assert (rec["status"], rec["last_tool"]) == ("waiting", "")
+    registry.record(_event("SessionEnd"), ENV, now=7.0)
+    assert registry.load_all(now=8.0)[0]["status"] == "ended"
+    assert registry.load_all(now=7.0 + 601) == []        # ended long ago: gone
+
+
+def test_subagents_and_opt_out_record_nothing() -> None:
+    assert registry.record(_event(agent_id="sub1", agent_type="Explore"), ENV) is None
+    assert registry.record(_event(), {**ENV, "AXOR_REMOTE": "0"}) is None
+
+
+def test_a_notification_is_recorded_but_never_reaches_the_sidecar(
+        monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    from axor_wrap.agents import client
+
+    def no_sidecar(*_a: object, **_k: object) -> dict:
+        raise AssertionError("a notification is not governed")
+
+    monkeypatch.setattr(client, "decide", no_sidecar)
+    monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps({
+        "hook_event_name": "Notification", "session_id": "s9", "cwd": "/x",
+        "message": "Claude needs your permission to use Bash"})))
+    assert client.hook_main("claude-code") == 0
+    assert capsys.readouterr().out == ""
+    assert registry.load_all()[0]["status"] == "permission"
+
+
+# ── whose account ────────────────────────────────────────────────────────────
+def test_no_profiles_file_means_one_default_profile() -> None:
+    ins = profiles.inputs(ENV)
+    assert profiles.resolve("claude-code", ins, profiles.load())["name"] == profiles.DEFAULT
+
+
+def test_profiles_name_accounts_and_unknown_ones_fail_closed(_dirs: Path) -> None:
+    (_dirs / "profiles.json").write_text(json.dumps({"profiles": [
+        {"name": "Личный", "color": "#3b82f6", "match": {"claude_config_dir": "~/.claude"}},
+        {"name": "Работа", "color": "#f59e0b",
+         "match": {"claude_config_dir": "~/.claude-work"}},
+        {"name": "Ключ", "match": {"fingerprint": "openai_key_fp:"
+                                   + profiles._fp("sk-openai")}},  # noqa: SLF001
+    ]}))
+    configured = profiles.load()
+    work = profiles.resolve("claude-code", profiles.inputs({"HOME": "/home/ada",
+                            "CLAUDE_CONFIG_DIR": "/home/ada/.claude-work"}), configured)
+    assert (work["name"], work["env"]) == ("Работа", {"CLAUDE_CONFIG_DIR": "~/.claude-work"
+                                                      .replace("~", str(Path.home()))})
+    personal = profiles.resolve("claude-code", profiles.inputs({"HOME": "/home/ada"}),
+                                configured)
+    assert personal["name"] == "Личный"                 # the default config dir
+    keyed = profiles.resolve("codex", profiles.inputs({"HOME": "/home/ada",
+                             "OPENAI_API_KEY": "sk-openai"}), configured)
+    assert keyed["name"] == "Ключ"
+    other = profiles.resolve("claude-code", profiles.inputs({"HOME": "/home/ada",
+                             "CLAUDE_CONFIG_DIR": "/tmp/third"}), configured)
+    assert other is None
+
+
+def test_the_strongest_input_names_the_account() -> None:
+    ins = profiles.inputs(ENV)
+    assert profiles.fingerprint("claude-code", ins).startswith("anthropic_key_fp:")
+    ins = profiles.inputs({"HOME": "/h", "CLAUDE_CODE_USE_BEDROCK": "1"})
+    assert profiles.fingerprint("claude-code", ins) == "provider:bedrock"
+    assert profiles.fingerprint("claude-code", profiles.inputs({"HOME": "/h"})) \
+        == "claude_config_dir:/h/.claude"
+
+
+# ── transcripts ──────────────────────────────────────────────────────────────
+def _jsonl(path: Path, lines: list[dict], partial: str = "") -> None:
+    with path.open("a") as f:
+        for line in lines:
+            f.write(json.dumps(line) + "\n")
+        f.write(partial)
+
+
+def test_a_claude_transcript_reads_as_chat(tmp_path: Path) -> None:
+    t = tmp_path / "s.jsonl"
+    _jsonl(t, [
+        {"type": "summary", "summary": "x"},
+        {"type": "user", "uuid": "u1", "timestamp": "T1",
+         "message": {"role": "user", "content": "fix the failing test"}},
+        {"type": "assistant", "uuid": "a1", "message": {"role": "assistant", "content": [
+            {"type": "thinking", "thinking": "hmm"},
+            {"type": "text", "text": "Running the tests."},
+            {"type": "tool_use", "name": "Bash", "input": {"command": "pytest -q"}}]}},
+        {"type": "assistant", "uuid": "side", "isSidechain": True,
+         "message": {"role": "assistant", "content": "subagent chatter"}},
+    ], partial='{"type": "user", "uuid": "u2"')
+    reader = Reader(str(t), "claude-code")
+    events = reader.read()
+    assert [(e["role"], e["text"]) for e in events] == [
+        ("user", "fix the failing test"), ("assistant", "Running the tests."),
+        ("tool", "Bash: pytest -q")]
+    # the half-written line waits; once finished it arrives, once
+    with t.open("a") as f:
+        f.write(', "message": {"role": "user", "content": [{"type": "tool_result", '
+                '"content": "1 failed", "is_error": true}]}}\n')
+    (result,) = reader.read()
+    assert (result["role"], result["text"], result["is_error"]) == ("tool_result", "1 failed", True)
+    assert reader.read() == []
+
+
+def test_a_codex_rollout_reads_as_chat(tmp_path: Path) -> None:
+    t = tmp_path / "rollout.jsonl"
+    _jsonl(t, [
+        {"type": "session_meta", "payload": {}},
+        {"type": "response_item", "payload": {"type": "message", "role": "user", "content": [
+            {"type": "input_text", "text": "<environment_context>…"}]}},
+        {"type": "response_item", "payload": {"type": "message", "role": "user", "content": [
+            {"type": "input_text", "text": "add a test"}]}},
+        {"type": "response_item", "payload": {"type": "function_call", "name": "shell",
+                                              "call_id": "c1",
+                                              "arguments": '{"command": ["pytest"]}'}},
+        {"type": "response_item", "payload": {"type": "function_call_output", "call_id": "c1",
+                                              "output": "ok"}},
+    ])
+    events = Reader(str(t), "codex").read()
+    assert [(e["role"], e["text"]) for e in events] == [
+        ("user", "add a test"), ("tool", "shell: pytest"), ("tool_result", "ok")]
+
+
+# ── WezTerm ──────────────────────────────────────────────────────────────────
+class _Runner:
+    def __init__(self, answers: dict[str, str] | None = None) -> None:
+        self.calls: list[tuple[list[str], dict | None]] = []
+        # a live WezTerm with pane 7 open, the agent in front, unless a test says otherwise
+        self.answers = {"list": '[{"pane_id": 7, "tty_name": "/dev/pts/7"}]',
+                        "stat=,comm=": "Ss   -zsh\nSl+  claude\n", **(answers or {})}
+
+    def __call__(self, argv: list[str], env: dict | None = None) -> str:
+        self.calls.append((list(argv), env))
+        return self.answers.get(argv[2], "") if len(argv) > 2 else ""
+
+
+def test_wezterm_types_into_the_pane_the_hook_named() -> None:
+    run = _Runner()
+    wez = terminal.WezTerm(run)
+    pane = wez.detect({"WEZTERM_PANE": "7", "WEZTERM_UNIX_SOCKET": "/run/wez/sock"})
+    assert pane is not None and pane.ref == "7"
+    assert wez.detect({"TERM_PROGRAM": "Apple_Terminal"}) is None
+    wez.send_text(pane, "line one\nline two")
+    wez.send_keys(pane, ["esc", "shift_tab", "enter"])
+    (paste, env), (keys, _) = run.calls
+    assert paste == ["wezterm", "cli", "send-text", "--pane-id", "7", "--",
+                     "line one\nline two"]                         # a bracketed paste
+    assert env == {"WEZTERM_UNIX_SOCKET": "/run/wez/sock"}
+    assert keys == ["wezterm", "cli", "send-text", "--pane-id", "7", "--no-paste", "--",
+                    "\x1b\x1b[Z\r"]
+
+
+def test_wezterm_opens_a_session_with_its_profiles_environment() -> None:
+    run = _Runner({"spawn": "12\n"})
+    pane = terminal.WezTerm(run).spawn("/home/ada/api", ["claude", "add a test"],
+                                       {"CLAUDE_CONFIG_DIR": "/home/ada/.claude-work"})
+    assert pane.ref == "12"
+    (argv, _), = run.calls
+    assert argv == ["wezterm", "cli", "spawn", "--cwd", "/home/ada/api", "--", "env",
+                    "CLAUDE_CONFIG_DIR=/home/ada/.claude-work", "claude", "add a test"]
+
+
+# ── the host ─────────────────────────────────────────────────────────────────
+class _Plane:
+    def __init__(self, commands: list[dict] | None = None) -> None:
+        self.posted: list[dict] = []
+        self.commands = commands or []
+
+    def __call__(self, method: str, path: str, body: dict | None) -> dict:
+        if path.endswith("/up"):
+            self.posted.extend(body["frames"])
+            return {"accepted": len(body["frames"])}
+        if "/inbox" in path:
+            out, self.commands = self.commands, []
+            return {"commands": out, "next": out[-1]["seq"] if out else 0}
+        return {}
+
+
+class _Wez(terminal.WezTerm):
+    """WezTerm, installed (the runner stands in for it)."""
+
+    def available(self) -> bool:
+        return True
+
+
+def _host(plane: _Plane, run: _Runner, profiles_list: list | None = None) -> Host:
+    return Host(plane, machine="h-test", backends=[_Wez(run)], plaintext=True,
+                load_profiles=lambda: profiles_list, isdir=lambda p: p == "/home/ada/api")
+
+
+def test_the_host_reports_sessions_and_their_chat(tmp_path: Path) -> None:
+    t = tmp_path / "s.jsonl"
+    _jsonl(t, [{"type": "user", "uuid": "u1", "message": {"role": "user", "content": "hi"}}])
+    registry.record(_event(transcript=str(t)), ENV)
+    registry.record(_event(session="s2"), {"HOME": "/home/ada", "TERM_PROGRAM": "Apple_Terminal"})
+    plane = _Plane()
+    host = _host(plane, _Runner())
+    host.tick()
+    sessions = next(f for f in plane.posted if f["type"] == "sessions")["sessions"]
+    by_id = {s["id"]: s for s in sessions}
+    assert by_id["claude-code:s1"]["controllable"] and by_id["claude-code:s1"]["terminal"] \
+        == "wezterm"
+    assert not by_id["claude-code:s2"]["controllable"]           # Terminal.app: read-only
+    assert "_transcript" not in by_id["claude-code:s1"]
+    chat = next(f for f in plane.posted if f["type"] == "chat"
+                and f["session"] == "claude-code:s1")
+    assert chat["reset"] and [e["text"] for e in chat["events"]] == ["hi"]
+
+    plane.posted.clear()
+    host.tick()
+    assert plane.posted == []                       # nothing changed, nothing sent
+    _jsonl(t, [{"type": "assistant", "uuid": "a1",
+                "message": {"role": "assistant", "content": "hello"}}])
+    host.tick()
+    (frame,) = plane.posted
+    assert (frame["reset"], [e["text"] for e in frame["events"]]) == (False, ["hello"])
+
+
+def test_an_unnamed_accounts_content_goes_nowhere(tmp_path: Path) -> None:
+    t = tmp_path / "s.jsonl"
+    _jsonl(t, [{"type": "user", "uuid": "u1", "message": {"role": "user", "content": "secret"}}])
+    registry.record(_event(transcript=str(t)), ENV)
+    plane = _Plane()
+    _host(plane, _Runner(), profiles_list=[
+        {"name": "Личный", "match": {"claude_config_dir": "~/.claude"}}]).tick()
+    (frame,) = plane.posted
+    assert frame["type"] == "sessions"
+    (s,) = frame["sessions"]
+    assert (s["profile"], s["controllable"]) == (None, False)
+    assert "secret" not in json.dumps(plane.posted)
+
+
+def test_the_host_types_what_the_owner_sent() -> None:
+    registry.record(_event(), ENV)
+    run = _Runner({"get-text": "> claude is waiting"})
+    plane = _Plane([
+        {"seq": 1, "type": "text", "session": "claude-code:s1", "text": "run it", "submit": True},
+        {"seq": 2, "type": "keys", "session": "claude-code:s1", "keys": ["esc"]},
+        {"seq": 3, "type": "text", "session": "claude-code:nope", "text": "x"},
+        {"seq": 4, "type": "screen", "session": "claude-code:s1", "watch": True},
+        {"seq": 5, "type": "spawn", "agent": "claude-code", "cwd": "/home/ada/api",
+         "prompt": "", "profile": None},
+        {"seq": 6, "type": "spawn", "agent": "claude-code", "cwd": "/nowhere", "prompt": ""},
+    ])
+    run.answers["spawn"] = "9"
+    host = _host(plane, run)
+    host.snapshot()
+    results = host.poll_inbox()
+    assert [(r["ref"], r["ok"]) for r in results] == [
+        (1, True), (2, True), (3, False), (4, True), (5, True), (6, False)]
+    assert host.inbox_after == 6
+    sent = [argv[2:] for argv, _ in run.calls if argv[0] == "wezterm" and argv[2] != "list"]
+    assert sent[0] == ["send-text", "--pane-id", "7", "--", "run it"]
+    assert sent[1] == ["send-text", "--pane-id", "7", "--no-paste", "--", "\r"]
+    assert sent[2] == ["send-text", "--pane-id", "7", "--no-paste", "--", "\x1b"]
+    assert sent[3][:3] == ["spawn", "--cwd", "/home/ada/api"]
+    # the watched screen is sent on the next tick, then only when it changes
+    plane.posted.clear()
+    host.tick()
+    assert {"type": "screen", "session": "claude-code:s1",
+            "text": "> claude is waiting"} in plane.posted
+    plane.posted.clear()
+    host.tick()
+    assert not [f for f in plane.posted if f["type"] == "screen"]
+
+
+def test_a_new_session_opens_through_a_known_panes_socket() -> None:
+    """A host started outside WezTerm has no socket of its own to reach it by."""
+    registry.record(_event(), ENV)
+    run = _Runner({"spawn": "9"})
+    host = _host(_Plane([{"seq": 1, "type": "spawn", "agent": "codex", "cwd": "/home/ada/api",
+                          "prompt": "", "profile": None}]), run)
+    host.snapshot()
+    host.poll_inbox()
+    (argv, env), = [c for c in run.calls if c[0][2] == "spawn"]
+    assert env == {"WEZTERM_UNIX_SOCKET": "/run/wez/sock"}
+    assert argv[-1] == "codex"
+
+
+def test_a_closed_pane_turns_its_session_read_only() -> None:
+    """The tab was closed: typing would go nowhere, so the phone is told."""
+    registry.record(_event(), ENV)
+    run = _Runner()
+    clock = [100.0]
+    host = Host(_Plane(), machine="h-test", backends=[terminal.WezTerm(run)],
+                load_profiles=lambda: None, clock=lambda: clock[0], plaintext=True)
+    assert host.snapshot()[0]["controllable"]
+    run.answers["list"] = "[]"
+    assert host.snapshot()[0]["controllable"]           # trusted for ALIVE_TTL_S…
+    clock[0] += 11
+    (s,) = host.snapshot()
+    assert (s["controllable"], s["terminal"]) == (False, "")   # …then read-only
+
+
+def test_the_record_kinds_a_real_claude_transcript_holds_are_skipped(tmp_path: Path) -> None:
+    """Seen in a real Claude Code transcript (2026-11): besides user/assistant
+    lines it writes attachment, ai-title, last-prompt, mode, queue-operation,
+    system, tools-used, cost-state … and thinking blocks. None is chat."""
+    t = tmp_path / "real-shape.jsonl"
+    _jsonl(t, [
+        {"type": "attachment", "attachment": {"type": "file"}},
+        {"type": "ai-title", "title": "Mobile app"},
+        {"type": "last-prompt", "prompt": "x"},
+        {"type": "mode", "mode": "auto"},
+        {"type": "queue-operation", "operation": "enqueue"},
+        {"type": "system", "content": "hook ran"},
+        {"type": "tools-used", "tools": ["Bash"]},
+        {"type": "cost-state", "usd": 1},
+        {"type": "user", "uuid": "u1", "message": {"role": "user", "content": [
+            {"type": "text", "text": "давай дальше"}]}},
+        {"type": "assistant", "uuid": "a1", "message": {"role": "assistant", "content": [
+            {"type": "thinking", "thinking": "plan", "signature": "…"},
+            {"type": "tool_use", "id": "t1", "name": "Read",
+             "input": {"file_path": "/repo/a.py"}}]}},
+        {"type": "user", "uuid": "u2", "message": {"role": "user", "content": [
+            {"type": "tool_result", "tool_use_id": "t1",
+             "content": [{"type": "text", "text": "print(1)"}]}]}},
+    ])
+    events = Reader(str(t), "claude-code").read()
+    assert [(e["role"], e["text"]) for e in events] == [
+        ("user", "давай дальше"), ("tool", "Read: /repo/a.py"), ("tool_result", "print(1)")]
+
+
+def test_a_spawn_prompt_cannot_pass_flags_to_the_agent() -> None:
+    registry.record(_event(), ENV)
+    run = _Runner({"spawn": "9"})
+    host = _host(_Plane([
+        {"seq": 1, "type": "spawn", "agent": "claude-code", "cwd": "/home/ada/api",
+         "prompt": " --dangerously-skip-permissions", "profile": None},
+        {"seq": 2, "type": "spawn", "agent": "claude-code", "cwd": "/home/ada/api",
+         "prompt": "fix the -v flag", "profile": None}]), run)
+    host.snapshot()
+    refused, done = host.poll_inbox()
+    assert not refused["ok"] and "flag" in refused["error"]
+    assert done["ok"]
+    (argv, _env), = [c for c in run.calls if c[0][2] == "spawn"]
+    assert argv[-2:] == ["claude", "fix the -v flag"]
+
+
+def test_the_plaintext_mode_says_so_loudly(capsys: pytest.CaptureFixture[str]) -> None:
+    import threading
+
+    stop = threading.Event()
+    stop.set()
+    _host(_Plane(), _Runner()).run(stop)
+    assert "WARNING: plaintext mode" in capsys.readouterr().err
+    Host(_Plane(), machine="h-test", backends=[], plaintext=False,
+         load_profiles=lambda: None).run(stop)
+    assert "WARNING" not in capsys.readouterr().err
+
+
+def test_typing_waits_for_proof_the_agent_still_runs_in_the_pane() -> None:
+    """The agent died without a SessionEnd hook (or the pane id went to a new
+    program): what the phone typed must not land in the shell left behind."""
+    registry.record(_event(), ENV)
+    run = _Runner({"stat=,comm=": "Ss+  -zsh\n"})            # only the shell is left
+    plane = _Plane([{"seq": 1, "type": "text", "session": "claude-code:s1", "text": "rm -rf ~"},
+                    {"seq": 2, "type": "keys", "session": "claude-code:s1", "keys": ["enter"]}])
+    host = _host(plane, run)
+    host.snapshot()
+    results = host.poll_inbox()
+    assert [r["ok"] for r in results] == [False, False]
+    assert "no longer runs" in results[0]["error"]
+    assert not [a for a, _ in run.calls if a[2] == "send-text"]
+    (s,) = host.snapshot()
+    assert (s["status"], s["controllable"]) == ("ended", False)
+
+
+def test_a_pane_the_terminal_cannot_vouch_for_is_not_typed_into() -> None:
+    from axor_wrap.remote.terminal import Pane
+
+    run = _Runner({"list": '[{"pane_id": 7}]'})               # no tty to look at
+    assert not Host._agent_runs(terminal.WezTerm(run), Pane("wezterm", "7"))  # noqa: SLF001
+    assert not Host._agent_runs(object(), Pane("x", "1"))                     # noqa: SLF001
+    assert Host._agent_runs(terminal.WezTerm(_Runner()), Pane("wezterm", "7"))  # noqa: SLF001

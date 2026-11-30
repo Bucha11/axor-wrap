@@ -1,0 +1,94 @@
+"""Where a session started from the phone opens (axor_wrap.remote.spawn)."""
+from __future__ import annotations
+
+import sys
+
+import pytest
+
+from axor_wrap.remote import spawn, terminal
+from axor_wrap.remote.terminal import Pane
+
+
+class _Native:
+    def __init__(self, name: str, here: bool = True) -> None:
+        self.name, self.here = name, here
+        self.spawned: list[tuple] = []
+
+    def available(self) -> bool:
+        return self.here
+
+    def spawn(self, cwd: str, argv: list[str], env: dict, via: Pane | None = None) -> Pane:
+        self.spawned.append((cwd, argv, env, via))
+        return Pane(self.name, "1")
+
+
+class _Opener:
+    def __init__(self, here: bool = True) -> None:
+        self.here = here
+        self.opened: list[tuple] = []
+
+    def available(self) -> bool:
+        return self.here
+
+    def open(self, cwd: str, argv: list[str], env: dict) -> None:
+        self.opened.append((cwd, argv, env))
+
+
+def _spawner(natives: list, openers: dict | None = None, conf: dict | None = None
+             ) -> spawn.Spawner:
+    return spawn.Spawner(natives, conf or {}, openers if openers is not None else {})
+
+
+def test_the_phones_choice_then_the_config_wins() -> None:
+    wez, ghost = _Native("wezterm"), _Opener()
+    s = _spawner([wez], {"ghostty": ghost}, conf={"terminal": "ghostty"})
+    assert s.choose(None, []) == "ghostty"
+    assert s.choose("wezterm", []) == "wezterm"
+    with pytest.raises(terminal.TerminalError, match="not available"):
+        s.choose("kitty", [])
+
+
+def test_a_new_session_opens_where_the_last_one_runs() -> None:
+    wez, tmux = _Native("wezterm"), _Native("tmux")
+    s = _spawner([wez, tmux], {"terminal_app": _Opener()})
+    recent = [(Pane("tmux", "%3", (("TMUX_SOCKET", "/s"),)), {"TMUX_PANE": "%3"}),
+              (Pane("wezterm", "7"), {"WEZTERM_PANE": "7"})]
+    assert s.choose(None, recent) == "tmux"
+    # a wrapped session in Terminal.app: open the next one in Terminal.app too
+    recent = [(Pane("pty", "/x.sock"), {"TERM_PROGRAM": "Apple_Terminal", "AXOR_SESSION": "/x"})]
+    assert s.choose(None, recent) == "terminal_app"
+
+
+def test_with_nothing_to_go_by_a_native_backend_then_an_opener() -> None:
+    assert _spawner([_Native("kitty"), _Native("wezterm")]).choose(None, []) == "wezterm"
+    s = _spawner([_Native("kitty")], {"ghostty": _Opener(False), "alacritty": _Opener()})
+    assert s.choose(None, []) == "alacritty"        # kitty cannot open a tab on its own
+    with pytest.raises(terminal.TerminalError, match="host.json"):
+        _spawner([], {"ghostty": _Opener(False)}).choose(None, [])
+
+
+def test_an_opener_runs_the_agent_inside_the_wrapper() -> None:
+    ghost = _Opener()
+    s = _spawner([], {"ghostty": ghost})
+    s.spawn("ghostty", "claude-code", "/home/ada/api", ["claude", "add a test"],
+            {"CLAUDE_CONFIG_DIR": "/c"}, [])
+    ((cwd, argv, env),) = ghost.opened
+    assert (cwd, env) == ("/home/ada/api", {"CLAUDE_CONFIG_DIR": "/c"})
+    assert argv == [sys.executable, "-m", "axor_wrap.cli", "session", "claude-code", "--",
+                    "add a test"]
+
+
+def test_a_native_backend_runs_the_agent_as_is_next_to_a_known_pane() -> None:
+    tmux = _Native("tmux")
+    pane = Pane("tmux", "%3", (("TMUX_SOCKET", "/s"),))
+    _spawner([tmux]).spawn("tmux", "codex", "/w", ["codex"], {}, [Pane("wezterm", "1"), pane])
+    assert tmux.spawned == [("/w", ["codex"], {}, pane)]
+    with pytest.raises(terminal.TerminalError, match="kitty"):
+        _spawner([_Native("kitty")]).spawn("kitty", "codex", "/w", ["codex"], {}, [])
+
+
+def test_the_phone_is_offered_what_can_open_now() -> None:
+    natives = [terminal.Pty(), _Native("kitty"), _Native("wezterm"), _Native("tmux", False)]
+    names = spawn.available(natives, {}, panes=[])
+    assert "pty" not in names and "kitty" not in names and "wezterm" in names
+    assert "kitty" in spawn.available(natives, {}, panes=[Pane("kitty", "2")])

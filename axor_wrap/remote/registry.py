@@ -1,0 +1,158 @@
+"""Where each hook leaves word of its session, for ``axor-wrap host`` to read.
+
+One small JSON file per agent session under ``~/.axor/host/sessions`` (or
+``$AXOR_HOST_DIR/sessions``), rewritten atomically on every hook event. A file,
+not a socket: the hook must not wait on — or depend on — a daemon that may not
+be running, and the host picks up sessions that started before it did.
+
+What a record holds is what the host needs and nothing else: the session's
+status, its transcript path, the terminal anchors (which pane it runs in) and
+the profile inputs (what tells one account from another). Secrets never: a key
+is reduced to a short fingerprint here, in the hook's own process, so the raw
+value is not written anywhere.
+"""
+from __future__ import annotations
+
+import contextlib
+import json
+import os
+import re
+import tempfile
+import time
+from pathlib import Path
+from typing import Any
+
+from axor_wrap.agents.events import HookEvent
+from axor_wrap.remote import profiles
+
+ENV_DIR = "AXOR_HOST_DIR"
+ENV_OFF = "AXOR_REMOTE"          # AXOR_REMOTE=0: record nothing
+
+# terminal anchors a hook reports: which pane / window this agent runs in
+TERMINAL_ENV = ("WEZTERM_PANE", "WEZTERM_UNIX_SOCKET", "TMUX", "TMUX_PANE",
+                "KITTY_WINDOW_ID", "KITTY_LISTEN_ON", "ITERM_SESSION_ID",
+                "ZELLIJ", "ZELLIJ_SESSION_NAME", "ZELLIJ_PANE_ID", "TERM_PROGRAM",
+                "ALACRITTY_WINDOW_ID", "WT_SESSION", "TERMINAL_EMULATOR",
+                "AXOR_SESSION")
+
+# event kind -> what the phone shows
+_STATUS = {
+    "session_start": "waiting",
+    "prompt": "working",
+    "pre_tool": "working",
+    "post_tool": "working",
+    "subagent_start": "working",
+    "subagent_stop": "working",
+    "stop": "waiting",
+    "session_end": "ended",
+}
+_SAFE = re.compile(r"[^A-Za-z0-9_.-]")
+
+
+def base_dir() -> Path:
+    return Path(os.environ.get(ENV_DIR) or Path.home() / ".axor" / "host")
+
+
+def sessions_dir() -> Path:
+    return base_dir() / "sessions"
+
+
+def record_id(agent: str, session_id: str) -> str:
+    return f"{agent}:{session_id}"
+
+
+def _path(agent: str, session_id: str) -> Path:
+    return sessions_dir() / f"{_SAFE.sub('_', agent)}-{_SAFE.sub('_', session_id)}.json"
+
+
+def _status(event: HookEvent, raw_message: str) -> str:
+    if event.kind == "notification":
+        # Claude Code's Notification hook: asking for a permission, or idle
+        text = raw_message.lower()
+        return "permission" if "permission" in text or "approve" in text else "waiting"
+    return _STATUS.get(event.kind, "")
+
+
+def record(event: HookEvent, env: dict[str, str], *, message: str = "",
+           now: float | None = None) -> Path | None:
+    """Write (or update) this event's session record. Best effort: returns
+    None and writes nothing when turned off or the session is unnamed."""
+    if env.get(ENV_OFF, "") in ("0", "false", "off"):
+        return None
+    if not event.session_id or event.session_id == "unknown" or event.subagent_id:
+        # a subagent's events belong to its parent session's terminal
+        return None
+    path = _path(event.agent, event.session_id)
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    try:
+        old = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        old = {}
+    ts = time.time() if now is None else now
+    status = _status(event, message) or old.get("status") or "unknown"
+    rec: dict[str, Any] = {
+        "id": record_id(event.agent, event.session_id),
+        "agent": event.agent,
+        "session_id": event.session_id,
+        "cwd": event.cwd or old.get("cwd", ""),
+        "transcript_path": event.transcript_path or old.get("transcript_path", ""),
+        "status": status,
+        "last_tool": event.tool if event.kind == "pre_tool" else
+        ("" if status in ("waiting", "ended") else old.get("last_tool", "")),
+        "terminal": {k: env[k] for k in TERMINAL_ENV if env.get(k)} or old.get("terminal", {}),
+        "profile_inputs": profiles.inputs(env) if event.kind in (
+            "session_start", "prompt", "pre_tool") or not old.get("profile_inputs")
+        else old["profile_inputs"],
+        "started": old.get("started", ts),
+        "updated": ts,
+    }
+    return path if _write(path, rec) else None
+
+
+def end(agent: str, session_id: str, *, now: float | None = None) -> None:
+    """Mark a session ended that ended without a word: its agent died (no
+    SessionEnd hook ran), and its pane runs something else now."""
+    path = _path(agent, session_id)
+    try:
+        rec = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return
+    rec.update(status="ended", last_tool="", updated=time.time() if now is None else now)
+    _write(path, rec)
+
+
+def _write(path: Path, rec: dict[str, Any]) -> bool:
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".rec-")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(rec, f)
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, path)
+    except OSError:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp)
+        return False
+    return True
+
+
+def load_all(*, max_age: float = 24 * 3600, ended_keep: float = 600,
+             now: float | None = None) -> list[dict[str, Any]]:
+    """The sessions worth showing: not ended long ago, not silent for a day.
+    Records past that are removed, so the directory does not grow forever."""
+    ts = time.time() if now is None else now
+    out = []
+    folder = sessions_dir()
+    if not folder.is_dir():
+        return out
+    for path in folder.glob("*.json"):
+        try:
+            rec = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        age = ts - float(rec.get("updated") or 0)
+        if age > max_age or (rec.get("status") == "ended" and age > ended_keep):
+            with contextlib.suppress(OSError):
+                path.unlink()
+            continue
+        out.append(rec)
+    return sorted(out, key=lambda r: -float(r.get("updated") or 0))

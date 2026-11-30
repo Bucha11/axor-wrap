@@ -1,0 +1,642 @@
+"""``axor-wrap host`` — this laptop's terminal agents, on the owner's phone.
+
+Reads the session registry the hooks keep, names each session's account,
+reads its transcript into chat events, and posts all of it to the plane
+(``POST /v1/remote/hosts/{machine}/up``). A second thread long-polls the
+plane for what the owner typed (``GET …/inbox``) and types it into the
+session's terminal pane. Contract: the control plane's
+docs/remote-sessions-protocol-v0.1.md.
+
+Phase 1.0 — what it is and is not yet:
+
+* the plane can read what passes (end-to-end encryption is phase 1.2);
+* WezTerm is the only terminal it can type into; a session elsewhere is
+  shown read-only;
+* a session whose account no profile names, once profiles are configured,
+  is shown by its metadata alone: its chat and screen are not sent.
+"""
+from __future__ import annotations
+
+import hashlib
+from urllib.parse import quote
+import os
+import socket
+import sys
+import threading
+import time
+from collections.abc import Callable, Sequence
+from typing import Any
+
+from axor_wrap.remote import devices as devices_mod
+from axor_wrap.remote import e2e, profiles, registry, spawn, terminal
+from axor_wrap.remote.transcript import Reader
+
+HEARTBEAT_S = 15.0
+ALIVE_TTL_S = 10.0     # how long "this pane still answers" is trusted
+TICK_S = 1.0
+INBOX_WAIT_S = 20
+MAX_FRAMES = 200
+# the plane keeps who is paired in memory: say it again now and then, so a
+# plane that restarted learns it without waiting for the set to change
+DEVICES_EVERY_S = 300.0
+AGENT_BINARIES = {"claude-code": "claude", "codex": "codex"}
+
+Http = Callable[[str, str, dict | None], dict]
+
+
+def machine_id() -> str:
+    """This laptop — one id per host name, whatever folder it starts in."""
+    return "h-" + hashlib.sha256(socket.gethostname().encode()).hexdigest()[:16]
+
+
+def _say(text: str) -> None:
+    print(f"[axor host] {text}", file=sys.stderr, flush=True)
+
+
+class Host:
+    def __init__(self, http: Http, *, machine: str | None = None,
+                 backends: Sequence[Any] | None = None,
+                 load_profiles: Callable[[], list[dict[str, Any]] | None] = profiles.load,
+                 load_sessions: Callable[[], list[dict[str, Any]]] = registry.load_all,
+                 isdir: Callable[[str], bool] = os.path.isdir,
+                 clock: Callable[[], float] = time.time,
+                 spawner: spawn.Spawner | None = None,
+                 devices: devices_mod.Devices | None = None,
+                 host_key: devices_mod.HostKey | None = None,
+                 plaintext: bool | None = None) -> None:
+        self.http = http
+        self.machine = machine or machine_id()
+        self.backends = list(backends) if backends is not None else [
+            b for b in terminal.backends() if b.available()]
+        self._load_profiles = load_profiles
+        self._load_sessions = load_sessions
+        self._isdir = isdir
+        self._clock = clock
+        self._lock = threading.Lock()
+        self.sessions: dict[str, dict[str, Any]] = {}     # id -> wire session
+        self.panes: dict[str, terminal.Pane] = {}
+        self.spawn_env: dict[str, dict[str, str]] = {}
+        self.readers: dict[str, Reader] = {}
+        self.watching: set[str] = set()
+        self.screens: dict[str, str] = {}
+        self._last_snapshot: tuple[list[dict[str, Any]], list[str]] | None = None
+        self.inbox_after = 0
+        self._alive: dict[terminal.Pane, tuple[float, bool]] = {}
+        self.spawner = spawner or spawn.Spawner(self.backends)
+        # (pane, anchors) of the sessions here, most recently used first
+        self.recent: list[tuple[terminal.Pane | None, dict[str, str]]] = []
+        self._terminals: tuple[float, list[str]] = (0.0, [])
+        # phase 1.2: everything a paired device sees is sealed for it alone
+        # (docs/remote-sessions-e2e-v0.1.md); the clear protocol is a dev mode
+        self.devices = devices or devices_mod.Devices()
+        self.host_key = host_key or devices_mod.HostKey()
+        self.plaintext = bool(spawn.settings_root().get("plaintext")) if plaintext is None \
+            else plaintext
+        self._keys: dict[tuple[str, str], bytes] = {}     # (device id, pub) -> pair key
+        self._counter = e2e.Counter()
+        self._last_devices: tuple[bool, list[dict[str, Any]]] | None = None
+        self._devices_at = 0.0
+        self._seen_devices: set[str] = set()
+        # the status each session had at the last tick: a push goes out when
+        # one turns to waiting / permission, not while it stays there
+        self._statuses: dict[str, str] | None = None
+        self._local_minutes: Callable[[], int] = lambda: (
+            time.localtime().tm_hour * 60 + time.localtime().tm_min)
+
+    # ── the plane ────────────────────────────────────────────────────────────
+    def heartbeat(self) -> None:
+        self.http("POST", "/v1/machines/heartbeat", {
+            "machine_id": self.machine, "host": socket.gethostname()[:120], "repo": "",
+            "agents": [a for a, b in AGENT_BINARIES.items() if _which(b)]})
+
+    def post(self, frames: list[dict[str, Any]]) -> None:
+        for i in range(0, len(frames), MAX_FRAMES):
+            self.http("POST", f"/v1/remote/hosts/{self.machine}/up",
+                      {"frames": frames[i:i + MAX_FRAMES]})
+
+    # ── what is running here ─────────────────────────────────────────────────
+    def snapshot(self) -> list[dict[str, Any]]:
+        configured = self._load_profiles()
+        out = []
+        panes: dict[str, terminal.Pane] = {}
+        envs: dict[str, dict[str, str]] = {}
+        recent: list[tuple[terminal.Pane | None, dict[str, str]]] = []
+        for rec in self._load_sessions():
+            agent = rec.get("agent") or "claude-code"
+            prof = profiles.resolve(agent, rec.get("profile_inputs") or {}, configured)
+            anchors = rec.get("terminal") or {}
+            pane = self._live_pane(anchors) if rec.get("status") != "ended" else None
+            sid = rec["id"]
+            recent.append((pane, anchors))
+            if pane is not None:
+                panes[sid] = pane
+            if prof is not None:
+                envs[sid] = prof["env"]
+            out.append({
+                "id": sid, "agent": agent, "session_id": rec.get("session_id", ""),
+                "cwd": rec.get("cwd", ""),
+                "title": os.path.basename((rec.get("cwd") or "").rstrip("/")) or sid,
+                "profile": prof["name"] if prof else None,
+                "profile_color": prof["color"] if prof else None,
+                "_notify": prof.get("notify") if prof else None,
+                "status": rec.get("status") or "unknown",
+                "last_tool": rec.get("last_tool", ""),
+                "terminal": pane.backend if pane else "",
+                "controllable": pane is not None and prof is not None,
+                "updated": _iso(float(rec.get("updated") or 0)),
+                "_transcript": rec.get("transcript_path", ""),
+            })
+        with self._lock:
+            self.panes, self.spawn_env, self.recent = panes, envs, recent
+            self.sessions = {s["id"]: s for s in out}
+        return out
+
+    def _live_pane(self, anchors: dict[str, str]) -> terminal.Pane | None:
+        """The best channel that still answers (docs/mobile-app-v0.2.md
+        §3.7.5): backends are tried in priority order, and one whose pane is
+        gone — the tab closed, the multiplexer restarted — gives way to the
+        next, down to read-only. Checked at most every ALIVE_TTL_S."""
+        now = self._clock()
+        for backend in self.backends:
+            pane = backend.detect(anchors)
+            if pane is None:
+                continue
+            check = getattr(backend, "alive", None)
+            if check is None:
+                return pane
+            seen = self._alive.get(pane)
+            if seen is None or now - seen[0] > ALIVE_TTL_S:
+                seen = self._alive[pane] = (now, bool(check(pane)))
+            if seen[1]:
+                return pane
+        return None
+
+    def terminals(self) -> list[str]:
+        """What a new session can open in, for the phone to offer (every 30 s)."""
+        now = self._clock()
+        if now - self._terminals[0] > 30 or not self._terminals[0]:
+            with self._lock:
+                panes = list(self.panes.values())
+            self._terminals = (now, spawn.available(self.backends, self.spawner.conf, panes)
+                               if hasattr(self.spawner, "conf") else [])
+        return self._terminals[1]
+
+    def tick(self) -> list[dict[str, Any]]:
+        """One round: what changed since the last, as frames (posted)."""
+        sessions = self.snapshot()
+        frames: list[dict[str, Any]] = []
+        paired = set(self._paired())
+        if paired - self._seen_devices:
+            # a device just paired: everything goes out again, so it starts
+            # with the whole picture (sessions, each chat from the top)
+            self._last_snapshot = None
+            self.readers.clear()
+        self._seen_devices = paired
+        self._notify_turns(sessions)
+        wire = [{k: v for k, v in s.items() if not k.startswith("_")} for s in sessions]
+        terminals = self.terminals()
+        if (wire, terminals) != self._last_snapshot:
+            frames.append({"type": "sessions", "sessions": wire, "terminals": terminals})
+            self._last_snapshot = (wire, terminals)
+        live = set()
+        for s in sessions:
+            live.add(s["id"])
+            if s["profile"] is None or not s["_transcript"]:
+                continue        # an unnamed account's content goes nowhere
+            reader = self.readers.get(s["id"])
+            first = reader is None or reader.path != s["_transcript"]
+            if first:
+                reader = self.readers[s["id"]] = Reader(s["_transcript"], s["agent"])
+            events = reader.read()
+            if events or first:
+                frames.append({"type": "chat", "session": s["id"], "events": events[-1000:],
+                               "reset": first})
+        for gone in [k for k in self.readers if k not in live]:
+            del self.readers[gone]
+        with self._lock:
+            watching = [w for w in self.watching if w in self.panes
+                        and self.sessions.get(w, {}).get("profile") is not None]
+        for sid in watching:
+            try:
+                text = self._backend(self.panes[sid]).screen(self.panes[sid])
+            except terminal.TerminalError:
+                continue
+            if text != self.screens.get(sid):
+                self.screens[sid] = text
+                frames.append({"type": "screen", "session": sid, "text": text})
+        return self.emit(frames)
+
+    # ── push: a session turned to wait for its person ────────────────────────
+    _NOTICE = {"waiting": ("session_waiting", "Ждёт вас"),
+               "permission": ("session_permission", "Ждёт разрешения")}
+
+    def _notify_turns(self, sessions: list[dict[str, Any]]) -> None:
+        now = {s["id"]: s["status"] for s in sessions}
+        before, self._statuses = self._statuses, now
+        if before is None or self.plaintext:
+            return       # the first look is not a change; the clear mode has no keys
+        for s in sessions:
+            status = s["status"]
+            if status not in self._NOTICE or before.get(s["id"]) == status \
+                    or s["profile"] is None:
+                continue
+            if not profiles.notify_now(s.get("_notify"), self._local_minutes()):
+                continue                    # the profile's quiet hours
+            self.notify(s, status)
+
+    def notify(self, session: dict[str, Any], status: str) -> int:
+        """Ask the plane to push to each paired device; what session it is
+        goes sealed for that device alone (docs/push-v0.1.md)."""
+        kind, words = self._NOTICE[status]
+        tag = "s:" + hashlib.sha256(f"{self.machine}|{session['id']}".encode()).hexdigest()[:16]
+        inner = {"title": f"{words} · {session['title']}"[:80],
+                 "body": " · ".join(x for x in (session.get("profile"), session["agent"],
+                                                session.get("last_tool")) if x)[:120],
+                 "url": f"/#/sessions/{self.machine}/{quote(session['id'], safe='')}",
+                 "tag": tag}
+        sent = 0
+        for device in self._paired().values():
+            # sealed as h2p, not h2d: the plane cannot pass a notice off as a feed frame
+            sealed = e2e.seal(self._pair_key(device), e2e.H2P, self.machine, device.id,
+                              self._counter.next(), inner)
+            try:
+                self.http("POST", f"/v1/remote/hosts/{self.machine}/notify", {
+                    "device": device.id, "kind": kind, "tag": tag,
+                    "sealed": {k: sealed[k] for k in ("n", "nonce", "ct")}})
+                sent += 1
+            except Exception as exc:  # noqa: BLE001 - a push is never worth stopping for
+                _say(f"push to {devices_mod.printable(device.label) or device.id}: {exc}")
+        return sent
+
+    # ── who may see it ───────────────────────────────────────────────────────
+    def _paired(self) -> dict[str, devices_mod.Device]:
+        return {} if self.plaintext else self.devices.load()
+
+    def _pair_key(self, device: devices_mod.Device) -> bytes:
+        cache = (device.id, device.pub)
+        key = self._keys.get(cache)
+        if key is None:
+            secret = e2e.shared_secret(self.host_key.private(), device.pub)
+            key = self._keys[cache] = e2e.pair_key(secret, self.machine, device.id)
+        return key
+
+    def seal_for(self, device: devices_mod.Device, frame: dict[str, Any]) -> dict[str, Any]:
+        return {"type": "sealed", "to": device.id,
+                **e2e.seal(self._pair_key(device), e2e.H2D, self.machine, device.id,
+                           self._counter.next(), frame)}
+
+    def emit(self, frames: list[dict[str, Any]],
+             only: devices_mod.Device | None = None) -> list[dict[str, Any]]:
+        """Post frames: in the clear in dev mode, else sealed for each paired
+        device (or ``only`` one); with none paired, no content at all."""
+        out: list[dict[str, Any]] = []
+        if self.plaintext:
+            out = list(frames)
+        else:
+            paired = self._paired()
+            state = (True, sorted((d.public() for d in paired.values()), key=lambda d: d["id"]))
+            if state != self._last_devices or time.monotonic() - self._devices_at > DEVICES_EVERY_S:
+                out.append({"type": "devices", "sealed": True, "devices": state[1]})
+                self._last_devices, self._devices_at = state, time.monotonic()
+            targets = [only] if only is not None else list(paired.values())
+            out += [self.seal_for(d, f) for d in targets for f in frames]
+        if out:
+            self.post(out)
+        return out
+
+    # ── what the owner typed ─────────────────────────────────────────────────
+    def _backend(self, pane: terminal.Pane) -> Any:  # noqa: ANN401
+        return next(b for b in self.backends if b.name == pane.backend)
+
+    def handle(self, command: dict[str, Any]) -> dict[str, Any]:
+        """Carry out one command; the result frame for the plane."""
+        seq = command.get("seq", 0)
+        try:
+            self._do(command)
+        except (terminal.TerminalError, ValueError, KeyError, StopIteration) as exc:
+            return {"type": "result", "ref": seq, "ok": False, "error": str(exc)[:500]}
+        return {"type": "result", "ref": seq, "ok": True, "error": None}
+
+    def _do(self, command: dict[str, Any]) -> None:
+        kind = command.get("type")
+        if kind == "spawn":
+            self._spawn(command)
+            return
+        sid = str(command.get("session") or "")
+        with self._lock:
+            pane = self.panes.get(sid)
+            session = self.sessions.get(sid)
+        if kind == "screen":
+            with self._lock:
+                (self.watching.add if command.get("watch") else self.watching.discard)(sid)
+            self.screens.pop(sid, None)
+            return
+        if pane is None or session is None or session["profile"] is None:
+            raise ValueError("this session cannot be typed into from here")
+        backend = self._backend(pane)
+        if kind in ("text", "keys") and not self._agent_runs(backend, pane):
+            # the agent died without a SessionEnd hook, or the pane id went to
+            # another program: typing now would land in whatever runs there
+            registry.end(session["agent"], session["session_id"])
+            with self._lock:
+                self.panes.pop(sid, None)
+            raise ValueError("the agent no longer runs in that terminal — nothing was typed")
+        if kind == "text":
+            backend.send_text(pane, str(command.get("text") or ""))
+            if command.get("submit", True):
+                backend.send_keys(pane, ["enter"])
+        elif kind == "keys":
+            keys = [k for k in command.get("keys") or [] if k in terminal.KEY_BYTES]
+            if not keys:
+                raise ValueError("no keys this host knows")
+            backend.send_keys(pane, keys)
+        else:
+            raise ValueError(f"unknown command {kind!r}")
+
+    @staticmethod
+    def _agent_runs(backend: Any, pane: terminal.Pane) -> bool:  # noqa: ANN401
+        """Whether the pane's foreground program is still the agent, as far
+        as the terminal can tell; a shell there, or no answer, is a no."""
+        check = getattr(backend, "foreground", None)
+        if check is None:
+            return False
+        try:
+            command = check(pane)
+        except terminal.TerminalError:
+            return False
+        return bool(command) and not terminal.is_shell(command)
+
+    def _spawn(self, command: dict[str, Any]) -> None:
+        agent = command.get("agent")
+        binary = AGENT_BINARIES.get(str(agent))
+        if binary is None:
+            raise ValueError(f"unknown agent {agent!r}")
+        cwd = os.path.expanduser(str(command.get("cwd") or ""))
+        if not self._isdir(cwd):
+            raise ValueError(f"no such folder on this machine: {cwd}")
+        prof = profiles.by_name(command.get("profile"), self._load_profiles())
+        if prof is None:
+            raise ValueError(f"no profile named {command.get('profile')!r} on this machine")
+        prompt = str(command.get("prompt") or "")
+        if prompt.lstrip().startswith("-"):
+            # it goes to the agent as an argument: no flags from the phone
+            raise ValueError("a prompt may not start with '-' (it would be read as a flag)")
+        argv = [binary] + ([prompt] if prompt else [])
+        with self._lock:
+            recent, panes = list(self.recent), list(self.panes.values())
+        asked = command.get("terminal") if isinstance(command.get("terminal"), str) else None
+        name = self.spawner.choose(asked, recent)
+        self.spawner.spawn(name, str(agent), cwd, argv, prof["env"], panes)
+
+    def poll_inbox(self) -> list[dict[str, Any]]:
+        got = self.http("GET", f"/v1/remote/hosts/{self.machine}/inbox"
+                               f"?after={self.inbox_after}&wait={INBOX_WAIT_S}", None)
+        results: list[dict[str, Any]] = []
+        for command in got.get("commands") or []:
+            if command.get("type") == "sealed":
+                results += self._sealed_command(command)
+            elif self.plaintext:
+                results.append(self.handle(command))
+            # else: a clear command while encrypting — the plane should not
+            # have relayed it; it is not carried out
+        self.inbox_after = int(got.get("next") or 0)
+        if results and self.plaintext:
+            self.post(results)
+        return results
+
+    def _sealed_command(self, envelope: dict[str, Any]) -> list[dict[str, Any]]:
+        """Open a paired device's command, check its counter and its rights,
+        carry it out; what goes back is sealed for that device alone."""
+        paired = self._paired()
+        device = paired.get(str(envelope.get("from") or ""))
+        if device is None:
+            return []                       # revoked or never paired: no answer
+        try:
+            command = e2e.open_sealed(self._pair_key(device), e2e.D2H, self.machine,
+                                      device.id, envelope)
+        except e2e.E2EError as exc:
+            _say(f"dropped a frame from {devices_mod.printable(device.label) or device.id}: {exc}")
+            return []
+        if not self.devices.accept_counter(device.id, int(envelope["n"])):
+            _say(f"dropped a replayed frame from {devices_mod.printable(device.label) or device.id}")
+            return []
+        seq = envelope.get("seq", 0)
+        # `seq` is the plane's and outside the seal; the device's own id for
+        # the command comes back inside it, so a result cannot be re-pointed
+        cid = command.get("id")
+        echo = {"id": cid} if isinstance(cid, str) and len(cid) <= 64 else {}
+        kind = str(command.get("type") or "")
+        if not device.may(kind):
+            grant = "control --allow-spawn" if kind == "spawn" else "control"
+            frames = [{"type": "result", "ref": seq, **echo, "ok": False,
+                       "error": f"this device may not {kind} here — on the laptop: "
+                                f"axor-wrap host devices grant {device.id} {grant}"}]
+            return self.emit(frames, only=device)
+        if kind == "sync":
+            self._last_devices = None
+            frames = [{"type": "sessions", "terminals": self.terminals(),
+                       "sessions": [{k: v for k, v in s.items() if not k.startswith("_")}
+                                    for s in self.snapshot()]},
+                      {"type": "result", "ref": seq, **echo, "ok": True, "error": None}]
+        elif kind == "history":
+            frames = self._history(str(command.get("session") or ""))
+            frames.append({"type": "result", "ref": seq, **echo, "ok": True, "error": None})
+        else:
+            frames = [{**self.handle({**command, "seq": seq}), **echo}]
+        return self.emit(frames, only=device)
+
+    def _history(self, sid: str) -> list[dict[str, Any]]:
+        with self._lock:
+            session = self.sessions.get(sid)
+            pane = self.panes.get(sid)
+        if session is None or session["profile"] is None:
+            return []
+        out: list[dict[str, Any]] = []
+        # always a chat frame, empty when there is no transcript yet: it is
+        # how the phone knows the history it asked for has come
+        events = Reader(session["_transcript"], session["agent"]).read() \
+            if session.get("_transcript") else []
+        out.append({"type": "chat", "session": sid, "events": events[-1000:], "reset": True})
+        if pane is not None:
+            try:
+                out.append({"type": "screen", "session": sid,
+                            "text": self._backend(pane).screen(pane)})
+            except terminal.TerminalError:
+                pass
+        return out
+
+    # ── the loop ─────────────────────────────────────────────────────────────
+    def run(self, stop: threading.Event | None = None) -> None:
+        stop = stop or threading.Event()
+        self.heartbeat()
+        _say(f"machine {self.machine}: watching {registry.sessions_dir()}; terminals: "
+             f"{', '.join(b.name for b in self.backends) or 'none (read-only)'}")
+        if self._load_profiles() is None:
+            _say(f"no {profiles.config_path()} — every session is profile 'default'")
+        if self.plaintext:
+            _say("WARNING: plaintext mode (\"plaintext\": true in host.json) — no encryption, "
+                 "and every command the plane relays is carried out with no device's rights "
+                 "checked. A development mode only: never on a machine you care about.")
+        threading.Thread(target=self._inbox_loop, args=(stop,), daemon=True).start()
+        beat = self._clock()
+        backoff = 1.0
+        while not stop.is_set():
+            try:
+                if self._clock() - beat >= HEARTBEAT_S:
+                    self.heartbeat()
+                    beat = self._clock()
+                self.tick()
+                backoff = 1.0
+            except Exception as exc:  # noqa: BLE001 - keep running, say why
+                _say(f"plane: {exc}")
+                backoff = min(backoff * 2, 30.0)
+                stop.wait(backoff)
+                continue
+            stop.wait(TICK_S)
+
+    def _inbox_loop(self, stop: threading.Event) -> None:
+        backoff = 1.0
+        while not stop.is_set():
+            try:
+                self.poll_inbox()
+                backoff = 1.0
+            except Exception as exc:  # noqa: BLE001
+                _say(f"inbox: {exc}")
+                stop.wait(backoff)
+                backoff = min(backoff * 2, 30.0)
+
+
+def _which(binary: str) -> bool:
+    import shutil
+
+    return shutil.which(binary) is not None
+
+
+def _iso(ts: float) -> str:
+    from datetime import UTC, datetime
+
+    return datetime.fromtimestamp(ts, UTC).isoformat() if ts else ""
+
+
+def main(argv: Sequence[str] = ()) -> int:
+    from axor_wrap import connection
+    from axor_wrap.worker import http_client
+
+    url, key = connection.plane_url(), connection.ingest_key()
+    if not url or not key:
+        _say("not connected — run `axor-wrap connect <plane-url> --key <key>` first")
+        return 2
+    host = Host(http_client(url, key))
+    try:
+        host.run()
+    except KeyboardInterrupt:
+        return 0
+    return 0
+
+
+def pair_main(url: str | None = None) -> int:
+    from axor_wrap import connection
+    from axor_wrap.remote import pairing
+    from axor_wrap.worker import http_client
+
+    plane, key = connection.plane_url(), connection.ingest_key()
+    if not plane or not key:
+        _say("not connected — run `axor-wrap connect <plane-url> --key <key>` first")
+        return 2
+    http = http_client(plane, key)
+    host = Host(http, backends=[])
+    host.heartbeat()          # the plane binds this machine to your account first
+    try:
+        device = pairing.pair(http, host.machine, url or plane)
+    except KeyboardInterrupt:
+        return 130
+    return 0 if device else 1
+
+
+def devices_main(rest: Sequence[str], *, allow_spawn: bool = False) -> int:
+    from axor_wrap.remote import pairing
+
+    store = devices_mod.Devices()
+    if not rest:
+        return pairing.list_devices(store)
+    action, *args = rest
+    try:
+        if action == "revoke" and len(args) == 1:
+            if not store.revoke(args[0]):
+                print(f"no device {args[0]}", file=sys.stderr)
+                return 1
+            print(f"revoked {args[0]}: it sees and sends nothing from now on")
+            return 0
+        if action == "grant" and len(args) == 2:
+            d = store.grant(args[0], args[1], allow_spawn=allow_spawn)
+            print(f"{d.id} ({devices_mod.printable(d.label)}): "
+                  f"{d.rights}{' + spawn' if d.allow_spawn else ''}")
+            if d.kind == "browser" and d.rights == "control":
+                print("note: a browser's code comes from the plane — a plane you do not "
+                      "control could act as this device (docs/mobile-app-v0.2.md §8.3)")
+            return 0
+    except KeyError:
+        print(f"no device {args[0]}", file=sys.stderr)
+        return 1
+    except ValueError as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
+    print("usage: axor-wrap host devices [grant <id> view|control [--allow-spawn] | "
+          "revoke <id>]", file=sys.stderr)
+    return 2
+
+
+def doctor() -> int:
+    """What this laptop can do for the phone, and what to change: `axor-wrap host doctor`."""
+    from axor_wrap import connection
+    from axor_wrap.remote import shim
+
+    ok = True
+    url = connection.plane_url()
+    print(f"plane      {url or 'NOT CONNECTED — axor-wrap connect <plane> --key <key>'}")
+    ok &= bool(url and connection.ingest_key())
+    for b in terminal.backends():
+        state = "ready" if b.available() else "not found"
+        hint = getattr(b, "hint", lambda: "")()
+        print(f"terminal   {b.name:<10} {state}{'  — ' + hint if hint else ''}")
+    try:
+        import pyte  # noqa: F401
+        print("screen     pyte installed: the terminal view is a real screen")
+    except ImportError:
+        print("screen     pyte missing: the terminal view is the output's tail — "
+              "pip install 'axor-wrap[remote]' for a real screen")
+    bin_dir = shim.shim_dir()
+    shims = sorted(p.name for p in (bin_dir.glob("*") if bin_dir.is_dir() else []))
+    on_path = str(bin_dir) in os.environ.get("PATH", "").split(os.pathsep)
+    print(f"shim       {', '.join(shims) or 'none'}"
+          + ("" if not shims or on_path else "  — not on PATH in this shell yet: open a new one"))
+    configured = profiles.load()
+    print(f"profiles   {profiles.config_path()}: "
+          f"{'none (every session is default)' if configured is None else len(configured)}")
+    seen = registry.load_all()
+    print(f"sessions   {len(seen)} recorded in {registry.sessions_dir()}"
+          + ("" if seen else " — run an agent once with axor hooks installed "
+                             "(axor-wrap agents install claude-code --user)"))
+    return 0 if ok else 1
+
+
+def status() -> int:
+    """What the host would show, without the plane: `axor-wrap host status`."""
+    configured = profiles.load()
+    backends = [b for b in terminal.backends() if b.available()]
+    print(f"machine: {machine_id()}   terminals: "
+          f"{', '.join(b.name for b in backends) or 'none'}   profiles: "
+          f"{'none configured (all default)' if configured is None else len(configured)}")
+    for rec in registry.load_all():
+        agent = rec.get("agent") or "claude-code"
+        ins = rec.get("profile_inputs") or {}
+        prof = profiles.resolve(agent, ins, configured)
+        pane = terminal.find_pane(rec.get("terminal") or {}, backends)
+        print(f"  {rec['id']:<52} {rec.get('status', '?'):<10} "
+              f"{(prof or {}).get('name') or 'UNKNOWN':<12} "
+              f"{pane.backend + ':' + pane.ref if pane else 'read-only':<14} "
+              f"{rec.get('cwd', '')}")
+        if prof is None:
+            print(f"      account fingerprint: {profiles.fingerprint(agent, ins)}"
+                  "  — add a profile matching it to name this account")
+    return 0

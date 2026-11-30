@@ -1,0 +1,86 @@
+{
+ "spec": "docs/remote-sessions-e2e-v0.1.md",
+ "version": "axor-remote-v1",
+ "machine_id": "h-0123456789abcdef",
+ "device_id": "d-test-device",
+ "host_private_jwk": {
+  "kty": "EC",
+  "crv": "P-256",
+  "d": "bxbgv93FtT_LJWWrJe2Auo3yy9_YU-X3Qix9RKg2rss",
+  "x": "inh_se1QzaM5szBTg27vpP7p1IPQ18RtxwZVTmWASTM",
+  "y": "fvt4S2Grc3X7LZlw1b6JFWkqOOtc5RrlgvvWZaz7e8U"
+ },
+ "device_private_jwk": {
+  "kty": "EC",
+  "crv": "P-256",
+  "d": "AH3x4KnQkdgo-wPZTDui6VzrYc0eu_ozhBpIoxtmX_I",
+  "x": "bd-ivoB1FbjyFC798My-dpVMUGTP9svh9BVt9hrK3hI",
+  "y": "DRA7d7t8Ns-ymzxCQWjYoVX6Qc6VqssZGUXzJsYchTA"
+ },
+ "host_pub": "BIp4f7HtUM2jObMwU4Nu76T-6dSD0NfEbccGVU5lgEkzfvt4S2Grc3X7LZlw1b6JFWkqOOtc5RrlgvvWZaz7e8U",
+ "device_pub": "BG3for6AdRW48hQu_fDMvnaVTFBkz_bL4fQVbfYayt4SDRA7d7t8Ns-ymzxCQWjYoVX6Qc6VqssZGUXzJsYchTA",
+ "shared_secret": "CgYBbzL3OgdQ8_XJQZuhq6vJGLJJHST_C30kA2rF-kQ",
+ "hkdf_salt_utf8": "axor-remote-v1",
+ "hkdf_info_utf8": "h-0123456789abcdef|d-test-device",
+ "pair_key": "9s7nxSRYUbsNdRuaGGAkECHPLYYpEhsoVdSfYhj1E4s",
+ "frames": [
+  {
+   "direction": "h2d",
+   "n": 1732870000000001,
+   "message": {
+    "type": "sessions",
+    "sessions": [],
+    "terminals": [
+     "tmux"
+    ]
+   },
+   "plaintext_utf8": "{\"type\":\"sessions\",\"sessions\":[],\"terminals\":[\"tmux\"]}",
+   "aad_utf8": "axor-remote-v1|h2d|h-0123456789abcdef|d-test-device|1732870000000001",
+   "nonce": "d836azpixRZsgdoO",
+   "ct": "LYp0d0GJ52-iCC5FPx1q_d-Fc9fEt504nQvpP7_-MYn6sMZIAAy1XEOur7Ujl1zvtMci6EW_EkRLnU2eSglcRc6CfS7LxQ"
+  },
+  {
+   "direction": "d2h",
+   "n": 1732870000000002,
+   "message": {
+    "type": "text",
+    "session": "claude-code:s1",
+    "text": "привет\nмир",
+    "submit": true
+   },
+   "plaintext_utf8": "{\"type\":\"text\",\"session\":\"claude-code:s1\",\"text\":\"привет\\nмир\",\"submit\":true}",
+   "aad_utf8": "axor-remote-v1|d2h|h-0123456789abcdef|d-test-device|1732870000000002",
+   "nonce": "t4mMzftTZKsWUo8K",
+   "ct": "ResItxSj6EwAA9Vt7C4rhX4-8sGtQV68Z0AWOYPwZnk9o8zcGrV0d4u1_gCyJsvwR8IBw1aSDHf1uUn3dFeP9BIQ_rCmZEhYfXmT-ziuWQE-hdT3p3OgX2zXXsrGvydYd0YZTxpx"
+  },
+  {
+   "direction": "h2p",
+   "n": 1732870000000003,
+   "message": {
+    "title": "Ждёт разрешения · api",
+    "body": "Работа · claude-code · Bash",
+    "url": "/#/sessions/h-0123456789abcdef/claude-code%3As1",
+    "tag": "s:7c1e20c0f073cb91"
+   },
+   "plaintext_utf8": "{\"title\":\"Ждёт разрешения · api\",\"body\":\"Работа · claude-code · Bash\",\"url\":\"/#/sessions/h-0123456789abcdef/claude-code%3As1\",\"tag\":\"s:7c1e20c0f073cb91\"}",
+   "aad_utf8": "axor-remote-v1|h2p|h-0123456789abcdef|d-test-device|1732870000000003",
+   "nonce": "mLWlAe0tPkuGaQn6",
+   "ct": "zircN-ciD-zo7z_3Xz1GKFRVdIw7pwPS6yfceVBLBT41i5lhkIILWPZJxbnWir_k9UU-cx3GQetMiqs2rPPNOZyF35XXUtT_EqSfgawzz_XbkzCCEuPZDAt8tB22QsdmFtXw-K3meKkcK3AU6_mSXbwou8D7r6BSomEPKyUFK8DgwHI2nC-Dux8CcXrF1s2T7zaEE3gLQOWyyletS4syNp4PF5kaLMqhEEzLdmaW880pnyBlwS3opjsApm_2jhLE"
+  },
+  {
+   "direction": "d2h",
+   "n": 1732870000000004,
+   "message": {},
+   "plaintext_utf8": "{}",
+   "aad_utf8": "axor-remote-v1|d2h|h-0123456789abcdef|d-test-device|1732870000000004",
+   "nonce": "dkxdDTKRh1eDZVo2",
+   "ct": "BLooERl9povHBy2ALchGRZpV"
+  }
+ ],
+ "pairing": {
+  "code": "K7QX2MPRTA",
+  "proof_msg_utf8": "axor-pair-v1|h-0123456789abcdef|d-test-device|BG3for6AdRW48hQu_fDMvnaVTFBkz_bL4fQVbfYayt4SDRA7d7t8Ns-ymzxCQWjYoVX6Qc6VqssZGUXzJsYchTA",
+  "proof": "1f36ca0c2c86bd2714409be9021346a05826cdb2bc353e50a75302e3ae99b56a",
+  "sas": "A85D-627E"
+ }
+}

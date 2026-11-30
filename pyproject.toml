@@ -58,6 +58,13 @@ plane = [
 eval = [
     "axor-eval>=0.3.3",
 ]
+# `axor-wrap host` / `session`: the terminal view on the phone is a real VT
+# screen with pyte; without it, the tail of the output with escapes stripped.
+remote = [
+    "pyte>=0.8",
+    # end-to-end encryption with paired devices (axor_wrap.remote.e2e)
+    "cryptography>=42.0",
+]
 dev = [
     "ruff>=0.5",
     # axor_wrap.plane's tests came over from axor-core with the code, verbatim —

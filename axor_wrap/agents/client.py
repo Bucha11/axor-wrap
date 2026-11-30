@@ -149,6 +149,21 @@ def decide(event: HookEvent, *, autostart: bool = True, timeout: float = 30.0) -
         return {"allow": True}
 
 
+def _remember(event: HookEvent, raw: str) -> None:
+    """Leave word of this session for `axor-wrap host` (axor_wrap.remote).
+    Never in the way: whatever goes wrong here, the hook answers as before."""
+    try:
+        from axor_wrap.remote import registry
+
+        message = ""
+        if event.kind == "notification":
+            data = json.loads(raw)
+            message = f"{data.get('notification_type', '')} {data.get('message', '')}"
+        registry.record(event, dict(os.environ), message=message)
+    except Exception:  # noqa: BLE001, S110 - best effort by design
+        pass
+
+
 def hook_main(agent: str) -> int:
     raw = sys.stdin.read()
     try:
@@ -156,6 +171,9 @@ def hook_main(agent: str) -> int:
     except (ValueError, TypeError) as exc:
         print(f"axor: unreadable hook event: {exc}", file=sys.stderr)
         return 0
+    _remember(event, raw)
+    if event.kind == "notification":
+        return 0        # nothing to govern: it only tells the phone
     out, code = render_decision(event, decide(event))
     if out:
         print(out)

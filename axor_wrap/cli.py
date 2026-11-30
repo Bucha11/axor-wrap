@@ -42,6 +42,8 @@ def main(argv: list[str] | None = None) -> int:
         "connect": _cmd_connect,
         "disconnect": _cmd_disconnect,
         "worker": _cmd_worker,
+        "host": _cmd_host,
+        "session": _cmd_session,
     }[args.command]
     return handler(args)
 
@@ -83,6 +85,22 @@ def _build_parser() -> argparse.ArgumentParser:
                                              "from the Control Plane's UI (a skill eval)")
     p_worker.add_argument("--repo", type=Path, default=Path.cwd(),
                           help="the repository the jobs run in (default: here)")
+    p_host = sub.add_parser("host", help="this laptop's terminal agents on your phone: "
+                                         "watch and type into them from the Control Plane")
+    p_host.add_argument("action", nargs="?", default="run",
+                        choices=["run", "status", "doctor", "pair", "devices"])
+    p_host.add_argument("rest", nargs="*", help="devices: [grant <id> view|control | "
+                                                "revoke <id>]")
+    p_host.add_argument("--allow-spawn", action="store_true",
+                        help="devices grant … control: may also open new sessions")
+    p_host.add_argument("--url", default=None,
+                        help="pair: the plane's address as the phone reaches it "
+                             "(default: the one this machine reports to)")
+    p_session = sub.add_parser("session", help="run Claude Code / Codex so your phone can type "
+                                               "into it, in any terminal (axor-wrap host)")
+    p_session.add_argument("agent", choices=["claude-code", "codex"])
+    p_session.add_argument("args", nargs=argparse.REMAINDER,
+                           help="passed to the agent unchanged")
 
     # coding-agent CLIs (axor_wrap.agents)
     p_hook = sub.add_parser("hook", help="hook command run by a coding-agent CLI (reads stdin)")
@@ -93,6 +111,10 @@ def _build_parser() -> argparse.ArgumentParser:
     p_agents.add_argument("--project", type=Path, default=Path.cwd())
     p_agents.add_argument("--user", action="store_true",
                           help="the user-wide config instead of this project's")
+    p_agents.add_argument("--shim", action="store_true",
+                          help="also put a `claude`/`codex` first on PATH that starts the "
+                               "agent inside `axor-wrap session`, so your phone can type "
+                               "into it in any terminal (axor-wrap host)")
     p_tree = sub.add_parser("tree", help="run a tree of coding agents (axor.tree.yaml)")
     p_tree.add_argument("action", choices=["run", "check"])
     p_tree.add_argument("spec", type=Path, nargs="?", default=Path("axor.tree.yaml"))
@@ -133,6 +155,13 @@ def _cmd_agents(args: argparse.Namespace) -> int:
         mcp = uninstall_mcp(args.agent, args.project, user=args.user)
         if mcp:
             print(f"removed the axor_pair MCP server from {mcp}")
+        if args.shim:
+            from axor_wrap.remote import shim
+
+            gone = shim.uninstall(args.agent)
+            print(f"removed the shim {gone['shim']}" if gone["shim"] else "no shim installed")
+            for rc in gone["rc"]:
+                print(f"removed the PATH line from {rc}")
         return EXIT_OK
     path = install(args.agent, args.project, user=args.user)
     print(f"axor hooks written to {path}")
@@ -147,6 +176,18 @@ def _cmd_agents(args: argparse.Namespace) -> int:
         print("Codex runs new hooks only after you review and trust them: run /hooks in codex.")
     if not agent_on_path(args.agent):
         print(f"note: {args.agent} is not on PATH here")
+    if args.shim:
+        from axor_wrap.remote import shim
+
+        try:
+            done = shim.install(args.agent)
+        except FileExistsError as exc:
+            print(f"shim not written: {exc}", file=sys.stderr)
+            return EXIT_EMPTY
+        print(f"shim written to {done['shim']}: new terminals start {args.agent} inside "
+              "`axor-wrap session` (AXOR_SHIM=0 skips it for one command)")
+        for rc in done["rc"]:
+            print(f"put ~/.axor/bin first on PATH in {rc} — open a new terminal")
     from axor_wrap import connection
 
     url = connection.plane_url()
@@ -227,6 +268,25 @@ def _print_skill_report(report: dict) -> None:
         print(f"     {f['axor']}")
     if not report["findings"]:
         print("nothing here asks the agent to run, fetch, send or change anything")
+
+
+def _cmd_session(args: argparse.Namespace) -> int:
+    from axor_wrap.remote import session
+
+    rest = args.args[1:] if args.args[:1] == ["--"] else args.args
+    return session.main(args.agent, rest)
+
+
+def _cmd_host(args: argparse.Namespace) -> int:
+    from axor_wrap.remote import host
+
+    if args.action == "doctor":
+        return host.doctor()
+    if args.action == "pair":
+        return host.pair_main(args.url)
+    if args.action == "devices":
+        return host.devices_main(args.rest, allow_spawn=args.allow_spawn)
+    return host.status() if args.action == "status" else host.main()
 
 
 def _cmd_worker(args: argparse.Namespace) -> int:

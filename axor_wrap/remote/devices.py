@@ -1,0 +1,205 @@
+"""This laptop's key and the devices paired with it (``axor-wrap host devices``).
+
+``~/.axor/host/key.json`` and ``~/.axor/host/devices.json``, both 0600. What a
+device may do is decided here and nowhere else: the plane only relays, and a
+right granted in a browser would be a right granted by whoever serves the
+page (docs/mobile-app-v0.2.md §8.3).
+"""
+from __future__ import annotations
+
+import contextlib
+import json
+import os
+import re
+import tempfile
+import threading
+import time
+from collections.abc import Iterator
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+from typing import Any
+
+from axor_wrap.remote import e2e, registry
+
+RIGHTS = ("view", "control")
+_LOCK = threading.Lock()
+_CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f]")
+
+
+def printable(label: str) -> str:
+    """A label as the device chose it, without control characters: printed
+    raw, an escape sequence in it would reach the owner's terminal."""
+    return _CONTROL.sub("", label)
+
+
+def _write_private(path: Path, data: Any) -> None:  # noqa: ANN401 - JSON
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".tmp-")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=1)
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, path)
+    except BaseException:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+        raise
+
+
+class HostKey:
+    """The laptop's ECDH key, made on first use."""
+
+    def __init__(self, path: Path | None = None) -> None:
+        self.path = path or registry.base_dir() / "key.json"
+        self._key: Any = None
+
+    def private(self) -> Any:  # noqa: ANN401
+        if self._key is None:
+            try:
+                self._key = self._read()
+            except FileNotFoundError:
+                self._key = self._make()
+        return self._key
+
+    def _read(self) -> Any:  # noqa: ANN401
+        try:
+            data = json.loads(self.path.read_text(encoding="utf-8"))
+            return e2e.private_from_pem(data["private_pem"])
+        except FileNotFoundError:
+            raise
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            # never a new key in its place: every paired device would be lost
+            raise RuntimeError(f"cannot read this laptop's key {self.path}: {exc} — fix it, "
+                               "or remove it and pair every device again") from exc
+
+    def _make(self) -> Any:  # noqa: ANN401
+        key = e2e.new_private()
+        self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        fd, tmp = tempfile.mkstemp(dir=self.path.parent, prefix=".tmp-")   # 0600
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump({"private_pem": e2e.private_to_pem(key), "created": time.time()}, f,
+                          indent=1)
+            # a link, not a replace: it fails when the file exists, so a
+            # second process starting at the same time keeps the first one's key
+            os.link(tmp, self.path)
+        except FileExistsError:
+            return self._read()
+        finally:
+            os.unlink(tmp)
+        return key
+
+    def public_b64(self) -> str:
+        return e2e.b64e(e2e.public_raw(self.private()))
+
+
+@dataclass
+class Device:
+    id: str
+    label: str
+    pub: str
+    rights: str = "view"
+    allow_spawn: bool = False
+    kind: str = "browser"
+    created: float = field(default_factory=time.time)
+    last_n: int = 0
+
+    def may(self, command: str) -> bool:
+        if command in ("sync", "history", "screen"):
+            return True
+        if command in ("text", "keys"):
+            return self.rights == "control"
+        if command == "spawn":
+            return self.rights == "control" and self.allow_spawn
+        return False
+
+    def public(self) -> dict[str, Any]:
+        """What the plane may know: no key."""
+        return {"id": self.id, "label": self.label, "rights": self.rights,
+                "allow_spawn": self.allow_spawn, "kind": self.kind}
+
+
+class Devices:
+    def __init__(self, path: Path | None = None) -> None:
+        self.path = path or registry.base_dir() / "devices.json"
+
+    def load(self) -> dict[str, Device]:
+        try:
+            raw = json.loads(self.path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return {}
+        out = {}
+        for item in raw.get("devices", []) if isinstance(raw, dict) else []:
+            try:
+                d = Device(**{k: v for k, v in item.items() if k in Device.__dataclass_fields__})
+            except TypeError:
+                continue
+            if d.rights in RIGHTS:
+                out[d.id] = d
+        return out
+
+    @contextlib.contextmanager
+    def _locked(self) -> Iterator[None]:
+        """One change at a time, across threads and processes: the host and
+        ``host devices revoke`` both rewrite the file, and a change made in
+        between a load and a save would be lost (a revoked device back)."""
+        import fcntl
+
+        self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        with _LOCK:
+            fd = os.open(self.path.with_name(self.path.name + ".lock"),
+                         os.O_RDWR | os.O_CREAT, 0o600)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX)
+                yield
+            finally:
+                os.close(fd)
+
+    def save(self, devices: dict[str, Device]) -> None:
+        _write_private(self.path, {"devices": [asdict(d) for d in devices.values()]})
+
+    def add(self, device: Device) -> None:
+        with self._locked():
+            all_ = self.load()
+            old = all_.get(device.id)
+            if old is not None and old.pub == device.pub:
+                # paired again with the same key: its old frames stay refused
+                device.last_n = max(device.last_n, old.last_n)
+            all_[device.id] = device
+            self.save(all_)
+
+    def revoke(self, device_id: str) -> bool:
+        with self._locked():
+            all_ = self.load()
+            if all_.pop(device_id, None) is None:
+                return False
+            self.save(all_)
+            return True
+
+    def grant(self, device_id: str, rights: str, allow_spawn: bool | None = None) -> Device:
+        if rights not in RIGHTS:
+            raise ValueError(f"rights are one of {', '.join(RIGHTS)}")
+        with self._locked():
+            all_ = self.load()
+            d = all_.get(device_id)
+            if d is None:
+                raise KeyError(device_id)
+            d.rights = rights
+            if allow_spawn is not None:
+                d.allow_spawn = allow_spawn and rights == "control"
+            if rights == "view":
+                d.allow_spawn = False
+            self.save(all_)
+            return d
+
+    def accept_counter(self, device_id: str, n: int) -> bool:
+        """Whether ``n`` is new for this device; remembered on disk, so an
+        old command replayed after a restart is refused too."""
+        with self._locked():
+            all_ = self.load()
+            d = all_.get(device_id)
+            if d is None or n <= d.last_n:
+                return False
+            d.last_n = n
+            self.save(all_)
+            return True

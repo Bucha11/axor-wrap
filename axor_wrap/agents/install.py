@@ -27,8 +27,11 @@ def events_for(agent: str) -> tuple[str, ...]:
     PostToolUse after a non-zero exit too, and has no such event. SessionStart
     brings the skills turned on for the team up to date before a session's
     first prompt; elsewhere the first tool call does it. SubagentStart / Stop
-    draw a subagent (Claude Code's Agent tool) as a branch of its session."""
-    return EVENTS + ("PostToolUseFailure", "SessionStart", "SubagentStart", "SubagentStop") \
+    draw a subagent (Claude Code's Agent tool) as a branch of its session.
+    Notification tells the owner's phone a session is asking for a permission
+    (axor_wrap.remote)."""
+    return EVENTS + ("PostToolUseFailure", "SessionStart", "SubagentStart", "SubagentStop",
+                     "Notification") \
         if agent == "claude-code" else EVENTS
 _MARK = "axor_wrap.cli hook"
 

@@ -29,6 +29,9 @@ _KINDS = {
     "SubagentStop": "subagent_stop",
     "SessionStart": "session_start",
     "SessionEnd": "session_end",
+    # Claude Code: asking the person for a permission, or idle waiting for
+    # input — seen only by the remote-sessions registry, never the sidecar
+    "Notification": "notification",
 }
 
 
