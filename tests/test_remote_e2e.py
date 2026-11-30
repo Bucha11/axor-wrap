@@ -341,8 +341,9 @@ def test_a_session_that_turns_to_wait_pushes_a_notice_only_its_phone_reads(
     (notice,) = plane.notices
     assert (notice["device"], notice["kind"]) == (phone.id, "session_permission")
     assert "api" not in json.dumps(notice)       # the plane sees no session, no repo
-    inner = e2e.open_sealed(phone.key, e2e.H2D, MACHINE, phone.id,
-                            {**notice["sealed"], "to": phone.id})
+    inner = e2e.open_sealed(phone.key, e2e.H2P, MACHINE, phone.id, notice["sealed"])
+    with pytest.raises(e2e.E2EError):            # not a feed frame the plane could replay
+        e2e.open_sealed(phone.key, e2e.H2D, MACHINE, phone.id, notice["sealed"])
     assert inner["title"] == "Ждёт разрешения · api"
     assert inner["url"] == "/#/sessions/h-test/claude-code%3As1"
     host.tick()                                  # still waiting: said once

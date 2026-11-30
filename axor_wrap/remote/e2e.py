@@ -26,6 +26,7 @@ PAIR_VERSION = "axor-pair-v1"
 CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"   # base32-ish, no 0/O/1/I
 CODE_LEN = 10                                         # ~50 bits
 H2D, D2H = "h2d", "d2h"
+H2P = "h2p"          # a push notice: same key and counter, never a valid feed frame
 
 
 class E2EError(ValueError):

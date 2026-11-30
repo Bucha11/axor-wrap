@@ -252,7 +252,9 @@ class Host:
                  "tag": tag}
         sent = 0
         for device in self._paired().values():
-            sealed = self.seal_for(device, inner)
+            # sealed as h2p, not h2d: the plane cannot pass a notice off as a feed frame
+            sealed = e2e.seal(self._pair_key(device), e2e.H2P, self.machine, device.id,
+                              self._counter.next(), inner)
             try:
                 self.http("POST", f"/v1/remote/hosts/{self.machine}/notify", {
                     "device": device.id, "kind": kind, "tag": tag,
