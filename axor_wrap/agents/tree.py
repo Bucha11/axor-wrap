@@ -567,11 +567,12 @@ def _fetch_entitlements(plane_url: str, ingest_key: str | None) -> dict:
 
 async def run_tree(spec: TreeSpec, workspace: str, *, report: Any = None,
                    start_sidecar: bool = True, plane: Any = None,
-                   plane_url: str | None = None, env: dict | None = None) -> TreeRun:
+                   plane_url: str | None = None, env: dict | None = None,
+                   tree_run: str | None = None) -> TreeRun:
     """Run ``spec`` in ``workspace``. ``report(node_id) -> dict`` is how the
     executors learn what each node did (default: ask the workspace sidecar).
     With ``plane_url`` the tree run is a Control-Plane node of its own, named
-    for the run, and its spawns draw the tree there."""
+    for the run (``tree_run``, or a fresh id), and its spawns draw the tree there."""
     from axor_core import ChildRole, GovernedSession, presets
     from axor_core.capability.executor import CapabilityExecutor
     from axor_core.contracts.policy import ToolPolicy
@@ -593,7 +594,7 @@ async def run_tree(spec: TreeSpec, workspace: str, *, report: Any = None,
         def report(node_id: str) -> dict:
             return client.node_report(root_dir, node_id)
 
-    tree_run = f"tree-{uuid.uuid4().hex[:8]}"
+    tree_run = tree_run or f"tree-{uuid.uuid4().hex[:8]}"
     owned = None
     if plane is None and plane_url:
         try:
