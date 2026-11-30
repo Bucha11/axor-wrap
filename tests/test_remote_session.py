@@ -230,3 +230,27 @@ def test_no_socket_means_a_plain_agent_never_no_agent(tmp_path: Path) -> None:
     assert out.returncode == 0
     assert "REAL claude hi session=none" in out.stdout
     assert "no remote control for this session" in out.stderr
+
+
+def test_a_socket_folder_not_of_this_user_means_a_plain_agent(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Without XDG_RUNTIME_DIR the folder is under /tmp, where another user
+    may have made it first (or left a link): never used, never a crash."""
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    (tmp_path / "link").symlink_to(elsewhere)
+    real = tmp_path / "real"
+    _fake_agent(real)
+    env = {**os.environ, "PATH": f"{real}{os.pathsep}{os.environ['PATH']}",
+           "AXOR_PTY_DIR": str(tmp_path / "link" / "pty")}
+    env.pop("AXOR_SESSION", None)
+    out = subprocess.run([sys.executable, "-m", "axor_wrap.cli", "session", "claude-code",
+                          "--", "hi"], env=env, capture_output=True, text=True, timeout=30)
+    assert out.returncode == 0
+    assert "REAL claude hi session=none" in out.stdout
+    assert not (elsewhere / "pty").exists()
+    # someone else's folder
+    monkeypatch.setenv("AXOR_PTY_DIR", str(tmp_path / "mine" / "pty"))
+    monkeypatch.setattr(os, "getuid", lambda: os.stat(tmp_path).st_uid + 1)
+    with pytest.raises(PermissionError):
+        session.Session(["true"], stdin=0, stdout=1)

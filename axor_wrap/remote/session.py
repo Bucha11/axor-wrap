@@ -39,6 +39,7 @@ import selectors
 import shutil
 import signal
 import socket
+import stat
 import struct
 import sys
 import time
@@ -146,6 +147,14 @@ def _set_winsize(fd: int, cols: int, rows: int) -> None:
         fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
 
 
+def _own_folder(path: Path) -> None:
+    """Raise unless ``path`` is a real folder of this user's: under /tmp
+    another user could have made it first, or left a link there."""
+    st = os.lstat(path)
+    if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid():
+        raise PermissionError(errno.EPERM, f"not a folder of this user's: {path}")
+
+
 class Session:
     """The running wrapper: a child on a pty, the local terminal, the socket."""
 
@@ -157,9 +166,10 @@ class Session:
         self.stdout = sys.stdout.fileno() if stdout is None else stdout
         if sock_path is None:
             folder = pty_dir()
-            folder.mkdir(parents=True, exist_ok=True, mode=0o700)
-            os.chmod(folder, 0o700)
-            os.chmod(folder.parent, 0o700)
+            for d in (folder.parent, folder):
+                d.mkdir(parents=True, exist_ok=True, mode=0o700)
+                _own_folder(d)
+                os.chmod(d, 0o700)
             sock_path = str(folder / f"{secrets.token_hex(4)}.sock")
         self.sock_path = sock_path
         self.env = {**(env if env is not None else os.environ), ENV_SESSION: self.sock_path}
@@ -371,8 +381,8 @@ def main(agent: str, args: Sequence[str]) -> int:
     if os.environ.get(ENV_SESSION):
         # already inside a wrapper (a nested shell, the shim twice): no second one
         os.execv(binary, [binary, *args])
-    session = Session([binary, *args])
     try:
+        session = Session([binary, *args])
         listener = session.listen()
     except OSError as exc:
         # never stand between the person and their agent: run it plainly
