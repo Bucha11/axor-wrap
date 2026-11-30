@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.4.4 — 2026-11-30
+
+### Changed
+
+- **Push notices in English**, like the console: "Waits for you" and "Asks
+  for permission".
+
 ## 0.4.3 — 2026-11-30
 
 ### Added
