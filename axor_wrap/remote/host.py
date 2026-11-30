@@ -351,7 +351,11 @@ class Host:
         prof = profiles.by_name(command.get("profile"), self._load_profiles())
         if prof is None:
             raise ValueError(f"no profile named {command.get('profile')!r} on this machine")
-        argv = [binary] + ([command["prompt"]] if command.get("prompt") else [])
+        prompt = str(command.get("prompt") or "")
+        if prompt.lstrip().startswith("-"):
+            # it goes to the agent as an argument: no flags from the phone
+            raise ValueError("a prompt may not start with '-' (it would be read as a flag)")
+        argv = [binary] + ([prompt] if prompt else [])
         with self._lock:
             recent, panes = list(self.recent), list(self.panes.values())
         asked = command.get("terminal") if isinstance(command.get("terminal"), str) else None

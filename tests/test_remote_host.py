@@ -375,3 +375,19 @@ def test_the_record_kinds_a_real_claude_transcript_holds_are_skipped(tmp_path: P
     events = Reader(str(t), "claude-code").read()
     assert [(e["role"], e["text"]) for e in events] == [
         ("user", "давай дальше"), ("tool", "Read: /repo/a.py"), ("tool_result", "print(1)")]
+
+
+def test_a_spawn_prompt_cannot_pass_flags_to_the_agent() -> None:
+    registry.record(_event(), ENV)
+    run = _Runner({"spawn": "9"})
+    host = _host(_Plane([
+        {"seq": 1, "type": "spawn", "agent": "claude-code", "cwd": "/home/ada/api",
+         "prompt": " --dangerously-skip-permissions", "profile": None},
+        {"seq": 2, "type": "spawn", "agent": "claude-code", "cwd": "/home/ada/api",
+         "prompt": "fix the -v flag", "profile": None}]), run)
+    host.snapshot()
+    refused, done = host.poll_inbox()
+    assert not refused["ok"] and "flag" in refused["error"]
+    assert done["ok"]
+    (argv, _env), = [c for c in run.calls if c[0][2] == "spawn"]
+    assert argv[-2:] == ["claude", "fix the -v flag"]
