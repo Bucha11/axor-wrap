@@ -19,6 +19,12 @@ SOCKET_KEY = "TMUX_SOCKET"      # where Pane.env keeps the server's socket path
 _PANE_ID = re.compile(r"%\d+")
 
 
+def _arg(text: str) -> str:
+    """tmux reads an argument ending in ``;`` as the end of a command and
+    drops the ``;`` (``hello;`` becomes ``hello``); ``\\;`` keeps it."""
+    return text[:-1] + "\\;" if text.endswith(";") else text
+
+
 class Tmux:
     name = "tmux"
 
@@ -49,7 +55,7 @@ class Tmux:
         # message is one message; -d drops the buffer afterwards
         buf = f"axor-{pane.ref.lstrip('%')}"
         sock = self.socket(pane)
-        self._tmux(sock, "set-buffer", "-b", buf, "--", text)
+        self._tmux(sock, "set-buffer", "-b", buf, "--", _arg(text))
         self._tmux(sock, "paste-buffer", "-p", "-d", "-b", buf, "-t", pane.ref)
 
     def send_keys(self, pane: Pane, keys: Sequence[str]) -> None:
@@ -75,8 +81,9 @@ class Tmux:
     def spawn(self, cwd: str, argv: Sequence[str], env: dict[str, str],
               via: Pane | None = None) -> Pane:
         sock = self.socket(via)
-        tail = ["-P", "-F", "#{pane_id}", "-c", cwd,
-                *(a for k, v in env.items() for a in ("-e", f"{k}={v}")), "--", *argv]
+        tail = ["-P", "-F", "#{pane_id}", "-c", _arg(cwd),
+                *(a for k, v in env.items() for a in ("-e", _arg(f"{k}={v}"))),
+                "--", *map(_arg, argv)]
         try:
             out = self._tmux(sock, "new-window", *tail)
         except TerminalError:

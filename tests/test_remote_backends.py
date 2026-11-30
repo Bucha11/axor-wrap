@@ -299,3 +299,14 @@ def test_tmux_contract_against_a_real_server(tmp_path: Path, request: pytest.Fix
     want = f"spawned-ok v w in {tmp_path}"
     assert _until(lambda: want in tmux.screen(new)), tmux.screen(new)
     assert not tmux.alive(Pane("tmux", "%999", pane.env))
+
+
+def test_tmux_keeps_a_trailing_semicolon() -> None:
+    """tmux 3.x reads `hello;` as `hello` and the end of a command."""
+    run = _Runner("", "", "%9\n")
+    tmux = Tmux(run)
+    tmux.send_text(Pane("tmux", "%3"), "hello;")
+    tmux.spawn("/w;", ["claude", "do it;"], {"A": "b;"})
+    assert run.calls[0] == ["tmux", "set-buffer", "-b", "axor-3", "--", "hello\\;"]
+    assert run.calls[2] == ["tmux", "new-window", "-P", "-F", "#{pane_id}", "-c", "/w\\;",
+                            "-e", "A=b\\;", "--", "claude", "do it\\;"]
