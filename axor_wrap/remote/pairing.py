@@ -15,7 +15,7 @@ from typing import Any
 from urllib.parse import urlencode
 
 from axor_wrap.remote import e2e
-from axor_wrap.remote.devices import Device, Devices, HostKey
+from axor_wrap.remote.devices import Device, Devices, HostKey, printable
 
 WINDOW_S = 300.0
 
@@ -80,7 +80,7 @@ def _consider(http: Http, machine: str, code: str, host_pub: str, req: dict[str,
               say: Callable[[str], None]) -> Device | None:
     pid = str(req.get("pairing_id") or "")
     device_id, device_pub = str(req.get("device_id") or ""), str(req.get("device_pub") or "")
-    label = str(req.get("label") or "")[:60] or "a device"
+    label = printable(str(req.get("label") or ""))[:60] or "a device"
     if not e2e.check_proof(code, machine, device_id, device_pub, str(req.get("proof") or "")):
         # not the code shown here: someone without the link (or the plane)
         say(f"Refused a pairing from {label!r}: it does not know this code.")
@@ -88,8 +88,10 @@ def _consider(http: Http, machine: str, code: str, host_pub: str, req: dict[str,
         return None
     try:
         e2e.public_from_b64(device_pub)
+        if not device_id or printable(device_id) != device_id:
+            raise e2e.E2EError("not a device id")
     except e2e.E2EError:
-        say(f"Refused a pairing from {label!r}: not a valid key.")
+        say(f"Refused a pairing from {label!r}: not a valid key or device id.")
         _decide(http, machine, pid, "rejected")
         return None
     fingerprint = e2e.sas(host_pub, device_pub)
@@ -113,6 +115,6 @@ def list_devices(devices: Devices | None = None, say: Callable[[str], None] = pr
         return 0
     for d in found.values():
         rights = d.rights + (" + spawn" if d.allow_spawn else "")
-        say(f"{d.id}  {rights:<16} {d.kind:<8} {d.label}  "
+        say(f"{d.id}  {rights:<16} {d.kind:<8} {printable(d.label)}  "
             f"(paired {time.strftime('%Y-%m-%d', time.localtime(d.created))})")
     return 0

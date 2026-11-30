@@ -10,6 +10,7 @@ from __future__ import annotations
 import contextlib
 import json
 import os
+import re
 import tempfile
 import threading
 import time
@@ -22,6 +23,13 @@ from axor_wrap.remote import e2e, registry
 
 RIGHTS = ("view", "control")
 _LOCK = threading.Lock()
+_CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f]")
+
+
+def printable(label: str) -> str:
+    """A label as the device chose it, without control characters: printed
+    raw, an escape sequence in it would reach the owner's terminal."""
+    return _CONTROL.sub("", label)
 
 
 def _write_private(path: Path, data: Any) -> None:  # noqa: ANN401 - JSON

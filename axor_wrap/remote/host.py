@@ -259,7 +259,7 @@ class Host:
                     "sealed": {k: sealed[k] for k in ("n", "nonce", "ct")}})
                 sent += 1
             except Exception as exc:  # noqa: BLE001 - a push is never worth stopping for
-                _say(f"push to {device.label or device.id}: {exc}")
+                _say(f"push to {devices_mod.printable(device.label) or device.id}: {exc}")
         return sent
 
     # ── who may see it ───────────────────────────────────────────────────────
@@ -389,10 +389,10 @@ class Host:
             command = e2e.open_sealed(self._pair_key(device), e2e.D2H, self.machine,
                                       device.id, envelope)
         except e2e.E2EError as exc:
-            _say(f"dropped a frame from {device.label or device.id}: {exc}")
+            _say(f"dropped a frame from {devices_mod.printable(device.label) or device.id}: {exc}")
             return []
         if not self.devices.accept_counter(device.id, int(envelope["n"])):
-            _say(f"dropped a replayed frame from {device.label or device.id}")
+            _say(f"dropped a replayed frame from {devices_mod.printable(device.label) or device.id}")
             return []
         seq = envelope.get("seq", 0)
         kind = str(command.get("type") or "")
@@ -535,7 +535,8 @@ def devices_main(rest: Sequence[str], *, allow_spawn: bool = False) -> int:
             return 0
         if action == "grant" and len(args) == 2:
             d = store.grant(args[0], args[1], allow_spawn=allow_spawn)
-            print(f"{d.id} ({d.label}): {d.rights}{' + spawn' if d.allow_spawn else ''}")
+            print(f"{d.id} ({devices_mod.printable(d.label)}): "
+                  f"{d.rights}{' + spawn' if d.allow_spawn else ''}")
             if d.kind == "browser" and d.rights == "control":
                 print("note: a browser's code comes from the plane — a plane you do not "
                       "control could act as this device (docs/mobile-app-v0.2.md §8.3)")

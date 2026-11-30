@@ -450,3 +450,31 @@ def test_the_counter_never_repeats_across_threads() -> None:
     finally:
         sys.setswitchinterval(interval)
     assert len(set(got)) == len(got)
+
+
+def test_a_devices_label_cannot_reach_the_owners_terminal_as_escapes(
+        tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    from axor_wrap.remote.host import devices_main
+    from axor_wrap.remote.pairing import list_devices
+
+    key = HostKey()
+    phone = Phone(key.public_b64())
+    plane = Plane()
+    said: list[str] = []
+    plane.pairings = [{**_request(phone, "CODE123456"), "label": "\x1b]0;pwned\x07iPhone\x9b2J"}]
+    device = pair(plane, MACHINE, "https://plane", host_key=key, code="CODE123456",
+                  ask=lambda q: said.append(q) or "y", say=said.append)
+    assert device is not None and device.label == "]0;pwnediPhone2J"
+    # a label stored before, raw
+    Devices().add(Device(id="d-old", label="old\x1b[31m", pub=phone.pub))
+    list_devices(say=said.append)
+    assert devices_main(["grant", "d-old", "control"]) == 0
+    printed = "".join(said) + capsys.readouterr().out
+    assert not any(c in printed for c in "\x1b\x07\x9b")
+    # an id with control characters is not paired at all
+    bad = Phone(key.public_b64(), "d-\x1b[2J")
+    plane.pairings = [_request(bad, "CODE123456")]
+    clock = iter(range(0, 10_000, 100))
+    assert pair(plane, MACHINE, "https://plane", host_key=key, code="CODE123456",
+                ask=lambda _q: "y", say=said.append, clock=lambda: next(clock),
+                window=250) is None
