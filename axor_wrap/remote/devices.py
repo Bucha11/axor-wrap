@@ -7,11 +7,13 @@ page (docs/mobile-app-v0.2.md §8.3).
 """
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import tempfile
 import threading
 import time
+from collections.abc import Iterator
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
@@ -103,11 +105,28 @@ class Devices:
                 out[d.id] = d
         return out
 
+    @contextlib.contextmanager
+    def _locked(self) -> Iterator[None]:
+        """One change at a time, across threads and processes: the host and
+        ``host devices revoke`` both rewrite the file, and a change made in
+        between a load and a save would be lost (a revoked device back)."""
+        import fcntl
+
+        self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        with _LOCK:
+            fd = os.open(self.path.with_name(self.path.name + ".lock"),
+                         os.O_RDWR | os.O_CREAT, 0o600)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX)
+                yield
+            finally:
+                os.close(fd)
+
     def save(self, devices: dict[str, Device]) -> None:
         _write_private(self.path, {"devices": [asdict(d) for d in devices.values()]})
 
     def add(self, device: Device) -> None:
-        with _LOCK:
+        with self._locked():
             all_ = self.load()
             old = all_.get(device.id)
             if old is not None and old.pub == device.pub:
@@ -117,7 +136,7 @@ class Devices:
             self.save(all_)
 
     def revoke(self, device_id: str) -> bool:
-        with _LOCK:
+        with self._locked():
             all_ = self.load()
             if all_.pop(device_id, None) is None:
                 return False
@@ -127,7 +146,7 @@ class Devices:
     def grant(self, device_id: str, rights: str, allow_spawn: bool | None = None) -> Device:
         if rights not in RIGHTS:
             raise ValueError(f"rights are one of {', '.join(RIGHTS)}")
-        with _LOCK:
+        with self._locked():
             all_ = self.load()
             d = all_.get(device_id)
             if d is None:
@@ -143,7 +162,7 @@ class Devices:
     def accept_counter(self, device_id: str, n: int) -> bool:
         """Whether ``n`` is new for this device; remembered on disk, so an
         old command replayed after a restart is refused too."""
-        with _LOCK:
+        with self._locked():
             all_ = self.load()
             d = all_.get(device_id)
             if d is None or n <= d.last_n:

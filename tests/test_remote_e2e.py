@@ -388,3 +388,24 @@ def test_pairing_the_same_key_again_does_not_reopen_its_old_frames(tmp_path: Pat
     plane.commands = [envelope]
     host.poll_inbox()
     assert typed(run) == sent
+
+
+def test_a_change_waits_for_another_process_holding_the_devices_file(tmp_path: Path) -> None:
+    """`host devices revoke` and the running host's counter both rewrite the
+    file: one must not save over the other's change."""
+    import fcntl
+    import os
+    import threading
+
+    store = Devices()
+    store.add(Device(id="d-1", label="iPhone", pub="x"))
+    fd = os.open(store.path.with_name(store.path.name + ".lock"), os.O_RDWR)
+    fcntl.flock(fd, fcntl.LOCK_EX)                 # another process, mid-change
+    revoking = threading.Thread(target=store.revoke, args=("d-1",))
+    revoking.start()
+    revoking.join(0.3)
+    assert revoking.is_alive() and "d-1" in store.load()
+    os.close(fd)
+    revoking.join(5)
+    assert store.load() == {}
+    assert oct(store.path.with_name(store.path.name + ".lock").stat().st_mode & 0o777) == "0o600"
