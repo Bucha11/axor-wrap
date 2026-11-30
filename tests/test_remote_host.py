@@ -391,3 +391,15 @@ def test_a_spawn_prompt_cannot_pass_flags_to_the_agent() -> None:
     assert done["ok"]
     (argv, _env), = [c for c in run.calls if c[0][2] == "spawn"]
     assert argv[-2:] == ["claude", "fix the -v flag"]
+
+
+def test_the_plaintext_mode_says_so_loudly(capsys: pytest.CaptureFixture[str]) -> None:
+    import threading
+
+    stop = threading.Event()
+    stop.set()
+    _host(_Plane(), _Runner()).run(stop)
+    assert "WARNING: plaintext mode" in capsys.readouterr().err
+    Host(_Plane(), machine="h-test", backends=[], plaintext=False,
+         load_profiles=lambda: None).run(stop)
+    assert "WARNING" not in capsys.readouterr().err

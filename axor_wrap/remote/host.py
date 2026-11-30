@@ -443,6 +443,10 @@ class Host:
              f"{', '.join(b.name for b in self.backends) or 'none (read-only)'}")
         if self._load_profiles() is None:
             _say(f"no {profiles.config_path()} — every session is profile 'default'")
+        if self.plaintext:
+            _say("WARNING: plaintext mode (\"plaintext\": true in host.json) — no encryption, "
+                 "and every command the plane relays is carried out with no device's rights "
+                 "checked. A development mode only: never on a machine you care about.")
         threading.Thread(target=self._inbox_loop, args=(stop,), daemon=True).start()
         beat = self._clock()
         backoff = 1.0
