@@ -36,7 +36,11 @@ def test_the_vectors_the_browser_is_checked_against_still_hold() -> None:
     assert e2e.b64e(secret) == v["shared_secret"] == e2e.b64e(e2e.shared_secret(dev, v["host_pub"]))
     key = e2e.pair_key(secret, v["machine_id"], v["device_id"])
     assert e2e.b64e(key) == v["pair_key"]
+    assert {f["direction"] for f in v["frames"]} == {e2e.H2D, e2e.D2H, e2e.H2P}
+    assert {} in [f["message"] for f in v["frames"]]
     for f in v["frames"]:
+        assert f["aad_utf8"].encode() == e2e.aad(f["direction"], v["machine_id"],
+                                                 v["device_id"], f["n"])
         sealed = e2e.seal(key, f["direction"], v["machine_id"], v["device_id"], f["n"],
                           f["message"], nonce=e2e.b64d(f["nonce"]))
         assert sealed["ct"] == f["ct"]
@@ -46,6 +50,16 @@ def test_the_vectors_the_browser_is_checked_against_still_hold() -> None:
     assert e2e.pair_proof(p["code"], v["machine_id"], v["device_id"], v["device_pub"]) \
         == p["proof"]
     assert e2e.sas(v["host_pub"], v["device_pub"]) == p["sas"]
+
+
+def test_the_vectors_file_is_what_the_generator_writes() -> None:
+    """scripts/gen_remote_vectors.py writes it; the control plane keeps a
+    byte-identical copy, so the published frames never change."""
+    import runpy
+
+    gen = runpy.run_path(str(Path(__file__).parent.parent / "scripts" / "gen_remote_vectors.py"))
+    assert gen["render"]() == (Path(__file__).parent / "fixtures" / "remote-e2e-v1.json") \
+        .read_text(encoding="utf-8")
 
 
 def test_a_frame_moved_replayed_or_touched_does_not_open() -> None:
