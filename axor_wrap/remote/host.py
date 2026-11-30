@@ -36,6 +36,9 @@ ALIVE_TTL_S = 10.0     # how long "this pane still answers" is trusted
 TICK_S = 1.0
 INBOX_WAIT_S = 20
 MAX_FRAMES = 200
+# the plane keeps who is paired in memory: say it again now and then, so a
+# plane that restarted learns it without waiting for the set to change
+DEVICES_EVERY_S = 300.0
 AGENT_BINARIES = {"claude-code": "claude", "codex": "codex"}
 
 Http = Callable[[str, str, dict | None], dict]
@@ -92,6 +95,7 @@ class Host:
         self._keys: dict[tuple[str, str], bytes] = {}     # (device id, pub) -> pair key
         self._counter = e2e.Counter()
         self._last_devices: tuple[bool, list[dict[str, Any]]] | None = None
+        self._devices_at = 0.0
         self._seen_devices: set[str] = set()
         # the status each session had at the last tick: a push goes out when
         # one turns to waiting / permission, not while it stays there
@@ -291,9 +295,9 @@ class Host:
         else:
             paired = self._paired()
             state = (True, sorted((d.public() for d in paired.values()), key=lambda d: d["id"]))
-            if state != self._last_devices:
+            if state != self._last_devices or time.monotonic() - self._devices_at > DEVICES_EVERY_S:
                 out.append({"type": "devices", "sealed": True, "devices": state[1]})
-                self._last_devices = state
+                self._last_devices, self._devices_at = state, time.monotonic()
             targets = [only] if only is not None else list(paired.values())
             out += [self.seal_for(d, f) for d in targets for f in frames]
         if out:

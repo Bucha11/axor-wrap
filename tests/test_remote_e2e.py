@@ -167,6 +167,22 @@ def test_with_nothing_paired_nothing_leaves(tmp_path: Path) -> None:
     assert plane.posted == [{"type": "devices", "sealed": True, "devices": []}]
 
 
+def test_the_paired_set_is_said_again_for_a_plane_that_restarted(tmp_path: Path,
+                                                                 monkeypatch: pytest.MonkeyPatch) -> None:
+    import axor_wrap.remote.host as host_mod
+
+    _session(tmp_path)
+    plane, clock = Plane(), [1000.0]
+    monkeypatch.setattr(host_mod.time, "monotonic", lambda: clock[0])
+    host = _host(plane, Runner())
+    host.tick()
+    host.tick()
+    assert [f["type"] for f in plane.posted] == ["devices"]        # once while nothing changed
+    clock[0] += host_mod.DEVICES_EVERY_S + 1
+    host.tick()
+    assert [f["type"] for f in plane.posted] == ["devices", "devices"]
+
+
 def test_a_paired_phone_reads_what_the_plane_cannot(tmp_path: Path) -> None:
     _session(tmp_path)
     plane = Plane()
