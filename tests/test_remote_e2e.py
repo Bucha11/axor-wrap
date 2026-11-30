@@ -478,3 +478,30 @@ def test_a_devices_label_cannot_reach_the_owners_terminal_as_escapes(
     assert pair(plane, MACHINE, "https://plane", host_key=key, code="CODE123456",
                 ask=lambda _q: "y", say=said.append, clock=lambda: next(clock),
                 window=250) is None
+
+
+def test_a_result_names_its_command_inside_the_seal(tmp_path: Path) -> None:
+    """`seq` is the plane's: the device's own id comes back sealed, so the
+    plane cannot point a result at another command."""
+    _session(tmp_path)
+    plane = Plane()
+    host = _host(plane, Runner())
+    phone = Phone(host.host_key.public_b64())
+    Devices().add(Device(id=phone.id, label="iPhone", pub=phone.pub))
+    host.snapshot()
+    plane.commands = [phone.send({"type": "sync", "id": "c-1"}, 1),
+                      phone.send({"type": "history", "session": "claude-code:s1",
+                                  "id": "c-2"}, 2),
+                      phone.send({"type": "screen", "session": "claude-code:s1",
+                                  "id": "c-3"}, 3),
+                      phone.send({"type": "text", "session": "claude-code:s1", "text": "x",
+                                  "id": "c-4"}, 4),
+                      phone.send({"type": "screen", "session": "claude-code:s1"}, 5),
+                      phone.send({"type": "screen", "session": "claude-code:s1",
+                                  "id": "x" * 65}, 6)]
+    host.poll_inbox()
+    results = [f for f in phone.read(plane.posted) if f["type"] == "result"]
+    assert [(r["ref"], r.get("id"), r["ok"]) for r in results] == [
+        (1, "c-1", True), (2, "c-2", True), (3, "c-3", True), (4, "c-4", False),
+        (5, None, True), (6, None, True)]
+    assert "id" not in results[4]

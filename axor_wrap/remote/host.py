@@ -395,10 +395,14 @@ class Host:
             _say(f"dropped a replayed frame from {devices_mod.printable(device.label) or device.id}")
             return []
         seq = envelope.get("seq", 0)
+        # `seq` is the plane's and outside the seal; the device's own id for
+        # the command comes back inside it, so a result cannot be re-pointed
+        cid = command.get("id")
+        echo = {"id": cid} if isinstance(cid, str) and len(cid) <= 64 else {}
         kind = str(command.get("type") or "")
         if not device.may(kind):
             grant = "control --allow-spawn" if kind == "spawn" else "control"
-            frames = [{"type": "result", "ref": seq, "ok": False,
+            frames = [{"type": "result", "ref": seq, **echo, "ok": False,
                        "error": f"this device may not {kind} here — on the laptop: "
                                 f"axor-wrap host devices grant {device.id} {grant}"}]
             return self.emit(frames, only=device)
@@ -407,12 +411,12 @@ class Host:
             frames = [{"type": "sessions", "terminals": self.terminals(),
                        "sessions": [{k: v for k, v in s.items() if not k.startswith("_")}
                                     for s in self.snapshot()]},
-                      {"type": "result", "ref": seq, "ok": True, "error": None}]
+                      {"type": "result", "ref": seq, **echo, "ok": True, "error": None}]
         elif kind == "history":
             frames = self._history(str(command.get("session") or ""))
-            frames.append({"type": "result", "ref": seq, "ok": True, "error": None})
+            frames.append({"type": "result", "ref": seq, **echo, "ok": True, "error": None})
         else:
-            frames = [self.handle({**command, "seq": seq})]
+            frames = [{**self.handle({**command, "seq": seq}), **echo}]
         return self.emit(frames, only=device)
 
     def _history(self, sid: str) -> list[dict[str, Any]]:
