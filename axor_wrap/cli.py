@@ -269,8 +269,23 @@ def _cmd_connect(args: argparse.Namespace) -> int:
 def _install_hooks() -> None:
     """The axor hooks for every coding agent on this machine, user-wide: a
     session in any repository is governed, and shows on the phone."""
-    from axor_wrap.agents.install import AGENTS, agent_on_path, install, install_mcp
+    from axor_wrap.agents.install import (
+        AGENTS,
+        agent_on_path,
+        config_path,
+        has_hooks,
+        install,
+        install_mcp,
+    )
 
+    # a repository's own axor hooks run beside the user-wide ones; the hook
+    # judges an event once however often it is called, and a project's
+    # config is the team's (often committed): it is left as it is
+    for repo in _repos_here():
+        if any(config_path(a, repo, False) != config_path(a, repo, True)
+               and has_hooks(a, repo) for a in AGENTS):
+            print(f"{repo}: project hooks for axor found — they stay; "
+                  "each event is still judged once")
     found = [a for a in AGENTS if agent_on_path(a)]
     for agent in found:
         path = install(agent, Path.cwd(), user=True)
@@ -280,6 +295,16 @@ def _install_hooks() -> None:
             print("Codex runs new hooks only after you review and trust them: run /hooks in codex.")
     if not found:
         print("neither claude nor codex is on PATH: install one, then run this again")
+
+
+def _repos_here() -> list[Path]:
+    """The repositories this machine knows (axor_wrap.daemon), and this one."""
+    from axor_wrap.agents.repo import _git
+    from axor_wrap.daemon import known_repos
+
+    here = _git(str(Path.cwd()), "rev-parse", "--show-toplevel")
+    repos = known_repos()
+    return repos + [Path(here)] if here and Path(here) not in repos else repos
 
 
 def _cmd_disconnect(args: argparse.Namespace) -> int:  # noqa: ARG001

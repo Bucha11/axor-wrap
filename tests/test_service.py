@@ -205,3 +205,40 @@ def test_connect_where_there_is_no_service_manager_says_the_one_command(
     machine.there = False
     assert main(["connect", plane, "--key", "good"]) == 0
     assert "axor-wrap daemon" in capsys.readouterr().out
+
+
+def test_connect_leaves_a_repositorys_own_axor_hooks_and_says_so(
+        plane: str, home: Path, machine: Ctl, monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str]) -> None:
+    """A project's hooks are the team's (often committed): never rewritten
+    from one laptop. Both scopes calling axor is safe: one judgement."""
+    import io
+
+    from axor_wrap.agents import client
+    from axor_wrap.agents.install import has_hooks, install
+    from axor_wrap.daemon import repos_path
+
+    here, other = (home / "api").resolve(), home / "web"
+    other.mkdir()
+    for repo in (here, other):
+        install("claude-code", repo)
+    before = {r: (r / ".claude" / "settings.json").read_bytes() for r in (here, other)}
+    repos_path().parent.mkdir(parents=True)
+    repos_path().write_text(json.dumps({"repos": [str(other)]}))   # a repository seen before
+    assert main(["connect", plane, "--key", "good", "--no-service"]) == 0
+    assert {r: (r / ".claude" / "settings.json").read_bytes() for r in before} == before
+    out = capsys.readouterr().out
+    for repo in (here, other):
+        assert f"{repo}: project hooks for axor found — they stay; each event is still " \
+               "judged once" in out
+    assert has_hooks("claude-code", home, user=True) and has_hooks("claude-code", here)
+    # Claude Code calls both; the call is judged once
+    judged = []
+    monkeypatch.setattr(client, "decide", lambda e: judged.append(e.tool_use_id) or {"allow": True})
+    call = json.dumps({"hook_event_name": "PreToolUse", "session_id": "s1", "cwd": str(here),
+                       "tool_name": "Bash", "tool_input": {"command": "ls"},
+                       "tool_use_id": "t1"})
+    for _ in range(2):
+        monkeypatch.setattr("sys.stdin", io.StringIO(call))
+        assert client.hook_main("claude-code") == 0
+    assert judged == ["t1"]
