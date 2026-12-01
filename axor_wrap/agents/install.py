@@ -88,18 +88,6 @@ def uninstall(agent: str, project: Path, *, user: bool = False) -> Path | None:
     return path
 
 
-def has_hooks(agent: str, project: Path, *, user: bool = False) -> bool:
-    """Whether the config holds an axor hook."""
-    try:
-        data = json.loads(config_path(agent, project, user).read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return False
-    hooks = data.get("hooks") if isinstance(data, dict) else None
-    return isinstance(hooks, dict) and any(
-        _ours(e) for entries in hooks.values() if isinstance(entries, list)
-        for e in entries if isinstance(e, dict))
-
-
 def agent_on_path(agent: str) -> bool:
     return shutil.which("claude" if agent == "claude-code" else "codex") is not None
 
