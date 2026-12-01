@@ -8,6 +8,8 @@ instead when even that fails.
 """
 from __future__ import annotations
 
+import contextlib
+import hashlib
 import json
 import os
 import socket
@@ -164,6 +166,43 @@ def _remember(event: HookEvent, raw: str) -> None:
         pass
 
 
+# how long a hook event is remembered as run: a tool call's id is never
+# reused, so a while; an event without one only for a duplicate fired with it
+SEEN_TOOL_S = 120.0
+SEEN_OTHER_S = 5.0
+
+
+def _first_run(event: HookEvent, raw: str, *, now: float | None = None) -> bool:
+    """Whether this hook is the first to run for this event. The same axor
+    hook configured twice (user-wide and in the project) is called twice for
+    one event: the second answers nothing, so the call is judged — and sent
+    to the plane — once. Whichever of the two runs first takes the marker;
+    where the marker cannot be written, both run, as before."""
+    from axor_wrap.remote import registry
+
+    if event.tool_use_id:
+        ident, ttl = "|".join((event.agent, event.session_id, event.kind, event.tool_use_id,
+                               event.cwd)), SEEN_TOOL_S
+    else:
+        ident, ttl = f"{event.agent}|{raw}", SEEN_OTHER_S
+    folder = registry.base_dir() / "seen"
+    ts = time.time() if now is None else now
+    try:
+        folder.mkdir(parents=True, exist_ok=True, mode=0o700)
+        for old in folder.iterdir():
+            with contextlib.suppress(OSError, ValueError):
+                if ts - old.stat().st_mtime > float(old.name.split("-", 1)[0]):
+                    old.unlink()
+        name = f"{int(ttl)}-{hashlib.sha256(ident.encode()).hexdigest()[:32]}"
+        fd = os.open(folder / name, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    except FileExistsError:
+        return False
+    except OSError:
+        return True
+    os.close(fd)
+    return True
+
+
 def hook_main(agent: str) -> int:
     raw = sys.stdin.read()
     try:
@@ -171,6 +210,8 @@ def hook_main(agent: str) -> int:
     except (ValueError, TypeError) as exc:
         print(f"axor: unreadable hook event: {exc}", file=sys.stderr)
         return 0
+    if not _first_run(event, raw):
+        return 0        # the same event, already in another axor hook's hands
     _remember(event, raw)
     if event.kind == "notification":
         return 0        # nothing to govern: it only tells the phone
