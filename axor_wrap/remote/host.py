@@ -63,8 +63,10 @@ class Host:
                  spawner: spawn.Spawner | None = None,
                  devices: devices_mod.Devices | None = None,
                  host_key: devices_mod.HostKey | None = None,
-                 plaintext: bool | None = None) -> None:
+                 plaintext: bool | None = None,
+                 beat: Callable[[], None] | None = None) -> None:
         self.http = http
+        self._beat = beat
         self.machine = machine or machine_id()
         self.backends = list(backends) if backends is not None else [
             b for b in terminal.backends() if b.available()]
@@ -105,6 +107,9 @@ class Host:
 
     # ── the plane ────────────────────────────────────────────────────────────
     def heartbeat(self) -> None:
+        if self._beat is not None:
+            self._beat()        # axor-wrap daemon: the worker's, which names its jobs
+            return
         self.http("POST", "/v1/machines/heartbeat", {
             "machine_id": self.machine, "host": socket.gethostname()[:120], "repo": "",
             "agents": [a for a, b in AGENT_BINARIES.items() if _which(b)]})
@@ -386,7 +391,14 @@ class Host:
             recent, panes = list(self.recent), list(self.panes.values())
         asked = command.get("terminal") if isinstance(command.get("terminal"), str) else None
         name = self.spawner.choose(asked, recent)
-        self.spawner.spawn(name, str(agent), cwd, argv, prof["env"], panes)
+        from axor_wrap.agents.sidecar import ENV_EVAL_TRIAL
+
+        env = dict(prof["env"])
+        if os.environ.get(ENV_EVAL_TRIAL):
+            # a skill eval runs in this process (axor-wrap daemon): a session
+            # opened meanwhile is real work, and reports to the plane
+            env[ENV_EVAL_TRIAL] = "0"
+        self.spawner.spawn(name, str(agent), cwd, argv, env, panes)
 
     def poll_inbox(self) -> list[dict[str, Any]]:
         got = self.http("GET", f"/v1/remote/hosts/{self.machine}/inbox"
@@ -426,6 +438,9 @@ class Host:
         cid = command.get("id")
         echo = {"id": cid} if isinstance(cid, str) and len(cid) <= 64 else {}
         kind = str(command.get("type") or "")
+        if kind == "rights":
+            # any paired device may ask, of itself or another: it only lowers
+            return self.emit([{**self._rights(command, seq), **echo}], only=device)
         if not device.may(kind):
             grant = "control --allow-spawn" if kind == "spawn" else "control"
             frames = [{"type": "result", "ref": seq, **echo, "ok": False,
@@ -444,6 +459,23 @@ class Host:
         else:
             frames = [{**self.handle({**command, "seq": seq}), **echo}]
         return self.emit(frames, only=device)
+
+    def _rights(self, command: dict[str, Any], seq: int) -> dict[str, Any]:
+        target = str(command.get("device") or "")
+        allow_spawn = command.get("allow_spawn", False)
+        try:
+            if not isinstance(allow_spawn, bool):
+                raise ValueError("allow_spawn is true or false")
+            self.devices.lower(target, str(command.get("rights") or ""), allow_spawn)
+        except KeyError:
+            error = f"no device {devices_mod.printable(target)[:64]!r} is paired here"
+        except (ValueError, PermissionError) as exc:
+            error = str(exc)
+        else:
+            _say(f"rights of {devices_mod.printable(target)} lowered from a paired device: "
+                 f"{command.get('rights')}")
+            return {"type": "result", "ref": seq, "ok": True, "error": None}
+        return {"type": "result", "ref": seq, "ok": False, "error": error}
 
     def _history(self, sid: str) -> list[dict[str, Any]]:
         with self._lock:
@@ -526,7 +558,12 @@ def main(argv: Sequence[str] = ()) -> int:
     if not url or not key:
         _say("not connected — run `axor-wrap connect <plane-url> --key <key>` first")
         return 2
-    host = Host(http_client(url, key))
+    from axor_wrap.daemon import machine_worker
+
+    http, machine = http_client(url, key), machine_id()
+    # the daemon's heartbeat, run here or not: one without the jobs would
+    # take them off the console while the daemon runs beside this
+    host = Host(http, machine=machine, beat=machine_worker(http, url, key, machine).heartbeat)
     try:
         host.run()
     except KeyboardInterrupt:
@@ -544,8 +581,14 @@ def pair_main(url: str | None = None) -> int:
         _say("not connected — run `axor-wrap connect <plane-url> --key <key>` first")
         return 2
     http = http_client(plane, key)
-    host = Host(http, backends=[])
-    host.heartbeat()          # the plane binds this machine to your account first
+    from axor_wrap.daemon import machine_worker
+
+    machine = machine_id()
+    # the plane binds this machine to your account first; the daemon's
+    # heartbeat, so the jobs it runs stay on the console
+    host = Host(http, machine=machine, backends=[],
+                beat=machine_worker(http, plane, key, machine).heartbeat)
+    host.heartbeat()
     try:
         device = pairing.pair(http, host.machine, url or plane)
     except KeyboardInterrupt:

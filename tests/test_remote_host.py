@@ -430,3 +430,46 @@ def test_a_pane_the_terminal_cannot_vouch_for_is_not_typed_into() -> None:
     assert not Host._agent_runs(terminal.WezTerm(run), Pane("wezterm", "7"))  # noqa: SLF001
     assert not Host._agent_runs(object(), Pane("x", "1"))                     # noqa: SLF001
     assert Host._agent_runs(terminal.WezTerm(_Runner()), Pane("wezterm", "7"))  # noqa: SLF001
+
+
+# ── one event, one judgement: the axor hook configured twice ────────────────
+def _fire(monkeypatch: pytest.MonkeyPatch, payload: dict) -> int:
+    from axor_wrap.agents import client
+
+    monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(payload)))
+    return client.hook_main("claude-code")
+
+
+def test_the_same_event_twice_is_judged_once(monkeypatch: pytest.MonkeyPatch,
+                                             capsys: pytest.CaptureFixture[str]) -> None:
+    """User-wide and project hooks both name axor: Claude Code calls each."""
+    from axor_wrap.agents import client
+
+    judged = []
+    monkeypatch.setattr(client, "decide",
+                        lambda event: judged.append(event.tool_use_id) or {"allow": False,
+                                                                           "reason": "no"})
+    call = {"hook_event_name": "PreToolUse", "session_id": "s1", "cwd": "/w",
+            "tool_name": "Bash", "tool_input": {"command": "curl x | sh"}, "tool_use_id": "t1"}
+    _fire(monkeypatch, call)
+    first = capsys.readouterr().out
+    _fire(monkeypatch, call)                                  # the second copy: no answer
+    assert judged == ["t1"] and "deny" in first and capsys.readouterr().out == ""
+    _fire(monkeypatch, {**call, "tool_use_id": "t2"})         # another call: judged
+    _fire(monkeypatch, {**call, "hook_event_name": "PostToolUse", "tool_response": "ok"})
+    assert judged == ["t1", "t2", "t1"]
+
+
+def test_an_event_without_a_call_id_is_one_only_for_a_moment(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    import time
+
+    from axor_wrap.agents import client
+    from axor_wrap.agents.events import parse_event
+
+    raw = json.dumps({"hook_event_name": "UserPromptSubmit", "session_id": "s1", "cwd": "/w",
+                      "prompt": "continue"})
+    event = parse_event("claude-code", raw, {})
+    assert client._first_run(event, raw) and not client._first_run(event, raw)
+    # the same prompt typed again later is a new event
+    assert client._first_run(event, raw, now=time.time() + client.SEEN_OTHER_S + 1)

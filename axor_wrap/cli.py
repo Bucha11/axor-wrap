@@ -42,6 +42,8 @@ def main(argv: list[str] | None = None) -> int:
         "connect": _cmd_connect,
         "disconnect": _cmd_disconnect,
         "worker": _cmd_worker,
+        "daemon": _cmd_daemon,
+        "service": _cmd_service,
         "host": _cmd_host,
         "session": _cmd_session,
     }[args.command]
@@ -80,11 +82,19 @@ def _build_parser() -> argparse.ArgumentParser:
     p_conn.add_argument("--operator-key", action="append", default=[], metavar="OP=HEX",
                         help="an operator's ed25519 public key (repeatable): with one, the "
                              "sidecar takes only what an operator signed as widening")
+    p_conn.add_argument("--no-service", action="store_true",
+                        help="do not install the background service (axor-wrap daemon)")
     sub.add_parser("disconnect", help="forget this machine's Control Plane")
     p_worker = sub.add_parser("worker", help="run, in this repository, the jobs you queue "
                                              "from the Control Plane's UI (a skill eval)")
     p_worker.add_argument("--repo", type=Path, default=Path.cwd(),
                           help="the repository the jobs run in (default: here)")
+    sub.add_parser("daemon", help="this machine for the Control Plane: your sessions on the "
+                                  "phone and the jobs you queue, every repository "
+                                  "(what the background service runs)")
+    p_service = sub.add_parser("service", help="the background service axor-wrap connect "
+                                               "installs (it runs axor-wrap daemon)")
+    p_service.add_argument("action", choices=["status", "stop", "uninstall"])
     p_host = sub.add_parser("host", help="this laptop's terminal agents on your phone: "
                                          "watch and type into them from the Control Plane")
     p_host.add_argument("action", nargs="?", default="run",
@@ -235,7 +245,10 @@ def _cmd_connect(args: argparse.Namespace) -> int:
             print(f"error: --operator-key {item!r} is OP=<64 hex digits>", file=sys.stderr)
             return EXIT_EMPTY
         keys[op] = hexkey.lower()
-    where = connection.save(url, key, operator_keys=keys or None)
+    from axor_wrap.agents.repo import _git
+
+    where = connection.save(url, key, operator_keys=keys or None,
+                            repo=_git(str(Path.cwd()), "rev-parse", "--show-toplevel") or None)
     print(f"connected to {url} — every axor command on this machine reports there "
           f"(saved in {where})")
     from axor_wrap.agents.signed import fingerprint
@@ -245,7 +258,53 @@ def _cmd_connect(args: argparse.Namespace) -> int:
           f"only when an operator signed them" if keys else
           "open posture: no operator keys — the plane's word is taken as it is "
           "(add --operator-key OP=HEX to require signatures)")
+    _install_hooks()
+    if not args.no_service:
+        from axor_wrap import service
+
+        service.install_main(service.manager())
     return EXIT_OK
+
+
+def _install_hooks() -> None:
+    """The axor hooks for every coding agent on this machine, user-wide: a
+    session in any repository is governed, and shows on the phone."""
+    from axor_wrap.agents.install import (
+        AGENTS,
+        agent_on_path,
+        config_path,
+        has_hooks,
+        install,
+        install_mcp,
+    )
+
+    # a repository's own axor hooks run beside the user-wide ones; the hook
+    # judges an event once however often it is called, and a project's
+    # config is the team's (often committed): it is left as it is
+    for repo in _repos_here():
+        if any(config_path(a, repo, False) != config_path(a, repo, True)
+               and has_hooks(a, repo) for a in AGENTS):
+            print(f"{repo}: project hooks for axor found — they stay; "
+                  "each event is still judged once")
+    found = [a for a in AGENTS if agent_on_path(a)]
+    for agent in found:
+        path = install(agent, Path.cwd(), user=True)
+        install_mcp(agent, Path.cwd(), user=True)
+        print(f"{agent}: axor hooks in {path}")
+        if agent == "codex":
+            print("Codex runs new hooks only after you review and trust them: run /hooks in codex.")
+    if not found:
+        print("neither claude nor codex is on PATH: install one, then run this again")
+
+
+def _repos_here() -> list[Path]:
+    """The repositories this machine knows (axor_wrap.daemon), and this one."""
+    from axor_wrap.agents.repo import _git
+    from axor_wrap.daemon import known_repos
+
+    here = _git(str(Path.cwd()), "rev-parse", "--show-toplevel")
+    repos = known_repos()
+    return repos + [Path(here)] if here and Path(here) not in repos else repos
 
 
 def _cmd_disconnect(args: argparse.Namespace) -> int:  # noqa: ARG001
@@ -287,6 +346,18 @@ def _cmd_host(args: argparse.Namespace) -> int:
     if args.action == "devices":
         return host.devices_main(args.rest, allow_spawn=args.allow_spawn)
     return host.status() if args.action == "status" else host.main()
+
+
+def _cmd_daemon(args: argparse.Namespace) -> int:  # noqa: ARG001
+    from axor_wrap import daemon
+
+    return daemon.main()
+
+
+def _cmd_service(args: argparse.Namespace) -> int:
+    from axor_wrap import service
+
+    return service.main(args.action, service.manager())
 
 
 def _cmd_worker(args: argparse.Namespace) -> int:
@@ -346,11 +417,7 @@ def _cmd_skill(args: argparse.Namespace) -> int:
 def _share_skill(path: Path, files: list[tuple[str, str]], report: dict) -> int:
     """Upload a skill folder to the Control Plane, where someone can turn it
     on for the team: every developer's sidecar then installs it."""
-    import asyncio
-
-    from axor_wrap.agents.skills import skill_name
-    from axor_wrap.plane.client import PlaneClient
-    from axor_wrap.plane.session import PlaneSession
+    from axor_wrap.agents.skills import share, skill_name
 
     _print_skill_report(report)
     from axor_wrap import connection
@@ -360,10 +427,7 @@ def _share_skill(path: Path, files: list[tuple[str, str]], report: dict) -> int:
         print(f"error: {NOT_CONNECTED}", file=sys.stderr)
         return EXIT_EMPTY
     name = skill_name(path)
-    client = PlaneClient(url, PlaneSession(node_id="skill-share"),
-                         ingest_key=connection.ingest_key())
-    answer = asyncio.run(client.post_skill_bundle(
-        name, [{"path": p, "content": c} for p, c in files]))
+    answer = share(path, files, url, connection.ingest_key())
     if "error" in answer:
         print(f"error: {answer['error']}", file=sys.stderr)
         return EXIT_EMPTY

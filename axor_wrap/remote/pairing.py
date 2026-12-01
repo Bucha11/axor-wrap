@@ -5,7 +5,10 @@ docs/remote-sessions-e2e-v0.1.md §3: the laptop shows a link (and a QR when
 to the phone, past the plane. The phone answers through the plane with its own
 public key and an HMAC of the code; the laptop checks the proof, shows the
 short fingerprint both screens display, and the person at the laptop says yes
-or no. A new device may only watch until ``axor-wrap host devices grant``.
+or no — once, for everything: a device paired here may see, type into and
+start sessions, with no further step on the laptop. Rights are lowered from
+the device itself (a ``rights`` command, axor_wrap.remote.host) or with
+``axor-wrap host devices``; raised only here.
 """
 from __future__ import annotations
 
@@ -95,16 +98,19 @@ def _consider(http: Http, machine: str, code: str, host_pub: str, req: dict[str,
         _decide(http, machine, pid, "rejected")
         return None
     fingerprint = e2e.sas(host_pub, device_pub)
-    answer = ask(f"Pair {label!r}? The phone must show {fingerprint}. [y/N] ").strip().lower()
+    answer = ask(f"The phone shows {fingerprint}. Pair {label!r}? It will see, type into "
+                 "and start sessions on this laptop. [y/N] ").strip().lower()
     if answer not in ("y", "yes", "д", "да"):
         _decide(http, machine, pid, "rejected")
         say("Not paired.")
         return None
-    device = Device(id=device_id, label=label, pub=device_pub)
+    device = Device(id=device_id, label=label, pub=device_pub, rights="control",
+                    allow_spawn=True)
     devices.add(device)
     _decide(http, machine, pid, "approved")
-    say(f"Paired {label!r} ({device_id}). It may watch your sessions.")
-    say(f"To let it type and answer prompts: axor-wrap host devices grant {device_id} control")
+    say(f"Paired {label!r} ({device_id}): it sees, types into and starts sessions here.")
+    say(f"Lower that from the console, or here: axor-wrap host devices grant {device_id} view "
+        f"(revoke {device_id} to unpair)")
     return device
 
 

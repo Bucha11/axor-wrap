@@ -1,0 +1,244 @@
+"""The background service `axor-wrap connect` installs: a systemd user unit on
+Linux, a LaunchAgent on macOS, none elsewhere — against recorded systemctl /
+launchctl, in a temporary HOME. No real service is touched."""
+from __future__ import annotations
+
+import http.server
+import json
+import plistlib
+import subprocess
+import sys
+import threading
+from collections.abc import Iterator
+from pathlib import Path
+
+import pytest
+
+from axor_wrap import connection, service
+from axor_wrap.cli import main
+
+
+class Ctl:
+    """systemctl / launchctl as recorded: every call, the answers given."""
+
+    def __init__(self, fail: tuple[str, ...] = (), answers: dict[str, str] | None = None) -> None:
+        self.calls: list[list[str]] = []
+        self.there = True           # for connect's tests: is there a manager at all
+        self.fail = fail
+        self.answers = answers or {}
+
+    def __call__(self, argv: list[str]) -> tuple[int, str]:
+        self.calls.append(list(argv))
+        words = " ".join(argv)
+        if any(f in words for f in self.fail):
+            return 1, "Failed to connect to bus: No medium found"
+        return 0, next((a for k, a in self.answers.items() if k in words), "")
+
+
+@pytest.fixture
+def home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.delenv("AXOR_PLANE_URL", raising=False)
+    monkeypatch.delenv("AXOR_INGEST_KEY", raising=False)
+    return tmp_path
+
+
+# ── Linux: a systemd user unit ───────────────────────────────────────────────
+
+def test_on_linux_a_user_unit_runs_the_daemon_and_logs_under_axor(home: Path) -> None:
+    ctl = Ctl()
+    found = service.manager(home=home, system="Linux", run=ctl)
+    assert isinstance(found, service.Systemd)
+    assert service.install_main(found, say=lambda _s: None) == 0
+    unit = (home / ".config/systemd/user/axor-wrap.service").read_text()
+    assert f"ExecStart={sys.executable} -m axor_wrap.cli daemon" in unit
+    assert f"StandardOutput=append:{home}/.axor/daemon.log" in unit
+    assert "Restart=always" in unit and "WantedBy=default.target" in unit
+    assert 'Environment="PATH=' in unit
+    assert ctl.calls[1:] == [["systemctl", "--user", "daemon-reload"],
+                             ["systemctl", "--user", "enable", "axor-wrap.service"],
+                             ["systemctl", "--user", "restart", "axor-wrap.service"]]
+
+
+def test_installing_again_updates_the_one_unit(home: Path) -> None:
+    ctl = Ctl()
+    for _ in range(2):
+        service.install_main(service.manager(home=home, system="Linux", run=ctl),
+                             say=lambda _s: None)
+    assert [p.name for p in (home / ".config/systemd/user").iterdir()] == ["axor-wrap.service"]
+    assert ctl.calls.count(["systemctl", "--user", "restart", "axor-wrap.service"]) == 2
+
+
+def test_without_a_user_manager_it_says_to_run_the_daemon_by_hand(home: Path) -> None:
+    """WSL without systemd, a container: systemctl is there, its user bus is not."""
+    ctl = Ctl(fail=("show-environment",))
+    said: list[str] = []
+    found = service.manager(home=home, system="Linux", run=ctl)
+    assert found is None
+    assert service.install_main(found, say=said.append) == 1
+    assert "axor-wrap daemon" in said[0]
+    assert not (home / ".config").exists()
+    assert ctl.calls == [["systemctl", "--user", "show-environment"]]
+
+
+def test_a_unit_systemd_will_not_start_is_said_with_the_way_round_it(home: Path) -> None:
+    said: list[str] = []
+    found = service.manager(home=home, system="Linux", run=Ctl(fail=("restart",)))
+    assert service.install_main(found, say=said.append) == 1
+    assert "not started" in said[0] and "axor-wrap daemon" in said[0]
+
+
+def test_status_stop_and_uninstall_on_linux(home: Path) -> None:
+    ctl = Ctl(answers={"is-active": "active"})
+    found = service.manager(home=home, system="Linux", run=ctl)
+    said: list[str] = []
+    assert service.main("status", found, say=said.append) == 1      # not installed yet
+    service.install_main(found, say=said.append)
+    assert service.main("status", found, say=said.append) == 0
+    assert said[-1].startswith("running (active)")
+    assert service.main("stop", found, say=said.append) == 0
+    assert ["systemctl", "--user", "stop", "axor-wrap.service"] in ctl.calls
+    assert service.main("uninstall", found, say=said.append) == 0
+    assert ["systemctl", "--user", "disable", "--now", "axor-wrap.service"] in ctl.calls
+    assert not found.path.exists()
+    assert service.main("uninstall", found, say=said.append) == 0 and said[-1] == "not installed"
+
+
+# ── macOS: a LaunchAgent ─────────────────────────────────────────────────────
+
+def test_on_macos_a_launch_agent_runs_the_daemon(home: Path) -> None:
+    ctl = Ctl()
+    found = service.manager(home=home, system="Darwin", run=ctl, uid=501)
+    assert isinstance(found, service.Launchd)
+    for _ in range(2):                                     # again: replaced, not doubled
+        assert service.install_main(found, say=lambda _s: None) == 0
+    plist = home / "Library/LaunchAgents/net.useaxor.axor-wrap.plist"
+    data = plistlib.loads(plist.read_bytes())
+    assert data["ProgramArguments"] == [sys.executable, "-m", "axor_wrap.cli", "daemon"]
+    assert data["RunAtLoad"] and data["KeepAlive"]
+    assert data["StandardOutPath"] == data["StandardErrorPath"] == f"{home}/.axor/daemon.log"
+    assert "PATH" in data["EnvironmentVariables"]
+    assert ctl.calls[1:3] == [["launchctl", "bootout", "gui/501/net.useaxor.axor-wrap"],
+                              ["launchctl", "bootstrap", "gui/501", str(plist)]]
+    assert len(list(plist.parent.iterdir())) == 1
+
+
+def test_status_stop_and_uninstall_on_macos(home: Path) -> None:
+    ctl = Ctl(answers={"print gui/501/": "{\n\tstate = running\n}"})
+    found = service.manager(home=home, system="Darwin", run=ctl, uid=501)
+    service.install_main(found, say=lambda _s: None)
+    said: list[str] = []
+    assert service.main("status", found, say=said.append) == 0
+    assert said[-1].startswith("running (running)")
+    ctl.calls.clear()
+    service.main("stop", found, say=said.append)
+    assert ctl.calls == [["launchctl", "bootout", "gui/501/net.useaxor.axor-wrap"]]
+    service.main("uninstall", found, say=said.append)
+    assert not found.path.exists()
+
+
+def test_neither_linux_nor_macos_has_a_service() -> None:
+    assert service.manager(system="Windows", run=Ctl()) is None
+
+
+# ── axor-wrap connect: one command sets the machine up ──────────────────────
+
+@pytest.fixture
+def plane() -> Iterator[str]:
+    class H(http.server.BaseHTTPRequestHandler):
+        def do_GET(self) -> None:  # noqa: N802
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b"{}")
+
+        def log_message(self, *a: object) -> None:
+            pass
+
+    srv = http.server.HTTPServer(("127.0.0.1", 0), H)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    yield f"http://127.0.0.1:{srv.server_port}"
+    srv.shutdown()
+
+
+@pytest.fixture
+def machine(home: Path, monkeypatch: pytest.MonkeyPatch) -> Ctl:
+    """A laptop with `claude` on PATH (not codex), in a repository, with systemd."""
+    bin_dir = home / "bin"
+    bin_dir.mkdir()
+    (bin_dir / "claude").write_text("#!/bin/sh\n")
+    (bin_dir / "claude").chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bin_dir}:/usr/bin:/bin")
+    repo = home / "api"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+    monkeypatch.chdir(repo)
+    ctl = Ctl()
+    monkeypatch.setattr(service, "manager",
+                        lambda: service.Systemd(home, ctl) if ctl.there else None)
+    return ctl
+
+
+def test_connect_installs_the_hooks_and_the_service(plane: str, home: Path, machine: Ctl,
+                                                    capsys: pytest.CaptureFixture[str]) -> None:
+    for _ in range(2):                                   # again: updated, not doubled
+        assert main(["connect", plane, "--key", "good"]) == 0
+    out = capsys.readouterr().out
+    hooks = json.loads((home / ".claude" / "settings.json").read_text())["hooks"]
+    assert all(len(entries) == 1 for entries in hooks.values())
+    assert "axor_wrap.cli hook claude-code" in json.dumps(hooks)
+    assert "axor_pair" in json.loads((home / ".claude.json").read_text())["mcpServers"]
+    assert not (home / ".codex").exists()                 # codex is not on PATH here
+    assert (home / ".config/systemd/user/axor-wrap.service").exists()
+    assert "runs in the background" in out
+    assert connection.repo() == str((home / "api").resolve())
+
+
+def test_connect_no_service_leaves_the_service_out(plane: str, home: Path, machine: Ctl) -> None:
+    assert main(["connect", plane, "--key", "good", "--no-service"]) == 0
+    assert (home / ".claude" / "settings.json").exists()
+    assert machine.calls == []
+    assert not (home / ".config").exists()
+
+
+def test_connect_where_there_is_no_service_manager_says_the_one_command(
+        plane: str, home: Path, machine: Ctl, capsys: pytest.CaptureFixture[str]) -> None:
+    machine.there = False
+    assert main(["connect", plane, "--key", "good"]) == 0
+    assert "axor-wrap daemon" in capsys.readouterr().out
+
+
+def test_connect_leaves_a_repositorys_own_axor_hooks_and_says_so(
+        plane: str, home: Path, machine: Ctl, monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str]) -> None:
+    """A project's hooks are the team's (often committed): never rewritten
+    from one laptop. Both scopes calling axor is safe: one judgement."""
+    import io
+
+    from axor_wrap.agents import client
+    from axor_wrap.agents.install import has_hooks, install
+    from axor_wrap.daemon import repos_path
+
+    here, other = (home / "api").resolve(), home / "web"
+    other.mkdir()
+    for repo in (here, other):
+        install("claude-code", repo)
+    before = {r: (r / ".claude" / "settings.json").read_bytes() for r in (here, other)}
+    repos_path().parent.mkdir(parents=True)
+    repos_path().write_text(json.dumps({"repos": [str(other)]}))   # a repository seen before
+    assert main(["connect", plane, "--key", "good", "--no-service"]) == 0
+    assert {r: (r / ".claude" / "settings.json").read_bytes() for r in before} == before
+    out = capsys.readouterr().out
+    for repo in (here, other):
+        assert f"{repo}: project hooks for axor found — they stay; each event is still " \
+               "judged once" in out
+    assert has_hooks("claude-code", home, user=True) and has_hooks("claude-code", here)
+    # Claude Code calls both; the call is judged once
+    judged = []
+    monkeypatch.setattr(client, "decide", lambda e: judged.append(e.tool_use_id) or {"allow": True})
+    call = json.dumps({"hook_event_name": "PreToolUse", "session_id": "s1", "cwd": str(here),
+                       "tool_name": "Bash", "tool_input": {"command": "ls"},
+                       "tool_use_id": "t1"})
+    for _ in range(2):
+        monkeypatch.setattr("sys.stdin", io.StringIO(call))
+        assert client.hook_main("claude-code") == 0
+    assert judged == ["t1"]

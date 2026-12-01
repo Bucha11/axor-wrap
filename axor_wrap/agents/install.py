@@ -15,6 +15,7 @@ import shutil
 import sys
 from pathlib import Path
 
+AGENTS = ("claude-code", "codex")
 EVENTS = ("PreToolUse", "PostToolUse", "UserPromptSubmit", "Stop", "SessionEnd")
 # events that filter on a tool name take a matcher
 _TOOL_EVENTS = ("PreToolUse", "PostToolUse", "PostToolUseFailure")
@@ -85,6 +86,18 @@ def uninstall(agent: str, project: Path, *, user: bool = False) -> Path | None:
             del hooks[event]
     path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
     return path
+
+
+def has_hooks(agent: str, project: Path, *, user: bool = False) -> bool:
+    """Whether the config holds an axor hook."""
+    try:
+        data = json.loads(config_path(agent, project, user).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    hooks = data.get("hooks") if isinstance(data, dict) else None
+    return isinstance(hooks, dict) and any(
+        _ours(e) for entries in hooks.values() if isinstance(entries, list)
+        for e in entries if isinstance(e, dict))
 
 
 def agent_on_path(agent: str) -> bool:

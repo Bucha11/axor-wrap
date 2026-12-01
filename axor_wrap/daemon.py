@@ -1,0 +1,127 @@
+"""``axor-wrap daemon``: this machine, for the Control Plane — in one process.
+
+Started by the background service ``axor-wrap connect`` installs (or by hand),
+it is the laptop's half of everything done from the console: the remote
+sessions host (``axor-wrap host run``: the agents' sessions on the phone) and
+the job worker (``axor-wrap worker``: the jobs queued for this machine), both
+under the one machine id the host reports as.
+
+The worker serves every repository the machine knows: the one ``connect`` was
+run in (where a job that names none runs) and each one an agent session ran
+in, found from the session registry's working folders. A repository once seen
+is remembered in ``~/.axor/host/repos.json`` while its folder is there, so it
+does not drop off the console a day after its last session.
+"""
+from __future__ import annotations
+
+import contextlib
+import json
+import os
+import sys
+import threading
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
+
+from axor_wrap.remote import registry
+
+RETRY_FIRST_S = 5.0
+RETRY_MAX_S = 60.0
+
+
+def _say(text: str) -> None:
+    print(f"[axor daemon] {text}", file=sys.stderr, flush=True)
+
+
+def _toplevel(folder: str) -> str:
+    from axor_wrap.agents.repo import _git
+
+    return _git(folder, "rev-parse", "--show-toplevel") if os.path.isdir(folder) else ""
+
+
+def repos_path() -> Path:
+    return registry.base_dir() / "repos.json"
+
+
+def known_repos(*, sessions: Callable[[], list[dict[str, Any]]] = registry.load_all,
+                toplevel: Callable[[str], str] = _toplevel) -> list[Path]:
+    """The repositories this machine serves: connect's, those remembered,
+    and the one each agent session works in; only those still on disk."""
+    from axor_wrap import connection
+
+    try:
+        seen = [str(r) for r in json.loads(repos_path().read_text(encoding="utf-8"))["repos"]]
+    except (OSError, ValueError, KeyError, TypeError):
+        seen = []
+    found = list(seen)
+    home = connection.repo()
+    if home and home not in found:
+        found.insert(0, home)
+    for rec in sessions():
+        cwd = str(rec.get("cwd") or "")
+        if not cwd or any(cwd == r or cwd.startswith(r.rstrip("/") + "/") for r in found):
+            continue
+        top = toplevel(cwd)
+        if top and top not in found:
+            found.append(top)
+    out = [r for r in found if os.path.isabs(r) and os.path.isdir(r)]
+    if out != seen:
+        # the host's heartbeat and the worker's both get here: a whole file or none
+        with contextlib.suppress(OSError):
+            repos_path().parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+            tmp = repos_path().with_name(f".repos-{os.getpid()}-{threading.get_ident()}")
+            tmp.write_text(json.dumps({"repos": out}), encoding="utf-8")
+            os.replace(tmp, repos_path())
+    return [Path(r) for r in out]
+
+
+def machine_worker(http: Any, url: str, key: str, machine: str) -> Any:  # noqa: ANN401
+    """The worker for the whole machine, reporting as ``machine``."""
+    from axor_wrap import connection
+    from axor_wrap.worker import Worker
+
+    home = connection.repo()
+    return Worker(http, Path(home) if home else None, plane_url=url, key=key,
+                  machine=machine, repos=known_repos)
+
+
+def _work(worker: Any, stop: threading.Event) -> None:  # noqa: ANN401
+    """The worker's loop, started again after the plane failed it."""
+    from axor_wrap.worker import WorkerError
+
+    backoff = RETRY_FIRST_S
+    while not stop.is_set():
+        try:
+            worker.loop()
+        except Exception as exc:  # noqa: BLE001 - keep serving, say why
+            _say(f"jobs: {exc}" if isinstance(exc, WorkerError) else
+                 f"jobs: {type(exc).__name__}: {exc}")
+            stop.wait(backoff)
+            backoff = min(backoff * 2, RETRY_MAX_S)
+
+
+def main() -> int:
+    from axor_wrap import connection
+    from axor_wrap.remote.host import Host, machine_id
+    from axor_wrap.worker import http_client
+
+    url, key = connection.plane_url(), connection.ingest_key()
+    if not url or not key:
+        _say("not connected — run `axor-wrap connect <plane url> --key <key>` first")
+        return 2
+    http = http_client(url, key)
+    machine = machine_id()
+    worker = machine_worker(http, url, key, machine)
+    # one heartbeat for both halves: the host's would say no jobs
+    host = Host(http, machine=machine, beat=worker.heartbeat)
+    _say(f"machine {machine} on {url} · jobs: {', '.join(worker.kinds)} · repositories: "
+         f"{', '.join(r['label'] for r in worker.repos()) or 'none yet'}")
+    stop = threading.Event()
+    threading.Thread(target=_work, args=(worker, stop), name="axor-jobs", daemon=True).start()
+    try:
+        host.run(stop)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        stop.set()
+    return 0

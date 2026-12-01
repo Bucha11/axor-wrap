@@ -17,3 +17,10 @@ def _isolated_connection(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Non
 def _no_hold(monkeypatch: pytest.MonkeyPatch) -> None:
     """A paused call is refused at once in tests (test_session_controls waits)."""
     monkeypatch.setattr("axor_wrap.agents.sidecar.HOLD_SECONDS", 0.0)
+
+
+@pytest.fixture(autouse=True)
+def _no_service(monkeypatch: pytest.MonkeyPatch) -> None:
+    """No test talks to the real systemctl / launchctl: with nothing to answer,
+    `axor-wrap connect` finds no service manager and installs none."""
+    monkeypatch.setattr("axor_wrap.service._run", lambda argv: (127, "not in tests"))

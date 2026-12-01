@@ -299,10 +299,15 @@ def test_pairing_takes_the_code_and_the_persons_yes(tmp_path: Path) -> None:
     plane.pairings = [_request(phone, "CODE123456")]
     device = pair(plane, MACHINE, "https://plane", host_key=key, code="CODE123456",
                   ask=lambda q: asked.append(q) or "y", say=lambda _s: None)
-    assert device is not None and device.id == phone.id and device.rights == "view"
+    assert device is not None and device.id == phone.id
     assert plane.decisions == [("p-1", "approved")]
     assert e2e.sas(key.public_b64(), phone.pub) in asked[0]
-    assert Devices().load()[phone.id].pub == phone.pub
+    assert "Pair 'iPhone'? It will see, type into and start sessions on this laptop. [y/N]" \
+        in asked[0]
+    # the one yes is all it takes: no grant afterwards on the laptop
+    saved = Devices().load()[phone.id]
+    assert saved.pub == phone.pub and (saved.rights, saved.allow_spawn) == ("control", True)
+    assert all(saved.may(c) for c in ("sync", "text", "keys", "spawn"))
 
 
 def test_pairing_refuses_a_wrong_code_and_a_no(tmp_path: Path) -> None:
@@ -537,3 +542,90 @@ def test_a_result_names_its_command_inside_the_seal(tmp_path: Path) -> None:
         (1, "c-1", True), (2, "c-2", True), (3, "c-3", True), (4, "c-4", False),
         (5, None, True), (6, None, True)]
     assert "id" not in results[4]
+
+
+# ── rights lowered from the console ─────────────────────────────────────────
+def _rights(phone: Phone, plane: Plane, host: Host, seq: int, **command: object) -> dict:
+    plane.posted.clear()
+    plane.commands = [phone.send({"type": "rights", "id": f"c{seq}", **command}, seq)]
+    host.poll_inbox()
+    (result,) = [f for f in phone.read(plane.posted) if f["type"] == "result"]
+    assert result["id"] == f"c{seq}"
+    return result
+
+
+def test_a_device_lowers_its_own_rights_and_they_hold(tmp_path: Path) -> None:
+    _session(tmp_path)
+    plane, run = Plane(), Runner()
+    host = _host(plane, run)
+    phone = Phone(host.host_key.public_b64())
+    Devices().add(Device(id=phone.id, label="iPhone", pub=phone.pub, rights="control",
+                         allow_spawn=True))
+    host.snapshot()
+    assert _rights(phone, plane, host, 1, device=phone.id, rights="control",
+                   allow_spawn=False)["ok"]
+    assert (Devices().load()[phone.id].rights, Devices().load()[phone.id].allow_spawn) == \
+        ("control", False)
+    assert _rights(phone, plane, host, 2, device=phone.id, rights="view",
+                   allow_spawn=False)["ok"]
+    # the paired set the console shows says so at once
+    assert {"type": "devices", "sealed": True, "devices": [
+        {"id": phone.id, "label": "iPhone", "rights": "view", "allow_spawn": False,
+         "kind": "browser"}]} in plane.posted
+    plane.posted.clear()
+    plane.commands = [phone.send({"type": "text", "session": "claude-code:s1", "text": "x"}, 3)]
+    host.poll_inbox()
+    assert not phone.read(plane.posted)[0]["ok"] and typed(run) == 0
+
+
+@pytest.mark.parametrize("start,asked", [
+    (("view", False), {"rights": "control", "allow_spawn": False}),
+    (("control", False), {"rights": "control", "allow_spawn": True}),
+    (("view", False), {"rights": "control", "allow_spawn": True}),
+])
+def test_raising_rights_is_refused_from_the_console(tmp_path: Path, start: tuple,
+                                                   asked: dict) -> None:
+    plane = Plane()
+    host = _host(plane, Runner())
+    phone = Phone(host.host_key.public_b64())
+    Devices().add(Device(id=phone.id, label="iPhone", pub=phone.pub, rights=start[0],
+                         allow_spawn=start[1]))
+    result = _rights(phone, plane, host, 1, device=phone.id, **asked)
+    assert result == {"type": "result", "ref": 1, "id": "c1", "ok": False,
+                      "error": "raising a device's rights is done on the laptop"}
+    d = Devices().load()[phone.id]
+    assert (d.rights, d.allow_spawn) == start
+
+
+def test_a_device_can_unpair_another_and_it_is_gone(tmp_path: Path) -> None:
+    _session(tmp_path)
+    plane, run = Plane(), Runner()
+    host = _host(plane, run)
+    phone = Phone(host.host_key.public_b64())
+    laptop_tab = Phone(host.host_key.public_b64(), "d-fedcba9876543210")
+    for d in (phone, laptop_tab):
+        Devices().add(Device(id=d.id, label="x", pub=d.pub, rights="control"))
+    host.snapshot()
+    assert _rights(phone, plane, host, 1, device=laptop_tab.id, rights="none")["ok"]
+    assert list(Devices().load()) == [phone.id]
+    plane.posted.clear()
+    plane.commands = [laptop_tab.send({"type": "keys", "session": "claude-code:s1",
+                                       "keys": ["esc"]})]
+    host.poll_inbox()
+    assert plane.posted == [] and typed(run) == 0          # no answer, nothing typed
+
+
+@pytest.mark.parametrize("command,why", [
+    ({"device": "d-nobody", "rights": "view"}, "no device"),
+    ({"rights": "admin"}, "rights are one of"),
+    ({"rights": "view", "allow_spawn": "yes"}, "allow_spawn"),
+])
+def test_a_rights_command_the_host_cannot_apply_says_why(tmp_path: Path, command: dict,
+                                                        why: str) -> None:
+    plane = Plane()
+    host = _host(plane, Runner())
+    phone = Phone(host.host_key.public_b64())
+    Devices().add(Device(id=phone.id, label="iPhone", pub=phone.pub, rights="control"))
+    result = _rights(phone, plane, host, 1, **{"device": phone.id, **command})
+    assert not result["ok"] and why in result["error"]
+    assert Devices().load()[phone.id].rights == "control"
