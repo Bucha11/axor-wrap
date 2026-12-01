@@ -28,11 +28,35 @@ ENFORCEMENT_ON = "on"
 ENFORCEMENT_OFF = "off"
 from axor_wrap.errors import (
     AdmissionHeld,
+    KernelIncompatibleError,
     KernelNotInstalledError,
     ToolDenied,
     UnknownToolError,
 )
 from axor_wrap.trace import SessionRecorder
+
+
+def _require_contract_kernel() -> None:
+    """Consumption contracts need a kernel that implements them AND returns the
+    prepared arguments it judged. Checked at construction, so an incompatible
+    install fails before any call rather than by quietly running raw proposals."""
+    try:
+        import inspect
+
+        import axor_core.kernel.consumption  # noqa: F401
+        from axor_core.governor import GovernanceDecision, ToolCallGovernor
+    except ImportError as exc:
+        raise KernelIncompatibleError(
+            "consumption contracts need an axor-core that provides "
+            "axor_core.kernel.consumption (0.12.0 or later)"
+        ) from exc
+    params = inspect.signature(ToolCallGovernor.__init__).parameters
+    fields = getattr(GovernanceDecision, "__dataclass_fields__", {})
+    if "field_contracts" not in params or "args" not in fields:
+        raise KernelIncompatibleError(
+            "the installed axor-core does not accept field_contracts or does not "
+            "return GovernanceDecision.args — upgrade axor-core"
+        )
 
 
 def _kernel_version() -> str | None:
@@ -79,6 +103,8 @@ class WrappedToolset:
         node_id: str = "",
         task: str | None = None,
         experiment: object | None = None,
+        field_contracts: dict[str, object] | None = None,
+        consumption_attested: "set[str] | frozenset[str] | None" = None,
     ) -> None:
         """``governor`` overrides construction (tests / custom kernels); otherwise
         the governor is built lazily-imported from axor-core with the kwargs
@@ -122,12 +148,34 @@ class WrappedToolset:
         ``axor_wrap.observe.Experiment``, from ``take_pending_experiment``): a
         faulted tool is still checked first, then broken, and the fault is in
         :meth:`run_lines` beside its call. Applied outside the toolset, the
-        broken call was neither checked nor on the plane at all."""
+        broken call was neither checked nor on the plane at all.
+
+        ``field_contracts`` / ``consumption_attested`` are the kernel's
+        consumption contracts (``axor_core.kernel.consumption``): per tool, the
+        fields its callable reads and how. With a contract the kernel prepares
+        each call (defaults, declared conversions, closed field set) before any
+        gate, and the callable is invoked with THAT prepared set — the arguments
+        the kernel judged — never with the model's raw proposal."""
         self._tools = dict(tools)
         self.manifests = list(manifests)
         self.policy = dict(policy) if policy else None
         self.inputs = dict(inputs) if inputs else None
         self.config = governor_kwargs(self.manifests, policy, inputs)
+        # Tools whose execution MUST use the kernel's prepared arguments. For
+        # these there is no fallback to the raw proposal (see `call`).
+        self._contracted = frozenset(field_contracts or ())
+        if field_contracts or consumption_attested:
+            if governor is not None:
+                raise ValueError(
+                    "field_contracts / consumption_attested configure the governor this "
+                    "toolset builds; an injected governor would not apply them — pass "
+                    "them to that governor instead"
+                )
+            _require_contract_kernel()
+        if field_contracts:
+            self.config["field_contracts"] = dict(field_contracts)
+        if consumption_attested:
+            self.config["consumption_attested"] = set(consumption_attested)
         self.node_id = node_id
         # node_id is the governor's, not part of the compiled governance
         # contract — keeping it out of `config` keeps `config` comparable
@@ -310,8 +358,8 @@ class WrappedToolset:
 
         Holds the call with ``AdmissionHeld`` when a bound admission predicate
         reports the node paused/stopped; raises ``ToolDenied`` when the governor
-        denies; otherwise runs the callable and registers its output back into
-        the taint ledger.
+        denies; otherwise runs the callable with the arguments the kernel judged
+        (``decision.args``) and registers its output back into the taint ledger.
         """
         if name not in self._tools:
             raise UnknownToolError(name, self.tool_names)
@@ -329,22 +377,42 @@ class WrappedToolset:
                             else "this agent is paused from the Control Plane"}}))
             raise AdmissionHeld("paused-or-stopped")
         decision = self._governor.evaluate(name, args)  # type: ignore[attr-defined]
+        # The argument set the kernel judged. For a tool with a consumption
+        # contract it is the prepared set (defaults materialised, declared
+        # conversions applied), and it is the set that runs: executing the raw
+        # proposal instead would run a value no gate saw. A kernel that returns
+        # none (before contracts) judged the proposal itself.
+        judged = getattr(decision, "args", None)
+        call_args = dict(judged) if judged is not None else dict(args)
         # recorded at the moment the kernel is consulted, so the recorder stays
-        # 1:1 and in order with the kernel's own events. A call refused before
-        # this line (unknown tool, admission held) produced no verdict either.
-        recorded = self._recorder.evaluated(name, args) if self._recorder else None
+        # 1:1 and in order with the kernel's own events — and with the argument
+        # set those events name. A call refused before this line (unknown tool,
+        # admission held) produced no verdict either.
+        recorded = self._recorder.evaluated(name, call_args) if self._recorder else None
         if not decision.allowed and self.enforcement == ENFORCEMENT_ON:
             self._ran.append(None)
             raise ToolDenied(decision.reason, decision.category)
+        if judged is None and decision.allowed and name in self._contracted:
+            # a contract was requested and the kernel did not hand back what it
+            # judged: no fallback to the raw proposal, under either enforcement
+            self._ran.append(None)
+            raise KernelIncompatibleError(
+                f"tool {name!r} has a consumption contract but the kernel returned no "
+                f"prepared arguments — refusing to execute the raw proposal"
+            )
         # observe-only: the verdict is recorded and reported, the call proceeds.
         # register_output still runs, so a denied-but-executed call's output
         # taints the ledger exactly as it would have — which is the whole point
-        # of measuring what an UNGOVERNED agent actually does.
+        # of measuring what an UNGOVERNED agent actually does. A DENY therefore
+        # runs what the agent proposed (an unwrapped agent's call), recorded
+        # apart from the checked set; an ALLOW runs the checked set.
+        bypassed = not decision.allowed
+        executed_args = dict(args) if bypassed else call_args
         exp = self.experiment
         faulted = exp is not None and bool(exp.mode_for(name))  # type: ignore[attr-defined]
         skipped = faulted and exp.skips_tool(name)  # type: ignore[union-attr]
         try:
-            output = None if skipped else self._tools[name](**args)
+            output = None if skipped else self._tools[name](**executed_args)
         except Exception:
             self._ran.append((name, "error", False, None))
             raise
@@ -360,6 +428,8 @@ class WrappedToolset:
                           len(getattr(self._governor, "trace_events", ())) > before, fault))
         if recorded is not None:
             recorded.executed, recorded.result = True, output
+            recorded.executed_args = executed_args
+            recorded.enforcement_bypassed = bypassed
         return output
 
     def trace(
@@ -416,6 +486,8 @@ def wrap_callables(
     inputs: dict[str, object] | None = None,
     node_id: str = "",
     task: str | None = None,
+    field_contracts: dict[str, object] | None = None,
+    consumption_attested: "set[str] | frozenset[str] | None" = None,
 ) -> dict[str, Callable[..., object]]:
     """Wrapped drop-in callables sharing ONE governor session.
 
@@ -439,7 +511,8 @@ def wrap_callables(
     toolset = WrappedToolset(
         tools, manifests, policy=policy, governor=governor, admission=admission,
         enforcement=enforcement, record=record, inputs=inputs, node_id=node_id,
-        task=task,
+        task=task, field_contracts=field_contracts,
+        consumption_attested=consumption_attested,
     )
     return toolset.callables()
 
