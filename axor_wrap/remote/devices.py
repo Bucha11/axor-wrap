@@ -192,6 +192,28 @@ class Devices:
             self.save(all_)
             return d
 
+    def lower(self, device_id: str, rights: str, allow_spawn: bool) -> Device | None:
+        """Take rights away, never add: what a paired device may ask for
+        (host.py's ``rights`` command), so a plane that forged one could only
+        take them. ``none`` unpairs. The device as it is now, or None."""
+        if rights not in (*RIGHTS, "none"):
+            raise ValueError(f"rights are one of {', '.join(RIGHTS)}, none")
+        with self._locked():
+            all_ = self.load()
+            d = all_.get(device_id)
+            if d is None:
+                raise KeyError(device_id)
+            if rights == "none":
+                del all_[device_id]
+                self.save(all_)
+                return None
+            spawn = allow_spawn and rights == "control"
+            if RIGHTS.index(rights) > RIGHTS.index(d.rights) or (spawn and not d.allow_spawn):
+                raise PermissionError("raising a device's rights is done on the laptop")
+            d.rights, d.allow_spawn = rights, spawn
+            self.save(all_)
+            return d
+
     def accept_counter(self, device_id: str, n: int) -> bool:
         """Whether ``n`` is new for this device; remembered on disk, so an
         old command replayed after a restart is refused too."""

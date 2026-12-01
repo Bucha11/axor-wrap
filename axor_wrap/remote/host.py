@@ -438,6 +438,9 @@ class Host:
         cid = command.get("id")
         echo = {"id": cid} if isinstance(cid, str) and len(cid) <= 64 else {}
         kind = str(command.get("type") or "")
+        if kind == "rights":
+            # any paired device may ask, of itself or another: it only lowers
+            return self.emit([{**self._rights(command, seq), **echo}], only=device)
         if not device.may(kind):
             grant = "control --allow-spawn" if kind == "spawn" else "control"
             frames = [{"type": "result", "ref": seq, **echo, "ok": False,
@@ -456,6 +459,23 @@ class Host:
         else:
             frames = [{**self.handle({**command, "seq": seq}), **echo}]
         return self.emit(frames, only=device)
+
+    def _rights(self, command: dict[str, Any], seq: int) -> dict[str, Any]:
+        target = str(command.get("device") or "")
+        allow_spawn = command.get("allow_spawn", False)
+        try:
+            if not isinstance(allow_spawn, bool):
+                raise ValueError("allow_spawn is true or false")
+            self.devices.lower(target, str(command.get("rights") or ""), allow_spawn)
+        except KeyError:
+            error = f"no device {devices_mod.printable(target)[:64]!r} is paired here"
+        except (ValueError, PermissionError) as exc:
+            error = str(exc)
+        else:
+            _say(f"rights of {devices_mod.printable(target)} lowered from a paired device: "
+                 f"{command.get('rights')}")
+            return {"type": "result", "ref": seq, "ok": True, "error": None}
+        return {"type": "result", "ref": seq, "ok": False, "error": error}
 
     def _history(self, sid: str) -> list[dict[str, Any]]:
         with self._lock:
