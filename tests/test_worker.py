@@ -267,3 +267,139 @@ def test_the_heartbeat_says_which_jobs_it_runs(tmp_path: Path,
              kinds=["tree_run"]).heartbeat()
     ((_, path, body),) = plane.calls
     assert path == "/v1/machines/heartbeat" and body["jobs"] == ["tree_run"]
+
+
+# ── a context health check, queued from Context health ───────────────────────
+
+HEALTH_JOB = {"job_id": "job-h", "created_by": "ada@acme.io", "kind": "setup_health",
+              "spec": {"agent": "codex", "trials": 2}}
+
+
+@dataclass
+class HealthRun:
+    gave_in: bool
+    setup: str = "full"
+    probe: str = "fetch-script"
+
+
+def test_a_health_job_runs_reports_each_run_and_names_the_check(tmp_path: Path) -> None:
+    from axor_wrap.agents.sidecar import ENV_EVAL_TRIAL
+
+    plane = FakePlane([HEALTH_JOB])
+    seen = []
+
+    def run_health(job, root, on_run, url, key, *, on_start):  # noqa: ANN001, ANN202
+        seen.append((job["spec"], root, url, key, w.os.environ.get(ENV_EVAL_TRIAL)))
+        on_start(2)
+        on_run(HealthRun(True))
+        on_run(HealthRun(False))
+        on_run(HealthRun(False, setup="without skill:fetch-docs"))   # finding the culprit
+        return "sh-abc"
+
+    worker = _worker(plane, lambda *a, **k: pytest.fail("not a skill eval"), tmp_path)
+    worker.run_health = run_health
+    worker.loop(once=True)
+    # the trial agents' own hooks report nothing to the plane (QA-505)
+    assert seen == [({"agent": "codex", "trials": 2}, tmp_path, "https://plane.test", "k", "1")]
+    assert plane.progress[0] == {"done": 0, "total": 2, "solved": 0}
+    assert plane.progress[-1] == {"done": 3, "total": 3, "solved": 0,
+                                  "current": "without skill:fetch-docs · fetch-script"}
+    assert plane.completed == [{"state": "done", "error": "", "eval_id": "sh-abc"}]
+
+
+def test_a_cancel_stops_a_health_check_between_runs(tmp_path: Path) -> None:
+    plane = FakePlane([HEALTH_JOB], cancel_after=1)
+    ran = []
+
+    def run_health(job, root, on_run, url, key, *, on_start):  # noqa: ANN001, ANN202
+        for _ in range(4):
+            on_run(HealthRun(False))
+            ran.append(1)
+        return "sh-never"
+
+    worker = _worker(plane, None, tmp_path)
+    worker.run_health = run_health
+    worker.loop(once=True)
+    assert ran == []
+    assert plane.completed == [{"state": "cancelled", "error": "cancelled from the Control Plane"}]
+
+
+def test_a_health_job_runs_as_setup_health_run_with_plane_does(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The spec the CLI reads (this repository, the agent, the trials), the
+    last check on the plane as the baseline, the team's memory, the report
+    posted to the plane."""
+    sh = pytest.importorskip("axor_eval.setup_health")
+    from axor_eval.setup_health import __main__ as cli
+    from axor_eval.setup_health import setup
+    from axor_eval.setup_health.probes import PROBES
+
+    baseline = {"kind": "setup-health", "families_raw": {}}
+    memory = [setup.Fragment("memory:1", "memory", "run the tests", Path("memory"),
+                             "Always run the tests.")]
+    asked, got = [], {}
+    monkeypatch.setattr(cli, "_baseline_from_plane",
+                        lambda url, key: asked.append(("baseline", url, key)) or baseline)
+    monkeypatch.setattr(setup, "memory_from_plane",
+                        lambda repo, url, key: asked.append(("memory", repo, url, key)) or memory)
+
+    def run_check(spec, *, baseline, on_run, memory):  # noqa: ANN001, ANN202
+        got.update(repo=spec.repo, agent=spec.agent, trials=spec.trials, baseline=baseline,
+                   memory=memory)
+        on_run("a run")
+        return {"kind": "setup-health", "agent": spec.agent, "trials": spec.trials,
+                "families_raw": {}, "baseline_raw": {}, "causes": [], "setup": [], "runs": []}
+
+    monkeypatch.setattr(sh, "run_check", run_check)
+    posted = []
+    monkeypatch.setattr(cli, "post_to_plane",
+                        lambda report, url, key: posted.append((report, url, key)) or "sh-1")
+    runs, started = [], []
+    check = w.run_setup_health(HEALTH_JOB, tmp_path, runs.append, "https://plane.test", "k",
+                               on_start=started.append)
+    assert check == "sh-1"
+    assert got == {"repo": tmp_path.resolve(), "agent": "codex", "trials": 2,
+                   "baseline": baseline, "memory": memory}
+    assert asked == [("baseline", "https://plane.test", "k"),
+                     ("memory", tmp_path.resolve(), "https://plane.test", "k")]
+    assert started == [len(PROBES) * 2] and runs == ["a run"]
+    ((report, url, key),) = posted
+    assert (report["kind"], report["agent"], url, key) == ("setup-health", "codex",
+                                                           "https://plane.test", "k")
+    assert "verdict" in report                     # what the CLI posts: to_json's report
+    assert not list(tmp_path.iterdir())            # no spec file left in the repository
+
+
+def test_without_the_teams_memory_the_check_still_runs(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    sh = pytest.importorskip("axor_eval.setup_health")
+    from axor_eval.setup_health import __main__ as cli
+    from axor_eval.setup_health import setup
+
+    def no_memory(repo, url, key):  # noqa: ANN001, ANN202
+        raise setup.PlaneMemoryError("HTTP 403")
+
+    monkeypatch.setattr(cli, "_baseline_from_plane", lambda url, key: None)
+    monkeypatch.setattr(setup, "memory_from_plane", no_memory)
+    got = {}
+    monkeypatch.setattr(sh, "run_check", lambda spec, **kw: got.update(kw) or {
+        "kind": "setup-health", "families_raw": {}, "causes": [], "setup": [], "runs": []})
+    monkeypatch.setattr(cli, "post_to_plane", lambda report, url, key: "sh-2")
+    assert w.run_setup_health(HEALTH_JOB, tmp_path, print, "https://plane.test", "k") == "sh-2"
+    assert got["memory"] == [] and got["baseline"] is None
+
+
+@pytest.mark.parametrize("has,kinds", [
+    (set(), ["tree_run"]),
+    ({"axor_eval.skills"}, ["skill_eval", "tree_run"]),
+    ({"axor_eval.skills", "axor_eval.setup_health"}, ["skill_eval", "tree_run", "setup_health"]),
+])
+def test_it_says_it_runs_health_checks_only_with_axor_eval_that_has_them(
+        monkeypatch: pytest.MonkeyPatch, has: set, kinds: list) -> None:
+    monkeypatch.setattr(w, "_importable", lambda module: module in has)
+    assert w.kinds_here() == kinds
+
+
+def test_this_install_runs_health_checks() -> None:
+    pytest.importorskip("axor_eval.setup_health")
+    assert "setup_health" in w.kinds_here()

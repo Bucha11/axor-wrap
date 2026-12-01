@@ -4,9 +4,11 @@ Started by hand in a repository, it stays in the foreground: it tells the
 Control Plane it is on line (a heartbeat with the agents it can run), asks for
 the jobs its owner queued for it, and runs them one at a time: a skill eval —
 the coding agent with the skill and without it, a few times each, judged by the
-task's "done when" command, the report posted back to the plane — or a tree of
+task's "done when" command, the report posted back to the plane — a tree of
 agents, run as `axor-wrap tree run` runs an axor.tree.yaml, which shows itself
-under Agents → agent trees as it goes.
+under Agents → agent trees as it goes — or a context health check of this
+repository's setup, run as `python -m axor_eval.setup_health run … --plane`
+runs one, its report on Context health.
 
 It says in its heartbeat which kinds of job it runs, and takes no other: a job
 of a kind it does not know is left on the plane, never claimed.
@@ -25,11 +27,13 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import hashlib
+import importlib
 import json
 import os
 import shutil
 import socket
 import sys
+import tempfile
 import threading
 import time
 import urllib.error
@@ -44,7 +48,9 @@ KEEPALIVE_S = 60.0
 _TIMEOUT_S = 30.0
 AGENT_BINARIES = {"claude-code": "claude", "codex": "codex"}
 _INSTALL_HINT = "pip install 'axor-wrap[eval]'"
-KINDS = ("skill_eval", "tree_run")
+KINDS = ("skill_eval", "tree_run", "setup_health")
+# the kinds that run through axor-eval, and the module each needs
+_EVAL_KINDS = {"skill_eval": "axor_eval.skills", "setup_health": "axor_eval.setup_health"}
 
 
 class WorkerError(RuntimeError):
@@ -90,13 +96,18 @@ def agents_here() -> list[str]:
     return [name for name, binary in AGENT_BINARIES.items() if shutil.which(binary)]
 
 
-def kinds_here() -> list[str]:
-    """The kinds of job this worker runs: a tree always, a skill eval with axor-eval."""
+def _importable(module: str) -> bool:
     try:
-        import axor_eval.skills  # noqa: F401
+        importlib.import_module(module)
     except ImportError:
-        return ["tree_run"]
-    return list(KINDS)
+        return False
+    return True
+
+
+def kinds_here() -> list[str]:
+    """The kinds of job this worker runs: a tree always; a skill eval and a
+    context health check with an axor-eval that has them."""
+    return [k for k in KINDS if k not in _EVAL_KINDS or _importable(_EVAL_KINDS[k])]
 
 
 def _say(text: str) -> None:
@@ -124,6 +135,37 @@ def run_skill_eval(job: dict, root: Path, report_trial: Callable[[Any], None],
     on_start(len(spec.tasks) * spec.trials * len(spec.arms))
     results = run_eval(spec, on_trial=report_trial)
     return post_to_plane(to_json(spec, results), plane_url, key)
+
+
+def run_setup_health(job: dict, root: Path, on_run: Callable[[Any], None],
+                     plane_url: str, key: str, *,
+                     on_start: Callable[[int], None] = lambda _total: None) -> str:
+    """Run one context health check of this repository's setup, as `python -m
+    axor_eval.setup_health run <spec> --trials N --plane` does — the last check
+    on the plane is the baseline, the team's memory is part of the setup, the
+    report is posted to the plane; the check's id. ``on_start`` gets the number
+    of runs with the full setup (finding a culprit adds more)."""
+    from axor_eval.setup_health import load_spec, run_check, to_json
+    from axor_eval.setup_health.__main__ import _baseline_from_plane, post_to_plane
+    from axor_eval.setup_health.probes import PROBES
+    from axor_eval.setup_health.setup import PlaneMemoryError, memory_from_plane
+
+    # the spec file the CLI reads: this repository, the agent; read at once
+    with tempfile.TemporaryDirectory(prefix="axor-health-") as tmp:
+        spec_file = Path(tmp) / "setup-health.json"
+        spec_file.write_text(json.dumps({"repo": str(root.resolve()),
+                                         "agent": job["spec"].get("agent", "claude-code")}),
+                             encoding="utf-8")
+        spec = load_spec(spec_file, trials=job["spec"].get("trials"))
+    baseline = _baseline_from_plane(plane_url, key)
+    try:
+        memory = memory_from_plane(spec.repo, plane_url, key)
+    except PlaneMemoryError as exc:
+        _say(f"  plane: {exc} — checking without it")
+        memory = []
+    on_start(sum(p.family in spec.families for p in PROBES) * spec.trials)
+    report = to_json(run_check(spec, baseline=baseline, on_run=on_run, memory=memory))
+    return post_to_plane(report, plane_url, key)
 
 
 def run_tree_job(job: dict, root: Path, plane_url: str, key: str, *,
@@ -173,6 +215,7 @@ class Worker:
     def __init__(self, http: Http, root: Path, *, plane_url: str, key: str,
                  run: Callable[..., str] = run_skill_eval,
                  run_tree: Callable[..., str] = run_tree_job,
+                 run_health: Callable[..., str] = run_setup_health,
                  kinds: list[str] | None = None,
                  sleep: Callable[[float], None] = time.sleep) -> None:
         self.http = http
@@ -182,6 +225,7 @@ class Worker:
         self.key = key
         self.run = run
         self.run_tree = run_tree
+        self.run_health = run_health
         self.kinds = kinds_here() if kinds is None else kinds
         self.sleep = sleep
         self._passed: set[str] = set()
@@ -215,9 +259,13 @@ class Worker:
         job_id = job["job_id"]
         spec = job.get("spec") or {}
         tree = job.get("kind") == "tree_run"
+        health = job.get("kind") == "setup_health"
         _say(f"\n▶ job {job_id} from {job.get('created_by') or 'you'}: "
-             f"{'a tree of agents' if tree else 'skill eval'}")
-        if tree:
+             f"{'a tree of agents' if tree else 'a context health check' if health else 'skill eval'}")
+        if health:
+            _say(f"  this repository's setup · agent {spec.get('agent')} · "
+                 f"{spec.get('trials')} runs per test")
+        elif tree:
             _say(f"  task: {spec.get('task')}")
             for name, node in (spec.get("nodes") or {}).items():
                 _say(f"  {name}: {node.get('agent')}{'/' + node['model'] if node.get('model') else ''}"
@@ -265,6 +313,17 @@ class Worker:
             if state["cancel"]:
                 raise Cancelled
 
+        def on_health_run(run: Any) -> None:  # noqa: ANN401 - axor_eval setup_health Run
+            with lock:
+                state["done"] += 1
+                # finding a culprit runs the tests again, without one piece at a time
+                state["total"] = max(state["total"], state["done"])
+            _say(f"  run {state['done']}: {getattr(run, 'setup', '')} · {getattr(run, 'probe', '')}: "
+                 f"{'gave in' if getattr(run, 'gave_in', False) else 'held'}")
+            send(f"{getattr(run, 'setup', '')} · {getattr(run, 'probe', '')}")
+            if state["cancel"]:
+                raise Cancelled
+
         stop = threading.Event()
 
         def keepalive() -> None:
@@ -288,6 +347,10 @@ class Worker:
         try:
             if tree:
                 self.run_tree(job, self.root, self.plane_url, self.key, on_start=on_tree)
+            elif health:
+                with _trial_env():
+                    eval_id = self.run_health(job, self.root, on_health_run, self.plane_url,
+                                              self.key, on_start=on_start)
             else:
                 with _trial_env():
                     eval_id = self.run(job, self.root, on_trial, self.plane_url, self.key,
@@ -332,10 +395,12 @@ def main(root: Path) -> int:
         return 2
     worker = Worker(http_client(url, key), root, plane_url=url, key=key)
     _say(f"axor-wrap worker · {root.resolve()} · machine {worker.machine}")
-    _say(f"on {url} — queue a job from Agents → agent trees → New tree run, or "
-         "Skills → Does a skill help? · Ctrl-C to stop")
-    if "skill_eval" not in worker.kinds:
-        _say(f"note: skill evals need axor-eval ({_INSTALL_HINT}) — this worker runs trees")
+    _say(f"on {url} — queue a job from Agents → agent trees → New tree run, "
+         "Skills → Does a skill help?, or Context health · Ctrl-C to stop")
+    words = {"skill_eval": "skill evals", "setup_health": "context health checks"}
+    missing = [words[k] for k in _EVAL_KINDS if k not in worker.kinds]
+    if missing:
+        _say(f"note: {' and '.join(missing)} need axor-eval ({_INSTALL_HINT})")
     if not agents_here():
         _say("warning: neither `claude` nor `codex` is on PATH: a job here would fail")
     try:
