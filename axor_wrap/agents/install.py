@@ -15,6 +15,7 @@ import shutil
 import sys
 from pathlib import Path
 
+AGENTS = ("claude-code", "codex")
 EVENTS = ("PreToolUse", "PostToolUse", "UserPromptSubmit", "Stop", "SessionEnd")
 # events that filter on a tool name take a matcher
 _TOOL_EVENTS = ("PreToolUse", "PostToolUse", "PostToolUseFailure")

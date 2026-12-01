@@ -43,6 +43,7 @@ def main(argv: list[str] | None = None) -> int:
         "disconnect": _cmd_disconnect,
         "worker": _cmd_worker,
         "daemon": _cmd_daemon,
+        "service": _cmd_service,
         "host": _cmd_host,
         "session": _cmd_session,
     }[args.command]
@@ -81,6 +82,8 @@ def _build_parser() -> argparse.ArgumentParser:
     p_conn.add_argument("--operator-key", action="append", default=[], metavar="OP=HEX",
                         help="an operator's ed25519 public key (repeatable): with one, the "
                              "sidecar takes only what an operator signed as widening")
+    p_conn.add_argument("--no-service", action="store_true",
+                        help="do not install the background service (axor-wrap daemon)")
     sub.add_parser("disconnect", help="forget this machine's Control Plane")
     p_worker = sub.add_parser("worker", help="run, in this repository, the jobs you queue "
                                              "from the Control Plane's UI (a skill eval)")
@@ -89,6 +92,9 @@ def _build_parser() -> argparse.ArgumentParser:
     sub.add_parser("daemon", help="this machine for the Control Plane: your sessions on the "
                                   "phone and the jobs you queue, every repository "
                                   "(what the background service runs)")
+    p_service = sub.add_parser("service", help="the background service axor-wrap connect "
+                                               "installs (it runs axor-wrap daemon)")
+    p_service.add_argument("action", choices=["status", "stop", "uninstall"])
     p_host = sub.add_parser("host", help="this laptop's terminal agents on your phone: "
                                          "watch and type into them from the Control Plane")
     p_host.add_argument("action", nargs="?", default="run",
@@ -252,7 +258,28 @@ def _cmd_connect(args: argparse.Namespace) -> int:
           f"only when an operator signed them" if keys else
           "open posture: no operator keys — the plane's word is taken as it is "
           "(add --operator-key OP=HEX to require signatures)")
+    _install_hooks()
+    if not args.no_service:
+        from axor_wrap import service
+
+        service.install_main(service.manager())
     return EXIT_OK
+
+
+def _install_hooks() -> None:
+    """The axor hooks for every coding agent on this machine, user-wide: a
+    session in any repository is governed, and shows on the phone."""
+    from axor_wrap.agents.install import AGENTS, agent_on_path, install, install_mcp
+
+    found = [a for a in AGENTS if agent_on_path(a)]
+    for agent in found:
+        path = install(agent, Path.cwd(), user=True)
+        install_mcp(agent, Path.cwd(), user=True)
+        print(f"{agent}: axor hooks in {path}")
+        if agent == "codex":
+            print("Codex runs new hooks only after you review and trust them: run /hooks in codex.")
+    if not found:
+        print("neither claude nor codex is on PATH: install one, then run this again")
 
 
 def _cmd_disconnect(args: argparse.Namespace) -> int:  # noqa: ARG001
@@ -300,6 +327,12 @@ def _cmd_daemon(args: argparse.Namespace) -> int:  # noqa: ARG001
     from axor_wrap import daemon
 
     return daemon.main()
+
+
+def _cmd_service(args: argparse.Namespace) -> int:
+    from axor_wrap import service
+
+    return service.main(args.action, service.manager())
 
 
 def _cmd_worker(args: argparse.Namespace) -> int:
