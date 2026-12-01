@@ -1,5 +1,29 @@
 # Changelog
 
+## 0.4.5 — 2026-12-01
+
+### Added
+
+- **Trees of agents started from the console.** `axor-wrap worker` runs a
+  `tree_run` job queued from the Control Plane's tree builder: the same plan
+  check as `axor-wrap tree run`, then the tree in the worker's repository,
+  reporting to the plane. The worker's heartbeat says which job kinds it runs,
+  so a plane never hands it one it does not know.
+- **Consumption contracts.** `WrappedToolset` and `wrap_callables` take
+  `field_contracts` / `consumption_attested` and pass them to the kernel; a
+  kernel without contract support is refused at construction.
+
+### Changed
+
+- **A wrapped tool runs with the arguments the kernel judged**
+  (`decision.args`), not the caller's: nothing can change between the check and
+  the call. A contracted tool whose allowed decision carries no arguments is
+  refused, never run on the raw ones.
+- In observe-only mode a denied call still runs the agent's own proposal — the
+  ungoverned arm — and the record keeps both what ran and what was checked
+  (`executed_args`, `enforcement_bypassed`; `call_id` / `arg_bindings` on the
+  trace's `tool_result`).
+
 ## 0.4.4 — 2026-11-30
 
 ### Changed
