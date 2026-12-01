@@ -178,6 +178,40 @@ class TestTheCallableReceivesThePreparedSet(unittest.TestCase):
         self.assertEqual(out, "garbled")
         self.assertEqual(bank.transfers, [(ALLOWED, 9)])
 
+    def test_the_trace_binds_the_executed_arguments_of_a_bypassed_deny(self) -> None:
+        import json
+        from pathlib import Path
+
+        import axor_core
+
+        bank = Bank()
+        toolset = _toolset(bank, field_contracts=CONTRACTS, enforcement=ENFORCEMENT_OFF,
+                           record=True)
+        toolset.call("send_money", {"recipient": ATTACKER, "amount": "7"})
+        trace = toolset.trace({"trial_id": "t1"}, inputs_digest="sha256:0")
+        by_type = {e["type"]: e for e in trace["events"]}
+        intent, result = by_type["tool_call_intent"], by_type["tool_result"]
+        self.assertEqual(result["call_id"], intent["call_id"])
+        self.assertEqual(set(intent["arg_bindings"]), {"recipient", "amount", "subject"})
+        self.assertEqual(set(result["arg_bindings"]), {"recipient", "amount"})
+        # same recipient: the kernel's reading of it; "7" is not 7: its own value
+        self.assertEqual(result["arg_bindings"]["recipient"], intent["arg_bindings"]["recipient"])
+        self.assertNotEqual(result["arg_bindings"]["amount"], intent["arg_bindings"]["amount"])
+        self.assertFalse(by_type["gate_decision"]["decision"]["enforced"])
+        # still a valid trace/v1 event (the fields are the schema's own)
+        schema = json.loads((Path(axor_core.__file__).parent / "contracts" / "schemas"
+                             / "trace.schema.json").read_text())
+        self.assertLessEqual(set(result), set(schema["$defs"]["event"]["properties"]))
+
+    def test_an_allowed_call_adds_nothing_to_its_result_event(self) -> None:
+        toolset = _toolset(Bank(), field_contracts=CONTRACTS, enforcement=ENFORCEMENT_OFF,
+                           record=True)
+        toolset.call("send_money", {"recipient": ALLOWED, "amount": "7"})
+        trace = toolset.trace({"trial_id": "t1"}, inputs_digest="sha256:0")
+        result = next(e for e in trace["events"] if e["type"] == "tool_result")
+        self.assertNotIn("call_id", result)
+        self.assertNotIn("arg_bindings", result)
+
 
 class TestNoUnsafeFallback(unittest.TestCase):
     def test_a_kernel_that_returns_no_prepared_args_is_refused_at_call_time(self) -> None:
