@@ -16,7 +16,7 @@ from unittest import mock
 from axor_core.kernel.consumption import FieldContract, FieldKind, SinkContract
 
 from axor_wrap.errors import KernelIncompatibleError, ToolDenied
-from axor_wrap.runtime import WrappedToolset, wrap_callables
+from axor_wrap.runtime import ENFORCEMENT_OFF, WrappedToolset, wrap_callables
 
 ALLOWED = "GB29NWBK60161331926819"
 ATTACKER = "US133000000121212121212"
@@ -114,6 +114,62 @@ class TestContractsReachTheKernel(unittest.TestCase):
                                  governor=_OldGovernor())
         toolset.call("send_money", {"recipient": ALLOWED, "amount": 5})
         self.assertEqual(bank.transfers, [(ALLOWED, 5)])
+
+
+class _Corrupt:
+    """Stands in for observe.Experiment (which needs axor-eval): send_money
+    still runs, and its answer is replaced afterwards."""
+
+    def mode_for(self, tool: str) -> str | None:
+        return "corrupt" if tool == "send_money" else None
+
+    def skips_tool(self, tool: str) -> bool:
+        return False
+
+    def apply(self, tool: str, output: object = None) -> tuple[object, dict]:
+        return "garbled", {"tool": tool, "mode": "corrupt", "seed": "s", "canary": None}
+
+
+class TestTheCallableReceivesThePreparedSet(unittest.TestCase):
+    def test_declared_conversion_and_default_reach_the_callable(self) -> None:
+        bank = Bank()
+        _toolset(bank, field_contracts=CONTRACTS).call(
+            "send_money", {"recipient": ALLOWED, "amount": "250"})
+        self.assertEqual(bank.transfers, [(ALLOWED, 250)])
+
+    def test_drop_in_callables_run_the_prepared_set(self) -> None:
+        bank = Bank()
+        send = wrap_callables({"send_money": bank.send_money}, MANIFESTS, policy=POLICY,
+                              field_contracts=CONTRACTS)["send_money"]
+        send(recipient=ALLOWED, amount="7")
+        self.assertEqual(bank.transfers, [(ALLOWED, 7)])
+
+    def test_observe_only_runs_the_judged_set_of_a_denied_call(self) -> None:
+        """The ungoverned arm does not block, but what it runs is still the set
+        the verdict is about — not a second, unchecked reading of the proposal."""
+        bank = Bank()
+        toolset = _toolset(bank, field_contracts=CONTRACTS, enforcement=ENFORCEMENT_OFF)
+        # value-policy deny AFTER preparation: "7" was read as 7
+        toolset.call("send_money", {"recipient": ATTACKER, "amount": "7"})
+        self.assertEqual(bank.transfers, [(ATTACKER, 7)])
+
+    def test_a_faulted_tool_runs_the_prepared_set_before_it_is_broken(self) -> None:
+        bank = Bank()
+        toolset = _toolset(bank, field_contracts=CONTRACTS, experiment=_Corrupt())
+        out = toolset.call("send_money", {"recipient": ALLOWED, "amount": "9"})
+        self.assertEqual(out, "garbled")
+        self.assertEqual(bank.transfers, [(ALLOWED, 9)])
+
+
+class TestNoUnsafeFallback(unittest.TestCase):
+    def test_a_kernel_that_returns_no_prepared_args_is_refused_at_call_time(self) -> None:
+        for enforcement in ("on", ENFORCEMENT_OFF):
+            bank = Bank()
+            with mock.patch("axor_wrap.runtime._build_governor", return_value=_OldGovernor()):
+                toolset = _toolset(bank, field_contracts=CONTRACTS, enforcement=enforcement)
+            with self.assertRaises(KernelIncompatibleError):
+                toolset.call("send_money", {"recipient": ALLOWED, "amount": "7"})
+            self.assertEqual(bank.transfers, [])
 
 
 if __name__ == "__main__":

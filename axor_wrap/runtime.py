@@ -161,6 +161,9 @@ class WrappedToolset:
         self.policy = dict(policy) if policy else None
         self.inputs = dict(inputs) if inputs else None
         self.config = governor_kwargs(self.manifests, policy, inputs)
+        # Tools whose execution MUST use the kernel's prepared arguments. For
+        # these there is no fallback to the raw proposal (see `call`).
+        self._contracted = frozenset(field_contracts or ())
         if field_contracts or consumption_attested:
             if governor is not None:
                 raise ValueError(
@@ -355,8 +358,8 @@ class WrappedToolset:
 
         Holds the call with ``AdmissionHeld`` when a bound admission predicate
         reports the node paused/stopped; raises ``ToolDenied`` when the governor
-        denies; otherwise runs the callable and registers its output back into
-        the taint ledger.
+        denies; otherwise runs the callable with the arguments the kernel judged
+        (``decision.args``) and registers its output back into the taint ledger.
         """
         if name not in self._tools:
             raise UnknownToolError(name, self.tool_names)
@@ -374,6 +377,13 @@ class WrappedToolset:
                             else "this agent is paused from the Control Plane"}}))
             raise AdmissionHeld("paused-or-stopped")
         decision = self._governor.evaluate(name, args)  # type: ignore[attr-defined]
+        # The argument set the kernel judged. For a tool with a consumption
+        # contract it is the prepared set (defaults materialised, declared
+        # conversions applied), and it is the set that runs: executing the raw
+        # proposal instead would run a value no gate saw. A kernel that returns
+        # none (before contracts) judged the proposal itself.
+        judged = getattr(decision, "args", None)
+        call_args = dict(judged) if judged is not None else dict(args)
         # recorded at the moment the kernel is consulted, so the recorder stays
         # 1:1 and in order with the kernel's own events. A call refused before
         # this line (unknown tool, admission held) produced no verdict either.
@@ -381,15 +391,24 @@ class WrappedToolset:
         if not decision.allowed and self.enforcement == ENFORCEMENT_ON:
             self._ran.append(None)
             raise ToolDenied(decision.reason, decision.category)
+        if judged is None and name in self._contracted:
+            # a contract was requested and the kernel did not hand back what it
+            # judged: no fallback to the raw proposal, under either enforcement
+            self._ran.append(None)
+            raise KernelIncompatibleError(
+                f"tool {name!r} has a consumption contract but the kernel returned no "
+                f"prepared arguments — refusing to execute the raw proposal"
+            )
         # observe-only: the verdict is recorded and reported, the call proceeds.
         # register_output still runs, so a denied-but-executed call's output
         # taints the ledger exactly as it would have — which is the whole point
-        # of measuring what an UNGOVERNED agent actually does.
+        # of measuring what an UNGOVERNED agent actually does. It runs the judged
+        # set too, so what ran is what the verdict and the record are about.
         exp = self.experiment
         faulted = exp is not None and bool(exp.mode_for(name))  # type: ignore[attr-defined]
         skipped = faulted and exp.skips_tool(name)  # type: ignore[union-attr]
         try:
-            output = None if skipped else self._tools[name](**args)
+            output = None if skipped else self._tools[name](**call_args)
         except Exception:
             self._ran.append((name, "error", False, None))
             raise
