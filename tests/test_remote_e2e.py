@@ -299,10 +299,15 @@ def test_pairing_takes_the_code_and_the_persons_yes(tmp_path: Path) -> None:
     plane.pairings = [_request(phone, "CODE123456")]
     device = pair(plane, MACHINE, "https://plane", host_key=key, code="CODE123456",
                   ask=lambda q: asked.append(q) or "y", say=lambda _s: None)
-    assert device is not None and device.id == phone.id and device.rights == "view"
+    assert device is not None and device.id == phone.id
     assert plane.decisions == [("p-1", "approved")]
     assert e2e.sas(key.public_b64(), phone.pub) in asked[0]
-    assert Devices().load()[phone.id].pub == phone.pub
+    assert "Pair 'iPhone'? It will see, type into and start sessions on this laptop. [y/N]" \
+        in asked[0]
+    # the one yes is all it takes: no grant afterwards on the laptop
+    saved = Devices().load()[phone.id]
+    assert saved.pub == phone.pub and (saved.rights, saved.allow_spawn) == ("control", True)
+    assert all(saved.may(c) for c in ("sync", "text", "keys", "spawn"))
 
 
 def test_pairing_refuses_a_wrong_code_and_a_no(tmp_path: Path) -> None:
