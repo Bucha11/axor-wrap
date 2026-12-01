@@ -150,3 +150,19 @@ def test_a_session_opened_from_the_phone_during_an_eval_still_reports(
                         "profile": None})["ok"]
     assert spawned[0].get(ENV_EVAL_TRIAL) == "0" and ENV_EVAL_TRIAL not in spawned[1]
     assert os.environ.get(ENV_EVAL_TRIAL) is None
+
+
+def test_pairing_a_phone_keeps_the_machines_jobs_on_the_console(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    """The plane takes a heartbeat without jobs as "runs none": the one
+    `host pair` sends is the daemon's."""
+    from axor_wrap.remote import host as host_mod
+
+    connection.save("https://plane.test", "k")
+    plane = _Plane()
+    monkeypatch.setattr("axor_wrap.worker.http_client", lambda url, key: plane)
+    monkeypatch.setattr("axor_wrap.remote.pairing.pair", lambda http, machine, url: None)
+    assert host_mod.pair_main() == 1
+    ((_, path, body),) = plane.calls
+    assert path == "/v1/machines/heartbeat" and body["machine_id"] == host_mod.machine_id()
+    assert body["jobs"] and "repos" in body
