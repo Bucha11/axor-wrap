@@ -205,3 +205,30 @@ def test_connect_where_there_is_no_service_manager_says_the_one_command(
     machine.there = False
     assert main(["connect", plane, "--key", "good"]) == 0
     assert "axor-wrap daemon" in capsys.readouterr().out
+
+
+def test_connect_moves_a_repositorys_own_axor_hooks_to_the_user_wide_ones(
+        plane: str, home: Path, machine: Ctl, capsys: pytest.CaptureFixture[str]) -> None:
+    """Both would run: every call judged, and sent to the plane, twice."""
+    from axor_wrap.agents.install import has_hooks, install
+    from axor_wrap.daemon import repos_path
+
+    here, other = (home / "api").resolve(), home / "web"
+    other.mkdir()
+    for repo in (here, other):
+        install("claude-code", repo)
+    settings = here / ".claude" / "settings.json"
+    data = json.loads(settings.read_text())
+    data["hooks"]["PreToolUse"].insert(0, {"matcher": "Bash", "hooks": [
+        {"type": "command", "command": "my-lint"}]})
+    settings.write_text(json.dumps(data))
+    repos_path().parent.mkdir(parents=True)
+    repos_path().write_text(json.dumps({"repos": [str(other)]}))   # a repository seen before
+    assert main(["connect", plane, "--key", "good", "--no-service"]) == 0
+    assert not has_hooks("claude-code", here) and not has_hooks("claude-code", other)
+    assert has_hooks("claude-code", home, user=True)
+    kept = json.loads(settings.read_text())["hooks"]
+    assert kept == {"PreToolUse": [{"matcher": "Bash", "hooks": [
+        {"type": "command", "command": "my-lint"}]}]}
+    out = capsys.readouterr().out
+    assert f"moved the axor hooks of {here}" in out and f"moved the axor hooks of {other}" in out
