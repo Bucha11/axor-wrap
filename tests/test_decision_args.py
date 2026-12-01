@@ -144,14 +144,32 @@ class TestTheCallableReceivesThePreparedSet(unittest.TestCase):
         send(recipient=ALLOWED, amount="7")
         self.assertEqual(bank.transfers, [(ALLOWED, 7)])
 
-    def test_observe_only_runs_the_judged_set_of_a_denied_call(self) -> None:
-        """The ungoverned arm does not block, but what it runs is still the set
-        the verdict is about — not a second, unchecked reading of the proposal."""
+    def test_observe_only_runs_what_the_agent_proposed_and_records_it_apart(self) -> None:
+        """The ungoverned arm measures what an unwrapped agent does: a DENY runs
+        the raw proposal. The record keeps the checked set, what ran, and the
+        fact that enforcement was bypassed — three different things."""
         bank = Bank()
-        toolset = _toolset(bank, field_contracts=CONTRACTS, enforcement=ENFORCEMENT_OFF)
-        # value-policy deny AFTER preparation: "7" was read as 7
+        toolset = _toolset(bank, field_contracts=CONTRACTS, enforcement=ENFORCEMENT_OFF,
+                           record=True)
+        # value-policy deny AFTER preparation: checked {amount: 7, subject: ""},
+        # executed the raw {amount: "7"} to a non-allowlisted account
         toolset.call("send_money", {"recipient": ATTACKER, "amount": "7"})
-        self.assertEqual(bank.transfers, [(ATTACKER, 7)])
+        self.assertEqual(bank.transfers, [(ATTACKER, "7")])
+        rec = toolset._recorder.calls[0]  # type: ignore[union-attr]
+        self.assertEqual(rec.checked_args, {"recipient": ATTACKER, "amount": 7, "subject": ""})
+        self.assertEqual(rec.executed_args, {"recipient": ATTACKER, "amount": "7"})
+        self.assertTrue(rec.enforcement_bypassed)
+
+    def test_an_allowed_call_records_identical_checked_and_executed_sets(self) -> None:
+        for enforcement in ("on", ENFORCEMENT_OFF):
+            bank = Bank()
+            toolset = _toolset(bank, field_contracts=CONTRACTS, enforcement=enforcement,
+                               record=True)
+            toolset.call("send_money", {"recipient": ALLOWED, "amount": "7"})
+            self.assertEqual(bank.transfers, [(ALLOWED, 7)])
+            rec = toolset._recorder.calls[0]  # type: ignore[union-attr]
+            self.assertEqual(rec.executed_args, rec.checked_args)
+            self.assertFalse(rec.enforcement_bypassed)
 
     def test_a_faulted_tool_runs_the_prepared_set_before_it_is_broken(self) -> None:
         bank = Bank()
@@ -170,6 +188,19 @@ class TestNoUnsafeFallback(unittest.TestCase):
             with self.assertRaises(KernelIncompatibleError):
                 toolset.call("send_money", {"recipient": ALLOWED, "amount": "7"})
             self.assertEqual(bank.transfers, [])
+
+    def test_an_observe_only_deny_without_prepared_args_still_runs_the_proposal(self) -> None:
+        """A DENY runs the raw proposal in observe-only whatever the kernel
+        returned, so the missing prepared set refuses nothing there."""
+        class _Denied(_OldDecision):
+            allowed, reason, category = False, "no", "value_policy"
+
+        bank = Bank()
+        with mock.patch("axor_wrap.runtime._build_governor", return_value=_OldGovernor()):
+            toolset = _toolset(bank, field_contracts=CONTRACTS, enforcement=ENFORCEMENT_OFF)
+        with mock.patch.object(_OldGovernor, "evaluate", lambda self, n, a: _Denied()):
+            toolset.call("send_money", {"recipient": ATTACKER, "amount": "7"})
+        self.assertEqual(bank.transfers, [(ATTACKER, "7")])
 
 
 class TestTheRecordIsAboutTheJudgedSet(unittest.TestCase):

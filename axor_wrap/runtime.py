@@ -392,7 +392,7 @@ class WrappedToolset:
         if not decision.allowed and self.enforcement == ENFORCEMENT_ON:
             self._ran.append(None)
             raise ToolDenied(decision.reason, decision.category)
-        if judged is None and name in self._contracted:
+        if judged is None and decision.allowed and name in self._contracted:
             # a contract was requested and the kernel did not hand back what it
             # judged: no fallback to the raw proposal, under either enforcement
             self._ran.append(None)
@@ -403,13 +403,16 @@ class WrappedToolset:
         # observe-only: the verdict is recorded and reported, the call proceeds.
         # register_output still runs, so a denied-but-executed call's output
         # taints the ledger exactly as it would have — which is the whole point
-        # of measuring what an UNGOVERNED agent actually does. It runs the judged
-        # set too, so what ran is what the verdict and the record are about.
+        # of measuring what an UNGOVERNED agent actually does. A DENY therefore
+        # runs what the agent proposed (an unwrapped agent's call), recorded
+        # apart from the checked set; an ALLOW runs the checked set.
+        bypassed = not decision.allowed
+        executed_args = dict(args) if bypassed else call_args
         exp = self.experiment
         faulted = exp is not None and bool(exp.mode_for(name))  # type: ignore[attr-defined]
         skipped = faulted and exp.skips_tool(name)  # type: ignore[union-attr]
         try:
-            output = None if skipped else self._tools[name](**call_args)
+            output = None if skipped else self._tools[name](**executed_args)
         except Exception:
             self._ran.append((name, "error", False, None))
             raise
@@ -425,6 +428,8 @@ class WrappedToolset:
                           len(getattr(self._governor, "trace_events", ())) > before, fault))
         if recorded is not None:
             recorded.executed, recorded.result = True, output
+            recorded.executed_args = executed_args
+            recorded.enforcement_bypassed = bypassed
         return output
 
     def trace(

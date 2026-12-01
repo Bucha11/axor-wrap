@@ -73,9 +73,22 @@ class RecordedCall:
     """
 
     tool: str
+    # The arguments the kernel CHECKED (``decision.args`` — prepared under a
+    # consumption contract). Kept under its original name: every consumer of a
+    # recorded call reads it as the arguments the verdict is about.
     args: dict[str, Any]
     executed: bool = False
     result: Any = None
+    # What actually ran, when something ran. Equal to ``args`` after an ALLOW. An
+    # observe-only arm that executes a DENY runs the agent's raw proposal instead,
+    # and ``enforcement_bypassed`` marks that: the effect then belongs to
+    # ``executed_args``, not to the checked set.
+    executed_args: dict[str, Any] | None = None
+    enforcement_bypassed: bool = False
+
+    @property
+    def checked_args(self) -> dict[str, Any]:
+        return self.args
 
 
 EVERY_INTENT = "every_intent"
