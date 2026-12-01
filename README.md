@@ -139,9 +139,9 @@ governed = wrap_callables(tools, manifests, enforcement="off", node_id="scenario
 Both CLIs run a command before and after every tool call. Point it at axor:
 
 ```bash
-axor-wrap agents install claude-code     # writes .claude/settings.json hooks
+axor-wrap connect https://cp.example --key ak_…   # with a Control Plane: once per machine
+axor-wrap agents install claude-code     # without one: writes .claude/settings.json hooks
 axor-wrap agents install codex           # writes .codex/hooks.json; trust it with /hooks
-axor-wrap connect https://cp.example --key ak_…   # optional, once per machine
 ```
 
 `connect` checks the address and the key against the plane and saves them in
@@ -149,6 +149,43 @@ axor-wrap connect https://cp.example --key ak_…   # optional, once per machine
 reads it: the sidecar, `skill share` / `skill try`, `tree run`, axor-eval's
 `--plane`. `AXOR_PLANE_URL` / `AXOR_INGEST_KEY` still override it for one run.
 `axor-wrap connect` alone says where it reports; `axor-wrap disconnect` forgets.
+
+### This machine from the Control Plane
+
+`connect` sets the machine up in the same step, so that everything after it is
+done from the Control Plane's console (a phone will do):
+
+- the axor hooks (and `axor_pair`) user-wide, for `claude` and `codex` —
+  whichever is on PATH (Codex still asks you to trust them with `/hooks`);
+- `axor-wrap daemon` as your background service, started now and at every
+  login: a systemd user unit (`~/.config/systemd/user/axor-wrap.service`) on
+  Linux, a LaunchAgent (`~/Library/LaunchAgents/net.useaxor.axor-wrap.plist`)
+  on macOS; its log is `~/.axor/daemon.log`. Where there is neither (WSL
+  without systemd, a container) it says so: run `axor-wrap daemon` yourself.
+  `--no-service` leaves it out; `axor-wrap service status|stop|uninstall`.
+
+Running `connect` again updates all of it. The daemon is the remote-sessions
+host — your agents' sessions on the phone, typed into and started from there —
+and the job worker, for every repository the machine knows: the one `connect`
+ran in (where a job that names none runs) and each one an agent session worked
+in. From the console you run in them a tree of agents, a skill eval, a context
+health check, or a skill's check, dry run and share (a skill of the
+repository's `.claude/skills`). A job runs only in a repository the machine
+named itself.
+
+Pairing a phone is the one other command, once per phone:
+
+```bash
+axor-wrap host pair      # shows a link (a QR with qrcode installed) and a short code
+```
+
+The phone shows the same code; you answer `y` once, and the phone may see,
+type into and start sessions on this laptop — no other step. From the console
+a paired device can take rights away (its own or another device's: watch only,
+no new sessions, unpaired), never add them; that is done here, with
+`axor-wrap host devices grant <id> view|control [--allow-spawn]` /
+`revoke <id>`. `axor-wrap host run` and `axor-wrap worker` still run one half
+each, in the foreground.
 
 Every hook goes to one sidecar per repository (started on first use, gone after
 30 idle minutes). It holds the kernel's per-call governor for each agent

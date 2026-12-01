@@ -1,14 +1,17 @@
 """`axor-wrap worker`: run, in this repository, the jobs you queue from the UI.
 
-Started by hand in a repository, it stays in the foreground: it tells the
-Control Plane it is on line (a heartbeat with the agents it can run), asks for
-the jobs its owner queued for it, and runs them one at a time: a skill eval —
+`axor-wrap daemon` (axor_wrap.daemon) runs it for the whole machine, in the
+background; started by hand in a repository, it serves that one and stays in
+the foreground. It tells the Control Plane it is on line (a heartbeat with the
+agents it can run), asks for the jobs its owner queued for it, and runs them
+one at a time: a skill eval —
 the coding agent with the skill and without it, a few times each, judged by the
 task's "done when" command, the report posted back to the plane — a tree of
 agents, run as `axor-wrap tree run` runs an axor.tree.yaml, which shows itself
 under Agents → agent trees as it goes — or a context health check of this
 repository's setup, run as `python -m axor_eval.setup_health run … --plane`
-runs one, its report on Context health.
+runs one, its report on Context health — or a skill's check, dry run or
+upload, as `axor-wrap skill check|try|share` does it.
 
 It says in its heartbeat which kinds of job it runs, and takes no other: a job
 of a kind it does not know is left on the plane, never claimed. It says which
