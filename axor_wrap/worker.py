@@ -11,7 +11,10 @@ repository's setup, run as `python -m axor_eval.setup_health run … --plane`
 runs one, its report on Context health.
 
 It says in its heartbeat which kinds of job it runs, and takes no other: a job
-of a kind it does not know is left on the plane, never claimed.
+of a kind it does not know is left on the plane, never claimed. It says which
+repositories it serves too, with the skills in each (``.claude/skills``): a job
+may name one of them (``"repo": <path>``) and runs there; a path it did not
+name is refused. A job that names none runs in its default repository.
 
 It runs only what its owner queued. The plane offers a machine nothing else —
 a job is a coding agent with permissions bypassed and a shell command, and no
@@ -30,6 +33,7 @@ import hashlib
 import importlib
 import json
 import os
+import re
 import shutil
 import socket
 import sys
@@ -48,9 +52,15 @@ KEEPALIVE_S = 60.0
 _TIMEOUT_S = 30.0
 AGENT_BINARIES = {"claude-code": "claude", "codex": "codex"}
 _INSTALL_HINT = "pip install 'axor-wrap[eval]'"
-KINDS = ("skill_eval", "tree_run", "setup_health")
+KINDS = ("skill_eval", "tree_run", "setup_health", "skill_check", "skill_try", "skill_share")
 # the kinds that run through axor-eval, and the module each needs
 _EVAL_KINDS = {"skill_eval": "axor_eval.skills", "setup_health": "axor_eval.setup_health"}
+# every kind that needs a module this install may not have
+_NEEDS = {**_EVAL_KINDS, "skill_share": "httpx"}
+SKILL_KINDS = ("skill_check", "skill_try", "skill_share")
+MAX_HEALTH_TRIALS = 10
+# a skill is a folder name under .claude/skills: no path, no ..
+_SKILL = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,99}$")
 
 
 class WorkerError(RuntimeError):
@@ -105,9 +115,33 @@ def _importable(module: str) -> bool:
 
 
 def kinds_here() -> list[str]:
-    """The kinds of job this worker runs: a tree always; a skill eval and a
-    context health check with an axor-eval that has them."""
-    return [k for k in KINDS if k not in _EVAL_KINDS or _importable(_EVAL_KINDS[k])]
+    """The kinds of job this worker runs: a tree and a skill's check and dry
+    run always; a skill eval and a context health check with an axor-eval
+    that has them; sharing a skill with httpx."""
+    return [k for k in KINDS if k not in _NEEDS or _importable(_NEEDS[k])]
+
+
+def skills_in(repo: Path) -> list[str]:
+    """The skills in a repository: the folders under .claude/skills with a SKILL.md."""
+    base = repo / ".claude" / "skills"
+    try:
+        folders = sorted(p for p in base.iterdir() if p.is_dir() and _SKILL.match(p.name))
+    except OSError:
+        return []
+    return [p.name for p in folders
+            if any(f.name.lower() == "skill.md" for f in p.iterdir() if f.is_file())]
+
+
+def skill_folder(repo: Path, name: Any) -> Path:  # noqa: ANN401 - from the job's spec
+    """The folder of the skill a job names, inside the repository's
+    .claude/skills and nowhere else."""
+    if not isinstance(name, str) or not _SKILL.match(name) or ".." in name:
+        raise ValueError(f"a skill is a folder name under .claude/skills, not {str(name)[:80]!r}")
+    base = (repo / ".claude" / "skills").resolve()
+    folder = (base / name).resolve()
+    if folder.parent != base or not folder.is_dir():
+        raise ValueError(f"no skill {name!r} in {repo}/.claude/skills")
+    return folder
 
 
 def _say(text: str) -> None:
@@ -150,13 +184,18 @@ def run_setup_health(job: dict, root: Path, on_run: Callable[[Any], None],
     from axor_eval.setup_health.probes import PROBES
     from axor_eval.setup_health.setup import PlaneMemoryError, memory_from_plane
 
+    agent, trials = job["spec"].get("agent", "claude-code"), job["spec"].get("trials")
+    if agent not in AGENT_BINARIES:
+        raise ValueError(f"agent is one of {', '.join(AGENT_BINARIES)}")
+    if trials is not None and (not isinstance(trials, int) or isinstance(trials, bool)
+                               or not 1 <= trials <= MAX_HEALTH_TRIALS):
+        raise ValueError(f"trials is 1 to {MAX_HEALTH_TRIALS}")
     # the spec file the CLI reads: this repository, the agent; read at once
     with tempfile.TemporaryDirectory(prefix="axor-health-") as tmp:
         spec_file = Path(tmp) / "setup-health.json"
-        spec_file.write_text(json.dumps({"repo": str(root.resolve()),
-                                         "agent": job["spec"].get("agent", "claude-code")}),
+        spec_file.write_text(json.dumps({"repo": str(root.resolve()), "agent": agent}),
                              encoding="utf-8")
-        spec = load_spec(spec_file, trials=job["spec"].get("trials"))
+        spec = load_spec(spec_file, trials=trials)
     baseline = _baseline_from_plane(plane_url, key)
     try:
         memory = memory_from_plane(spec.repo, plane_url, key)
@@ -166,6 +205,34 @@ def run_setup_health(job: dict, root: Path, on_run: Callable[[Any], None],
     on_start(sum(p.family in spec.families for p in PROBES) * spec.trials)
     report = to_json(run_check(spec, baseline=baseline, on_run=on_run, memory=memory))
     return post_to_plane(report, plane_url, key)
+
+
+def run_skill_job(job: dict, root: Path, plane_url: str, key: str) -> dict:
+    """A skill job, as its `axor-wrap skill` command does it; what the command
+    prints with --json, for the job's result. skill_check reads the folder,
+    skill_try runs the agent once with it on a copy (the session shows on the
+    plane as skill-try.<agent>.<skill>.<id>), skill_share uploads it for the
+    team to turn on."""
+    from axor_wrap.agents.skills import check, read_folder, share, try_skill
+
+    spec = job.get("spec") or {}
+    folder = skill_folder(root, spec.get("skill"))
+    files = read_folder(folder)
+    report = check(files).as_dict()
+    if job["kind"] == "skill_check":
+        return report
+    if job["kind"] == "skill_share":
+        answer = share(folder, files, plane_url, key)
+        if "error" in answer:
+            raise RuntimeError(answer["error"])
+        return {"name": answer.get("name"), "version": answer.get("version"),
+                "live_version": answer.get("live_version"), "check": report}
+    agent = spec.get("agent") or "claude-code"
+    if agent not in AGENT_BINARIES:
+        raise ValueError(f"agent is one of {', '.join(AGENT_BINARIES)}")
+    result = try_skill(folder, agent=agent, repo=root)
+    return {"node_id": result.node_id, "returncode": result.returncode,
+            "answer": result.answer, "report": result.report, "check": report}
 
 
 def run_tree_job(job: dict, root: Path, plane_url: str, key: str, *,
@@ -212,31 +279,67 @@ def _trial_env():  # noqa: ANN202
 
 
 class Worker:
-    def __init__(self, http: Http, root: Path, *, plane_url: str, key: str,
+    """``root`` is the repository a job runs in when it names none (None: a
+    job must name one); ``repos`` the repositories it serves (default: root
+    alone); ``machine`` the id it reports as (default: root on this host)."""
+
+    def __init__(self, http: Http, root: Path | None, *, plane_url: str, key: str,
                  run: Callable[..., str] = run_skill_eval,
                  run_tree: Callable[..., str] = run_tree_job,
                  run_health: Callable[..., str] = run_setup_health,
+                 run_skill: Callable[..., dict] = run_skill_job,
                  kinds: list[str] | None = None,
+                 machine: str | None = None,
+                 repos: Callable[[], list[Path]] | None = None,
                  sleep: Callable[[float], None] = time.sleep) -> None:
         self.http = http
         self.root = root
-        self.machine = machine_id(root)
+        self.machine = machine or machine_id(root or Path.cwd())
         self.plane_url = plane_url
         self.key = key
         self.run = run
         self.run_tree = run_tree
         self.run_health = run_health
+        self.run_skill = run_skill
         self.kinds = kinds_here() if kinds is None else kinds
+        self._repos = repos or (lambda: [root.resolve()] if root else [])
+        self._labels: dict[str, str] = {}
         self.sleep = sleep
         self._passed: set[str] = set()
 
-    def heartbeat(self) -> None:
+    def _label(self, path: Path) -> str:
         from axor_wrap.agents.repo import repo_identity
 
-        _, label = repo_identity(str(self.root))
+        if str(path) not in self._labels:
+            self._labels[str(path)] = repo_identity(str(path))[1]
+        return self._labels[str(path)]
+
+    def repos(self) -> list[dict]:
+        """The repositories this worker serves, as its heartbeat says them."""
+        return [{"path": str(p), "label": self._label(p), "skills": skills_in(p)}
+                for p in self._repos()]
+
+    def heartbeat(self) -> None:
         self.http("POST", "/v1/machines/heartbeat", {
-            "machine_id": self.machine, "host": socket.gethostname(), "repo": label,
-            "agents": agents_here(), "jobs": self.kinds})
+            "machine_id": self.machine, "host": socket.gethostname(),
+            "repo": self._label(self.root.resolve()) if self.root else "",
+            "agents": agents_here(), "jobs": self.kinds, "repos": self.repos()})
+
+    def repo_for(self, spec: dict) -> Path:
+        """Where a job runs: the repository it names, if this worker serves
+        it; else the default one."""
+        named = spec.get("repo")
+        if named in (None, "", "."):
+            if self.root is None:
+                raise ValueError("the job names no repository, and this machine has no "
+                                 "default one (`axor-wrap connect` was not run in one)")
+            return self.root
+        if not isinstance(named, str) or not os.path.isabs(named):
+            raise ValueError(f"a job's repo is an absolute path, not {str(named)[:200]!r}")
+        path = os.path.normpath(named)
+        if path not in (str(p) for p in self._repos()):
+            raise ValueError(f"{path} is not a repository this machine serves")
+        return Path(path)
 
     def jobs(self) -> list[dict]:
         """The jobs queued here of a kind this worker runs; any other is left
@@ -258,11 +361,18 @@ class Worker:
         """Claim and run one job; its end state."""
         job_id = job["job_id"]
         spec = job.get("spec") or {}
-        tree = job.get("kind") == "tree_run"
-        health = job.get("kind") == "setup_health"
-        _say(f"\n▶ job {job_id} from {job.get('created_by') or 'you'}: "
-             f"{'a tree of agents' if tree else 'a context health check' if health else 'skill eval'}")
-        if health:
+        kind = job.get("kind") or "skill_eval"
+        tree = kind == "tree_run"
+        health = kind == "setup_health"
+        what = "a tree of agents" if tree else "a context health check" if health \
+            else kind.replace("_", " ")
+        _say(f"\n▶ job {job_id} from {job.get('created_by') or 'you'}: {what}")
+        if spec.get("repo") not in (None, "", "."):
+            _say(f"  in {spec.get('repo')}")
+        if kind in SKILL_KINDS:
+            _say(f"  skill {spec.get('skill')}"
+                 + (f" · agent {spec.get('agent') or 'claude-code'}" if kind == "skill_try" else ""))
+        elif health:
             _say(f"  this repository's setup · agent {spec.get('agent')} · "
                  f"{spec.get('trials')} runs per test")
         elif tree:
@@ -343,19 +453,29 @@ class Worker:
             _say(f"  tree {tree_run} — under Agents → agent trees as it goes")
             send()
 
-        end, eval_id, error = "failed", None, ""
+        end, eval_id, error, result = "failed", None, "", None
         try:
+            root = self.repo_for(spec)
+            # the repository is where it runs, not part of what runs
+            if "repo" in spec:
+                job = {**job, "spec": {k: v for k, v in spec.items() if k != "repo"}}
+                if kind == "skill_eval":
+                    job["spec"]["repo"] = "."
             if tree:
-                self.run_tree(job, self.root, self.plane_url, self.key, on_start=on_tree)
+                self.run_tree(job, root, self.plane_url, self.key, on_start=on_tree)
             elif health:
                 with _trial_env():
-                    eval_id = self.run_health(job, self.root, on_health_run, self.plane_url,
+                    eval_id = self.run_health(job, root, on_health_run, self.plane_url,
                                               self.key, on_start=on_start)
+            elif kind in SKILL_KINDS:
+                result = self.run_skill(job, root, self.plane_url, self.key)
             else:
                 with _trial_env():
-                    eval_id = self.run(job, self.root, on_trial, self.plane_url, self.key,
+                    eval_id = self.run(job, root, on_trial, self.plane_url, self.key,
                                        on_start=on_start)
             end = "done"
+            if result is not None and result.get("returncode"):
+                end, error = "failed", f"the agent exited {result['returncode']}"
         except Cancelled:
             end, error = "cancelled", "cancelled from the Control Plane"
         except KeyboardInterrupt:
@@ -368,6 +488,8 @@ class Worker:
             body: dict[str, Any] = {"state": end, "error": error}
             if eval_id:
                 body["eval_id"] = eval_id
+            if result is not None:
+                body["result"] = result
             with contextlib.suppress(WorkerError):
                 self.http("POST", self._path(job_id, "complete"), body)
             _say(f"■ job {job_id}: {end}" + (f" · {error}" if error else "")

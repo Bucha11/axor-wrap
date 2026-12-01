@@ -346,11 +346,7 @@ def _cmd_skill(args: argparse.Namespace) -> int:
 def _share_skill(path: Path, files: list[tuple[str, str]], report: dict) -> int:
     """Upload a skill folder to the Control Plane, where someone can turn it
     on for the team: every developer's sidecar then installs it."""
-    import asyncio
-
-    from axor_wrap.agents.skills import skill_name
-    from axor_wrap.plane.client import PlaneClient
-    from axor_wrap.plane.session import PlaneSession
+    from axor_wrap.agents.skills import share, skill_name
 
     _print_skill_report(report)
     from axor_wrap import connection
@@ -360,10 +356,7 @@ def _share_skill(path: Path, files: list[tuple[str, str]], report: dict) -> int:
         print(f"error: {NOT_CONNECTED}", file=sys.stderr)
         return EXIT_EMPTY
     name = skill_name(path)
-    client = PlaneClient(url, PlaneSession(node_id="skill-share"),
-                         ingest_key=connection.ingest_key())
-    answer = asyncio.run(client.post_skill_bundle(
-        name, [{"path": p, "content": c} for p, c in files]))
+    answer = share(path, files, url, connection.ingest_key())
     if "error" in answer:
         print(f"error: {answer['error']}", file=sys.stderr)
         return EXIT_EMPTY

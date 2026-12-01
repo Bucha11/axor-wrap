@@ -357,6 +357,19 @@ def skill_name(folder: Path) -> str:
     return folder.resolve().name
 
 
+def share(folder: Path, files: list[tuple[str, str]], plane_url: str, key: str | None) -> dict:
+    """Upload a skill folder to the Control Plane, where someone can turn it
+    on for the team: the plane's answer, or ``{"error": ...}``."""
+    import asyncio
+
+    from axor_wrap.plane.client import PlaneClient
+    from axor_wrap.plane.session import PlaneSession
+
+    client = PlaneClient(plane_url, PlaneSession(node_id="skill-share"), ingest_key=key)
+    return asyncio.run(client.post_skill_bundle(
+        skill_name(folder), [{"path": p, "content": c} for p, c in files]))
+
+
 @dataclass
 class TryResult:
     node_id: str
