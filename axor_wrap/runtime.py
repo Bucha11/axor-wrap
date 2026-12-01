@@ -385,9 +385,10 @@ class WrappedToolset:
         judged = getattr(decision, "args", None)
         call_args = dict(judged) if judged is not None else dict(args)
         # recorded at the moment the kernel is consulted, so the recorder stays
-        # 1:1 and in order with the kernel's own events. A call refused before
-        # this line (unknown tool, admission held) produced no verdict either.
-        recorded = self._recorder.evaluated(name, args) if self._recorder else None
+        # 1:1 and in order with the kernel's own events — and with the argument
+        # set those events name. A call refused before this line (unknown tool,
+        # admission held) produced no verdict either.
+        recorded = self._recorder.evaluated(name, call_args) if self._recorder else None
         if not decision.allowed and self.enforcement == ENFORCEMENT_ON:
             self._ran.append(None)
             raise ToolDenied(decision.reason, decision.category)

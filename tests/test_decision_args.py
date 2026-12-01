@@ -172,5 +172,16 @@ class TestNoUnsafeFallback(unittest.TestCase):
             self.assertEqual(bank.transfers, [])
 
 
+class TestTheRecordIsAboutTheJudgedSet(unittest.TestCase):
+    def test_the_recorded_arguments_are_the_judged_ones(self) -> None:
+        bank = Bank()
+        toolset = _toolset(bank, field_contracts=CONTRACTS, record=True)
+        toolset.call("send_money", {"recipient": ALLOWED, "amount": "3"})
+        recorded = toolset._recorder.calls[0]  # type: ignore[union-attr]
+        self.assertEqual(recorded.args, {"recipient": ALLOWED, "amount": 3, "subject": ""})
+        kernel_args = toolset.trace_events[0].payload["args"]  # type: ignore[attr-defined]
+        self.assertEqual(kernel_args, recorded.args)
+
+
 if __name__ == "__main__":
     unittest.main()
