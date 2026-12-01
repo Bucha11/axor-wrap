@@ -63,8 +63,10 @@ class Host:
                  spawner: spawn.Spawner | None = None,
                  devices: devices_mod.Devices | None = None,
                  host_key: devices_mod.HostKey | None = None,
-                 plaintext: bool | None = None) -> None:
+                 plaintext: bool | None = None,
+                 beat: Callable[[], None] | None = None) -> None:
         self.http = http
+        self._beat = beat
         self.machine = machine or machine_id()
         self.backends = list(backends) if backends is not None else [
             b for b in terminal.backends() if b.available()]
@@ -105,6 +107,9 @@ class Host:
 
     # ── the plane ────────────────────────────────────────────────────────────
     def heartbeat(self) -> None:
+        if self._beat is not None:
+            self._beat()        # axor-wrap daemon: the worker's, which names its jobs
+            return
         self.http("POST", "/v1/machines/heartbeat", {
             "machine_id": self.machine, "host": socket.gethostname()[:120], "repo": "",
             "agents": [a for a, b in AGENT_BINARIES.items() if _which(b)]})
@@ -386,7 +391,14 @@ class Host:
             recent, panes = list(self.recent), list(self.panes.values())
         asked = command.get("terminal") if isinstance(command.get("terminal"), str) else None
         name = self.spawner.choose(asked, recent)
-        self.spawner.spawn(name, str(agent), cwd, argv, prof["env"], panes)
+        from axor_wrap.agents.sidecar import ENV_EVAL_TRIAL
+
+        env = dict(prof["env"])
+        if os.environ.get(ENV_EVAL_TRIAL):
+            # a skill eval runs in this process (axor-wrap daemon): a session
+            # opened meanwhile is real work, and reports to the plane
+            env[ENV_EVAL_TRIAL] = "0"
+        self.spawner.spawn(name, str(agent), cwd, argv, env, panes)
 
     def poll_inbox(self) -> list[dict[str, Any]]:
         got = self.http("GET", f"/v1/remote/hosts/{self.machine}/inbox"
@@ -544,8 +556,14 @@ def pair_main(url: str | None = None) -> int:
         _say("not connected — run `axor-wrap connect <plane-url> --key <key>` first")
         return 2
     http = http_client(plane, key)
-    host = Host(http, backends=[])
-    host.heartbeat()          # the plane binds this machine to your account first
+    from axor_wrap.daemon import machine_worker
+
+    machine = machine_id()
+    # the plane binds this machine to your account first; the daemon's
+    # heartbeat, so the jobs it runs stay on the console
+    host = Host(http, machine=machine, backends=[],
+                beat=machine_worker(http, plane, key, machine).heartbeat)
+    host.heartbeat()
     try:
         device = pairing.pair(http, host.machine, url or plane)
     except KeyboardInterrupt:

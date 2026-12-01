@@ -1,0 +1,152 @@
+"""`axor-wrap daemon`: the host and the worker in one process, for the whole
+machine — every repository it knows, one heartbeat naming its jobs."""
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+from pathlib import Path
+
+import pytest
+
+from axor_wrap import connection, daemon
+from axor_wrap.agents.events import parse_event
+from axor_wrap.remote import profiles, registry
+from axor_wrap.remote.host import Host
+
+
+@pytest.fixture(autouse=True)
+def _dirs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv(registry.ENV_DIR, str(tmp_path / "host"))
+    monkeypatch.setenv(profiles.ENV_FILE, str(tmp_path / "profiles.json"))
+    monkeypatch.delenv("AXOR_PLANE_URL", raising=False)
+    monkeypatch.delenv("AXOR_INGEST_KEY", raising=False)
+
+
+def _git_repo(path: Path) -> Path:
+    path.mkdir(parents=True)
+    subprocess.run(["git", "init", "-q"], cwd=path, check=True)
+    return path.resolve()
+
+
+def _session(cwd: Path, session: str) -> None:
+    registry.record(parse_event("claude-code", {"hook_event_name": "Stop", "session_id": session,
+                                                "cwd": str(cwd)}), {"HOME": "/h"})
+
+
+def test_the_repositories_are_connects_and_each_one_a_session_ran_in(tmp_path: Path) -> None:
+    home, api, web = (_git_repo(tmp_path / n) for n in ("home", "api", "web"))
+    connection.save("https://plane.test", "k", repo=str(home))
+    (api / "src").mkdir()
+    _session(api / "src", "s1")                  # a subfolder: its repository
+    _session(web, "s2")
+    _session(tmp_path / "gone", "s3")           # no folder any more
+    found = daemon.known_repos()
+    assert found[0] == home and sorted(found[1:]) == [api, web]   # connect's first
+
+
+def test_a_repository_seen_once_stays_while_its_folder_is_there(tmp_path: Path) -> None:
+    api, web = _git_repo(tmp_path / "api"), _git_repo(tmp_path / "web")
+    _session(api, "s1")
+    _session(web, "s2")
+    assert sorted(daemon.known_repos()) == [api, web]
+    # the sessions are gone from the registry (a day old); the repositories stay
+    asked = []
+    assert sorted(daemon.known_repos(sessions=list, toplevel=asked.append)) == [api, web]
+    assert asked == []
+    subprocess.run(["rm", "-rf", str(web)], check=True)
+    assert daemon.known_repos(sessions=list) == [api]
+    assert json.loads(daemon.repos_path().read_text()) == {"repos": [str(api)]}
+
+
+def test_a_session_inside_a_known_repository_costs_no_git(tmp_path: Path) -> None:
+    api = _git_repo(tmp_path / "api")
+    connection.save("https://plane.test", "k", repo=str(api))
+    (api / "deep").mkdir()
+    asked = []
+    out = daemon.known_repos(sessions=lambda: [{"cwd": str(api / "deep")}],
+                             toplevel=lambda c: asked.append(c) or "")
+    assert out == [api] and asked == []
+
+
+class _Plane:
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, str, dict | None]] = []
+
+    def __call__(self, method: str, path: str, body: dict | None = None) -> dict:
+        self.calls.append((method, path, body))
+        return {}
+
+
+def test_one_heartbeat_names_the_machine_its_jobs_and_repositories(tmp_path: Path) -> None:
+    api = _git_repo(tmp_path / "api")
+    skill = api / ".claude" / "skills" / "changelog"
+    skill.mkdir(parents=True)
+    (skill / "SKILL.md").write_text("---\nname: changelog\n---\n")
+    connection.save("https://plane.test", "k", repo=str(api))
+    plane = _Plane()
+    worker = daemon.machine_worker(plane, "https://plane.test", "k", "h-laptop")
+    host = Host(plane, machine="h-laptop", backends=[], plaintext=True, beat=worker.heartbeat)
+    host.heartbeat()
+    ((_, path, body),) = plane.calls
+    assert path == "/v1/machines/heartbeat"
+    assert body["machine_id"] == "h-laptop" and body["jobs"] == worker.kinds
+    assert body["repos"] == [{"path": str(api), "label": "api", "skills": ["changelog"]}]
+    assert worker.root == api            # a job that names none runs where connect ran
+
+
+def test_without_connect_the_daemon_says_how(capsys: pytest.CaptureFixture[str]) -> None:
+    assert daemon.main() == 2
+    assert "axor-wrap connect" in capsys.readouterr().err
+
+
+def test_the_worker_starts_again_after_the_plane_failed_it(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    import threading
+
+    from axor_wrap.worker import WorkerError
+
+    stop = threading.Event()
+    tries = []
+
+    class Flaky:
+        def loop(self) -> None:
+            tries.append(1)
+            if len(tries) == 3:
+                stop.set()
+            raise WorkerError("HTTP 502")
+
+    monkeypatch.setattr(daemon, "RETRY_FIRST_S", 0.0)
+    daemon._work(Flaky(), stop)
+    assert len(tries) == 3
+
+
+def test_a_session_opened_from_the_phone_during_an_eval_still_reports(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    """The eval's trial marker is set in this process while a job runs: a
+    session the phone opens meanwhile must not inherit it."""
+    from axor_wrap.agents.sidecar import ENV_EVAL_TRIAL
+
+    spawned = []
+
+    class Spawner:
+        conf: dict = {}
+
+        def choose(self, asked: object, recent: object) -> str:
+            return "wezterm"
+
+        def spawn(self, name: str, agent: str, cwd: str, argv: list, env: dict,
+                  panes: list) -> None:
+            spawned.append(env)
+
+    host = Host(_Plane(), machine="h-laptop", backends=[], plaintext=True,
+                load_profiles=lambda: None, isdir=lambda p: True, spawner=Spawner())
+    monkeypatch.setenv(ENV_EVAL_TRIAL, "1")
+    assert host.handle({"seq": 1, "type": "spawn", "agent": "claude-code", "cwd": "/w",
+                        "profile": None})["ok"]
+    monkeypatch.delenv(ENV_EVAL_TRIAL)
+    assert host.handle({"seq": 2, "type": "spawn", "agent": "claude-code", "cwd": "/w",
+                        "profile": None})["ok"]
+    assert spawned[0].get(ENV_EVAL_TRIAL) == "0" and ENV_EVAL_TRIAL not in spawned[1]
+    assert os.environ.get(ENV_EVAL_TRIAL) is None

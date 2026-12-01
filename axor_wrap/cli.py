@@ -42,6 +42,7 @@ def main(argv: list[str] | None = None) -> int:
         "connect": _cmd_connect,
         "disconnect": _cmd_disconnect,
         "worker": _cmd_worker,
+        "daemon": _cmd_daemon,
         "host": _cmd_host,
         "session": _cmd_session,
     }[args.command]
@@ -85,6 +86,9 @@ def _build_parser() -> argparse.ArgumentParser:
                                              "from the Control Plane's UI (a skill eval)")
     p_worker.add_argument("--repo", type=Path, default=Path.cwd(),
                           help="the repository the jobs run in (default: here)")
+    sub.add_parser("daemon", help="this machine for the Control Plane: your sessions on the "
+                                  "phone and the jobs you queue, every repository "
+                                  "(what the background service runs)")
     p_host = sub.add_parser("host", help="this laptop's terminal agents on your phone: "
                                          "watch and type into them from the Control Plane")
     p_host.add_argument("action", nargs="?", default="run",
@@ -235,7 +239,10 @@ def _cmd_connect(args: argparse.Namespace) -> int:
             print(f"error: --operator-key {item!r} is OP=<64 hex digits>", file=sys.stderr)
             return EXIT_EMPTY
         keys[op] = hexkey.lower()
-    where = connection.save(url, key, operator_keys=keys or None)
+    from axor_wrap.agents.repo import _git
+
+    where = connection.save(url, key, operator_keys=keys or None,
+                            repo=_git(str(Path.cwd()), "rev-parse", "--show-toplevel") or None)
     print(f"connected to {url} — every axor command on this machine reports there "
           f"(saved in {where})")
     from axor_wrap.agents.signed import fingerprint
@@ -287,6 +294,12 @@ def _cmd_host(args: argparse.Namespace) -> int:
     if args.action == "devices":
         return host.devices_main(args.rest, allow_spawn=args.allow_spawn)
     return host.status() if args.action == "status" else host.main()
+
+
+def _cmd_daemon(args: argparse.Namespace) -> int:  # noqa: ARG001
+    from axor_wrap import daemon
+
+    return daemon.main()
 
 
 def _cmd_worker(args: argparse.Namespace) -> int:

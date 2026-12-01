@@ -55,10 +55,18 @@ def saved_key(url: str) -> str | None:
     return str(old.get("key") or "") or None if old.get("url") == url.rstrip("/") else None
 
 
-def save(url: str, key: str | None, *, operator_keys: dict[str, str] | None = None) -> Path:
+def repo() -> str | None:
+    """The repository `axor-wrap connect` was last run in: where a job from
+    the plane runs when it names none."""
+    return str(load().get("repo") or "") or None
+
+
+def save(url: str, key: str | None, *, operator_keys: dict[str, str] | None = None,
+         repo: str | None = None) -> Path:
     """Keep the plane, its key and — when given — the operators' public keys
-    (axor_wrap.agents.signed). Reconnecting to the same plane without them
-    keeps what was saved: a key is taken away only by disconnecting."""
+    (axor_wrap.agents.signed) and the repository connect ran in. Reconnecting
+    to the same plane without them keeps what was saved: a key is taken away
+    only by disconnecting."""
     p = path()
     p.parent.mkdir(parents=True, exist_ok=True)
     old = load()
@@ -66,6 +74,8 @@ def save(url: str, key: str | None, *, operator_keys: dict[str, str] | None = No
     data: dict = {"url": url.rstrip("/"), "key": key or saved_key(url) or ""}
     if operator_keys or keep:
         data["operator_keys"] = operator_keys or keep
+    if repo or old.get("repo"):
+        data["repo"] = repo or old["repo"]
     tmp = p.with_suffix(".tmp")
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "w", encoding="utf-8") as f:
