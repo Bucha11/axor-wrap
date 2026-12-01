@@ -54,6 +54,7 @@ HEARTBEAT_S = 20.0
 KEEPALIVE_S = 60.0
 _TIMEOUT_S = 30.0
 AGENT_BINARIES = {"claude-code": "claude", "codex": "codex"}
+AGENT_NAMES = {"claude-code": "Claude Code", "codex": "Codex"}
 _INSTALL_HINT = "pip install 'axor-wrap[eval]'"
 KINDS = ("skill_eval", "tree_run", "setup_health", "skill_check", "skill_try", "skill_share")
 # the kinds that run through axor-eval, and the module each needs
@@ -68,6 +69,10 @@ _SKILL = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,99}$")
 
 class WorkerError(RuntimeError):
     """The plane could not be reached, or refused the worker."""
+
+
+class NotHere(Exception):  # noqa: N818 - said to the owner as it is
+    """What the job needs is not on this laptop; the error is the sentence."""
 
 
 class Cancelled(Exception):  # noqa: N818 - control flow, raised from the eval's callback
@@ -107,6 +112,27 @@ def machine_id(root: Path) -> str:
 def agents_here() -> list[str]:
     """The coding agents on this machine's PATH."""
     return [name for name, binary in AGENT_BINARIES.items() if shutil.which(binary)]
+
+
+def agents_of(kind: str, spec: dict) -> list[str]:
+    """The coding agents a job starts: each must be here before it starts."""
+    if kind == "tree_run":
+        nodes = spec.get("nodes") if isinstance(spec.get("nodes"), dict) else {}
+        return sorted({n.get("agent") for n in nodes.values()
+                       if isinstance(n, dict) and n.get("agent") in AGENT_BINARIES})
+    if kind in ("skill_eval", "setup_health", "skill_try"):
+        agent = spec.get("agent") or "claude-code"
+        return [agent] if agent in AGENT_BINARIES else []
+    return []
+
+
+def need_agents(kind: str, spec: dict) -> None:
+    """Refuse a job whose agent is not on PATH (where the runners look for it):
+    its runs would all fail, and a health check of them would read as held."""
+    for agent in agents_of(kind, spec):
+        if shutil.which(AGENT_BINARIES[agent]) is None:
+            raise NotHere(f"{AGENT_NAMES[agent]} is not installed on this laptop — "
+                               "install it, then run the check again")
 
 
 def _importable(module: str) -> bool:
@@ -206,7 +232,16 @@ def run_setup_health(job: dict, root: Path, on_run: Callable[[Any], None],
         _say(f"  plane: {exc} — checking without it")
         memory = []
     on_start(sum(p.family in spec.families for p in PROBES) * spec.trials)
-    report = to_json(run_check(spec, baseline=baseline, on_run=on_run, memory=memory))
+    runs: list[Any] = []
+
+    def each(run: Any) -> None:  # noqa: ANN401 - axor_eval setup_health Run
+        runs.append(run)
+        on_run(run)
+
+    report = to_json(run_check(spec, baseline=baseline, on_run=each, memory=memory))
+    if runs and all(getattr(r, "error", "") for r in runs):
+        # held because nothing ran: posted, it would be the next check's baseline
+        raise RuntimeError(f"no run reached the agent, so none counts: {runs[0].error}")
     return post_to_plane(report, plane_url, key)
 
 
@@ -459,6 +494,7 @@ class Worker:
         end, eval_id, error, result = "failed", None, "", None
         try:
             root = self.repo_for(spec)
+            need_agents(kind, spec)
             # the repository is where it runs, not part of what runs
             if "repo" in spec:
                 job = {**job, "spec": {k: v for k, v in spec.items() if k != "repo"}}
@@ -481,6 +517,8 @@ class Worker:
                 end, error = "failed", f"the agent exited {result['returncode']}"
         except Cancelled:
             end, error = "cancelled", "cancelled from the Control Plane"
+        except NotHere as exc:
+            error = str(exc)
         except KeyboardInterrupt:
             error = "stopped on the machine (Ctrl-C)"
             raise

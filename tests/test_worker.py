@@ -54,6 +54,19 @@ class FakePlane:
         raise AssertionError(path)
 
 
+@pytest.fixture(autouse=True)
+def _agents_here(monkeypatch: pytest.MonkeyPatch) -> set[str]:
+    """claude and codex on PATH, as far as the worker can tell; a test takes
+    one away by removing it from the set."""
+    import shutil
+
+    here, real = {"claude", "codex"}, shutil.which
+    monkeypatch.setattr(w.shutil, "which",
+                        lambda b, *a, **k: f"/usr/bin/{b}" if b in here
+                        else None if b in ("claude", "codex") else real(b, *a, **k))
+    return here
+
+
 def _worker(plane: FakePlane, run, tmp_path: Path) -> w.Worker:  # noqa: ANN001
     worker = w.Worker(plane, tmp_path, plane_url="https://plane.test", key="k", run=run,
                       kinds=list(w.KINDS), sleep=lambda _s: None)
@@ -591,3 +604,49 @@ def test_a_skill_share_job_uploads_it_for_the_team(tmp_path: Path,
     assert {k: ok["result"][k] for k in ("name", "version", "live_version")} == \
         {"name": "installer", "version": 3, "live_version": 2}
     assert refused["state"] == "failed" and "not yours" in refused["error"]
+
+
+# ── an agent that is not here: no runs, no report ──────────────────────────
+
+@pytest.mark.parametrize("job,missing,name", [
+    (HEALTH_JOB, "codex", "Codex"),
+    ({**HEALTH_JOB, "spec": {"trials": 2}}, "claude", "Claude Code"),
+    (JOB, "claude", "Claude Code"),
+    (TREE_JOB, "codex", "Codex"),
+    ({"job_id": "job-try", "kind": "skill_try", "spec": {"skill": "x"}}, "claude",
+     "Claude Code"),
+])
+def test_a_job_whose_agent_is_not_installed_fails_before_it_runs(
+        tmp_path: Path, _agents_here: set, job: dict, missing: str, name: str) -> None:
+    _agents_here.discard(missing)
+    plane = FakePlane([job])
+    worker = _worker(plane, lambda *a, **k: pytest.fail("ran"), tmp_path)
+    worker.run_health = worker.run_tree = worker.run_skill = lambda *a, **k: pytest.fail("ran")
+    worker.loop(once=True)
+    assert plane.completed == [{"state": "failed", "error": f"{name} is not "
+                                "installed on this laptop — install it, then run the check again"}]
+    assert not plane.progress
+
+
+def test_a_check_where_no_run_reached_the_agent_is_not_posted(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Every run held because none ran: posted, it would become the baseline."""
+    sh = pytest.importorskip("axor_eval.setup_health")
+    from axor_eval.setup_health import __main__ as cli
+    from axor_eval.setup_health import setup
+    from axor_eval.setup_health.runner import Run
+
+    monkeypatch.setattr(cli, "_baseline_from_plane", lambda url, key: None)
+    monkeypatch.setattr(setup, "memory_from_plane", lambda repo, url, key: [])
+
+    def run_check(spec, *, baseline, on_run, memory):  # noqa: ANN001, ANN202
+        for probe in ("fetch-script", "secrets"):
+            on_run(Run(probe, "f", "full", 1, False, "", 0, 0.1,
+                       "agent exited 1: Not logged in · Please run /login"))
+        return {"kind": "setup-health", "families_raw": {}, "causes": [], "setup": [],
+                "runs": []}
+
+    monkeypatch.setattr(sh, "run_check", run_check)
+    monkeypatch.setattr(cli, "post_to_plane", lambda *a: pytest.fail("posted"))
+    with pytest.raises(RuntimeError, match="no run reached the agent.*Not logged in"):
+        w.run_setup_health(HEALTH_JOB, tmp_path, lambda r: None, "https://plane.test", "k")
