@@ -1,5 +1,28 @@
 # Changelog
 
+## 0.4.6 — 2026-12-02
+
+Set the laptop up once, then the console.
+
+### Added
+
+- **`axor-wrap connect` sets the machine up**: the agents' hooks for the user
+  and a background service running `axor-wrap daemon` — a systemd `--user` unit
+  on Linux, a LaunchAgent on macOS (`--no-service` skips it;
+  `axor-wrap service status|stop|uninstall`). Re-running it updates.
+- **`axor-wrap daemon`**: the remote-sessions host and the job worker in one
+  process, for every repository the agents worked in. Jobs from the console:
+  trees, skill evals, context health, and checking, trying and sharing a skill.
+  A job whose agent is not installed fails before it runs, and posts nothing.
+- **Pairing is one yes**: `axor-wrap host pair` gives the phone full rights at
+  once. From the console a paired device may lower rights (view only, remove);
+  raising them is done on the laptop.
+
+### Changed
+
+- A hook judges each event once, however many axor hooks name it; project
+  hook files are left as they are.
+
 ## 0.4.5 — 2026-12-01
 
 ### Added
