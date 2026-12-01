@@ -558,7 +558,12 @@ def main(argv: Sequence[str] = ()) -> int:
     if not url or not key:
         _say("not connected — run `axor-wrap connect <plane-url> --key <key>` first")
         return 2
-    host = Host(http_client(url, key))
+    from axor_wrap.daemon import machine_worker
+
+    http, machine = http_client(url, key), machine_id()
+    # the daemon's heartbeat, run here or not: one without the jobs would
+    # take them off the console while the daemon runs beside this
+    host = Host(http, machine=machine, beat=machine_worker(http, url, key, machine).heartbeat)
     try:
         host.run()
     except KeyboardInterrupt:

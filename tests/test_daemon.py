@@ -166,3 +166,17 @@ def test_pairing_a_phone_keeps_the_machines_jobs_on_the_console(
     ((_, path, body),) = plane.calls
     assert path == "/v1/machines/heartbeat" and body["machine_id"] == host_mod.machine_id()
     assert body["jobs"] and "repos" in body
+
+
+def test_host_run_alone_keeps_the_machines_jobs_on_the_console(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    from axor_wrap.remote import host as host_mod
+
+    connection.save("https://plane.test", "k")
+    plane = _Plane()
+    monkeypatch.setattr("axor_wrap.worker.http_client", lambda url, key: plane)
+    monkeypatch.setattr(host_mod.Host, "run", lambda self: self.heartbeat())
+    assert host_mod.main() == 0
+    ((_, path, body),) = plane.calls
+    assert path == "/v1/machines/heartbeat" and body["machine_id"] == host_mod.machine_id()
+    assert body["jobs"] and "repos" in body
