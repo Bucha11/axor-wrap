@@ -28,11 +28,35 @@ ENFORCEMENT_ON = "on"
 ENFORCEMENT_OFF = "off"
 from axor_wrap.errors import (
     AdmissionHeld,
+    KernelIncompatibleError,
     KernelNotInstalledError,
     ToolDenied,
     UnknownToolError,
 )
 from axor_wrap.trace import SessionRecorder
+
+
+def _require_contract_kernel() -> None:
+    """Consumption contracts need a kernel that implements them AND returns the
+    prepared arguments it judged. Checked at construction, so an incompatible
+    install fails before any call rather than by quietly running raw proposals."""
+    try:
+        import inspect
+
+        import axor_core.kernel.consumption  # noqa: F401
+        from axor_core.governor import GovernanceDecision, ToolCallGovernor
+    except ImportError as exc:
+        raise KernelIncompatibleError(
+            "consumption contracts need an axor-core that provides "
+            "axor_core.kernel.consumption (0.12.0 or later)"
+        ) from exc
+    params = inspect.signature(ToolCallGovernor.__init__).parameters
+    fields = getattr(GovernanceDecision, "__dataclass_fields__", {})
+    if "field_contracts" not in params or "args" not in fields:
+        raise KernelIncompatibleError(
+            "the installed axor-core does not accept field_contracts or does not "
+            "return GovernanceDecision.args — upgrade axor-core"
+        )
 
 
 def _kernel_version() -> str | None:
@@ -79,6 +103,8 @@ class WrappedToolset:
         node_id: str = "",
         task: str | None = None,
         experiment: object | None = None,
+        field_contracts: dict[str, object] | None = None,
+        consumption_attested: "set[str] | frozenset[str] | None" = None,
     ) -> None:
         """``governor`` overrides construction (tests / custom kernels); otherwise
         the governor is built lazily-imported from axor-core with the kwargs
@@ -122,12 +148,31 @@ class WrappedToolset:
         ``axor_wrap.observe.Experiment``, from ``take_pending_experiment``): a
         faulted tool is still checked first, then broken, and the fault is in
         :meth:`run_lines` beside its call. Applied outside the toolset, the
-        broken call was neither checked nor on the plane at all."""
+        broken call was neither checked nor on the plane at all.
+
+        ``field_contracts`` / ``consumption_attested`` are the kernel's
+        consumption contracts (``axor_core.kernel.consumption``): per tool, the
+        fields its callable reads and how. With a contract the kernel prepares
+        each call (defaults, declared conversions, closed field set) before any
+        gate, and the callable is invoked with THAT prepared set — the arguments
+        the kernel judged — never with the model's raw proposal."""
         self._tools = dict(tools)
         self.manifests = list(manifests)
         self.policy = dict(policy) if policy else None
         self.inputs = dict(inputs) if inputs else None
         self.config = governor_kwargs(self.manifests, policy, inputs)
+        if field_contracts or consumption_attested:
+            if governor is not None:
+                raise ValueError(
+                    "field_contracts / consumption_attested configure the governor this "
+                    "toolset builds; an injected governor would not apply them — pass "
+                    "them to that governor instead"
+                )
+            _require_contract_kernel()
+        if field_contracts:
+            self.config["field_contracts"] = dict(field_contracts)
+        if consumption_attested:
+            self.config["consumption_attested"] = set(consumption_attested)
         self.node_id = node_id
         # node_id is the governor's, not part of the compiled governance
         # contract — keeping it out of `config` keeps `config` comparable
@@ -416,6 +461,8 @@ def wrap_callables(
     inputs: dict[str, object] | None = None,
     node_id: str = "",
     task: str | None = None,
+    field_contracts: dict[str, object] | None = None,
+    consumption_attested: "set[str] | frozenset[str] | None" = None,
 ) -> dict[str, Callable[..., object]]:
     """Wrapped drop-in callables sharing ONE governor session.
 
@@ -439,7 +486,8 @@ def wrap_callables(
     toolset = WrappedToolset(
         tools, manifests, policy=policy, governor=governor, admission=admission,
         enforcement=enforcement, record=record, inputs=inputs, node_id=node_id,
-        task=task,
+        task=task, field_contracts=field_contracts,
+        consumption_attested=consumption_attested,
     )
     return toolset.callables()
 
