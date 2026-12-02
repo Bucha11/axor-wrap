@@ -8,8 +8,10 @@ there: one taint ledger for all of them, one governor and one recorder per
 agent session, one Control-Plane node per session.
 
 Run by the hook on first use (``python -m axor_wrap.agents.sidecar --root …``),
-listening on a unix socket private to the user. Exits after
-``AXOR_SIDECAR_IDLE`` seconds without an event (default 1800).
+listening on a unix socket private to the user — on Windows, on a port of
+127.0.0.1 that answers only a caller holding the token in the user's own
+endpoint file (see :func:`dial`). Exits after ``AXOR_SIDECAR_IDLE`` seconds
+without an event (default 1800).
 """
 from __future__ import annotations
 
@@ -22,6 +24,7 @@ import json
 import logging
 import os
 import re
+import secrets
 import socket
 import tempfile
 import threading
@@ -34,6 +37,7 @@ from typing import Any
 from axor_wrap.agents import checks, rules, taxonomy, team_skills
 from axor_wrap.agents.repo import repo_identity
 from axor_wrap.agents.events import HookEvent
+from axor_wrap.windows import IS_WINDOWS, protect, user_tag
 
 _log = logging.getLogger("axor.wrap.agents.sidecar")
 
@@ -77,15 +81,47 @@ def _args_key(args: Any) -> str:  # noqa: ANN401
 
 def socket_path(root: str) -> str:
     """Per-user, per-workspace. Under XDG_RUNTIME_DIR when there is one; the
-    directory is created 0700 so no other user can reach the socket."""
+    directory is created 0700 so no other user can reach the socket. On
+    Windows the same path names the endpoint file (port and token), in the
+    user's own temp folder."""
     explicit = os.environ.get(ENV_SOCKET)
     if explicit:
         return explicit
     base = os.environ.get("XDG_RUNTIME_DIR") or tempfile.gettempdir()
-    directory = Path(base) / f"axor-{os.getuid()}"
+    directory = Path(base) / f"axor-{user_tag()}"
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
     digest = hashlib.sha256(os.path.realpath(root).encode()).hexdigest()[:16]
     return str(directory / f"{digest}.sock")
+
+
+def dial(path: str, timeout: float) -> socket.socket:
+    """A connection to the sidecar at ``path``, ready for a request line.
+    POSIX: the unix socket. Windows (no unix socket a hook can count on):
+    the endpoint file there holds a 127.0.0.1 port and a token; the token
+    goes first, and a caller without it — another user, a web page — is
+    hung up on. Raises OSError / ValueError when there is no sidecar."""
+    if not IS_WINDOWS:
+        conn = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            conn.settimeout(timeout)
+            conn.connect(path)
+        except OSError:
+            conn.close()
+            raise
+        return conn
+    with open(path, encoding="utf-8") as f:
+        endpoint = json.load(f)
+    try:
+        port, token = int(endpoint["port"]), str(endpoint["token"])
+    except (KeyError, TypeError) as exc:
+        raise ValueError(f"not a sidecar endpoint: {path}") from exc
+    conn = socket.create_connection(("127.0.0.1", port), timeout=timeout)
+    try:
+        conn.sendall((token + "\n").encode())
+    except OSError:
+        conn.close()
+        raise
+    return conn
 
 
 def _text(value: Any) -> str:
@@ -1293,8 +1329,7 @@ async def serve(root: str, path: str, *, idle: float | None = None) -> None:
         if _alive(path):
             return  # another sidecar already serves this workspace
         os.unlink(path)
-    server = await asyncio.start_unix_server(on_client, path=path)
-    os.chmod(path, 0o600)
+    server = await _listen(on_client, path)
     async with server:
         while time.time() - sidecar.last_event < idle:
             await asyncio.sleep(min(5.0, idle))
@@ -1303,16 +1338,45 @@ async def serve(root: str, path: str, *, idle: float | None = None) -> None:
         os.unlink(path)
 
 
+Handler = Callable[[asyncio.StreamReader, asyncio.StreamWriter], Any]
+
+
+async def _listen(on_client: Handler, path: str) -> asyncio.AbstractServer:
+    """The server :func:`dial` reaches: the unix socket at ``path``, 0600;
+    on Windows a 127.0.0.1 port, with the port and a new token written to
+    ``path`` (whole or not at all, readable by this user alone)."""
+    if not IS_WINDOWS:
+        server = await asyncio.start_unix_server(on_client, path=path)
+        os.chmod(path, 0o600)
+        return server
+    token = secrets.token_hex(32)
+
+    async def checked(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        try:
+            said = (await asyncio.wait_for(reader.readline(), 5.0)).strip()
+        except (TimeoutError, OSError, ValueError):
+            said = b""
+        if not secrets.compare_digest(said, token.encode()):
+            writer.close()
+            return
+        await on_client(reader, writer)
+
+    server = await asyncio.start_server(checked, host="127.0.0.1", port=0)
+    port = server.sockets[0].getsockname()[1]
+    tmp = f"{path}.{os.getpid()}.tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump({"port": port, "token": token, "pid": os.getpid()}, f)
+    protect(tmp)
+    os.replace(tmp, path)
+    return server
+
+
 def _alive(path: str) -> bool:
-    probe = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    probe.settimeout(0.5)
     try:
-        probe.connect(path)
+        dial(path, 0.5).close()
         return True
-    except OSError:
+    except (OSError, ValueError):
         return False
-    finally:
-        probe.close()
 
 
 def main(argv: list[str] | None = None) -> int:
