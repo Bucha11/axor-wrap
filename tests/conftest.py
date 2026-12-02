@@ -64,3 +64,10 @@ def stop_sidecar():  # noqa: ANN201
         subprocess.run(["taskkill", "/PID", str(pid), "/F"], capture_output=True, check=False)
 
     return stop
+
+
+@pytest.fixture(autouse=True)
+def _no_shim_on_connect(monkeypatch: pytest.MonkeyPatch) -> None:
+    """No `connect` in a test installs the Windows shim: it would write the
+    real user PATH (test_connect_windows_shim calls the real one)."""
+    monkeypatch.setattr("axor_wrap.cli._install_windows_shims", lambda agents: None)

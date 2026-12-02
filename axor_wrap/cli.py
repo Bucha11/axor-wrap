@@ -328,8 +328,33 @@ def _install_hooks() -> None:
         print(f"{agent}: axor hooks in {path}")
         if agent == "codex":
             print("Codex runs new hooks only after you review and trust them: run /hooks in codex.")
+    _install_windows_shims(found)
     if not found:
         print("neither claude nor codex is on PATH: install one, then run this again")
+
+
+def _install_windows_shims(agents: list[str]) -> None:
+    """On Windows, the shim too: an agent started in any terminal is one the
+    phone can type into (WezTerm aside, nothing else there can be typed into),
+    so connecting once is all the laptop needs."""
+    from axor_wrap.windows import IS_WINDOWS
+
+    if not IS_WINDOWS or not agents:
+        return
+    from axor_wrap.remote import shim
+
+    wrote = False
+    for agent in agents:
+        try:
+            done = shim.install(agent)
+        except (FileExistsError, FileNotFoundError) as exc:
+            print(f"{agent}: shim not written: {exc}")
+            continue
+        wrote = True
+        print(f"{agent}: shim in {done['shim']} — started in a new terminal, it can be "
+              "typed into from the phone (AXOR_SHIM=0 skips it for one command)")
+    if wrote:
+        print("open a new terminal for it to take effect")
 
 
 def _repos_here() -> list[Path]:

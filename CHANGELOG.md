@@ -56,7 +56,8 @@ Native Windows: one line in PowerShell, then the console — and the phone.
     does (WezTerm, already wrapped, not interactive, `AXOR_SHIM=0`) without
     ever finding itself as the real agent. `agents uninstall <agent> --shim`
     removes the exe and, with the last one, the PATH entry, leaving the
-    others as they were.
+    others as they were. On Windows `connect` installs it for the agents it
+    finds, so setting the laptop up once is all the phone needs.
   - An agent run without the wrapper on Windows keeps Ctrl+C to itself.
   - The laptop's key and the paired devices (`~/.axor/host/key.json`,
     `devices.json`) get the same ACL; their lock is a byte lock (`msvcrt`).

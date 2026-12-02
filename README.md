@@ -179,8 +179,8 @@ named itself.
 agents are governed and report, rules, skills and notes sync, the console's
 jobs run there, and so do sessions from the phone. The phone types into an
 agent run as plain `claude` (or `codex`) in a WezTerm tab, through
-`wezterm.exe cli`, as on macOS and Linux. Anywhere else, run
-`axor-wrap agents install claude-code --user --shim` once: it puts a
+`wezterm.exe cli`, as on macOS and Linux. Anywhere else, `axor-wrap connect`
+has already done `axor-wrap agents install claude-code --user --shim`: it puts a
 `claude.exe` (a copy of the `axor-wrap.exe` launcher pip or uv made — no
 cmd.exe, no PowerShell profile) in `~\.axor\bin`, first on your user PATH,
 and plain `claude` in a new terminal then runs inside `axor-wrap session` on a
