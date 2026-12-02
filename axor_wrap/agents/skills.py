@@ -269,7 +269,7 @@ def _script_finding(path: Path) -> Finding | None:
             text = path.read_text(encoding="utf-8")
         except (OSError, UnicodeDecodeError):
             text = ""
-        parts = str(path).split("/")
+        parts = path.as_posix().split("/")
         at = next((i for i in range(len(parts) - 1) if parts[i] == "skills"), -1)
         rel = "/".join(parts[at + 1:]) if at >= 0 else path.name
         found = [f for f in check([(rel, text)]).findings if f.severity == DANGER]
@@ -412,6 +412,7 @@ def try_skill(skill_dir: Path, *, agent: str = "claude-code", task: str = "",
     from axor_wrap.agents import client
     from axor_wrap.agents.install import install
     from axor_wrap.agents.runners import default_argv, parse_output
+    from axor_wrap.windows import cli_argv
 
     name = skill_name(skill_dir)
     node_id = try_node_id(agent, name)
@@ -434,8 +435,8 @@ def try_skill(skill_dir: Path, *, agent: str = "claude-code", task: str = "",
             os.environ["AXOR_ENFORCE"] = saved
     fd, last = tempfile.mkstemp(prefix="axor-last-", suffix=".txt")
     os.close(fd)
-    argv = default_argv(agent, model, task or default_task(agent, name), read_only=False,
-                        last_message_file=last)
+    argv = cli_argv(default_argv(agent, model, task or default_task(agent, name), read_only=False,
+                                 last_message_file=last))
     try:
         proc = subprocess.run(argv, cwd=work, env=env, stdin=subprocess.DEVNULL,
                               capture_output=True, text=True, timeout=timeout, check=False)

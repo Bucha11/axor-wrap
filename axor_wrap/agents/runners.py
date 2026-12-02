@@ -25,6 +25,7 @@ from axor_core.contracts.invokable import Invokable
 from axor_core.contracts.result import ExecutorEvent, ExecutorEventKind
 
 from axor_wrap.agents.install import events_for, hook_command
+from axor_wrap.windows import cli_argv
 
 _READ_ONLY_CLAUDE_TOOLS = "Write,Edit,MultiEdit,NotebookEdit"
 
@@ -183,7 +184,7 @@ class CliAgent(Invokable):
         os.close(fd)
         try:
             proc = await asyncio.create_subprocess_exec(
-                *self._argv(envelope.task, last_file), cwd=self.workspace, env=env,
+                *cli_argv(self._argv(envelope.task, last_file)), cwd=self.workspace, env=env,
                 stdin=asyncio.subprocess.DEVNULL,
                 stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
             try:
