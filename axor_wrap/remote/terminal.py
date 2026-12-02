@@ -2,9 +2,9 @@
 
 A backend finds "its" pane from the anchors a hook recorded (``WEZTERM_PANE``
 …), types text and keys into it, reads its screen, and opens new panes. Phase
-1.0 ships WezTerm (``wezterm cli``); tmux, kitty, iTerm2 and the PTY wrapper
-for every other terminal follow the same interface (docs/mobile-app-v0.2.md
-§3.7).
+1.0 ships WezTerm (``wezterm cli``, on Windows too); tmux, kitty, iTerm2 and
+the PTY wrapper for every other terminal follow the same interface
+(docs/mobile-app-v0.2.md §3.7).
 
 Every external call goes through ``run`` (argv list, no shell), so tests drive
 a backend without the terminal installed.
@@ -33,6 +33,10 @@ SHELLS = frozenset({"sh", "bash", "zsh", "fish", "dash", "ksh", "mksh", "tcsh", 
                     "nu", "xonsh", "elvish", "pwsh", "login"})
 
 
+# the record's anchor for the agent's own process (axor_wrap.windows.agent_process)
+AGENT_ANCHOR = "AXOR_AGENT_PROCESS"
+
+
 class TerminalError(RuntimeError):
     """The terminal refused or is not reachable."""
 
@@ -59,6 +63,7 @@ class Pane:
     backend: str
     ref: str                       # the backend's own id for the pane
     env: tuple[tuple[str, str], ...] = ()   # what its CLI needs to reach it
+    agent: str = ""                # Windows: the agent's process (windows.agent_process)
 
 
 class Backend(Protocol):
@@ -76,10 +81,16 @@ class Backend(Protocol):
 def default_runner(argv: Sequence[str], env: dict[str, str] | None = None) -> str:
     import os
 
+    from axor_wrap.windows import CREATE_NO_WINDOW, IS_WINDOWS
+
     full = {**os.environ, **(env or {})}
+    # Windows: what the CLI prints is UTF-8 whatever the console's code page,
+    # and a host with no console of its own opens no window for it
+    extra: dict[str, Any] = {"encoding": "utf-8", "errors": "replace",
+                             "creationflags": CREATE_NO_WINDOW} if IS_WINDOWS else {}
     try:
         out = subprocess.run(list(argv), capture_output=True, text=True, timeout=10,
-                             env=full, check=False)
+                             env=full, check=False, **extra)
     except (OSError, subprocess.SubprocessError) as exc:
         raise TerminalError(f"{argv[0]}: {exc}") from exc
     if out.returncode != 0:
@@ -90,7 +101,10 @@ def default_runner(argv: Sequence[str], env: dict[str, str] | None = None) -> st
 class WezTerm:
     """``wezterm cli`` talks to the running WezTerm (its mux) over a unix
     socket: found by ``WEZTERM_UNIX_SOCKET`` — which a pane's own processes
-    inherit and the hook records — or, outside WezTerm, the running GUI."""
+    inherit and the hook records — or, outside WezTerm, the running GUI.
+    Windows too: there ``wezterm.exe`` is run as is (no cmd.exe), and since a
+    pane has no tty to ask ``ps`` about, what runs in it is the agent's
+    process the hook named (``AGENT_ANCHOR``)."""
 
     name = "wezterm"
 
@@ -108,7 +122,8 @@ class WezTerm:
         if not pane.isdigit():
             return None
         sock = anchors.get("WEZTERM_UNIX_SOCKET", "")
-        return Pane(self.name, pane, (("WEZTERM_UNIX_SOCKET", sock),) if sock else ())
+        return Pane(self.name, pane, (("WEZTERM_UNIX_SOCKET", sock),) if sock else (),
+                    agent=anchors.get(AGENT_ANCHOR, ""))
 
     def _cli(self, pane: Pane | None, *args: str) -> str:
         return self._run([self._bin, "cli", *args], dict(pane.env) if pane else None)
@@ -137,6 +152,10 @@ class WezTerm:
     def foreground(self, pane: Pane) -> str:
         import json
 
+        from axor_wrap.windows import IS_WINDOWS, process_running
+
+        if IS_WINDOWS:
+            return process_running(pane.agent)
         try:
             panes = json.loads(self._cli(pane, "list", "--format", "json") or "[]")
         except ValueError as exc:
@@ -147,9 +166,15 @@ class WezTerm:
 
     def spawn(self, cwd: str, argv: Sequence[str], env: dict[str, str],
               via: Pane | None = None) -> Pane:
+        from axor_wrap.windows import IS_WINDOWS, cli_argv, with_env
+
         # `wezterm cli spawn` takes no environment of its own: the program is
         # started through env(1) so a profile's CLAUDE_CONFIG_DIR reaches it
-        prog = ["env", *(f"{k}={v}" for k, v in env.items()), *argv] if env else list(argv)
+        # (Windows: through Python, and npm's claude.cmd as its node script)
+        if IS_WINDOWS:
+            prog = with_env(cli_argv(list(argv)), env) if env else cli_argv(list(argv))
+        else:
+            prog = ["env", *(f"{k}={v}" for k, v in env.items()), *argv] if env else list(argv)
         where = ["--new-window"] if self._where == "window" else []
         # through a known pane's socket: a host started outside WezTerm
         # (launchd, another terminal) has none of its own to find the GUI by
@@ -251,12 +276,13 @@ def backends(run: Runner = default_runner, settings: dict[str, Any] | None = Non
     from axor_wrap.remote.term_kitty import Kitty
     from axor_wrap.remote.term_tmux import Tmux
 
-    from axor_wrap.windows import IS_WINDOWS
+    from axor_wrap.windows import IS_WINDOWS, wezterm_binary
 
-    if IS_WINDOWS:
-        return [Pty()]        # the wrapper's ConPTY: no multiplexer or terminal API there
     settings = settings or {}
     where = str(settings.get("where") or "tab")
+    if IS_WINDOWS:
+        # the wrapper's ConPTY, then WezTerm: the one terminal API there
+        return [Pty(), WezTerm(run, binary=wezterm_binary(), spawn_where=where)]
     # priority: the wrapper's own socket, then a multiplexer (tmux inside
     # WezTerm is addressed as tmux), then the terminal itself
     return [Pty(), Tmux(run), WezTerm(run, spawn_where=where), Kitty(run, spawn_where=where),

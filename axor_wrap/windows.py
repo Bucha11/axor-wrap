@@ -8,6 +8,8 @@ changes what they did before.
 Remote terminal sessions from the phone run there too: ``axor-wrap session``
 puts the agent on a ConPTY pseudo console (axor_wrap.remote.conpty) where
 macOS and Linux use a pty, and the host reaches it as it reaches the sidecar.
+Agents in WezTerm are typed into through ``wezterm.exe cli``; the shim is a
+copy of the ``axor-wrap.exe`` launcher, its folder on the user's PATH.
 """
 from __future__ import annotations
 
@@ -17,6 +19,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -134,3 +137,138 @@ def command_word(path: str) -> str:
             path = _short_path(path)
     path = path.replace("\\", "/")
     return f'"{path}"' if re.search(r"[\s&|<>^%()]", path) else path
+
+
+def wezterm_binary() -> str:
+    """``wezterm`` on PATH, else where its installer puts it (it does not
+    always add itself to PATH); the bare name when neither has it."""
+    found = shutil.which("wezterm")
+    if found:
+        return found
+    for root in (os.environ.get("ProgramFiles"), os.environ.get("LOCALAPPDATA")):
+        exe = Path(root, "WezTerm", "wezterm.exe") if root else None
+        if exe is not None and exe.is_file():
+            return str(exe)
+    return "wezterm"
+
+
+def with_env(argv: list[str], env: dict[str, str]) -> list[str]:
+    """``argv`` started with ``env`` added where there is no env(1) to do it
+    (a program WezTerm opens takes no environment of its own): through this
+    Python, which waits for it and leaves Ctrl+C to it."""
+    code = ("import os,signal,subprocess,sys;signal.signal(signal.SIGINT,signal.SIG_IGN);"
+            "a=sys.argv[1:];i=a.index('--');os.environ.update(x.split('=',1) for x in a[:i]);"
+            "sys.exit(subprocess.call(a[i+1:]))")
+    return [sys.executable, "-c", code, *(f"{k}={v}" for k, v in env.items()), "--", *argv]
+
+
+# what runs between an agent and its hook: none of them is the agent
+_NOT_AGENT = frozenset({"python", "pythonw", "py", "bash", "sh", "dash", "zsh", "cmd",
+                        "powershell", "pwsh", "env", "uv", "uvx", "axor-wrap"})
+_QUERY_LIMITED = 0x1000      # PROCESS_QUERY_LIMITED_INFORMATION
+_STILL_ACTIVE = 259
+
+
+def _kernel32() -> Any:  # noqa: ANN401
+    import ctypes
+    from ctypes import wintypes
+
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)  # type: ignore[attr-defined]
+    k32.OpenProcess.restype = wintypes.HANDLE
+    k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    k32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+    k32.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
+    k32.CloseHandle.argtypes = [wintypes.HANDLE]
+    return k32
+
+
+def _started(k32: Any, pid: int) -> int | None:  # noqa: ANN401
+    """When process ``pid`` started (a FILETIME), while it runs; None once
+    it has ended or cannot be looked at."""
+    import ctypes
+    from ctypes import wintypes
+
+    handle = k32.OpenProcess(_QUERY_LIMITED, False, pid)
+    if not handle:
+        return None
+    try:
+        code = wintypes.DWORD()
+        times = [wintypes.FILETIME() for _ in range(4)]
+        if not k32.GetExitCodeProcess(handle, ctypes.byref(code)) or code.value != _STILL_ACTIVE:
+            return None
+        if not k32.GetProcessTimes(handle, *(ctypes.byref(t) for t in times)):
+            return None
+        return (times[0].dwHighDateTime << 32) | times[0].dwLowDateTime
+    finally:
+        k32.CloseHandle(handle)
+
+
+def _processes(k32: Any) -> dict[int, tuple[int, str]]:  # noqa: ANN401
+    """pid -> (parent pid, image name) of every process, from a snapshot."""
+    import ctypes
+    from ctypes import wintypes
+
+    class Entry(ctypes.Structure):   # PROCESSENTRY32W
+        _fields_ = [("dwSize", wintypes.DWORD), ("cntUsage", wintypes.DWORD),
+                    ("th32ProcessID", wintypes.DWORD), ("th32DefaultHeapID", ctypes.c_size_t),
+                    ("th32ModuleID", wintypes.DWORD), ("cntThreads", wintypes.DWORD),
+                    ("th32ParentProcessID", wintypes.DWORD), ("pcPriClassBase", ctypes.c_long),
+                    ("dwFlags", wintypes.DWORD), ("szExeFile", ctypes.c_wchar * 260)]
+
+    snap = k32.CreateToolhelp32Snapshot(0x2, 0)       # TH32CS_SNAPPROCESS
+    if not snap or snap == ctypes.c_void_p(-1).value:
+        return {}
+    out: dict[int, tuple[int, str]] = {}
+    try:
+        entry = Entry()
+        entry.dwSize = ctypes.sizeof(Entry)
+        more = k32.Process32FirstW(snap, ctypes.byref(entry))
+        while more:
+            out[entry.th32ProcessID] = (entry.th32ParentProcessID, entry.szExeFile)
+            more = k32.Process32NextW(snap, ctypes.byref(entry))
+    finally:
+        k32.CloseHandle(snap)
+    return out
+
+
+def agent_process() -> str:
+    """The agent this hook runs under, as ``pid:start:image``: the nearest
+    ancestor that is not a shell, Python or a launcher. A terminal that
+    cannot say what runs in its pane (WezTerm on Windows has no tty to ask
+    ``ps`` about) is asked instead whether this process still runs. "" when
+    there is none to name."""
+    if not IS_WINDOWS:
+        return ""
+    try:
+        k32 = _kernel32()
+        procs = _processes(k32)
+        pid, child_start = os.getpid(), _started(k32, os.getpid())
+        for _ in range(16):
+            parent = procs.get(pid, (0, ""))[0]
+            if not parent or parent not in procs or child_start is None:
+                return ""
+            start = _started(k32, parent)
+            if start is None or start > child_start:
+                return ""        # gone, or its pid already went to a younger process
+            image = procs[parent][1]
+            stem = image.lower().removesuffix(".exe")
+            if stem not in _NOT_AGENT and not stem.startswith("python"):
+                return f"{parent}:{start}:{image}"
+            pid, child_start = parent, start
+    except (OSError, AttributeError, ValueError):
+        return ""
+    return ""
+
+
+def process_running(tag: str) -> str:
+    """The image name of the process ``agent_process`` named, while that very
+    process (not a later one given its pid) runs; "" otherwise."""
+    pid, _, rest = tag.partition(":")
+    start, _, image = rest.partition(":")
+    if not IS_WINDOWS or not pid.isdigit() or not start.isdigit():
+        return ""
+    try:
+        return image if _started(_kernel32(), int(pid)) == int(start) else ""
+    except (OSError, AttributeError, ValueError):
+        return ""
+

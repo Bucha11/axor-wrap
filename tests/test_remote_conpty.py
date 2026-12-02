@@ -114,9 +114,12 @@ def test_a_session_from_the_phone_opens_in_a_console_window_of_its_own(
     assert spawn.available([], {}) == ["console"]
 
 
-def test_on_windows_the_wrapper_is_the_one_channel(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_on_windows_the_wrapper_comes_first_then_wezterm(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(windows, "IS_WINDOWS", True)
-    assert [b.name for b in terminal.backends()] == ["pty"]
+    monkeypatch.setattr(windows, "wezterm_binary", lambda: r"C:\Program Files\WezTerm\wezterm.exe")
+    pty, wez = terminal.backends()
+    assert (pty.name, wez.name) == ("pty", "wezterm")
+    assert wez._bin == r"C:\Program Files\WezTerm\wezterm.exe"           # noqa: SLF001
 
 
 def test_inside_a_wrapper_the_agent_runs_plainly_and_its_code_comes_back(

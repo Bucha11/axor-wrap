@@ -24,6 +24,8 @@ from typing import Any
 
 from axor_wrap.agents.events import HookEvent
 from axor_wrap.remote import profiles
+from axor_wrap.remote.terminal import AGENT_ANCHOR
+from axor_wrap.windows import IS_WINDOWS, agent_process
 
 ENV_DIR = "AXOR_HOST_DIR"
 ENV_OFF = "AXOR_REMOTE"          # AXOR_REMOTE=0: record nothing
@@ -99,7 +101,7 @@ def record(event: HookEvent, env: dict[str, str], *, message: str = "",
         "status": status,
         "last_tool": event.tool if event.kind == "pre_tool" else
         ("" if status in ("waiting", "ended") else old.get("last_tool", "")),
-        "terminal": {k: env[k] for k in TERMINAL_ENV if env.get(k)} or old.get("terminal", {}),
+        "terminal": _anchors(env) or old.get("terminal", {}),
         "profile_inputs": profiles.inputs(env) if event.kind in (
             "session_start", "prompt", "pre_tool") or not old.get("profile_inputs")
         else old["profile_inputs"],
@@ -107,6 +109,17 @@ def record(event: HookEvent, env: dict[str, str], *, message: str = "",
         "updated": ts,
     }
     return path if _write(path, rec) else None
+
+
+def _anchors(env: dict[str, str]) -> dict[str, str]:
+    out = {k: env[k] for k in TERMINAL_ENV if env.get(k)}
+    if IS_WINDOWS and out.get("WEZTERM_PANE"):
+        # no tty there for the host to ask what runs in the pane: the agent's
+        # process is named instead, to ask whether it still runs
+        proc = agent_process()
+        if proc:
+            out[AGENT_ANCHOR] = proc
+    return out
 
 
 def end(agent: str, session_id: str, *, now: float | None = None) -> None:

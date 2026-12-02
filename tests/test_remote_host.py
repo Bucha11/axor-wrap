@@ -26,6 +26,15 @@ def _dirs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     return tmp_path
 
 
+@pytest.fixture
+def posix_wezterm(monkeypatch: pytest.MonkeyPatch) -> None:
+    """WezTerm as on macOS and Linux (ps, env(1)) whatever runs the test;
+    on Windows: tests/test_windows_wezterm_shim.py."""
+    from axor_wrap import windows
+
+    monkeypatch.setattr(windows, "IS_WINDOWS", False)
+
+
 def _event(kind: str = "UserPromptSubmit", session: str = "s1", **extra: object) -> object:
     return parse_event("claude-code", {"hook_event_name": kind, "session_id": session,
                                        "cwd": "/home/ada/api",
@@ -210,7 +219,7 @@ def test_wezterm_types_into_the_pane_the_hook_named() -> None:
                     "\x1b\x1b[Z\r"]
 
 
-def test_wezterm_opens_a_session_with_its_profiles_environment() -> None:
+def test_wezterm_opens_a_session_with_its_profiles_environment(posix_wezterm: None) -> None:
     run = _Runner({"spawn": "12\n"})
     pane = terminal.WezTerm(run).spawn("/home/ada/api", ["claude", "add a test"],
                                        {"CLAUDE_CONFIG_DIR": "/home/ada/.claude-work"})
@@ -381,7 +390,7 @@ def test_the_record_kinds_a_real_claude_transcript_holds_are_skipped(tmp_path: P
         ("user", "давай дальше"), ("tool", "Read: /repo/a.py"), ("tool_result", "print(1)")]
 
 
-def test_a_spawn_prompt_cannot_pass_flags_to_the_agent() -> None:
+def test_a_spawn_prompt_cannot_pass_flags_to_the_agent(posix_wezterm: None) -> None:
     registry.record(_event(), ENV)
     run = _Runner({"spawn": "9"})
     host = _host(_Plane([
@@ -409,7 +418,7 @@ def test_the_plaintext_mode_says_so_loudly(capsys: pytest.CaptureFixture[str]) -
     assert "WARNING" not in capsys.readouterr().err
 
 
-def test_typing_waits_for_proof_the_agent_still_runs_in_the_pane() -> None:
+def test_typing_waits_for_proof_the_agent_still_runs_in_the_pane(posix_wezterm: None) -> None:
     """The agent died without a SessionEnd hook (or the pane id went to a new
     program): what the phone typed must not land in the shell left behind."""
     registry.record(_event(), ENV)
@@ -426,7 +435,7 @@ def test_typing_waits_for_proof_the_agent_still_runs_in_the_pane() -> None:
     assert (s["status"], s["controllable"]) == ("ended", False)
 
 
-def test_a_pane_the_terminal_cannot_vouch_for_is_not_typed_into() -> None:
+def test_a_pane_the_terminal_cannot_vouch_for_is_not_typed_into(posix_wezterm: None) -> None:
     from axor_wrap.remote.terminal import Pane
 
     run = _Runner({"list": '[{"pane_id": 7}]'})               # no tty to look at

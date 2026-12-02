@@ -2,10 +2,10 @@
 
 docs/mobile-app-v0.2.md §3.7.6. Two kinds of target:
 
-* **native** backends (WezTerm, tmux, kitty, iTerm2) open a pane and can type
-  into it themselves: the agent runs as is;
+* **native** backends (WezTerm, tmux, kitty, iTerm2; on Windows WezTerm) open
+  a pane and can type into it themselves: the agent runs as is;
 * **openers** (Terminal.app, Ghostty, Alacritty, a custom command; on
-  Windows a console window, and nothing else) only open a window: the agent
+  Windows a console window) only open a window: the agent
   runs inside ``axor-wrap session``, so it is typed into through the
   wrapper's socket. Either way, a session opened from the phone is
   always one the phone can drive.
