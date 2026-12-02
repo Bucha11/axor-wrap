@@ -60,7 +60,7 @@ plane = [
 # `axor-wrap worker`: the skill evals queued from the plane's UI run through
 # axor-eval (which itself depends on this package — pip resolves the cycle).
 eval = [
-    "axor-eval>=0.3.3",
+    "axor-eval>=0.3.4",
 ]
 # `axor-wrap host` / `session`: the terminal view on the phone is a real VT
 # screen with pyte; without it, the tail of the output with escapes stripped.
