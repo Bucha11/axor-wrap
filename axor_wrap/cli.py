@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -260,8 +261,10 @@ def _cmd_connect(args: argparse.Namespace) -> int:
             why = "" if keys else "the plane lists none"
     from axor_wrap.agents.repo import _git
 
+    top = _git(str(Path.cwd()), "rev-parse", "--show-toplevel")
+    # git says C:/… on Windows: kept as the system writes it
     where = connection.save(url, key, operator_keys=keys or None,
-                            repo=_git(str(Path.cwd()), "rev-parse", "--show-toplevel") or None)
+                            repo=os.path.normpath(top) if top else None)
     print(f"connected to {url} — every axor command on this machine reports there "
           f"(saved in {where})")
     from axor_wrap.agents.signed import fingerprint
