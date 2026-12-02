@@ -111,3 +111,36 @@ def check(url: str, key: str | None, *, timeout: float = 10.0) -> None:
         raise ConnectError(f"the plane answered {exc.code} — is {url} a Control Plane?") from exc
     except (urllib.error.URLError, OSError, ValueError) as exc:
         raise ConnectError(f"cannot reach {url}: {getattr(exc, 'reason', exc)}") from exc
+
+
+def fetch_operator_keys(url: str, key: str | None, *, timeout: float = 10.0) -> dict[str, str]:
+    """The operators' public keys the plane lists (GET /v1/coding/operator-keys)
+    — what its Connect page used to paste into ``--operator-key``. Trust on
+    first use: the fingerprint connect prints can be compared with the one an
+    admin shared. Raises ConnectError with the reason."""
+    req = urllib.request.Request(f"{url.rstrip('/')}/v1/coding/operator-keys")
+    if key:
+        req.add_header("Authorization", f"Bearer {key}")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:  # noqa: S310 - the user's own plane
+            keys = json.loads(resp.read()).get("keys")
+    except urllib.error.HTTPError as exc:
+        if exc.code in (401, 403):
+            raise ConnectError("the plane does not show this key its operator keys "
+                               "(it needs the read scope)") from exc
+        raise ConnectError(f"the plane answered {exc.code} for its operator keys") from exc
+    except (urllib.error.URLError, OSError, ValueError, AttributeError) as exc:
+        raise ConnectError(f"cannot read the plane's operator keys: "
+                           f"{getattr(exc, 'reason', exc)}") from exc
+    if not isinstance(keys, dict):
+        raise ConnectError("the plane's answer has no operator keys")
+    out: dict[str, str] = {}
+    for op, hexkey in keys.items():
+        try:
+            ok = bool(op) and len(bytes.fromhex(str(hexkey))) == 32
+        except ValueError:
+            ok = False
+        if not ok:
+            raise ConnectError(f"the plane lists a malformed operator key for {op!r}")
+        out[str(op)] = str(hexkey).lower()
+    return out

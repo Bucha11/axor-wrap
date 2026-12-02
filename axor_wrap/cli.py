@@ -245,6 +245,19 @@ def _cmd_connect(args: argparse.Namespace) -> int:
             print(f"error: --operator-key {item!r} is OP=<64 hex digits>", file=sys.stderr)
             return EXIT_EMPTY
         keys[op] = hexkey.lower()
+    why = ""
+    old = connection.load()
+    pinned = old.get("operator_keys") if old.get("url") == url else None
+    if not keys and (args.key or not pinned):
+        # the operators' keys the plane lists, pinned as if passed with
+        # --operator-key (trust on first use: compare the fingerprint); a
+        # re-run without --key keeps what is pinned
+        try:
+            keys = connection.fetch_operator_keys(url, key)
+        except connection.ConnectError as exc:
+            why = str(exc)
+        else:
+            why = "" if keys else "the plane lists none"
     from axor_wrap.agents.repo import _git
 
     where = connection.save(url, key, operator_keys=keys or None,
@@ -253,11 +266,12 @@ def _cmd_connect(args: argparse.Namespace) -> int:
           f"(saved in {where})")
     from axor_wrap.agents.signed import fingerprint
 
+    keys = connection.load().get("operator_keys") or {}
     print(f"signed posture: {len(keys)} operator key(s), fingerprint {fingerprint(keys)} — "
           f"compare it with the plane's Connect page; rules, team skills and notes widen "
           f"only when an operator signed them" if keys else
           "open posture: no operator keys — the plane's word is taken as it is "
-          "(add --operator-key OP=HEX to require signatures)")
+          "(add --operator-key OP=HEX to require signatures)" + (f" — {why}" if why else ""))
     _install_hooks()
     if not args.no_service:
         from axor_wrap import service

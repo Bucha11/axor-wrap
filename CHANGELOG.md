@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.4.7 — unreleased
+
+### Changed
+
+- **`axor-wrap connect <url> --key ak_…` is the whole command.** With no
+  `--operator-key`, connect reads the operators' public keys from the plane
+  (`/v1/coding/operator-keys`, with the key given) and pins them, as the
+  Connect page did by pasting them in: trust on first use — compare the
+  fingerprint it prints with the console's. `--operator-key` still pins only
+  what it names, without asking the plane. When the plane lists none, or does
+  not show them to the key, connect says the open posture and why. Re-running
+  it without `--key` keeps the saved key and the keys pinned (it pins the
+  plane's only when none are), and says them.
+
 ## 0.4.6 — 2026-12-02
 
 Set the laptop up once, then the console.
