@@ -175,14 +175,16 @@ health check, or a skill's check, dry run and share (a skill of the
 repository's `.claude/skills`). A job runs only in a repository the machine
 named itself.
 
-**Native Windows** (PowerShell, not WSL) is supported for all of it but the
-remote sessions: the agents are governed and report, rules, skills and notes
-sync, and the console's jobs run there. Sessions from the phone need a pty and
-are not on Windows yet — the machine tells the plane so, the console says so,
-and `axor-wrap host` / `session` say so. On Windows a hook reaches its
-workspace's sidecar on a 127.0.0.1 port, with a token from a file only this
-user can read, instead of a unix socket. Agents you run inside WSL: install
-axor-wrap there, as on Linux.
+**Native Windows** (PowerShell, not WSL) is supported for all of it: the
+agents are governed and report, rules, skills and notes sync, the console's
+jobs run there, and so do sessions from the phone. There, start an agent the
+phone can type into with `axor-wrap session claude-code` (or `codex`): it runs
+on a ConPTY pseudo console (pywinpty) instead of a pty, and there is no shim —
+`agents install --shim` says so. A session started from the phone opens in a
+console window of its own. On Windows a hook reaches its workspace's sidecar,
+and the host a wrapped session, on a 127.0.0.1 port with a token from a file
+only this user can read, instead of a unix socket. Agents you run inside WSL:
+install axor-wrap there, as on Linux.
 
 Pairing a phone is the one other command, once per phone:
 

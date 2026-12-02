@@ -2,7 +2,7 @@
 
 ## 0.5.0 — unreleased
 
-Native Windows, phase 1: one line in PowerShell, then the console.
+Native Windows: one line in PowerShell, then the console — and the phone.
 
 ### Added
 
@@ -25,8 +25,25 @@ Native Windows, phase 1: one line in PowerShell, then the console.
   - The agents a job starts are found with their extension (`claude.exe`,
     `codex.cmd`); npm's `.cmd` shims are run as the node script they wrap, so
     a prompt's quotes, `&` and `%` never pass through cmd.exe.
+- **Remote terminal sessions from the phone on Windows** (phase 2):
+  `axor-wrap host pair`, `axor-wrap host`, and the daemon's sessions host.
+  - `axor-wrap session claude-code|codex` runs the agent on a ConPTY pseudo
+    console (`pywinpty`, a Windows-only dependency that brings its own
+    ConPTY); the local console is put in VT mode both ways (raw input, so
+    Ctrl+C reaches the agent as a key) and given back as it was; its size is
+    followed. npm's `claude.cmd` / `codex.cmd` are run as the node script
+    they wrap.
+  - The host types into it as into the sidecar: a 127.0.0.1 port, with the
+    port and a random token in a file in the user's temp folder that only
+    this user may read (`icacls`); a caller without the token is hung up on.
+  - A session started from the phone opens in a console window of its own
+    (no cmd.exe; its argv as a list). The wrapper is the one channel there —
+    no WezTerm, tmux or kitty — and there is no shim: `agents install --shim`
+    says to start with `axor-wrap session`.
+  - The laptop's key and the paired devices (`~/.axor/host/key.json`,
+    `devices.json`) get the same ACL; their lock is a byte lock (`msvcrt`).
 - The machine's heartbeat says its system (`platform`) and what it offers
-  beyond jobs (`capabilities`): `remote_sessions` everywhere but Windows.
+  beyond jobs (`capabilities`): `remote_sessions`, on every system.
 
 ### Changed
 
@@ -34,11 +51,6 @@ Native Windows, phase 1: one line in PowerShell, then the console.
   case): a write inside the repository is not "outside", `.claude\settings.json`
   is agent config, `.env` a secret.
 
-### Not on Windows yet
-
-- Remote terminal sessions from the phone (they need a pty): the daemon runs
-  the jobs and the heartbeat only, and `axor-wrap host` / `session` say
-  "sessions from the phone: not on Windows yet".
 
 ## 0.4.7 — 2026-12-02
 
