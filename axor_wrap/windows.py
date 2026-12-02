@@ -5,10 +5,9 @@ run on Windows too (not only under WSL); every other module asks
 ``IS_WINDOWS`` and calls one of these, and on macOS and Linux nothing here
 changes what they did before.
 
-Remote terminal sessions from the phone (axor_wrap.remote: a pty, a unix
-socket, the terminal's own CLI) are not on Windows yet: the daemon leaves
-them out of what it tells the plane, and ``axor-wrap host`` / ``session``
-say :data:`NO_SESSIONS`.
+Remote terminal sessions from the phone run there too: ``axor-wrap session``
+puts the agent on a ConPTY pseudo console (axor_wrap.remote.conpty) where
+macOS and Linux use a pty, and the host reaches it as it reaches the sidecar.
 """
 from __future__ import annotations
 
@@ -22,9 +21,9 @@ from pathlib import Path
 from typing import Any
 
 IS_WINDOWS = os.name == "nt"
-NO_SESSIONS = "sessions from the phone: not on Windows yet"
 
 # CreateProcess flags (the subprocess module defines them on Windows only)
+CREATE_NEW_CONSOLE = 0x00000010
 CREATE_NEW_PROCESS_GROUP = 0x00000200
 CREATE_BREAKAWAY_FROM_JOB = 0x01000000
 CREATE_NO_WINDOW = 0x08000000
@@ -32,11 +31,11 @@ CREATE_NO_WINDOW = 0x08000000
 
 def machine_traits() -> dict[str, Any]:
     """What a machine's heartbeat says of it: its system, and what it offers
-    beyond jobs — remote sessions everywhere but Windows."""
+    beyond jobs — remote sessions, on every system."""
     import platform
 
     return {"platform": platform.system().lower() or "unknown",
-            "capabilities": [] if IS_WINDOWS else ["remote_sessions"]}
+            "capabilities": ["remote_sessions"]}
 
 
 def user_tag() -> str:

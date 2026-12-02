@@ -1,6 +1,7 @@
 """Native Windows (axor_wrap.windows): the hooks' sidecar over 127.0.0.1 with a
 token, hook command lines every Windows shell reads, the agent CLIs npm
-installs, what the heartbeat says, and remote sessions said to be missing.
+installs, and what the heartbeat says. Remote sessions on Windows:
+tests/test_remote_conpty.py.
 
 Most run everywhere, with the Windows branch switched on; those marked
 ``windows`` need the real thing (the CI's windows-latest job)."""
@@ -18,9 +19,8 @@ from pathlib import Path
 
 import pytest
 
-from axor_wrap import daemon, windows
+from axor_wrap import windows
 from axor_wrap.agents import client, install, rules, sidecar
-from axor_wrap.cli import main
 
 on_windows = pytest.mark.skipif(not windows.IS_WINDOWS, reason="needs native Windows")
 
@@ -213,43 +213,15 @@ def test_an_agent_exe_is_run_by_its_full_path_and_elsewhere_nothing_changes(
     assert windows.cli_argv(["codex", "exec"]) == ["codex", "exec"]     # not here: as given
 
 
-# ── what the machine tells the plane; sessions on Windows ────────────────────
+# ── what the machine tells the plane ─────────────────────────────────────────
 
-def test_the_heartbeat_says_the_system_and_leaves_sessions_out_on_windows(
+def test_the_heartbeat_says_the_system_and_sessions_on_every_system(
         monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(windows, "IS_WINDOWS", False)
     assert windows.machine_traits()["capabilities"] == ["remote_sessions"]
     monkeypatch.setattr(windows, "IS_WINDOWS", True)
     monkeypatch.setattr("platform.system", lambda: "Windows")
-    assert windows.machine_traits() == {"platform": "windows", "capabilities": []}
-
-
-def test_without_a_sessions_host_the_daemon_keeps_the_heartbeat_going(capsys) -> None:
-    beats: list[int] = []
-    stop = threading.Event()
-
-    def beat() -> None:
-        beats.append(1)
-        if len(beats) == 1:
-            raise OSError("plane down")       # said, and the loop goes on
-        stop.set()
-
-    import axor_wrap.remote.host as host_mod
-
-    old, host_mod.HEARTBEAT_S = host_mod.HEARTBEAT_S, 0.01
-    try:
-        daemon._beat(beat, stop)
-    finally:
-        host_mod.HEARTBEAT_S = old
-    assert len(beats) == 2 and "plane: plane down" in capsys.readouterr().err
-
-
-@pytest.mark.parametrize("argv", [["host"], ["host", "pair"], ["session", "claude-code"]])
-def test_sessions_from_the_phone_are_said_to_be_missing_on_windows(
-        argv: list[str], monkeypatch: pytest.MonkeyPatch, capsys) -> None:
-    monkeypatch.setattr(windows, "IS_WINDOWS", True)
-    assert main(argv) != 0
-    assert "sessions from the phone: not on Windows yet" in capsys.readouterr().err
+    assert windows.machine_traits() == {"platform": "windows", "capabilities": ["remote_sessions"]}
 
 
 # ── the rules read Windows paths ─────────────────────────────────────────────
