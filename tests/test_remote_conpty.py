@@ -230,14 +230,24 @@ def test_in_a_real_console_keys_go_to_the_agent_and_ctrl_c_is_one_of_them(
 
 @on_windows
 def test_the_pairing_files_are_this_users_alone(tmp_path: Path) -> None:
+    """Nothing inherited, and no one in but this user — and SYSTEM, the
+    administrators and the owner, who are in everywhere anyway. Read as SDDL
+    (icacls /save), the same in every Windows language."""
     pytest.importorskip("cryptography")
+    import re
+
     key = HostKey(tmp_path / "key.json")
     key.public_b64()
     devices = Devices(tmp_path / "devices.json")
     devices.add(Device(id="d1", label="phone", pub="x"))
     assert devices.revoke("d1") and not devices.load()
+    me = subprocess.run(["whoami", "/user", "/fo", "csv", "/nh"], capture_output=True, text=True,
+                        check=True).stdout.strip().split(",")[-1].strip('"')
     for path in (key.path, devices.path):
-        acl = subprocess.run(["icacls", str(path)], capture_output=True, text=True,
-                             errors="replace", check=True).stdout
-        entries = [ln for ln in acl.splitlines() if ":(" in ln]
-        assert len(entries) == 1 and "(I)" not in acl, acl    # this user, nothing inherited
+        saved = tmp_path / "acl.txt"
+        subprocess.run(["icacls", str(path), "/save", str(saved)], capture_output=True, check=True)
+        dacl = saved.read_text(encoding="utf-16-le").split("D:", 1)[1].split("S:", 1)[0]
+        aces = [ace.split(";") for ace in re.findall(r"\(([^)]*)\)", dacl)]
+        assert all("ID" not in ace[1] for ace in aces), dacl          # nothing inherited
+        assert {ace[5] for ace in aces} <= {me, "SY", "BA", "OW"}, dacl
+        assert any(ace[0] == "A" and ace[5] == me for ace in aces), dacl
