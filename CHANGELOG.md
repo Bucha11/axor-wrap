@@ -1,5 +1,45 @@
 # Changelog
 
+## 0.5.0 — unreleased
+
+Native Windows, phase 1: one line in PowerShell, then the console.
+
+### Added
+
+- **Windows (not WSL)**: the hooks, the workspace sidecar, team rules, skills
+  and notes, `axor-wrap connect`, the daemon and every job it runs (trees,
+  skill evals, health checks, skill check / try / share).
+  - A hook reaches its sidecar on a 127.0.0.1 port; the port and a random
+    token are in a file in the user's temp folder that only this user may read
+    (its ACL set with `icacls`), and a caller without the token is hung up on.
+    Unchanged elsewhere: the unix socket, 0600. Still fail-open as before.
+  - `axor-wrap connect` installs the daemon as a Task Scheduler task at this
+    user's logon (`LeastPrivilege`, no administrator, not stopped on battery
+    or after three days), started at once. `pythonw` runs a small supervisor
+    that runs the daemon with a hidden console — no window for it, the agents
+    or git — logs to `~/.axor/daemon.log` and restarts it.
+    `axor-wrap service status|stop|uninstall` as on Linux and macOS.
+  - Hook command lines read the same in Git Bash, cmd.exe and PowerShell
+    (forward slashes, the 8.3 name for a path with spaces, UTF-8 mode), and
+    `~/.axor/connection.json` gets the same ACL.
+  - The agents a job starts are found with their extension (`claude.exe`,
+    `codex.cmd`); npm's `.cmd` shims are run as the node script they wrap, so
+    a prompt's quotes, `&` and `%` never pass through cmd.exe.
+- The machine's heartbeat says its system (`platform`) and what it offers
+  beyond jobs (`capabilities`): `remote_sessions` everywhere but Windows.
+
+### Changed
+
+- On Windows the rules read Windows paths (`C:\…`, Git Bash's `/c/…`, any
+  case): a write inside the repository is not "outside", `.claude\settings.json`
+  is agent config, `.env` a secret.
+
+### Not on Windows yet
+
+- Remote terminal sessions from the phone (they need a pty): the daemon runs
+  the jobs and the heartbeat only, and `axor-wrap host` / `session` say
+  "sessions from the phone: not on Windows yet".
+
 ## 0.4.7 — 2026-12-02
 
 ### Changed

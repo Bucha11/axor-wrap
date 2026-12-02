@@ -160,9 +160,11 @@ done from the Control Plane's console (a phone will do):
 - `axor-wrap daemon` as your background service, started now and at every
   login: a systemd user unit (`~/.config/systemd/user/axor-wrap.service`) on
   Linux, a LaunchAgent (`~/Library/LaunchAgents/net.useaxor.axor-wrap.plist`)
-  on macOS; its log is `~/.axor/daemon.log`. Where there is neither (WSL
-  without systemd, a container) it says so: run `axor-wrap daemon` yourself.
-  `--no-service` leaves it out; `axor-wrap service status|stop|uninstall`.
+  on macOS, a Task Scheduler task (`axor-wrap`, this user's logon, no
+  administrator, no window) on Windows; its log is `~/.axor/daemon.log`. Where
+  there is none of them (WSL without systemd, a container) it says so: run
+  `axor-wrap daemon` yourself. `--no-service` leaves it out;
+  `axor-wrap service status|stop|uninstall`.
 
 Running `connect` again updates all of it. The daemon is the remote-sessions
 host — your agents' sessions on the phone, typed into and started from there —
@@ -172,6 +174,15 @@ in. From the console you run in them a tree of agents, a skill eval, a context
 health check, or a skill's check, dry run and share (a skill of the
 repository's `.claude/skills`). A job runs only in a repository the machine
 named itself.
+
+**Native Windows** (PowerShell, not WSL) is supported for all of it but the
+remote sessions: the agents are governed and report, rules, skills and notes
+sync, and the console's jobs run there. Sessions from the phone need a pty and
+are not on Windows yet — the machine tells the plane so, the console says so,
+and `axor-wrap host` / `session` say so. On Windows a hook reaches its
+workspace's sidecar on a 127.0.0.1 port, with a token from a file only this
+user can read, instead of a unix socket. Agents you run inside WSL: install
+axor-wrap there, as on Linux.
 
 Pairing a phone is the one other command, once per phone:
 
