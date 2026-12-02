@@ -381,11 +381,18 @@ class Session:
 def _plainly(argv: list[str]) -> int:
     """The agent with no wrapper: this process becomes it. Windows has no
     such exec (``os.execv`` there starts it and returns to the shell at
-    once): it is run, and its exit code passed on."""
+    once): it is run, and its exit code passed on — Ctrl+C is the agent's
+    alone (it reaches every process on the console, and this one would
+    otherwise end it)."""
     if IS_WINDOWS:
+        import signal
         import subprocess
 
-        return subprocess.call(argv)
+        previous = signal.signal(signal.SIGINT, signal.SIG_IGN)
+        try:
+            return subprocess.call(argv)
+        finally:
+            signal.signal(signal.SIGINT, previous)
     os.execv(argv[0], argv)
 
 

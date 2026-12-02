@@ -272,3 +272,79 @@ def process_running(tag: str) -> str:
     except (OSError, AttributeError, ValueError):
         return ""
 
+
+# the user's own environment; the machine's (HKLM) is never written
+USER_ENV_KEY = "Environment"
+
+
+def _same_dir(a: str, b: str) -> bool:
+    import ntpath
+
+    return ntpath.normcase(ntpath.normpath(a.strip())) == ntpath.normcase(ntpath.normpath(b.strip()))
+
+
+def _read_user_path(key: str) -> tuple[str | None, int]:
+    import winreg
+
+    with winreg.OpenKey(winreg.HKEY_CURRENT_USER, key) as k:
+        try:
+            value, kind = winreg.QueryValueEx(k, "Path")
+        except FileNotFoundError:
+            return None, winreg.REG_EXPAND_SZ
+    return str(value), kind
+
+
+def _write_user_path(key: str, value: str | None, kind: int) -> None:
+    import winreg
+
+    with winreg.OpenKey(winreg.HKEY_CURRENT_USER, key, 0, winreg.KEY_SET_VALUE) as k:
+        if value is None:
+            winreg.DeleteValue(k, "Path")
+        else:
+            winreg.SetValueEx(k, "Path", 0, kind, value)
+
+
+def _broadcast() -> None:
+    """Tell running programs (Explorer, so what it starts next) that the
+    environment changed."""
+    import ctypes
+    from ctypes import wintypes
+
+    user32 = ctypes.WinDLL("user32")  # type: ignore[attr-defined]
+    user32.SendMessageTimeoutW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM,
+                                           wintypes.LPCWSTR, wintypes.UINT, wintypes.UINT,
+                                           ctypes.POINTER(ctypes.c_size_t)]
+    result = ctypes.c_size_t()
+    # HWND_BROADCAST, WM_SETTINGCHANGE, SMTO_ABORTIFHUNG
+    user32.SendMessageTimeoutW(0xFFFF, 0x001A, 0, "Environment", 0x0002, 5000,
+                               ctypes.byref(result))
+
+
+def user_path_prepend(folder: str, key: str = USER_ENV_KEY) -> bool:
+    """``folder`` first on this user's PATH (HKCU), every other entry kept as
+    it was; True when that changed anything. New programs see it, not the
+    ones already running."""
+    value, kind = _read_user_path(key)
+    parts = value.split(";") if value else []
+    if parts and _same_dir(parts[0], folder):
+        return False
+    rest = [p for p in parts if not (p.strip() and _same_dir(p, folder))]
+    _write_user_path(key, ";".join([folder, *rest]), kind)
+    _broadcast()
+    return True
+
+
+def user_path_remove(folder: str, key: str = USER_ENV_KEY) -> bool:
+    """``folder`` off this user's PATH, every other entry left as it is;
+    True when it was there."""
+    value, kind = _read_user_path(key)
+    if not value:
+        return False
+    parts = value.split(";")
+    kept = [p for p in parts if not (p.strip() and _same_dir(p, folder))]
+    if len(kept) == len(parts):
+        return False
+    rest = ";".join(kept)
+    _write_user_path(key, rest if rest.strip(";") else None, kind)
+    _broadcast()
+    return True

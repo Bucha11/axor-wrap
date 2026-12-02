@@ -1,5 +1,7 @@
 """Windows beyond ``axor-wrap session``: agents in WezTerm typed into through
-``wezterm.exe cli``.
+``wezterm.exe cli``, and the ``claude.exe`` / ``codex.exe`` shim on the user's
+PATH. Registry writes are never real here except under a scratch key a test
+makes and deletes; the user's PATH is not touched.
 
 Most run everywhere with the Windows branch switched on; those marked
 ``on_windows`` need the real thing (the CI's windows-latest job)."""
@@ -10,13 +12,15 @@ import os
 import shutil
 import subprocess
 import sys
+import uuid
+import zipfile
 from pathlib import Path
 
 import pytest
 
-from axor_wrap import windows
+from axor_wrap import cli, windows
 from axor_wrap.agents.events import HookEvent
-from axor_wrap.remote import registry, terminal
+from axor_wrap.remote import registry, session, shim, terminal
 from axor_wrap.remote.host import Host
 from axor_wrap.remote.terminal import AGENT_ANCHOR, Pane
 
@@ -153,3 +157,213 @@ def test_the_agent_process_is_the_nearest_that_is_not_python_or_a_shell(tmp_path
     assert tag.lower().endswith(":node.exe") and running.lower() == "node.exe"
     assert windows.process_running(tag) == ""                         # node has exited
     assert windows.process_running("not a tag") == ""
+
+
+# ── the user's PATH in the registry ──────────────────────────────────────────
+
+@pytest.fixture
+def user_env(monkeypatch: pytest.MonkeyPatch) -> dict:
+    """HKCU\\Environment, faked: what was read and written, and broadcasts."""
+    reg: dict = {"Path": (r"C:\tools;%USERPROFILE%\go\bin;;D:\x", 2), "broadcasts": 0}
+
+    def read(key: str) -> tuple:
+        assert key == "Environment"
+        return reg.get("Path") or (None, 2)
+
+    def write(key: str, value: str | None, kind: int) -> None:
+        assert key == "Environment"
+        if value is None:
+            reg.pop("Path", None)
+        else:
+            reg["Path"] = (value, kind)
+
+    monkeypatch.setattr(windows, "_read_user_path", read)
+    monkeypatch.setattr(windows, "_write_user_path", write)
+    monkeypatch.setattr(windows, "_broadcast", lambda: reg.__setitem__("broadcasts", reg["broadcasts"] + 1))
+    return reg
+
+
+def test_the_shim_folder_goes_first_on_the_user_path_and_leaves_it_alone(user_env: dict) -> None:
+    folder = r"C:\Users\ada\.axor\bin"
+    assert windows.user_path_prepend(folder)
+    assert user_env["Path"] == (folder + r";C:\tools;%USERPROFILE%\go\bin;;D:\x", 2)
+    assert not windows.user_path_prepend(folder.upper() + "\\")      # already first: no write
+    assert user_env["broadcasts"] == 1
+    user_env["Path"] = (r"C:\tools;c:\users\ada\.axor\bin;D:\x", 1)  # somewhere else: moved
+    assert windows.user_path_prepend(folder)
+    assert user_env["Path"] == (folder + r";C:\tools;D:\x", 1)
+    assert windows.user_path_remove(folder)
+    assert user_env["Path"] == (r"C:\tools;D:\x", 1)
+    assert not windows.user_path_remove(folder)
+    user_env.pop("Path")                                             # no user PATH at all
+    assert windows.user_path_prepend(folder) and user_env["Path"] == (folder, 2)
+    assert windows.user_path_remove(folder) and "Path" not in user_env
+
+
+@on_windows
+def test_the_user_path_is_read_and_written_in_the_registry(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Against a scratch key under HKCU made for this test and deleted after
+    — never the real Environment."""
+    import winreg
+
+    key = rf"Software\axor-wrap-test-{uuid.uuid4().hex}"
+    monkeypatch.setattr(windows, "_broadcast", lambda: None)
+    with winreg.CreateKey(winreg.HKEY_CURRENT_USER, key) as k:
+        winreg.SetValueEx(k, "Path", 0, winreg.REG_EXPAND_SZ, r"%USERPROFILE%\bin;C:\tools")
+    try:
+        assert windows.user_path_prepend(r"C:\Users\ada\.axor\bin", key=key)
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, key) as k:
+            assert winreg.QueryValueEx(k, "Path") == (
+                r"C:\Users\ada\.axor\bin;%USERPROFILE%\bin;C:\tools", winreg.REG_EXPAND_SZ)
+        assert windows.user_path_remove(r"C:\Users\ada\.axor\bin", key=key)
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, key) as k:
+            assert winreg.QueryValueEx(k, "Path") == (r"%USERPROFILE%\bin;C:\tools",
+                                                      winreg.REG_EXPAND_SZ)
+    finally:
+        winreg.DeleteKey(winreg.HKEY_CURRENT_USER, key)
+
+
+# ── the shim: claude.exe / codex.exe ─────────────────────────────────────────
+
+def _launcher(path: Path, script: str = "from axor_wrap.cli import main\nmain()\n") -> Path:
+    """A console-script launcher as pip and uv make them: an exe stub, then a
+    zip whose __main__.py runs the entry point."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "wb") as f:
+        f.write(b"MZ launcher stub\n#!python.exe\n")
+        with zipfile.ZipFile(f, "a") as zf:
+            zf.writestr("__main__.py", script)
+    return path
+
+
+def test_the_shim_is_a_copy_of_the_axor_wrap_launcher_and_goes_with_its_path(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, user_env: dict) -> None:
+    home = tmp_path / "home"
+    monkeypatch.setattr(shim, "IS_WINDOWS", True)
+    monkeypatch.setattr(shim, "_launcher", lambda: _launcher(tmp_path / "Scripts" / "axor-wrap.exe"))
+    bin_dir = home / ".axor" / "bin"
+    done = shim.install("claude-code", home=home)
+    assert done["shim"] == bin_dir / "claude.exe" and done["path"]
+    assert done["shim"].read_bytes() == (tmp_path / "Scripts" / "axor-wrap.exe").read_bytes()
+    assert user_env["Path"][0].startswith(str(bin_dir) + ";C:\\tools")
+    assert not shim.install("claude-code", home=home)["path"]       # again: nothing more
+    shim.install("codex", home=home)
+    assert shim.uninstall("claude-code", home=home)["path"] is False  # codex.exe still there
+    assert not (bin_dir / "claude.exe").exists()
+    assert user_env["Path"][0].startswith(str(bin_dir))
+    gone = shim.uninstall("codex", home=home)
+    assert gone["shim"] == bin_dir / "codex.exe" and gone["path"]
+    assert user_env["Path"] == (r"C:\tools;%USERPROFILE%\go\bin;;D:\x", 2)
+    assert not (bin_dir / "codex.exe").exists()
+
+
+def test_a_foreign_claude_exe_is_left_alone(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+                                            user_env: dict) -> None:
+    monkeypatch.setattr(shim, "IS_WINDOWS", True)
+    monkeypatch.setattr(shim, "_launcher", lambda: _launcher(tmp_path / "axor-wrap.exe"))
+    theirs = _launcher(tmp_path / ".axor" / "bin" / "claude.exe", "print('mine')\n")
+    with pytest.raises(FileExistsError):
+        shim.install("claude-code", home=tmp_path)
+    assert shim.uninstall("claude-code", home=tmp_path)["shim"] is None
+    assert theirs.exists() and user_env["broadcasts"] == 0
+
+
+def test_the_launcher_is_the_axor_wrap_exe_this_ran_from(tmp_path: Path,
+                                                         monkeypatch: pytest.MonkeyPatch) -> None:
+    exe = _launcher(tmp_path / "Scripts" / "axor-wrap.exe")
+    monkeypatch.setattr(sys, "argv", [str(exe)[:-4], "agents", "install"])  # as the launcher sets it
+    assert shim._launcher() == exe                                    # noqa: SLF001
+    monkeypatch.setattr(sys, "argv", [str(tmp_path / "cli.py")])
+    monkeypatch.setattr(sys, "executable", str(tmp_path / "nowhere" / "python.exe"))
+    monkeypatch.setattr("sysconfig.get_path", lambda *a: str(tmp_path / "nowhere"))
+    monkeypatch.setattr("shutil.which", lambda name: None)
+    with pytest.raises(FileNotFoundError):
+        shim._launcher()                                              # noqa: SLF001
+
+
+class _Tty:
+    def __init__(self, tty: bool) -> None:
+        self.tty = tty
+
+    def isatty(self) -> bool:
+        return self.tty
+
+
+@pytest.mark.parametrize(("env", "tty", "wrapped"), [
+    ({}, True, True),                                  # a person at a terminal
+    ({}, False, False),                                # claude -p … | jq
+    ({"WEZTERM_PANE": "3"}, True, False),              # the host types into WezTerm itself
+    ({"AXOR_SESSION": "x"}, True, False),              # already wrapped
+    ({"AXOR_SHIM": "0"}, True, False),                 # off for one command
+])
+def test_the_shim_wraps_an_interactive_agent_and_steps_aside_otherwise(
+        env: dict, tty: bool, wrapped: bool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    bin_dir, npm = str(tmp_path / ".axor" / "bin"), str(tmp_path / "npm")
+    monkeypatch.setattr(shim, "shim_dir", lambda: Path(bin_dir))
+    for name in ("WEZTERM_PANE", "AXOR_SESSION", "AXOR_SHIM", "TMUX_PANE"):
+        monkeypatch.delenv(name, raising=False)
+    for k, v in env.items():
+        monkeypatch.setenv(k, v)
+    monkeypatch.setenv("PATH", os.pathsep.join([bin_dir, npm]))
+    monkeypatch.setattr(sys, "stdin", _Tty(tty))
+    monkeypatch.setattr(sys, "stdout", _Tty(tty))
+    ran: list = []
+    monkeypatch.setattr(session, "main", lambda agent, args: ran.append(("session", agent, args)) or 0)
+    monkeypatch.setattr(session, "_plainly", lambda argv: ran.append(("plain", argv)) or 3)
+    monkeypatch.setattr(session, "real_binary", lambda name: rf"C:\npm\{name}.exe")
+    monkeypatch.setattr(windows, "cli_argv", lambda argv: argv)
+    args = ["-p", 'say "hi" & del * | 100%', ""]
+    code = shim.run("claude", args)
+    if wrapped:
+        assert (code, ran) == (0, [("session", "claude-code", args)])
+    else:
+        assert (code, ran) == (3, [("plain", [r"C:\npm\claude.exe", *args])])
+        assert os.environ["PATH"] == npm                             # the shim is off PATH
+
+
+def test_the_launcher_named_claude_is_the_shim_on_windows_only(monkeypatch: pytest.MonkeyPatch) -> None:
+    ran: list = []
+    monkeypatch.setattr(shim, "run", lambda binary, args: ran.append((binary, args)) or 7)
+    monkeypatch.setattr(sys, "argv", ["C:/Users/ada/.axor/bin/codex", "exec", "a b"])
+    monkeypatch.setattr(windows, "IS_WINDOWS", True)
+    assert cli.main() == 7 and ran == [("codex", ["exec", "a b"])]
+    monkeypatch.setattr(windows, "IS_WINDOWS", False)
+    with pytest.raises(SystemExit):                       # elsewhere: an unknown command
+        cli.main()
+
+
+@on_windows
+def test_the_installed_shim_passes_the_arguments_through_untouched(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, user_env: dict) -> None:
+    """The real thing: the installer's axor-wrap.exe copied as claude.exe,
+    run with a prompt cmd.exe would have mangled, reaches the agent (npm's
+    claude.cmd, run as its node script) byte for byte."""
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("node is not installed")
+    try:
+        shim._launcher()                                              # noqa: SLF001
+    except FileNotFoundError:
+        pytest.skip("axor-wrap is not installed with a launcher here")
+    home = tmp_path / "home"
+    done = shim.install("claude-code", home=home)
+    npm = tmp_path / "npm"
+    script = npm / "node_modules" / "@anthropic-ai" / "claude-code" / "cli.js"
+    script.parent.mkdir(parents=True)
+    script.write_text("require('fs').writeFileSync(process.env.OUT, JSON.stringify("
+                      "{argv: process.argv.slice(2), session: process.env.AXOR_SESSION || ''}))",
+                      encoding="utf-8")
+    # the line of npm's shim cli_argv reads (it is never run through cmd.exe)
+    (npm / "claude.cmd").write_text(
+        '"%_prog%"  "%dp0%\\node_modules\\@anthropic-ai\\claude-code\\cli.js" %*\r\n',
+        encoding="utf-8")
+    out = tmp_path / "out.json"
+    path = os.pathsep.join([str(done["shim"].parent), str(npm), os.path.dirname(node),
+                            os.environ.get("SystemRoot", r"C:\Windows") + r"\System32"])
+    args = ["-p", 'say "hi" & del * | 100% ^ <x> — готово', "", "a\\\\\"b"]
+    env = {**os.environ, "PATH": path, "OUT": str(out), "HOME": str(home), "USERPROFILE": str(home)}
+    env.pop("WEZTERM_PANE", None)
+    env.pop("AXOR_SESSION", None)
+    r = subprocess.run([str(done["shim"]), *args], env=env, capture_output=True, timeout=60)
+    assert r.returncode == 0, r.stderr
+    assert json.loads(out.read_text(encoding="utf-8")) == {"argv": args, "session": ""}

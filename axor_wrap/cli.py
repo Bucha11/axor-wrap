@@ -29,6 +29,16 @@ EXIT_EMPTY = 2
 
 
 def main(argv: list[str] | None = None) -> int:
+    if argv is None:
+        from axor_wrap.windows import IS_WINDOWS
+
+        # Windows: this launcher copied to ~/.axor/bin as claude.exe / codex.exe
+        # is the shim (axor_wrap.remote.shim) — its arguments are the agent's
+        name = Path(sys.argv[0]).name.lower().removesuffix(".exe") if sys.argv else ""
+        if IS_WINDOWS and name in ("claude", "codex"):
+            from axor_wrap.remote import shim
+
+            return shim.run(name, sys.argv[1:])
     parser = _build_parser()
     args = parser.parse_args(argv)
     handler = {
@@ -169,10 +179,16 @@ def _cmd_agents(args: argparse.Namespace) -> int:
         if args.shim:
             from axor_wrap.remote import shim
 
-            gone = shim.uninstall(args.agent)
+            try:
+                gone = shim.uninstall(args.agent)
+            except OSError as exc:
+                print(f"shim not removed: {exc}", file=sys.stderr)
+                return EXIT_EMPTY
             print(f"removed the shim {gone['shim']}" if gone["shim"] else "no shim installed")
             for rc in gone["rc"]:
                 print(f"removed the PATH line from {rc}")
+            if gone.get("path"):
+                print("removed ~/.axor/bin from your user PATH")
         return EXIT_OK
     path = install(args.agent, args.project, user=args.user)
     print(f"axor hooks written to {path}")
@@ -187,18 +203,20 @@ def _cmd_agents(args: argparse.Namespace) -> int:
         print("Codex runs new hooks only after you review and trust them: run /hooks in codex.")
     if not agent_on_path(args.agent):
         print(f"note: {args.agent} is not on PATH here")
-    if args.shim and not _no_shim_here():
+    if args.shim:
         from axor_wrap.remote import shim
 
         try:
             done = shim.install(args.agent)
-        except FileExistsError as exc:
+        except (FileExistsError, FileNotFoundError) as exc:
             print(f"shim not written: {exc}", file=sys.stderr)
             return EXIT_EMPTY
         print(f"shim written to {done['shim']}: new terminals start {args.agent} inside "
               "`axor-wrap session` (AXOR_SHIM=0 skips it for one command)")
         for rc in done["rc"]:
             print(f"put ~/.axor/bin first on PATH in {rc} — open a new terminal")
+        if done.get("path"):
+            print("put ~/.axor/bin first on your user PATH — open a new terminal")
     from axor_wrap import connection
 
     url = connection.plane_url()
@@ -344,16 +362,6 @@ def _print_skill_report(report: dict) -> None:
         print(f"     {f['axor']}")
     if not report["findings"]:
         print("nothing here asks the agent to run, fetch, send or change anything")
-
-
-def _no_shim_here() -> bool:
-    """Windows: the shim is a POSIX shell script — said, with what to run instead."""
-    from axor_wrap.windows import IS_WINDOWS
-
-    if IS_WINDOWS:
-        print("no shim on Windows: start an agent your phone can type into with "
-              "`axor-wrap session claude-code` (or codex)", file=sys.stderr)
-    return IS_WINDOWS
 
 
 def _cmd_session(args: argparse.Namespace) -> int:
