@@ -21,7 +21,7 @@ from axor_wrap.remote.devices import Device, Devices, HostKey  # noqa: E402
 from axor_wrap.remote.host import Host  # noqa: E402
 from axor_wrap.remote.pairing import pair  # noqa: E402
 
-VECTORS = json.loads((Path(__file__).parent / "fixtures" / "remote-e2e-v1.json").read_text())
+VECTORS = json.loads((Path(__file__).parent / "fixtures" / "remote-e2e-v1.json").read_text(encoding="utf-8"))
 MACHINE = "h-test"
 
 
