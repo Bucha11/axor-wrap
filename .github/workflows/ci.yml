@@ -15,10 +15,15 @@ on:
 
 jobs:
   test:
-    name: Test (Python ${{ matrix.python-version }})
-    runs-on: ubuntu-latest
+    name: Test (${{ matrix.os }}, Python ${{ matrix.python-version }})
+    runs-on: ${{ matrix.os }}
     strategy:
+      fail-fast: false
       matrix:
+        # windows-latest: native Windows (not WSL) — the hooks' sidecar over
+        # 127.0.0.1, the Task Scheduler service, hook command lines. The
+        # remote-session tests skip there: those sessions are not on Windows yet.
+        os: [ubuntu-latest, windows-latest]
         python-version: ["3.11", "3.12"]
 
     steps:

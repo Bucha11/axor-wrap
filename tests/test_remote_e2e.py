@@ -6,9 +6,12 @@ The phone here is played by the same e2e functions, from the device's side.
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 
 import pytest
+
+pytestmark = pytest.mark.skipif(os.name == "nt", reason="remote sessions from the phone are not on Windows yet")
 
 pytest.importorskip("cryptography")
 

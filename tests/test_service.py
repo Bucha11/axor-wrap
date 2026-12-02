@@ -5,12 +5,15 @@ from __future__ import annotations
 
 import http.server
 import json
+import os
 import plistlib
+import shutil
 import subprocess
 import sys
 import threading
 from collections.abc import Iterator
 from pathlib import Path
+from xml.etree import ElementTree
 
 import pytest
 
@@ -45,6 +48,7 @@ def home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 
 # ── Linux: a systemd user unit ───────────────────────────────────────────────
 
+@pytest.mark.skipif(os.name == "nt", reason="systemd / launchd paths are POSIX paths")
 def test_on_linux_a_user_unit_runs_the_daemon_and_logs_under_axor(home: Path) -> None:
     ctl = Ctl()
     found = service.manager(home=home, system="Linux", run=ctl)
@@ -106,6 +110,7 @@ def test_status_stop_and_uninstall_on_linux(home: Path) -> None:
 
 # ── macOS: a LaunchAgent ─────────────────────────────────────────────────────
 
+@pytest.mark.skipif(os.name == "nt", reason="systemd / launchd paths are POSIX paths")
 def test_on_macos_a_launch_agent_runs_the_daemon(home: Path) -> None:
     ctl = Ctl()
     found = service.manager(home=home, system="Darwin", run=ctl, uid=501)
@@ -137,8 +142,106 @@ def test_status_stop_and_uninstall_on_macos(home: Path) -> None:
     assert not found.path.exists()
 
 
-def test_neither_linux_nor_macos_has_a_service() -> None:
-    assert service.manager(system="Windows", run=Ctl()) is None
+# ── Windows: a Task Scheduler task at logon ──────────────────────────────────
+
+def _windows(home: Path, ctl: Ctl, alive: set[int] | None = None) -> service.TaskScheduler:
+    found = service.manager(home=home, system="Windows", run=ctl)
+    assert isinstance(found, service.TaskScheduler)
+    found.user = "LAB\\ada"
+    found._alive = lambda pid: pid in (alive or set())
+    return found
+
+
+def test_on_windows_a_logon_task_runs_the_supervisor_without_a_window(home: Path) -> None:
+    ctl = Ctl()
+    found = _windows(home, ctl)
+    for _ in range(2):                                     # again: replaced, not doubled
+        assert service.install_main(found, say=lambda _s: None) == 0
+    xml = (home / ".axor" / "axor-wrap-task.xml").read_text(encoding="utf-16")
+    ElementTree.fromstring(xml.encode("utf-16"))                   # what schtasks /XML reads
+    assert "<LogonTrigger><Enabled>true</Enabled><UserId>LAB\\ada</UserId></LogonTrigger>" in xml
+    assert "<RunLevel>LeastPrivilege</RunLevel>" in xml            # /RL LIMITED
+    assert "<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>" in xml  # not stopped after 3 days
+    assert "<DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>" in xml
+    assert "<Arguments>-m axor_wrap.service</Arguments>" in xml
+    xml_path = str(home / ".axor" / "axor-wrap-task.xml")
+    assert ctl.calls[:5] == [["schtasks", "/Query", "/TN", "axor-wrap"],
+                             ["schtasks", "/Create", "/TN", "axor-wrap", "/XML", xml_path, "/F"],
+                             ["schtasks", "/End", "/TN", "axor-wrap"],
+                             ["schtasks", "/Run", "/TN", "axor-wrap"],
+                             ["schtasks", "/Create", "/TN", "axor-wrap", "/XML", xml_path, "/F"]]
+    assert [p.name for p in (home / ".axor").iterdir()] == ["axor-wrap-task.xml"]
+
+
+def test_the_windows_task_runs_pythonw_beside_this_interpreter(tmp_path: Path,
+                                                               monkeypatch: pytest.MonkeyPatch) -> None:
+    scripts = tmp_path / "Scripts"
+    scripts.mkdir()
+    for name in ("python.exe", "pythonw.exe"):
+        (scripts / name).write_text("")
+    monkeypatch.setattr(sys, "executable", str(scripts / "python.exe"))
+    assert service.command(windows=True) == [str(scripts / "pythonw.exe"), "-m", "axor_wrap.service"]
+    assert service.command(windows=False) == [str(scripts / "python.exe"), "-m", "axor_wrap.cli",
+                                              "daemon"]
+
+
+def test_a_task_windows_will_not_create_is_said_with_the_way_round_it(home: Path) -> None:
+    said: list[str] = []
+    found = _windows(home, Ctl(fail=("/Create",)))
+    assert service.install_main(found, say=said.append) == 1
+    assert "not started" in said[0] and "axor-wrap daemon" in said[0]
+
+
+def test_status_stop_and_uninstall_on_windows(home: Path) -> None:
+    ctl = Ctl()
+    found = _windows(home, ctl, alive={4242})
+    said: list[str] = []
+    assert service.main("status", found, say=said.append) == 1      # not installed yet
+    service.install_main(found, say=said.append)
+    service.pid_path(home).write_text("4242")                      # what the supervisor writes
+    assert service.main("status", found, say=said.append) == 0
+    assert said[-1].startswith("running (pid 4242)")
+    ctl.calls.clear()
+    assert service.main("stop", found, say=said.append) == 0
+    assert ctl.calls == [["schtasks", "/End", "/TN", "axor-wrap"],
+                         ["taskkill", "/PID", "4242", "/T", "/F"]]
+    assert not service.pid_path(home).exists()
+    assert service.main("status", found, say=said.append) == 1
+    assert service.main("uninstall", found, say=said.append) == 0
+    assert ["schtasks", "/Delete", "/TN", "axor-wrap", "/F"] in ctl.calls
+    assert not found.path.exists()
+    assert service.main("uninstall", found, say=said.append) == 0 and said[-1] == "not installed"
+
+
+def test_without_schtasks_there_is_no_service_on_windows(home: Path) -> None:
+    assert service.manager(home=home, system="Windows", run=lambda argv: (127, "")) is None
+
+
+def test_the_supervisor_runs_the_daemon_hidden_and_again_after_it_ends(home: Path) -> None:
+    started: list[tuple[list[str], dict]] = []
+
+    class Child:
+        pid = 31337
+
+        def wait(self) -> int:
+            return 1
+
+    def popen(argv: list[str], **kw: object) -> Child:
+        started.append((argv, kw))
+        return Child()
+
+    rests: list[float] = []
+    assert service.supervise(home=home, popen=popen, rest=rests.append, rounds=2) == 0
+    assert len(started) == 2 and rests == [service.RESTART_S] * 2
+    argv, kw = started[0]
+    assert argv[-5:] == ["-X", "utf8", "-m", "axor_wrap.cli", "daemon"]
+    assert kw["creationflags"] == 0x08000000                       # CREATE_NO_WINDOW
+    assert service.pid_path(home).read_text() == "31337"
+    assert service.log_path(home).exists()
+
+
+def test_other_systems_have_no_service() -> None:
+    assert service.manager(system="FreeBSD", run=Ctl()) is None
 
 
 # ── axor-wrap connect: one command sets the machine up ──────────────────────
@@ -167,7 +270,12 @@ def machine(home: Path, monkeypatch: pytest.MonkeyPatch) -> Ctl:
     bin_dir.mkdir()
     (bin_dir / "claude").write_text("#!/bin/sh\n")
     (bin_dir / "claude").chmod(0o755)
-    monkeypatch.setenv("PATH", f"{bin_dir}:/usr/bin:/bin")
+    if os.name == "nt":                         # found by its extension there; git kept
+        (bin_dir / "claude.cmd").write_text("@echo off\n")
+        monkeypatch.setenv("PATH", os.pathsep.join([str(bin_dir),
+                                                    os.path.dirname(shutil.which("git") or "")]))
+    else:
+        monkeypatch.setenv("PATH", f"{bin_dir}:/usr/bin:/bin")
     repo = home / "api"
     repo.mkdir()
     subprocess.run(["git", "init", "-q"], cwd=repo, check=True)

@@ -24,3 +24,43 @@ def _no_service(monkeypatch: pytest.MonkeyPatch) -> None:
     """No test talks to the real systemctl / launchctl: with nothing to answer,
     `axor-wrap connect` finds no service manager and installs none."""
     monkeypatch.setattr("axor_wrap.service._run", lambda argv: (127, "not in tests"))
+
+
+@pytest.fixture(autouse=True)
+def _home_from_home(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Windows reads the home folder from USERPROFILE, never HOME: there, a
+    test's HOME is made what ``~`` means too, as it is elsewhere."""
+    import os
+
+    if os.name != "nt":
+        return
+    real = os.path.expanduser
+
+    def expanduser(path):  # noqa: ANN001, ANN202
+        text, home = os.fspath(path), os.environ.get("HOME")
+        if home and (text == "~" or text.startswith(("~/", "~\\"))):
+            return home + text[1:]
+        return real(path)
+
+    monkeypatch.setattr(os.path, "expanduser", expanduser)
+
+
+@pytest.fixture
+def stop_sidecar():  # noqa: ANN201
+    """Ends the sidecar a test started at ``sock``: by its command line
+    (pkill), or on Windows by the pid in its endpoint file."""
+    import json
+    import os
+    import subprocess
+
+    def stop(sock: str) -> None:
+        if os.name != "nt":
+            subprocess.run(["pkill", "-f", "--", f"--socket {sock}"], check=False)
+            return
+        try:
+            pid = json.loads(Path(sock).read_text(encoding="utf-8"))["pid"]
+        except (OSError, ValueError, KeyError):
+            return
+        subprocess.run(["taskkill", "/PID", str(pid), "/F"], capture_output=True, check=False)
+
+    return stop

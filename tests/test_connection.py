@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import http.server
 import json
+import os
 import stat
 import threading
 from collections.abc import Iterator
@@ -45,7 +46,8 @@ def plane() -> Iterator[str]:
 def test_saved_once_read_everywhere(home: Path) -> None:
     assert connection.plane_url() is None
     p = connection.save("https://plane.example/", "ak_1")
-    assert stat.S_IMODE(p.stat().st_mode) == 0o600
+    if os.name != "nt":            # Windows: an ACL instead (test_windows.py)
+        assert stat.S_IMODE(p.stat().st_mode) == 0o600
     assert connection.plane_url() == "https://plane.example"
     assert connection.ingest_key() == "ak_1"
 
