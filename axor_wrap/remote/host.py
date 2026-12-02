@@ -30,6 +30,7 @@ from typing import Any
 from axor_wrap.remote import devices as devices_mod
 from axor_wrap.remote import e2e, profiles, registry, spawn, terminal
 from axor_wrap.remote.transcript import Reader
+from axor_wrap.windows import machine_traits
 
 HEARTBEAT_S = 15.0
 ALIVE_TTL_S = 10.0     # how long "this pane still answers" is trusted
@@ -112,7 +113,7 @@ class Host:
             return
         self.http("POST", "/v1/machines/heartbeat", {
             "machine_id": self.machine, "host": socket.gethostname()[:120], "repo": "",
-            "agents": [a for a, b in AGENT_BINARIES.items() if _which(b)]})
+            "agents": [a for a, b in AGENT_BINARIES.items() if _which(b)], **machine_traits()})
 
     def post(self, frames: list[dict[str, Any]]) -> None:
         for i in range(0, len(frames), MAX_FRAMES):

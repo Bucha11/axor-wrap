@@ -187,7 +187,7 @@ def _cmd_agents(args: argparse.Namespace) -> int:
         print("Codex runs new hooks only after you review and trust them: run /hooks in codex.")
     if not agent_on_path(args.agent):
         print(f"note: {args.agent} is not on PATH here")
-    if args.shim:
+    if args.shim and not _no_sessions_here():
         from axor_wrap.remote import shim
 
         try:
@@ -346,7 +346,19 @@ def _print_skill_report(report: dict) -> None:
         print("nothing here asks the agent to run, fetch, send or change anything")
 
 
+def _no_sessions_here() -> bool:
+    """Windows: remote sessions are not there yet (axor_wrap.windows) — said once."""
+    from axor_wrap.windows import IS_WINDOWS, NO_SESSIONS
+
+    if IS_WINDOWS:
+        print(f"{NO_SESSIONS} — your agents are governed and report, and jobs from the "
+              "console run here (axor-wrap daemon)", file=sys.stderr)
+    return IS_WINDOWS
+
+
 def _cmd_session(args: argparse.Namespace) -> int:
+    if _no_sessions_here():
+        return EXIT_EMPTY
     from axor_wrap.remote import session
 
     rest = args.args[1:] if args.args[:1] == ["--"] else args.args
@@ -354,6 +366,8 @@ def _cmd_session(args: argparse.Namespace) -> int:
 
 
 def _cmd_host(args: argparse.Namespace) -> int:
+    if _no_sessions_here():
+        return EXIT_EMPTY
     from axor_wrap.remote import host
 
     if args.action == "doctor":

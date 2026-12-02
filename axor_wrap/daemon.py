@@ -24,7 +24,7 @@ from pathlib import Path
 from typing import Any
 
 from axor_wrap.remote import registry
-from axor_wrap.windows import IS_WINDOWS
+from axor_wrap.windows import IS_WINDOWS, NO_SESSIONS
 
 RETRY_FIRST_S = 5.0
 RETRY_MAX_S = 60.0
@@ -125,15 +125,33 @@ def main() -> int:
     machine = machine_id()
     worker = machine_worker(http, url, key, machine)
     # one heartbeat for both halves: the host's would say no jobs
-    host = Host(http, machine=machine, beat=worker.heartbeat)
+    host = None if IS_WINDOWS else Host(http, machine=machine, beat=worker.heartbeat)
     _say(f"machine {machine} on {url} · jobs: {', '.join(worker.kinds)} · repositories: "
          f"{', '.join(r['label'] for r in worker.repos()) or 'none yet'}")
     stop = threading.Event()
     threading.Thread(target=_work, args=(worker, stop), name="axor-jobs", daemon=True).start()
     try:
-        host.run(stop)
+        if host is None:
+            _say(NO_SESSIONS)
+            _beat(worker.heartbeat, stop)
+        else:
+            host.run(stop)
     except KeyboardInterrupt:
         pass
     finally:
         stop.set()
     return 0
+
+
+def _beat(heartbeat: Callable[[], None], stop: threading.Event) -> None:
+    """Where there is no sessions host (Windows), the heartbeat alone: the
+    console sees the machine and its jobs as with the host."""
+    from axor_wrap.remote.host import HEARTBEAT_S
+
+    while True:
+        try:
+            heartbeat()
+        except Exception as exc:  # noqa: BLE001 - keep running, say why
+            _say(f"plane: {exc}")
+        if stop.wait(HEARTBEAT_S):
+            return
