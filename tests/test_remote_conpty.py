@@ -243,11 +243,13 @@ def test_the_pairing_files_are_this_users_alone(tmp_path: Path) -> None:
     assert devices.revoke("d1") and not devices.load()
     me = subprocess.run(["whoami", "/user", "/fo", "csv", "/nh"], capture_output=True, text=True,
                         check=True).stdout.strip().split(",")[-1].strip('"')
+    # SDDL writes the built-in Administrator (a CI runner's user) as LA
+    mine = {me, "LA"} if me.endswith("-500") else {me}
     for path in (key.path, devices.path):
         saved = tmp_path / "acl.txt"
         subprocess.run(["icacls", str(path), "/save", str(saved)], capture_output=True, check=True)
         dacl = saved.read_text(encoding="utf-16-le").split("D:", 1)[1].split("S:", 1)[0]
         aces = [ace.split(";") for ace in re.findall(r"\(([^)]*)\)", dacl)]
         assert all("ID" not in ace[1] for ace in aces), dacl          # nothing inherited
-        assert {ace[5] for ace in aces} <= {me, "SY", "BA", "OW"}, dacl
-        assert any(ace[0] == "A" and ace[5] == me for ace in aces), dacl
+        assert {ace[5] for ace in aces} <= mine | {"SY", "BA", "OW"}, dacl
+        assert any(ace[0] == "A" and ace[5] in mine for ace in aces), dacl
