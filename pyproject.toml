@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "axor-wrap"
-version = "0.4.7"
+version = "0.5.0"
 description = "Wrap engine for the Axor ecosystem: scan agent code, emit tool manifests, compile governance, wrap the runtime"
 readme = { file = "README.md", content-type = "text/markdown" }
 license = { text = "Apache-2.0" }
@@ -40,6 +40,10 @@ dependencies = [
     # 0.13: a fix to replay and a new integrity signal (code fetched by name),
     # no contract change this package relies on. Ceiling only again.
     "axor-core>=0.10.2,<0.14",
+    # `axor-wrap session` on Windows: the agent on a ConPTY pseudo console
+    # (axor_wrap.remote.conpty). It brings its own ConPTY build, so the fixes
+    # Windows Terminal ships do not wait on the user's Windows version.
+    "pywinpty>=2.0.14; sys_platform == 'win32'",
 ]
 
 [project.optional-dependencies]
@@ -56,7 +60,7 @@ plane = [
 # `axor-wrap worker`: the skill evals queued from the plane's UI run through
 # axor-eval (which itself depends on this package — pip resolves the cycle).
 eval = [
-    "axor-eval>=0.3.3",
+    "axor-eval>=0.3.4",
 ]
 # `axor-wrap host` / `session`: the terminal view on the phone is a real VT
 # screen with pyte; without it, the tail of the output with escapes stripped.

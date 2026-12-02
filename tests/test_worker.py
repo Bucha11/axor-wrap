@@ -551,7 +551,10 @@ def test_a_skill_linked_from_outside_the_repository_is_refused(tmp_path: Path) -
     api = tmp_path / "api"
     outside = _skill(tmp_path / "elsewhere", "secret")
     (api / ".claude" / "skills").mkdir(parents=True)
-    (api / ".claude" / "skills" / "secret").symlink_to(outside)
+    try:
+        (api / ".claude" / "skills" / "secret").symlink_to(outside)
+    except OSError:
+        pytest.skip("this Windows account may not make symlinks (no Developer Mode)")
     with pytest.raises(ValueError, match="no skill"):
         w.skill_folder(api, "secret")
 

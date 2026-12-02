@@ -50,6 +50,8 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+from axor_wrap.windows import machine_traits
+
 HEARTBEAT_S = 20.0
 KEEPALIVE_S = 60.0
 _TIMEOUT_S = 30.0
@@ -361,7 +363,8 @@ class Worker:
         self.http("POST", "/v1/machines/heartbeat", {
             "machine_id": self.machine, "host": socket.gethostname(),
             "repo": self._label(self.root.resolve()) if self.root else "",
-            "agents": agents_here(), "jobs": self.kinds, "repos": self.repos()})
+            "agents": agents_here(), "jobs": self.kinds, "repos": self.repos(),
+            **machine_traits()})
 
     def repo_for(self, spec: dict) -> Path:
         """Where a job runs: the repository it names, if this worker serves

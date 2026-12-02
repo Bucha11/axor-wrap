@@ -15,6 +15,8 @@ import shutil
 import sys
 from pathlib import Path
 
+from axor_wrap.windows import IS_WINDOWS, command_word
+
 AGENTS = ("claude-code", "codex")
 EVENTS = ("PreToolUse", "PostToolUse", "UserPromptSubmit", "Stop", "SessionEnd")
 # events that filter on a tool name take a matcher
@@ -39,7 +41,11 @@ _MARK = "axor_wrap.cli hook"
 
 def hook_command(agent: str) -> str:
     """Absolute, so the hook works whatever PATH or virtualenv the agent runs
-    with: this interpreter, this package."""
+    with: this interpreter, this package. On Windows a line Git Bash, cmd.exe
+    and PowerShell all read the same (axor_wrap.windows.command_word), and
+    UTF-8 mode: the event comes in UTF-8 whatever the console's code page."""
+    if IS_WINDOWS:
+        return f"{command_word(sys.executable)} -X utf8 -m axor_wrap.cli hook {agent}"
     return f"{shlex.quote(sys.executable)} -m axor_wrap.cli hook {agent}"
 
 

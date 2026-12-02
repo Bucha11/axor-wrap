@@ -160,9 +160,11 @@ done from the Control Plane's console (a phone will do):
 - `axor-wrap daemon` as your background service, started now and at every
   login: a systemd user unit (`~/.config/systemd/user/axor-wrap.service`) on
   Linux, a LaunchAgent (`~/Library/LaunchAgents/net.useaxor.axor-wrap.plist`)
-  on macOS; its log is `~/.axor/daemon.log`. Where there is neither (WSL
-  without systemd, a container) it says so: run `axor-wrap daemon` yourself.
-  `--no-service` leaves it out; `axor-wrap service status|stop|uninstall`.
+  on macOS, a Task Scheduler task (`axor-wrap`, this user's logon, no
+  administrator, no window) on Windows; its log is `~/.axor/daemon.log`. Where
+  there is none of them (WSL without systemd, a container) it says so: run
+  `axor-wrap daemon` yourself. `--no-service` leaves it out;
+  `axor-wrap service status|stop|uninstall`.
 
 Running `connect` again updates all of it. The daemon is the remote-sessions
 host — your agents' sessions on the phone, typed into and started from there —
@@ -172,6 +174,22 @@ in. From the console you run in them a tree of agents, a skill eval, a context
 health check, or a skill's check, dry run and share (a skill of the
 repository's `.claude/skills`). A job runs only in a repository the machine
 named itself.
+
+**Native Windows** (PowerShell, not WSL) is supported for all of it: the
+agents are governed and report, rules, skills and notes sync, the console's
+jobs run there, and so do sessions from the phone. The phone types into an
+agent run as plain `claude` (or `codex`) in a WezTerm tab, through
+`wezterm.exe cli`, as on macOS and Linux. Anywhere else, `axor-wrap connect`
+has already done `axor-wrap agents install claude-code --user --shim`: it puts a
+`claude.exe` (a copy of the `axor-wrap.exe` launcher pip or uv made — no
+cmd.exe, no PowerShell profile) in `~\.axor\bin`, first on your user PATH,
+and plain `claude` in a new terminal then runs inside `axor-wrap session` on a
+ConPTY pseudo console (pywinpty); `agents uninstall claude-code --shim` takes
+both away. A session started from the phone opens in WezTerm, or a console
+window of its own. On Windows a hook reaches its workspace's sidecar, and the
+host a wrapped session, on a 127.0.0.1 port with a token from a file only this
+user can read, instead of a unix socket. Agents you run inside WSL: install
+axor-wrap there, as on Linux.
 
 Pairing a phone is the one other command, once per phone:
 

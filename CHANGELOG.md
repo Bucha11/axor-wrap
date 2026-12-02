@@ -1,5 +1,76 @@
 # Changelog
 
+## 0.5.0 — unreleased
+
+Native Windows: one line in PowerShell, then the console — and the phone.
+
+### Added
+
+- **Windows (not WSL)**: the hooks, the workspace sidecar, team rules, skills
+  and notes, `axor-wrap connect`, the daemon and every job it runs (trees,
+  skill evals, health checks, skill check / try / share).
+  - A hook reaches its sidecar on a 127.0.0.1 port; the port and a random
+    token are in a file in the user's temp folder that only this user may read
+    (its ACL set with `icacls`), and a caller without the token is hung up on.
+    Unchanged elsewhere: the unix socket, 0600. Still fail-open as before.
+  - `axor-wrap connect` installs the daemon as a Task Scheduler task at this
+    user's logon (`LeastPrivilege`, no administrator, not stopped on battery
+    or after three days), started at once. `pythonw` runs a small supervisor
+    that runs the daemon with a hidden console — no window for it, the agents
+    or git — logs to `~/.axor/daemon.log` and restarts it.
+    `axor-wrap service status|stop|uninstall` as on Linux and macOS.
+  - Hook command lines read the same in Git Bash, cmd.exe and PowerShell
+    (forward slashes, the 8.3 name for a path with spaces, UTF-8 mode), and
+    `~/.axor/connection.json` gets the same ACL.
+  - The agents a job starts are found with their extension (`claude.exe`,
+    `codex.cmd`); npm's `.cmd` shims are run as the node script they wrap, so
+    a prompt's quotes, `&` and `%` never pass through cmd.exe.
+- **Remote terminal sessions from the phone on Windows** (phase 2):
+  `axor-wrap host pair`, `axor-wrap host`, and the daemon's sessions host.
+  - `axor-wrap session claude-code|codex` runs the agent on a ConPTY pseudo
+    console (`pywinpty`, a Windows-only dependency that brings its own
+    ConPTY); the local console is put in VT mode both ways (raw input, so
+    Ctrl+C reaches the agent as a key) and given back as it was; its size is
+    followed. npm's `claude.cmd` / `codex.cmd` are run as the node script
+    they wrap.
+  - The host types into it as into the sidecar: a 127.0.0.1 port, with the
+    port and a random token in a file in the user's temp folder that only
+    this user may read (`icacls`); a caller without the token is hung up on.
+  - A session started from the phone opens in a console window of its own
+    (no cmd.exe; its argv as a list), or in WezTerm.
+  - **WezTerm on Windows**: an agent run as plain `claude` / `codex` in a
+    WezTerm tab is typed into from the phone through `wezterm.exe cli`, as on
+    macOS and Linux (found on PATH or in `Program Files\WezTerm`; its output
+    read as UTF-8, no console window). With no tty there to ask `ps` about,
+    the hook names the agent's process (the nearest ancestor that is not a
+    shell or Python, with its start time) and the host types only while that
+    very process runs. A session opened in WezTerm gets its profile's
+    environment through Python instead of env(1).
+  - **The shim on Windows**: `agents install <agent> --shim` copies the
+    `axor-wrap.exe` launcher pip, pipx or uv made to `~\.axor\bin\claude.exe`
+    (or `codex.exe`) — nothing compiled, no `.cmd`, no PowerShell profile — and
+    puts that folder first on the user's PATH (`HKCU\Environment`, announced
+    with `WM_SETTINGCHANGE`; never the machine's). Started by that name,
+    axor-wrap is the shim: the agent's arguments pass through untouched, it
+    runs inside `axor-wrap session`, and it steps aside as the shell script
+    does (WezTerm, already wrapped, not interactive, `AXOR_SHIM=0`) without
+    ever finding itself as the real agent. `agents uninstall <agent> --shim`
+    removes the exe and, with the last one, the PATH entry, leaving the
+    others as they were. On Windows `connect` installs it for the agents it
+    finds, so setting the laptop up once is all the phone needs.
+  - An agent run without the wrapper on Windows keeps Ctrl+C to itself.
+  - The laptop's key and the paired devices (`~/.axor/host/key.json`,
+    `devices.json`) get the same ACL; their lock is a byte lock (`msvcrt`).
+- The machine's heartbeat says its system (`platform`) and what it offers
+  beyond jobs (`capabilities`): `remote_sessions`, on every system.
+
+### Changed
+
+- On Windows the rules read Windows paths (`C:\…`, Git Bash's `/c/…`, any
+  case): a write inside the repository is not "outside", `.claude\settings.json`
+  is agent config, `.env` a secret.
+
+
 ## 0.4.7 — 2026-12-02
 
 ### Changed

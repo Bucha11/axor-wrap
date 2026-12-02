@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import subprocess
 from pathlib import Path
 
@@ -55,7 +56,7 @@ def test_a_repository_seen_once_stays_while_its_folder_is_there(tmp_path: Path) 
     asked = []
     assert sorted(daemon.known_repos(sessions=list, toplevel=asked.append)) == [api, web]
     assert asked == []
-    subprocess.run(["rm", "-rf", str(web)], check=True)
+    shutil.rmtree(web)
     assert daemon.known_repos(sessions=list) == [api]
     assert json.loads(daemon.repos_path().read_text()) == {"repos": [str(api)]}
 

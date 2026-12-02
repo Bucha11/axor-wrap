@@ -24,6 +24,7 @@ from pathlib import Path
 from typing import Any
 
 from axor_wrap.remote import registry
+from axor_wrap.windows import IS_WINDOWS
 
 RETRY_FIRST_S = 5.0
 RETRY_MAX_S = 60.0
@@ -37,6 +38,17 @@ def _toplevel(folder: str) -> str:
     from axor_wrap.agents.repo import _git
 
     return _git(folder, "rev-parse", "--show-toplevel") if os.path.isdir(folder) else ""
+
+
+def _native(path: str) -> str:
+    """A folder as this system writes it: git answers ``C:/x`` on Windows."""
+    return os.path.normpath(path) if IS_WINDOWS and path else path
+
+
+def _under(path: str, root: str) -> bool:
+    if IS_WINDOWS:
+        path, root = (os.path.normcase(os.path.normpath(p)) for p in (path, root))
+    return path == root or path.startswith(root.rstrip(os.sep) + os.sep)
 
 
 def repos_path() -> Path:
@@ -54,14 +66,14 @@ def known_repos(*, sessions: Callable[[], list[dict[str, Any]]] = registry.load_
     except (OSError, ValueError, KeyError, TypeError):
         seen = []
     found = list(seen)
-    home = connection.repo()
+    home = _native(connection.repo() or "")
     if home and home not in found:
         found.insert(0, home)
     for rec in sessions():
         cwd = str(rec.get("cwd") or "")
-        if not cwd or any(cwd == r or cwd.startswith(r.rstrip("/") + "/") for r in found):
+        if not cwd or any(_under(cwd, r) for r in found):
             continue
-        top = toplevel(cwd)
+        top = _native(toplevel(cwd))
         if top and top not in found:
             found.append(top)
     out = [r for r in found if os.path.isabs(r) and os.path.isdir(r)]

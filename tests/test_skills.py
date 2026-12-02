@@ -3,6 +3,7 @@ run on a copy with enforcement off (axor_wrap.agents.skills)."""
 from __future__ import annotations
 
 import json
+import os
 import re
 import stat
 from pathlib import Path
@@ -120,6 +121,7 @@ def test_the_copy_has_the_skill_where_the_agent_looks(tmp_path: Path) -> None:
     assert (codex / ".codex" / "skills" / "test-runner" / "SKILL.md").exists()
 
 
+@pytest.mark.skipif(os.name == "nt", reason="the stand-in agent is a /bin/sh script")
 def test_try_runs_the_agent_observe_only_and_cleans_up(tmp_path: Path, monkeypatch) -> None:
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()

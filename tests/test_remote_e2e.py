@@ -18,7 +18,7 @@ from axor_wrap.remote.devices import Device, Devices, HostKey  # noqa: E402
 from axor_wrap.remote.host import Host  # noqa: E402
 from axor_wrap.remote.pairing import pair  # noqa: E402
 
-VECTORS = json.loads((Path(__file__).parent / "fixtures" / "remote-e2e-v1.json").read_text())
+VECTORS = json.loads((Path(__file__).parent / "fixtures" / "remote-e2e-v1.json").read_text(encoding="utf-8"))
 MACHINE = "h-test"
 
 
@@ -430,28 +430,40 @@ def test_pairing_the_same_key_again_does_not_reopen_its_old_frames(tmp_path: Pat
 def test_a_change_waits_for_another_process_holding_the_devices_file(tmp_path: Path) -> None:
     """`host devices revoke` and the running host's counter both rewrite the
     file: one must not save over the other's change."""
-    import fcntl
     import os
     import threading
 
     store = Devices()
     store.add(Device(id="d-1", label="iPhone", pub="x"))
     fd = os.open(store.path.with_name(store.path.name + ".lock"), os.O_RDWR)
-    fcntl.flock(fd, fcntl.LOCK_EX)                 # another process, mid-change
+    if os.name == "nt":
+        import msvcrt
+
+        msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)     # another process, mid-change
+    else:
+        import fcntl
+
+        fcntl.flock(fd, fcntl.LOCK_EX)             # another process, mid-change
     revoking = threading.Thread(target=store.revoke, args=("d-1",))
     revoking.start()
     revoking.join(0.3)
     assert revoking.is_alive() and "d-1" in store.load()
+    if os.name == "nt":
+        msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
     os.close(fd)
     revoking.join(5)
     assert store.load() == {}
-    assert oct(store.path.with_name(store.path.name + ".lock").stat().st_mode & 0o777) == "0o600"
+    if os.name != "nt":     # Windows: an ACL (tests/test_remote_conpty.py)
+        assert oct(store.path.with_name(store.path.name + ".lock").stat().st_mode & 0o777) == "0o600"
 
 
 def test_the_laptops_key_is_made_once_and_never_silently_replaced(tmp_path: Path) -> None:
+    import os
+
     first = HostKey()
     pub = first.public_b64()
-    assert oct(first.path.stat().st_mode & 0o777) == "0o600"
+    if os.name != "nt":     # Windows: an ACL (tests/test_remote_conpty.py)
+        assert oct(first.path.stat().st_mode & 0o777) == "0o600"
     assert HostKey().public_b64() == pub
     # another process wrote its key first: that one is kept
     late = HostKey()

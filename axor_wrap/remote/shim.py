@@ -14,16 +14,27 @@ nothing or get in the way:
 
 The real binary is found on PATH with ``~/.axor/bin`` left out, so the shim
 never runs itself.
+
+Windows: ``~/.axor/bin/claude.exe`` (or ``codex.exe``) is a copy of the
+``axor-wrap.exe`` launcher that pip, pipx or uv made when axor-wrap was
+installed — a small exe that runs this Python on the script appended to it,
+passing the command line on as it came. ``axor_wrap.cli`` sees the name it
+was started by and runs :func:`run`, which makes the same choices as the
+shell script. Nothing compiled here, no cmd.exe (a ``.cmd`` shim would have
+cmd.exe read the prompt's quotes, ``&`` and ``%``), no PowerShell profile:
+the folder goes first on the user's PATH (HKCU, never the machine's).
 """
 from __future__ import annotations
 
+import os
 import shlex
 import sys
 from pathlib import Path
 
 from axor_wrap.remote.session import AGENT_BINARIES, shim_dir
+from axor_wrap.windows import IS_WINDOWS
 
-__all__ = ["install", "shim_dir", "uninstall"]
+__all__ = ["install", "run", "shim_dir", "uninstall"]
 
 MARK_BEGIN = "# >>> axor-wrap shim >>>"
 MARK_END = "# <<< axor-wrap shim <<<"
@@ -58,6 +69,8 @@ def _rc_block(bin_dir: Path, home: Path) -> str:
 def install(agent: str, *, home: Path | None = None, python: str | None = None) -> dict:
     """Write the shim and the PATH line; what was written, to report."""
     home = home or Path.home()
+    if IS_WINDOWS:
+        return _install_exe(agent, home)
     binary = AGENT_BINARIES[agent]
     bin_dir = home / ".axor" / "bin"
     bin_dir.mkdir(parents=True, exist_ok=True)
@@ -82,6 +95,8 @@ def install(agent: str, *, home: Path | None = None, python: str | None = None) 
 
 def uninstall(agent: str, *, home: Path | None = None) -> dict:
     home = home or Path.home()
+    if IS_WINDOWS:
+        return _uninstall_exe(agent, home)
     bin_dir = home / ".axor" / "bin"
     shim = bin_dir / AGENT_BINARIES[agent]
     removed = None
@@ -103,3 +118,93 @@ def uninstall(agent: str, *, home: Path | None = None) -> dict:
             rc.write_text(text[:start] + text[end + len(MARK_END):].lstrip("\n"))
             cleaned.append(rc)
     return {"shim": removed, "rc": cleaned}
+
+
+# ── Windows ──────────────────────────────────────────────────────────────────
+def _ours(exe: Path) -> bool:
+    """A launcher of axor-wrap: the script appended to it runs axor_wrap.cli."""
+    import zipfile
+
+    try:
+        with zipfile.ZipFile(exe) as zf:
+            return b"axor_wrap.cli" in zf.read("__main__.py")
+    except (OSError, KeyError, zipfile.BadZipFile):
+        return False
+
+
+def _launcher() -> Path:
+    """The ``axor-wrap.exe`` this very axor-wrap was started by, or the one
+    its installer put beside this Python."""
+    import shutil
+    import sysconfig
+
+    argv0 = sys.argv[0] if sys.argv and sys.argv[0] else ""
+    candidates = [Path(argv0 if argv0.lower().endswith(".exe") else argv0 + ".exe")] if argv0 else []
+    candidates += [Path(sys.executable).with_name("axor-wrap.exe"),
+                   Path(sysconfig.get_path("scripts")) / "axor-wrap.exe",
+                   Path(sysconfig.get_path("scripts", f"{os.name}_user")) / "axor-wrap.exe"]
+    found = shutil.which("axor-wrap")
+    if found:
+        candidates.append(Path(found))
+    for exe in candidates:
+        if exe.is_file() and exe.suffix.lower() == ".exe" and _ours(exe):
+            return exe
+    raise FileNotFoundError("no axor-wrap.exe launcher to copy — install axor-wrap with pip, "
+                            "pipx or uv, and run this from it")
+
+
+def _install_exe(agent: str, home: Path) -> dict:
+    import shutil
+
+    from axor_wrap.windows import user_path_prepend
+
+    bin_dir = home / ".axor" / "bin"
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    shim = bin_dir / f"{AGENT_BINARIES[agent]}.exe"
+    if shim.exists() and not _ours(shim):
+        raise FileExistsError(f"{shim} exists and is not an axor-wrap shim — left as it is")
+    launcher = _launcher()
+    try:
+        shutil.copyfile(launcher, shim)
+    except PermissionError as exc:
+        raise FileExistsError(f"{shim} is in use — close what runs from it and try again") from exc
+    return {"shim": shim, "rc": [], "path": user_path_prepend(str(bin_dir))}
+
+
+def _uninstall_exe(agent: str, home: Path) -> dict:
+    from axor_wrap.windows import user_path_remove
+
+    bin_dir = home / ".axor" / "bin"
+    shim = bin_dir / f"{AGENT_BINARIES[agent]}.exe"
+    removed = None
+    if shim.exists() and _ours(shim):
+        shim.unlink()
+        removed = shim
+    others = [p for p in bin_dir.glob("*.exe") if _ours(p)] if bin_dir.is_dir() else []
+    # the last shim gone: its folder leaves the user's PATH too
+    return {"shim": removed, "rc": [],
+            "path": False if others else user_path_remove(str(bin_dir))}
+
+
+def run(binary: str, args: list[str]) -> int:
+    """Windows: the shim at work — ``claude.exe`` / ``codex.exe`` in
+    ``~/.axor/bin`` lands here with the agent's own arguments, untouched.
+    Steps aside as the shell script does; else the agent runs inside
+    ``axor-wrap session``."""
+    from axor_wrap.remote import session
+    from axor_wrap.windows import cli_argv
+
+    agent = next(a for a, b in AGENT_BINARIES.items() if b == binary)
+    env = os.environ
+    interactive = all(f is not None and f.isatty() for f in (sys.stdin, sys.stdout))
+    if (env.get("AXOR_SESSION") or env.get("WEZTERM_PANE") or env.get("TMUX_PANE")
+            or env.get("AXOR_SHIM") == "0" or not interactive):
+        mine = os.path.realpath(shim_dir())
+        env["PATH"] = os.pathsep.join(d for d in env.get("PATH", "").split(os.pathsep)
+                                      if d and os.path.realpath(d) != mine)
+        real = session.real_binary(binary)
+        if real is None:
+            print(f"axor-wrap shim: {binary} is not on PATH", file=sys.stderr)
+            return 127
+        return session._plainly(cli_argv([real, *args]))
+    return session.main(agent, args)

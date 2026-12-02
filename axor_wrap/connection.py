@@ -17,6 +17,8 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
+from axor_wrap.windows import protect
+
 ENV_URL = "AXOR_PLANE_URL"
 ENV_KEY = "AXOR_INGEST_KEY"
 
@@ -80,6 +82,7 @@ def save(url: str, key: str | None, *, operator_keys: dict[str, str] | None = No
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "w", encoding="utf-8") as f:
         json.dump(data, f)
+    protect(tmp)        # Windows: the mode above means nothing there
     os.replace(tmp, p)
     return p
 

@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import json
 import os
-import subprocess
 import sys
 import time
 from pathlib import Path
@@ -31,7 +30,7 @@ def spec(**over):
 
 
 @pytest.fixture
-def workspace(tmp_path, monkeypatch):
+def workspace(tmp_path, monkeypatch, stop_sidecar):
     (tmp_path / "src").mkdir()
     (tmp_path / "src" / "auth.py").write_text("def login(): ...\n")
     sock = str(tmp_path / "side.sock")
@@ -40,7 +39,7 @@ def workspace(tmp_path, monkeypatch):
     monkeypatch.setenv("AXOR_PLANE_URL", "")
     monkeypatch.setenv("PYTHONPATH", PKG + os.pathsep + os.environ.get("PYTHONPATH", ""))
     yield str(tmp_path)
-    subprocess.run(["pkill", "-f", "--", f"--socket {sock}"], check=False)
+    stop_sidecar(sock)
     time.sleep(0.1)
 
 

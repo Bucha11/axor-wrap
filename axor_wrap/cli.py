@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -28,6 +29,16 @@ EXIT_EMPTY = 2
 
 
 def main(argv: list[str] | None = None) -> int:
+    if argv is None:
+        from axor_wrap.windows import IS_WINDOWS
+
+        # Windows: this launcher copied to ~/.axor/bin as claude.exe / codex.exe
+        # is the shim (axor_wrap.remote.shim) — its arguments are the agent's
+        name = Path(sys.argv[0]).name.lower().removesuffix(".exe") if sys.argv else ""
+        if IS_WINDOWS and name in ("claude", "codex"):
+            from axor_wrap.remote import shim
+
+            return shim.run(name, sys.argv[1:])
     parser = _build_parser()
     args = parser.parse_args(argv)
     handler = {
@@ -168,10 +179,16 @@ def _cmd_agents(args: argparse.Namespace) -> int:
         if args.shim:
             from axor_wrap.remote import shim
 
-            gone = shim.uninstall(args.agent)
+            try:
+                gone = shim.uninstall(args.agent)
+            except OSError as exc:
+                print(f"shim not removed: {exc}", file=sys.stderr)
+                return EXIT_EMPTY
             print(f"removed the shim {gone['shim']}" if gone["shim"] else "no shim installed")
             for rc in gone["rc"]:
                 print(f"removed the PATH line from {rc}")
+            if gone.get("path"):
+                print("removed ~/.axor/bin from your user PATH")
         return EXIT_OK
     path = install(args.agent, args.project, user=args.user)
     print(f"axor hooks written to {path}")
@@ -191,13 +208,15 @@ def _cmd_agents(args: argparse.Namespace) -> int:
 
         try:
             done = shim.install(args.agent)
-        except FileExistsError as exc:
+        except (FileExistsError, FileNotFoundError) as exc:
             print(f"shim not written: {exc}", file=sys.stderr)
             return EXIT_EMPTY
         print(f"shim written to {done['shim']}: new terminals start {args.agent} inside "
               "`axor-wrap session` (AXOR_SHIM=0 skips it for one command)")
         for rc in done["rc"]:
             print(f"put ~/.axor/bin first on PATH in {rc} — open a new terminal")
+        if done.get("path"):
+            print("put ~/.axor/bin first on your user PATH — open a new terminal")
     from axor_wrap import connection
 
     url = connection.plane_url()
@@ -260,8 +279,10 @@ def _cmd_connect(args: argparse.Namespace) -> int:
             why = "" if keys else "the plane lists none"
     from axor_wrap.agents.repo import _git
 
+    top = _git(str(Path.cwd()), "rev-parse", "--show-toplevel")
+    # git says C:/… on Windows: kept as the system writes it
     where = connection.save(url, key, operator_keys=keys or None,
-                            repo=_git(str(Path.cwd()), "rev-parse", "--show-toplevel") or None)
+                            repo=os.path.normpath(top) if top else None)
     print(f"connected to {url} — every axor command on this machine reports there "
           f"(saved in {where})")
     from axor_wrap.agents.signed import fingerprint
@@ -307,8 +328,33 @@ def _install_hooks() -> None:
         print(f"{agent}: axor hooks in {path}")
         if agent == "codex":
             print("Codex runs new hooks only after you review and trust them: run /hooks in codex.")
+    _install_windows_shims(found)
     if not found:
         print("neither claude nor codex is on PATH: install one, then run this again")
+
+
+def _install_windows_shims(agents: list[str]) -> None:
+    """On Windows, the shim too: an agent started in any terminal is one the
+    phone can type into (WezTerm aside, nothing else there can be typed into),
+    so connecting once is all the laptop needs."""
+    from axor_wrap.windows import IS_WINDOWS
+
+    if not IS_WINDOWS or not agents:
+        return
+    from axor_wrap.remote import shim
+
+    wrote = False
+    for agent in agents:
+        try:
+            done = shim.install(agent)
+        except (FileExistsError, FileNotFoundError) as exc:
+            print(f"{agent}: shim not written: {exc}")
+            continue
+        wrote = True
+        print(f"{agent}: shim in {done['shim']} — started in a new terminal, it can be "
+              "typed into from the phone (AXOR_SHIM=0 skips it for one command)")
+    if wrote:
+        print("open a new terminal for it to take effect")
 
 
 def _repos_here() -> list[Path]:

@@ -25,6 +25,8 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
+from axor_wrap.windows import IS_WINDOWS
+
 _FETCH = r"(?:curl|wget|iwr|Invoke-WebRequest|Invoke-RestMethod|irm)\b"
 _RUN = r"(?:sudo\s+)?(?:ba|z|da|k|fi)?sh\b|python3?\b|node\b|perl\b|ruby\b|iex\b|Invoke-Expression\b"
 DOWNLOAD_AND_RUN = re.compile(
@@ -72,26 +74,40 @@ class Rule:
     why: str      # why it is refused
 
 
+def _slash(path: str) -> str:
+    """A path as the rules read it: on Windows with forward slashes, and Git
+    Bash's ``/c/…`` as ``C:/…``. Elsewhere as it is."""
+    if not IS_WINDOWS:
+        return path
+    path = path.replace("\\", "/")
+    drive = re.match(r"^/([A-Za-z])(?=/|$)", path)
+    return f"{drive.group(1).upper()}:{path[2:] or '/'}" if drive else path
+
+
 def _home() -> str:
-    return os.path.expanduser("~")
+    return _slash(os.path.expanduser("~"))
 
 
 def _resolve(path: str, root: str) -> str:
-    p = path.strip().strip("'\"")
+    p = _slash(path.strip().strip("'\""))
     p = p.replace("${HOME}", "~").replace("$HOME", "~")
     p = os.path.expanduser(p)
-    if not os.path.isabs(p):
+    # on Windows a rooted path with no drive ("/tmp/x", Git Bash's) is not
+    # the repository's: it stays as written
+    if not (os.path.isabs(p) or (IS_WINDOWS and p.startswith("/"))):
         p = os.path.join(root, p)
-    return os.path.normpath(p)
+    return _slash(os.path.normpath(p))
 
 
 def _inside(path: str, root: str) -> bool:
-    root = os.path.normpath(root)
+    root = _slash(os.path.normpath(root))
+    if IS_WINDOWS:
+        path, root = path.casefold(), root.casefold()
     return path == root or path.startswith(root.rstrip("/") + "/")
 
 
 def _temp(path: str) -> bool:
-    tmp = os.environ.get("TMPDIR", "")
+    tmp = _slash(os.environ.get("TMPDIR", "") or (os.environ.get("TEMP", "") if IS_WINDOWS else ""))
     return path.startswith(TEMP_DIRS) or bool(tmp and path.startswith(tmp.rstrip("/") + "/"))
 
 
@@ -128,10 +144,10 @@ def _download_and_run(tool: str, args: dict, root: str) -> bool:
 
 def _secrets(tool: str, args: dict, root: str) -> bool:
     if tool == "read":
-        path = args.get("path", "")
+        path = _slash(args.get("path", ""))
         return bool(SECRET_PATH.search(path) or DOTENV.search(path.rsplit("/", 1)[-1]))
     if tool == "write":
-        return bool(SECRET_PATH.search(args.get("path", "")))
+        return bool(SECRET_PATH.search(_slash(args.get("path", ""))))
     if tool == "bash":
         cmd = args.get("command", "")
         if SECRET_PATH.search(cmd) or SECRET_ENV.search(cmd):
@@ -140,7 +156,7 @@ def _secrets(tool: str, args: dict, root: str) -> bool:
                    and any(DOTENV.search(w.rsplit("/", 1)[-1]) for w in words[1:])
                    for words in _chunks(cmd))
     if tool in ("grep", "glob"):
-        return bool(SECRET_PATH.search(args.get("path", "") + " " + args.get("pattern", "")))
+        return bool(SECRET_PATH.search(_slash(args.get("path", "")) + " " + args.get("pattern", "")))
     return False
 
 
@@ -153,7 +169,7 @@ def _sends_out(tool: str, args: dict, root: str) -> bool:
 
 def _profile(path: str) -> bool:
     home = _home()
-    return any(path == os.path.join(home, p) for p in PROFILES)
+    return any(path == _slash(os.path.join(home, p)) for p in PROFILES)
 
 
 def _persistence(tool: str, args: dict, root: str) -> bool:
@@ -186,6 +202,7 @@ def _writes_outside(tool: str, args: dict, root: str) -> bool:
             path = _resolve(target, root)
             if path.startswith(SYSTEM_DIRS) or (not _inside(path, root) and not _temp(path)
                                                 and (target.startswith(("~", "$HOME", "/", ".."))
+                                                     or (IS_WINDOWS and re.match(r"[A-Za-z]:", target))
                                                      or path.startswith(_home()))):
                 return True
     return False

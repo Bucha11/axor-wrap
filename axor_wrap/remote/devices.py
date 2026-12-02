@@ -1,6 +1,7 @@
 """This laptop's key and the devices paired with it (``axor-wrap host devices``).
 
-``~/.axor/host/key.json`` and ``~/.axor/host/devices.json``, both 0600. What a
+``~/.axor/host/key.json`` and ``~/.axor/host/devices.json``, both 0600 (on
+Windows, an ACL that lets this user alone in). What a
 device may do is decided here and nowhere else: the plane only relays, and a
 right granted in a browser would be a right granted by whoever serves the
 page (docs/mobile-app-v0.2.md §8.3).
@@ -20,6 +21,7 @@ from pathlib import Path
 from typing import Any
 
 from axor_wrap.remote import e2e, registry
+from axor_wrap.windows import IS_WINDOWS, protect
 
 RIGHTS = ("view", "control")
 _LOCK = threading.Lock()
@@ -39,6 +41,7 @@ def _write_private(path: Path, data: Any) -> None:  # noqa: ANN401 - JSON
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             json.dump(data, f, indent=1)
         os.chmod(tmp, 0o600)
+        protect(tmp)
         os.replace(tmp, path)
     except BaseException:
         if os.path.exists(tmp):
@@ -80,6 +83,7 @@ class HostKey:
             with os.fdopen(fd, "w", encoding="utf-8") as f:
                 json.dump({"private_pem": e2e.private_to_pem(key), "created": time.time()}, f,
                           indent=1)
+            protect(tmp)
             # a link, not a replace: it fails when the file exists, so a
             # second process starting at the same time keeps the first one's key
             os.link(tmp, self.path)
@@ -142,16 +146,27 @@ class Devices:
     def _locked(self) -> Iterator[None]:
         """One change at a time, across threads and processes: the host and
         ``host devices revoke`` both rewrite the file, and a change made in
-        between a load and a save would be lost (a revoked device back)."""
-        import fcntl
-
+        between a load and a save would be lost (a revoked device back).
+        On Windows a lock on the lock file's first byte (msvcrt), which waits
+        up to about ten seconds and then raises OSError."""
         self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         with _LOCK:
             fd = os.open(self.path.with_name(self.path.name + ".lock"),
                          os.O_RDWR | os.O_CREAT, 0o600)
             try:
-                fcntl.flock(fd, fcntl.LOCK_EX)
-                yield
+                if IS_WINDOWS:
+                    import msvcrt
+
+                    msvcrt.locking(fd, msvcrt.LK_LOCK, 1)
+                    try:
+                        yield
+                    finally:
+                        msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+                else:
+                    import fcntl
+
+                    fcntl.flock(fd, fcntl.LOCK_EX)
+                    yield
             finally:
                 os.close(fd)
 

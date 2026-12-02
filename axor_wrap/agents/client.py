@@ -12,14 +12,14 @@ import contextlib
 import hashlib
 import json
 import os
-import socket
 import subprocess
 import sys
 import time
 from pathlib import Path
 
 from axor_wrap.agents.events import HookEvent, parse_event, render_decision
-from axor_wrap.agents.sidecar import Sidecar, socket_path
+from axor_wrap.agents.sidecar import Sidecar, dial, socket_path
+from axor_wrap.windows import spawn_detached
 
 ENV_FAIL_CLOSED = "AXOR_FAIL_CLOSED"
 
@@ -63,11 +63,10 @@ def _start_sidecar(root: str, path: str) -> None:
     env["PYTHONPATH"] = os.pathsep.join(
         p for p in (package_parent, env.get("PYTHONPATH", "")) if p)
     with open(log, "ab") as out:
-        subprocess.Popen(
+        spawn_detached(
             [sys.executable, "-m", "axor_wrap.agents.sidecar", "--root", root,
              "--socket", path],
-            stdin=subprocess.DEVNULL, stdout=out, stderr=out,
-            start_new_session=True, cwd=root, env=env,
+            stdin=subprocess.DEVNULL, stdout=out, stderr=out, cwd=root, env=env,
         )
 
 
@@ -94,9 +93,7 @@ def _ping(path: str) -> bool:
 
 
 def _request(path: str, message: dict, timeout: float) -> dict:
-    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
-        conn.settimeout(timeout)
-        conn.connect(path)
+    with dial(path, timeout) as conn:
         conn.sendall((json.dumps(message) + "\n").encode())
         buf = b""
         while not buf.endswith(b"\n"):

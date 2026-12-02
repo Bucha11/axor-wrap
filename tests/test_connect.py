@@ -72,6 +72,7 @@ class _StubHandler(BaseHTTPRequestHandler):
             return
         m = _CLAIM_RE.match(self.path)
         if m:
+            self._body()        # read it all: on Windows an unread body resets the connection
             self.state.claimed.append(m.group(1))
             self._send(200, {"run_id": m.group(1), "assignment": {"experiment": "e1"},
                              "planned_trials": ["s:c:0"]})
