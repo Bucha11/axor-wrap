@@ -177,14 +177,19 @@ named itself.
 
 **Native Windows** (PowerShell, not WSL) is supported for all of it: the
 agents are governed and report, rules, skills and notes sync, the console's
-jobs run there, and so do sessions from the phone. There, start an agent the
-phone can type into with `axor-wrap session claude-code` (or `codex`): it runs
-on a ConPTY pseudo console (pywinpty) instead of a pty, and there is no shim —
-`agents install --shim` says so. A session started from the phone opens in a
-console window of its own. On Windows a hook reaches its workspace's sidecar,
-and the host a wrapped session, on a 127.0.0.1 port with a token from a file
-only this user can read, instead of a unix socket. Agents you run inside WSL:
-install axor-wrap there, as on Linux.
+jobs run there, and so do sessions from the phone. The phone types into an
+agent run as plain `claude` (or `codex`) in a WezTerm tab, through
+`wezterm.exe cli`, as on macOS and Linux. Anywhere else, run
+`axor-wrap agents install claude-code --user --shim` once: it puts a
+`claude.exe` (a copy of the `axor-wrap.exe` launcher pip or uv made — no
+cmd.exe, no PowerShell profile) in `~\.axor\bin`, first on your user PATH,
+and plain `claude` in a new terminal then runs inside `axor-wrap session` on a
+ConPTY pseudo console (pywinpty); `agents uninstall claude-code --shim` takes
+both away. A session started from the phone opens in WezTerm, or a console
+window of its own. On Windows a hook reaches its workspace's sidecar, and the
+host a wrapped session, on a 127.0.0.1 port with a token from a file only this
+user can read, instead of a unix socket. Agents you run inside WSL: install
+axor-wrap there, as on Linux.
 
 Pairing a phone is the one other command, once per phone:
 

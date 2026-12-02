@@ -37,9 +37,27 @@ Native Windows: one line in PowerShell, then the console — and the phone.
     port and a random token in a file in the user's temp folder that only
     this user may read (`icacls`); a caller without the token is hung up on.
   - A session started from the phone opens in a console window of its own
-    (no cmd.exe; its argv as a list). The wrapper is the one channel there —
-    no WezTerm, tmux or kitty — and there is no shim: `agents install --shim`
-    says to start with `axor-wrap session`.
+    (no cmd.exe; its argv as a list), or in WezTerm.
+  - **WezTerm on Windows**: an agent run as plain `claude` / `codex` in a
+    WezTerm tab is typed into from the phone through `wezterm.exe cli`, as on
+    macOS and Linux (found on PATH or in `Program Files\WezTerm`; its output
+    read as UTF-8, no console window). With no tty there to ask `ps` about,
+    the hook names the agent's process (the nearest ancestor that is not a
+    shell or Python, with its start time) and the host types only while that
+    very process runs. A session opened in WezTerm gets its profile's
+    environment through Python instead of env(1).
+  - **The shim on Windows**: `agents install <agent> --shim` copies the
+    `axor-wrap.exe` launcher pip, pipx or uv made to `~\.axor\bin\claude.exe`
+    (or `codex.exe`) — nothing compiled, no `.cmd`, no PowerShell profile — and
+    puts that folder first on the user's PATH (`HKCU\Environment`, announced
+    with `WM_SETTINGCHANGE`; never the machine's). Started by that name,
+    axor-wrap is the shim: the agent's arguments pass through untouched, it
+    runs inside `axor-wrap session`, and it steps aside as the shell script
+    does (WezTerm, already wrapped, not interactive, `AXOR_SHIM=0`) without
+    ever finding itself as the real agent. `agents uninstall <agent> --shim`
+    removes the exe and, with the last one, the PATH entry, leaving the
+    others as they were.
+  - An agent run without the wrapper on Windows keeps Ctrl+C to itself.
   - The laptop's key and the paired devices (`~/.axor/host/key.json`,
     `devices.json`) get the same ACL; their lock is a byte lock (`msvcrt`).
 - The machine's heartbeat says its system (`platform`) and what it offers
