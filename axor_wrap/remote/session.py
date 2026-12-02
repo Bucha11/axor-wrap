@@ -4,7 +4,9 @@ owner's phone can type into, whatever terminal it is.
 The agent runs in a pseudo-terminal this process owns. The local terminal
 sees it byte for byte as if run directly: input, output, resize, exit code.
 Alongside, a unix socket private to the user (``~/.axor/host/pty/*.sock``)
-lets ``axor-wrap host`` type into the agent and read its screen. The agent
+lets ``axor-wrap host`` type into the agent and read its screen. On Windows
+the agent runs on a ConPTY pseudo console and the socket is a 127.0.0.1 port
+behind a per-user token (axor_wrap.remote.conpty). The agent
 (and so its hooks) gets ``AXOR_SESSION=<socket>``, which is how the host
 matches the hook's session to this terminal.
 
@@ -48,6 +50,7 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
+from axor_wrap.windows import IS_WINDOWS, cli_argv, protect, user_tag
 
 ENV_SESSION = "AXOR_SESSION"
 LOCAL_QUIET_S = 1.5
@@ -68,7 +71,7 @@ def pty_dir() -> Path:
     if explicit:
         return Path(explicit)
     base = os.environ.get("XDG_RUNTIME_DIR") or tempfile.gettempdir()
-    return Path(base) / f"axor-{os.getuid()}" / "pty"
+    return Path(base) / f"axor-{user_tag()}" / "pty"
 
 
 MAX_SOCK = 100                    # under every platform's sun_path limit
@@ -149,9 +152,11 @@ def _set_winsize(fd: int, cols: int, rows: int) -> None:
 
 def _own_folder(path: Path) -> None:
     """Raise unless ``path`` is a real folder of this user's: under /tmp
-    another user could have made it first, or left a link there."""
+    another user could have made it first, or left a link there. (Windows
+    has no uid; the temp folder there is the user's own, and :func:`protect`
+    closes the folder to anyone else.)"""
     st = os.lstat(path)
-    if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid():
+    if not stat.S_ISDIR(st.st_mode) or (not IS_WINDOWS and st.st_uid != os.getuid()):
         raise PermissionError(errno.EPERM, f"not a folder of this user's: {path}")
 
 
@@ -170,6 +175,7 @@ class Session:
                 d.mkdir(parents=True, exist_ok=True, mode=0o700)
                 _own_folder(d)
                 os.chmod(d, 0o700)
+                protect(d)
             sock_path = str(folder / f"{secrets.token_hex(4)}.sock")
         self.sock_path = sock_path
         self.env = {**(env if env is not None else os.environ), ENV_SESSION: self.sock_path}
@@ -372,22 +378,40 @@ class Session:
             else (status >> 8)
 
 
+def _plainly(argv: list[str]) -> int:
+    """The agent with no wrapper: this process becomes it. Windows has no
+    such exec (``os.execv`` there starts it and returns to the shell at
+    once): it is run, and its exit code passed on."""
+    if IS_WINDOWS:
+        import subprocess
+
+        return subprocess.call(argv)
+    os.execv(argv[0], argv)
+
+
 def main(agent: str, args: Sequence[str]) -> int:
     binary_name = AGENT_BINARIES.get(agent, agent)
     binary = real_binary(binary_name)
     if binary is None:
         print(f"axor-wrap session: {binary_name} is not on PATH", file=sys.stderr)
         return 127
+    # Windows: npm's claude.cmd run as the node script it wraps (no cmd.exe)
+    argv = cli_argv([binary, *args])
     if os.environ.get(ENV_SESSION):
         # already inside a wrapper (a nested shell, the shim twice): no second one
-        os.execv(binary, [binary, *args])
+        return _plainly(argv)
     try:
-        session = Session([binary, *args])
+        if IS_WINDOWS:
+            from axor_wrap.remote.conpty import ConsoleSession
+
+            session: Session = ConsoleSession(argv)
+        else:
+            session = Session(argv)
         listener = session.listen()
     except OSError as exc:
         # never stand between the person and their agent: run it plainly
         print(f"axor-wrap session: no remote control for this session ({exc})",
               file=sys.stderr)
-        os.execv(binary, [binary, *args])
+        return _plainly(argv)
     code = session.run(listener)
     return code if code >= 0 else 128 - code

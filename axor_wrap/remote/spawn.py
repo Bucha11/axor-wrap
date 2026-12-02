@@ -4,9 +4,10 @@ docs/mobile-app-v0.2.md §3.7.6. Two kinds of target:
 
 * **native** backends (WezTerm, tmux, kitty, iTerm2) open a pane and can type
   into it themselves: the agent runs as is;
-* **openers** (Terminal.app, Ghostty, Alacritty, a custom command) only open a
-  window: the agent runs inside ``axor-wrap session``, so it is typed into
-  through the wrapper's socket. Either way, a session opened from the phone is
+* **openers** (Terminal.app, Ghostty, Alacritty, a custom command; on
+  Windows a console window, and nothing else) only open a window: the agent
+  runs inside ``axor-wrap session``, so it is typed into through the
+  wrapper's socket. Either way, a session opened from the phone is
   always one the phone can drive.
 
 Choice, first that applies: the terminal the phone asked for → the one in
@@ -25,10 +26,17 @@ from pathlib import Path
 from typing import Any
 
 from axor_wrap.remote import terminal
-from axor_wrap.remote.term_spawners import Alacritty, CustomCommand, Ghostty, TerminalApp
+from axor_wrap.remote.term_spawners import (
+    Alacritty,
+    CustomCommand,
+    Ghostty,
+    TerminalApp,
+    WindowsConsole,
+)
+from axor_wrap.windows import IS_WINDOWS
 
 ENV_CONFIG = "AXOR_HOST_CONFIG"
-OPENER_ORDER = ("ghostty", "alacritty", "terminal_app")
+OPENER_ORDER = ("ghostty", "alacritty", "terminal_app", "console")
 # a session's anchors -> the opener of the terminal it runs in
 _BY_TERM_PROGRAM = {"Apple_Terminal": "terminal_app", "ghostty": "ghostty"}
 
@@ -56,6 +64,9 @@ def settings() -> dict[str, Any]:
 
 def openers(conf: dict[str, Any] | None = None) -> dict[str, Any]:
     conf = settings() if conf is None else conf
+    if IS_WINDOWS:
+        # the others start the agent through env(1) or reach a unix socket
+        return {"console": WindowsConsole()}
     out: dict[str, Any] = {"ghostty": Ghostty(), "alacritty": Alacritty(),
                            "terminal_app": TerminalApp()}
     template = conf.get("command")

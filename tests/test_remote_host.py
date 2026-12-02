@@ -39,7 +39,7 @@ ENV = {"HOME": "/home/ada", "WEZTERM_PANE": "7", "WEZTERM_UNIX_SOCKET": "/run/we
 
 
 # ── the registry the hooks keep ──────────────────────────────────────────────
-@pytest.mark.skipif(os.name == "nt", reason="remote sessions from the phone are not on Windows yet (POSIX profile paths)")
+@pytest.mark.skipif(os.name == "nt", reason="POSIX profile paths in the test data")
 def test_a_hook_leaves_word_of_its_session_without_the_secret() -> None:
     path = registry.record(_event(), ENV, now=100.0)
     assert path is not None
@@ -117,7 +117,7 @@ def test_profiles_name_accounts_and_unknown_ones_fail_closed(_dirs: Path) -> Non
     assert other is None
 
 
-@pytest.mark.skipif(os.name == "nt", reason="remote sessions from the phone are not on Windows yet (POSIX profile paths)")
+@pytest.mark.skipif(os.name == "nt", reason="POSIX profile paths in the test data")
 def test_the_strongest_input_names_the_account() -> None:
     ins = profiles.inputs(ENV)
     assert profiles.fingerprint("claude-code", ins).startswith("anthropic_key_fp:")

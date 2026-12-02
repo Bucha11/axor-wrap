@@ -161,9 +161,10 @@ class WezTerm:
 
 class Pty:
     """A session started through ``axor-wrap session`` (axor_wrap.remote.session):
-    its wrapper listens on the unix socket the agent got as ``AXOR_SESSION``.
-    The most direct channel there is — the bytes go straight into the pty — so
-    it is tried before any multiplexer or terminal."""
+    its wrapper listens on the unix socket the agent got as ``AXOR_SESSION``
+    (on Windows, that path names a 127.0.0.1 port and its token, as the
+    sidecar's does). The most direct channel there is — the bytes go straight
+    into the pty — so it is tried before any multiplexer or terminal."""
 
     name = "pty"
 
@@ -173,6 +174,13 @@ class Pty:
 
     def _unix(self, path: str) -> Any:  # noqa: ANN401 - a socket
         import socket
+
+        from axor_wrap.windows import IS_WINDOWS
+
+        if IS_WINDOWS:
+            from axor_wrap.agents.sidecar import dial
+
+            return dial(path, self._timeout)
 
         conn = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         conn.settimeout(self._timeout)
@@ -243,6 +251,10 @@ def backends(run: Runner = default_runner, settings: dict[str, Any] | None = Non
     from axor_wrap.remote.term_kitty import Kitty
     from axor_wrap.remote.term_tmux import Tmux
 
+    from axor_wrap.windows import IS_WINDOWS
+
+    if IS_WINDOWS:
+        return [Pty()]        # the wrapper's ConPTY: no multiplexer or terminal API there
     settings = settings or {}
     where = str(settings.get("where") or "tab")
     # priority: the wrapper's own socket, then a multiplexer (tmux inside
