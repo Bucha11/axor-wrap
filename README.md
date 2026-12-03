@@ -210,6 +210,19 @@ no new sessions, unpaired), never add them; that is done here, with
 `revoke <id>`. `axor-wrap host run` and `axor-wrap worker` still run one half
 each, in the foreground.
 
+Two accounts of one agent on one laptop — a second Claude Code login kept in
+`~/.claude-work` (`CLAUDE_CONFIG_DIR`), a second Codex home (`CODEX_HOME`) —
+need no configuration. axor-wrap finds them (`~/.claude`, every `~/.claude-*`
+holding a Claude Code config, `CLAUDE_CONFIG_DIR`; `~/.codex`, every
+`~/.codex-*`, `CODEX_HOME`), `connect` writes its hooks into each, and the
+heartbeat names them to the console by id (`claude-code:.claude-work`) and a
+suggested name — no path, key or email. A session belongs to the account whose
+folder its hooks saw. In the console, Settings → machines names them, picks the
+default and gives folders to the others; a session started from the phone
+names its account, and starts with that account's folder. `~/.axor/profiles.json`
+remains for other setups (API keys, gateways, quiet hours) and, when present,
+still decides each session's profile.
+
 Every hook goes to one sidecar per repository (started on first use, gone after
 30 idle minutes). It holds the kernel's per-call governor for each agent
 session and ONE taint ledger for every agent in the repository: a page Claude

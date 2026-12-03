@@ -139,6 +139,13 @@ def machine_id(root: Path) -> str:
     return "m-" + hashlib.sha256(seed.encode()).hexdigest()[:16]
 
 
+def _accounts() -> list[dict]:
+    """This machine's agent accounts, for the console (axor_wrap.remote.accounts)."""
+    from axor_wrap.remote import accounts
+
+    return accounts.report()
+
+
 def agents_here() -> list[str]:
     """The coding agents on this machine's PATH."""
     return [name for name, binary in AGENT_BINARIES.items() if shutil.which(binary)]
@@ -437,7 +444,7 @@ class Worker:
             "machine_id": self.machine, "host": socket.gethostname(),
             "repo": self._label(self.root.resolve()) if self.root else "",
             "agents": agents_here(), "jobs": self.kinds, "repos": self.repos(),
-            **machine_traits()})
+            "accounts": _accounts(), **machine_traits()})
 
     def repo_for(self, spec: dict) -> Path:
         """Where a job runs: a new folder it asks for, made here; the

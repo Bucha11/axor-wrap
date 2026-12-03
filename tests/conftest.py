@@ -52,6 +52,14 @@ def _home_from_home(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(os.path, "expanduser", expanduser)
 
 
+@pytest.fixture(autouse=True)
+def _no_accounts_written(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A heartbeat writes hooks into an account folder that has none: in
+    tests it reports no accounts (tests/test_remote_accounts.py calls the
+    real one, in a temporary home)."""
+    monkeypatch.setattr("axor_wrap.remote.accounts.report", lambda: [])
+
+
 @pytest.fixture
 def stop_sidecar():  # noqa: ANN201
     """Ends the sidecar a test started at ``sock``: by its command line

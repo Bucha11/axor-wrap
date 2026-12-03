@@ -3,7 +3,9 @@
 Claude Code: ``.claude/settings.json`` in the project (``--user``:
 ``~/.claude/settings.json``). Codex: ``.codex/hooks.json`` (``--user``:
 ``~/.codex/hooks.json``) — Codex runs a project or changed hook only after it is
-reviewed and trusted with ``/hooks``.
+reviewed and trusted with ``/hooks``. A second account's folder (a
+``CLAUDE_CONFIG_DIR``, a ``CODEX_HOME``; axor_wrap.remote.accounts) gets the same
+hooks in its own ``settings.json`` / ``hooks.json``.
 
 Idempotent: an existing axor hook is replaced, every other hook is kept.
 """
@@ -49,8 +51,12 @@ def hook_command(agent: str) -> str:
     return f"{shlex.quote(sys.executable)} -m axor_wrap.cli hook {agent}"
 
 
-def config_path(agent: str, project: Path, user: bool) -> Path:
+def config_path(agent: str, project: Path, user: bool, config_dir: Path | None = None) -> Path:
+    """``config_dir``: another account's folder (a CLAUDE_CONFIG_DIR, a
+    CODEX_HOME — axor_wrap.remote.accounts), user-wide like ``--user``."""
     home = Path.home()
+    if config_dir is not None and agent in AGENTS:
+        return config_dir / ("settings.json" if agent == "claude-code" else "hooks.json")
     if agent == "claude-code":
         return (home if user else project) / ".claude" / "settings.json"
     if agent == "codex":
@@ -63,8 +69,8 @@ def _ours(entry: dict) -> bool:
 
 
 def install(agent: str, project: Path, *, user: bool = False,
-            timeout: int = 30) -> Path:
-    path = config_path(agent, project, user)
+            timeout: int = 30, config_dir: Path | None = None) -> Path:
+    path = config_path(agent, project, user, config_dir)
     data = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
     hooks = data.setdefault("hooks", {})
     command = hook_command(agent)
@@ -94,10 +100,12 @@ def uninstall(agent: str, project: Path, *, user: bool = False) -> Path | None:
     return path
 
 
-def has_hooks(agent: str, project: Path, *, user: bool = False) -> bool:
+def has_hooks(agent: str, project: Path, *, user: bool = False,
+              config_dir: Path | None = None) -> bool:
     """Whether the config holds an axor hook."""
     try:
-        data = json.loads(config_path(agent, project, user).read_text(encoding="utf-8"))
+        data = json.loads(config_path(agent, project, user, config_dir).read_text(
+            encoding="utf-8"))
     except (OSError, ValueError):
         return False
     hooks = data.get("hooks") if isinstance(data, dict) else None
@@ -121,8 +129,12 @@ def mcp_command() -> tuple[str, list[str]]:
     return sys.executable, ["-m", "axor_wrap.agents.pair_mcp"]
 
 
-def mcp_config_path(agent: str, project: Path, user: bool) -> Path:
+def mcp_config_path(agent: str, project: Path, user: bool,
+                    config_dir: Path | None = None) -> Path:
     home = Path.home()
+    if config_dir is not None and agent in AGENTS:
+        # with CLAUDE_CONFIG_DIR set, Claude Code keeps .claude.json in it
+        return config_dir / (".claude.json" if agent == "claude-code" else "config.toml")
     if agent == "claude-code":
         # user scope lives in ~/.claude.json; a project's servers in .mcp.json
         return home / ".claude.json" if user else project / ".mcp.json"
@@ -140,11 +152,12 @@ def _strip_toml_block(text: str) -> str:
             ).lstrip("\n")
 
 
-def install_mcp(agent: str, project: Path, *, user: bool = False) -> Path:
+def install_mcp(agent: str, project: Path, *, user: bool = False,
+                config_dir: Path | None = None) -> Path:
     """Register axor_pair with the agent CLI. Idempotent; every other server
     is kept. A Codex config that already names ``mcp_servers.axor_pair`` by
     hand is left alone."""
-    path = mcp_config_path(agent, project, user)
+    path = mcp_config_path(agent, project, user, config_dir)
     command, args = mcp_command()
     path.parent.mkdir(parents=True, exist_ok=True)
     if agent == "claude-code":
