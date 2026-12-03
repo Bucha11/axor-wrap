@@ -20,6 +20,8 @@ they may do, what they hand on::
         agent: claude-code
         model: claude-opus-5-5
         after: [read]             # default: the node before it
+        fallback: codex           # when Claude Code cannot work at all (quota,
+                                  # rate limit, not logged in, not installed)
 
 Nothing here is a second orchestration engine. The tree runs as ONE governed
 session whose root is a deterministic executor: for each stage it issues the
@@ -66,12 +68,17 @@ class NodeSpec:
     timeout: float = 1800.0
     command: list[str] | None = None
     context_tokens: int = 8000     # how much of its ancestors' output is pushed
+    fallback: str = ""             # the other agent, when this one cannot work at all
+    fallback_model: str = ""
 
 
 @dataclass
 class TreeSpec:
     task: str
     nodes: list[NodeSpec]
+    # the node after whose stage the tree waits for its owner's go (a queued
+    # tree's "ask me after the plan"); "" never waits
+    pause_after: str = ""
 
     def node(self, name: str) -> NodeSpec:
         return next(n for n in self.nodes if n.name == name)
@@ -121,11 +128,16 @@ def parse_tree(data: dict) -> TreeSpec:
             shard=str(raw.get("shard", "")), timeout=float(raw.get("timeout", 1800)),
             command=list(raw["command"]) if raw.get("command") else None,
             context_tokens=int(raw.get("context_tokens", 8000)),
+            fallback=str(raw.get("fallback") or ""),
+            fallback_model=str(raw.get("fallback_model") or ""),
         )
         _check(node, [n.name for n in nodes], nodes)
         nodes.append(node)
         previous = node.name
-    return TreeSpec(task=data["task"], nodes=nodes)
+    pause_after = data.get("pause_after") or ""
+    if pause_after and pause_after not in [n.name for n in nodes]:
+        raise TreeSpecError(f"pause_after names {str(pause_after)[:40]!r}, which is not a node")
+    return TreeSpec(task=data["task"], nodes=nodes, pause_after=str(pause_after))
 
 
 def _check(node: NodeSpec, earlier: list[str], nodes: list[NodeSpec]) -> None:
@@ -144,6 +156,11 @@ def _check(node: NodeSpec, earlier: list[str], nodes: list[NodeSpec]) -> None:
         raise TreeSpecError(f"node {node.name!r}: count must be 1..{MAX_COUNT}")
     if node.access not in ("read", "write"):
         raise TreeSpecError(f"node {node.name!r}: access is read or write")
+    if node.fallback and (node.fallback not in AGENTS or node.fallback == node.agent):
+        raise TreeSpecError(f"node {node.name!r}: a fallback is the other agent "
+                            f"({', '.join(a for a in AGENTS if a != node.agent)})")
+    if node.fallback_model and not node.fallback:
+        raise TreeSpecError(f"node {node.name!r}: fallback_model needs a fallback")
     if node.out not in OUTS:
         raise TreeSpecError(f"node {node.name!r}: out is one of {', '.join(OUTS)}")
     for a in node.after:
@@ -279,6 +296,11 @@ class TreeExecutor(Invokable):
         self._sent = 0
         self._latest: dict | None = None
         self._send_lock: Any = None
+        # "ask me after the plan": async (what to show) -> "continue" | "stop"
+        self.ask: Any = None
+        # a line for the run as a whole ("codex was out of quota → …")
+        self.on_note: Any = None
+        self.notes: list[str] = []
 
     # ── the Control-Plane view ───────────────────────────────────────────────
 
@@ -290,6 +312,26 @@ class TreeExecutor(Invokable):
         name, i = queue.pop(0)
         self.runs[name][i] = {"index": i, "node_id": node_id, "status": "running"}
         self.publish()
+
+    def note_fallback(self, node_id: str, said: str, fell: str) -> None:
+        """A run's agent could not work, and its fallback took the node over."""
+        for name, runs in self.runs.items():
+            for run in runs.values():
+                if run.get("node_id") != node_id:
+                    continue
+                node = self.spec.node(name)
+                verb = {"plan": "planned by", "findings": "read by"}.get(
+                    node.out, "reviewed by" if node.access == "read" else "done by")
+                run["fallback"] = f"{said} → {verb} {fell}"
+                line = f"{name}: {run['fallback']}"
+                self.notes.append(line)
+                if self.on_note is not None:
+                    try:
+                        self.on_note(line)
+                    except Exception:  # noqa: BLE001 - a view, never the run
+                        pass
+                self.publish()
+                return
 
     def snapshot(self) -> dict:
         nodes = {}
@@ -414,6 +456,28 @@ class TreeExecutor(Invokable):
                     self.publish()
             await asyncio.sleep(self.poll)
 
+    async def _wait_for_go(self, name: str) -> bool:
+        """"Ask me after the plan": the tree waits, paused, until its owner says
+        continue (True) or stop (False) — from the console or the tree's own
+        stop."""
+        import asyncio
+
+        self.status = "paused"
+        self.publish()
+        plan = "\n\n".join(i.text for i in self.store.items.values()
+                            if i.node == name and i.kind in ("plan", "text"))
+        ask = asyncio.ensure_future(self.ask({"node": name, "plan": plan[:4000]}))
+        while not ask.done():
+            if self._posture() == "stopped":
+                ask.cancel()
+                return False
+            await asyncio.wait({ask}, timeout=self.poll)
+        go = ask.result() == "continue"
+        if go:
+            self.status = "running"
+            self.publish()
+        return go
+
     def _stop_rest(self, stages: list) -> None:
         """Stopped: what was not run is said so, not left looking pending."""
         for stage in stages:
@@ -430,7 +494,7 @@ class TreeExecutor(Invokable):
     async def stream(self, envelope: Any) -> AsyncIterator[ExecutorEvent]:
         import asyncio
 
-        from axor_wrap.agents.runners import STOPPED
+        from axor_wrap.agents.runners import STOPPED, UNAVAILABLE
 
         stages = self.spec.stages()
         for k, stage in enumerate(stages):
@@ -481,10 +545,19 @@ class TreeExecutor(Invokable):
                     # its answer is not the work: it was stopped mid-way
                     outcome = {"status": "stopped",
                                "reason": "stopped from the Control Plane"}
+                elif str(outcome.get("output", "")).startswith(UNAVAILABLE):
+                    # no agent could work on it: nothing it says is an answer
+                    outcome = {"status": "failed", "reason": str(outcome["output"])[
+                        len(UNAVAILABLE):].strip(" —]")}
                 self.outputs.setdefault(node.name, []).append({"index": i, **outcome})
                 if outcome.get("status") == "ok":
                     self.store.add_answer(node.name, i, node.out, outcome["output"])
             self.publish()
+            if self.spec.pause_after in [n.name for n in stage] and k + 1 < len(stages) \
+                    and self.ask is not None and not stopped:
+                if not await self._wait_for_go(self.spec.pause_after):
+                    self._stop_rest(stages[k + 1:])
+                    break
         yield ExecutorEvent(kind=ExecutorEventKind.TEXT,
                             payload={"text": json.dumps(self.report())},
                             node_id=envelope.node_id)
@@ -568,11 +641,15 @@ def _fetch_entitlements(plane_url: str, ingest_key: str | None) -> dict:
 async def run_tree(spec: TreeSpec, workspace: str, *, report: Any = None,
                    start_sidecar: bool = True, plane: Any = None,
                    plane_url: str | None = None, env: dict | None = None,
-                   tree_run: str | None = None) -> TreeRun:
+                   tree_run: str | None = None, ask: Any = None,
+                   on_note: Any = None) -> TreeRun:
     """Run ``spec`` in ``workspace``. ``report(node_id) -> dict`` is how the
     executors learn what each node did (default: ask the workspace sidecar).
     With ``plane_url`` the tree run is a Control-Plane node of its own, named
-    for the run (``tree_run``, or a fresh id), and its spawns draw the tree there."""
+    for the run (``tree_run``, or a fresh id), and its spawns draw the tree there.
+    ``ask`` is how the tree waits after ``spec.pause_after`` (none: it does not);
+    ``on_note(line)`` hears what the run as a whole should say, such as a node
+    run on its fallback."""
     from axor_core import ChildRole, GovernedSession, presets
     from axor_core.capability.executor import CapabilityExecutor
     from axor_core.contracts.policy import ToolPolicy
@@ -585,7 +662,7 @@ async def run_tree(spec: TreeSpec, workspace: str, *, report: Any = None,
     root_dir = client.workspace_root(workspace)
     if start_sidecar:
         client.ensure_sidecar(root_dir)
-    if any(n.agent == "codex" and not n.command for n in spec.nodes):
+    if any((n.agent == "codex" and not n.command) or n.fallback == "codex" for n in spec.nodes):
         from axor_wrap.agents.install import config_path, install
 
         if not config_path("codex", Path(root_dir), user=False).exists():
@@ -621,7 +698,8 @@ async def run_tree(spec: TreeSpec, workspace: str, *, report: Any = None,
             executor=CliAgent(node.agent, node.model, workspace=root_dir, tree_run=tree_run,
                               role=node.name, read_only=node.access == "read",
                               command=node.command, timeout=node.timeout, report=report,
-                              env=env),
+                              env=env, fallback=node.fallback,
+                              fallback_model=node.fallback_model),
             label=f"{node.agent}/{node.model}" if node.model else node.agent,
             policy=read_policy if node.access == "read" else write_policy,
             output="findings" if node.out == "findings" else "text",
@@ -642,6 +720,9 @@ async def run_tree(spec: TreeSpec, workspace: str, *, report: Any = None,
     for role in roles:
         role.executor.context_store = store_path
     executor = TreeExecutor(spec, store, plane)
+    executor.ask, executor.on_note = ask, on_note
+    for role in roles:
+        role.executor.on_fallback = executor.note_fallback
     if start_sidecar:
         executor.hold = lambda ids, state: client.hold(root_dir, ids, state)
     for role in roles:

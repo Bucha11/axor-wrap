@@ -17,7 +17,14 @@ It says in its heartbeat which kinds of job it runs, and takes no other: a job
 of a kind it does not know is left on the plane, never claimed. It says which
 repositories it serves too, with the skills in each (``.claude/skills``): a job
 may name one of them (``"repo": <path>``) and runs there; a path it did not
-name is refused. A job that names none runs in its default repository.
+name is refused. A job may instead ask for a new folder by its name
+(``"new_folder"``), made under the projects folder (axor_wrap.folders). A job
+that names neither runs in its default repository.
+
+A tree may ask its owner after one node ("ask me after the plan",
+``pause_after``): it waits, paused, until the console says continue or stop.
+A failure reaches the console as one plain sentence — what happened, what to
+do — never an exception's name.
 
 It runs only what its owner queued. The plane offers a machine nothing else —
 a job is a coding agent with permissions bypassed and a shell command, and no
@@ -54,6 +61,8 @@ from axor_wrap.windows import machine_traits
 
 HEARTBEAT_S = 20.0
 KEEPALIVE_S = 60.0
+# how often a tree waiting for its owner's go asks the plane
+ASK_POLL_S = 3.0
 _TIMEOUT_S = 30.0
 AGENT_BINARIES = {"claude-code": "claude", "codex": "codex"}
 AGENT_NAMES = {"claude-code": "Claude Code", "codex": "Codex"}
@@ -79,6 +88,28 @@ class NotHere(Exception):  # noqa: N818 - said to the owner as it is
 
 class Cancelled(Exception):  # noqa: N818 - control flow, raised from the eval's callback
     """The owner cancelled the job; raised between runs."""
+
+
+class Said(Exception):  # noqa: N818 - said to the owner as it is
+    """A failure already said in the console's words: the error is the sentence."""
+
+
+_UPDATE = "uv tool install --upgrade 'axor-wrap[plane]'"
+
+
+def in_words(exc: BaseException) -> str:
+    """A job's failure as the console shows it: one plain sentence — what
+    happened and what to do — never an exception's name or a traceback."""
+    from axor_wrap.agents.tree import TreeSpecError
+    from axor_wrap.folders import FolderError
+
+    text = " ".join(str(exc).split())[:600]
+    if isinstance(exc, NotHere | Said | FolderError):
+        return text[:1].upper() + text[1:]
+    if isinstance(exc, TreeSpecError):
+        return f"The tree could not start: {text} — change it and run it again."
+    return (f"The job stopped on the laptop: {text or 'no reason was given'} — run it again; "
+            f"if it stops the same way, update axor-wrap there ({_UPDATE}).")
 
 
 Http = Callable[[str, str, dict | None], dict]
@@ -128,11 +159,21 @@ def agents_of(kind: str, spec: dict) -> list[str]:
     return []
 
 
+def _covered(spec: dict, agent: str) -> bool:
+    """Every node of the tree on ``agent`` has a fallback that is here."""
+    nodes = [n for n in (spec.get("nodes") or {}).values()
+             if isinstance(n, dict) and n.get("agent") == agent]
+    return bool(nodes) and all(n.get("fallback") in AGENT_BINARIES
+                               and shutil.which(AGENT_BINARIES[n["fallback"]]) for n in nodes)
+
+
 def need_agents(kind: str, spec: dict) -> None:
     """Refuse a job whose agent is not on PATH (where the runners look for it):
-    its runs would all fail, and a health check of them would read as held."""
+    its runs would all fail, and a health check of them would read as held.
+    A tree's node whose fallback is here runs on that instead."""
     for agent in agents_of(kind, spec):
-        if shutil.which(AGENT_BINARIES[agent]) is None:
+        if shutil.which(AGENT_BINARIES[agent]) is None and not (
+                kind == "tree_run" and _covered(spec, agent)):
             raise NotHere(f"{AGENT_NAMES[agent]} is not installed on this laptop — "
                                "install it, then run the check again")
 
@@ -275,11 +316,39 @@ def run_skill_job(job: dict, root: Path, plane_url: str, key: str) -> dict:
             "answer": result.answer, "report": result.report, "check": report}
 
 
+def drop_paid_fallbacks(spec: Any, plane_url: str, key: str) -> str:  # noqa: ANN401 - TreeSpec
+    """A fallback to the other agent family mixes families, which only a paid
+    workspace may: on a free one those fallbacks are left out. What to say
+    about it ("" when nothing was left out)."""
+    import dataclasses
+
+    from axor_wrap.agents.tree import NodeSpec, agent_families, plan_check
+
+    families = agent_families(spec)
+    cross = [n for n in spec.nodes if n.fallback and n.fallback not in families]
+    if not cross:
+        return ""
+    both = dataclasses.replace(spec, nodes=[*spec.nodes, *(
+        NodeSpec(name=f"fallback-{n.name}", agent=n.fallback) for n in cross)])
+    if plan_check(both, plane_url, key) is None:
+        return ""
+    for n in cross:
+        n.fallback = n.fallback_model = ""
+    names = sorted({AGENT_NAMES.get(a, a) for a in agent_families(both)} -
+                   {AGENT_NAMES.get(a, a) for a in families})
+    return (f"no fallback to {' or '.join(names)}: one agent family per tree is "
+            "the free plan")
+
+
 def run_tree_job(job: dict, root: Path, plane_url: str, key: str, *,
-                 on_start: Callable[[str, int], None] = lambda _id, _total: None) -> str:
+                 on_start: Callable[[str, int], None] = lambda _id, _total: None,
+                 ask: Any = None,  # noqa: ANN401 - async (dict) -> "continue" | "stop"
+                 on_note: Callable[[str], None] = lambda _line: None) -> str:
     """Run one tree job here, as `axor-wrap tree run` would — the same plan
     check first; the tree run's id. ``on_start`` gets that id and the number of
-    agent runs before the first node starts."""
+    agent runs before the first node starts; ``ask`` is how it waits for its
+    owner after ``pause_after``; ``on_note`` hears a line for the run (a node
+    taken over by its fallback)."""
     from axor_wrap.agents.tree import TreeSpecError, parse_tree, plan_check, run_tree
 
     spec = parse_tree(job["spec"])
@@ -289,15 +358,22 @@ def run_tree_job(job: dict, root: Path, plane_url: str, key: str, *,
     blocked = plan_check(spec, plane_url, key)
     if blocked:
         raise TreeSpecError(blocked)
+    left_out = drop_paid_fallbacks(spec, plane_url, key)
+    if left_out:
+        on_note(left_out)
     tree_run = f"tree-{uuid.uuid4().hex[:8]}"
     on_start(tree_run, sum(n.count for n in spec.nodes))
-    run = asyncio.run(run_tree(spec, str(root), plane_url=plane_url, tree_run=tree_run))
+    run = asyncio.run(run_tree(spec, str(root), plane_url=plane_url, tree_run=tree_run,
+                               ask=ask, on_note=on_note))
     outcomes = run.report["nodes"]
     if any(o.get("status") == "stopped" for outs in outcomes.values() for o in outs):
         raise Cancelled
-    failed = [n for n, outs in outcomes.items() if any(o.get("status") != "ok" for o in outs)]
+    failed = {n: next((o.get("reason") for o in outs if o.get("status") != "ok"), "")
+              for n, outs in outcomes.items() if any(o.get("status") != "ok" for o in outs)}
     if failed:
-        raise RuntimeError(f"not every node completed: {', '.join(failed)}")
+        why = "; ".join(f"{n} ({r})" if r else n for n, r in failed.items())
+        raise Said(f"Not every step finished: {' '.join(why.split())[:400]} — open the tree to "
+                   "see what each step said, then run it again.")
     return tree_run
 
 
@@ -367,19 +443,30 @@ class Worker:
             **machine_traits()})
 
     def repo_for(self, spec: dict) -> Path:
-        """Where a job runs: the repository it names, if this worker serves
-        it; else the default one."""
+        """Where a job runs: a new folder it asks for, made here; the
+        repository it names, if this worker serves it; else the default one."""
         named = spec.get("repo")
+        if spec.get("new_folder") not in (None, ""):
+            from axor_wrap.folders import new_folder
+
+            if named not in (None, "", "."):
+                raise Said("the job names both a folder and a new folder — pick one under "
+                           "Where and run it again")
+            folder = new_folder(spec["new_folder"])
+            _say(f"  in a new folder: {folder}")
+            return folder
         if named in (None, "", "."):
             if self.root is None:
-                raise ValueError("the job names no repository, and this machine has no "
-                                 "default one (`axor-wrap connect` was not run in one)")
+                raise Said("the job named no folder, and this laptop has no default one — "
+                           "pick a folder under Where (or New folder) and run it again")
             return self.root
         if not isinstance(named, str) or not os.path.isabs(named):
-            raise ValueError(f"a job's repo is an absolute path, not {str(named)[:200]!r}")
+            raise Said(f"a job's folder is an absolute path, not {str(named)[:200]!r} — "
+                       "pick one under Where and run it again")
         path = os.path.normpath(named)
         if path not in (str(p) for p in self._repos()):
-            raise ValueError(f"{path} is not a repository this machine serves")
+            raise Said(f"{path} is not a repository this machine serves — pick one under "
+                       "Where and run it again")
         return Path(path)
 
     def jobs(self) -> list[dict]:
@@ -418,10 +505,16 @@ class Worker:
                  f"{spec.get('trials')} runs per test")
         elif tree:
             _say(f"  task: {spec.get('task')}")
+            recipe = spec.get("recipe") if isinstance(spec.get("recipe"), dict) else {}
+            if recipe.get("name"):
+                _say(f"  recipe: {recipe['name']}" + (f" — {recipe['why']}" if recipe.get("why") else ""))
+            if spec.get("pause_after"):
+                _say(f"  waits for you after {spec['pause_after']}")
             for name, node in (spec.get("nodes") or {}).items():
                 _say(f"  {name}: {node.get('agent')}{'/' + node['model'] if node.get('model') else ''}"
                      f"{' ×' + str(node['count']) if node.get('count', 1) != 1 else ''}"
-                     f"{', read-only' if node.get('access') == 'read' else ''}")
+                     f"{', read-only' if node.get('access') == 'read' else ''}"
+                     f"{', else ' + node['fallback'] if node.get('fallback') else ''}")
         else:
             _say(f"  skills: {', '.join(spec.get('skills', []))} · agent {spec.get('agent')} · "
                  f"{spec.get('trials')} times each")
@@ -437,22 +530,24 @@ class Worker:
         state: dict[str, Any] = {"done": 0, "solved": 0, "total": 0, "cancel": False}
         lock = threading.Lock()
 
-        def send(current: str = "") -> None:
+        def send(current: str = "") -> dict:
             with lock:
                 progress = {"done": state["done"], "total": state["total"],
                             "solved": state["solved"]}
-                if state.get("tree_run"):
-                    progress["tree_run"] = state["tree_run"]
+                for k in ("tree_run", "waiting", "plan", "notes"):
+                    if state.get(k):
+                        progress[k] = state[k]
             if current:
                 progress["current"] = current
             try:
                 answer = self.http("POST", self._path(job_id, "progress"), {"progress": progress})
             except WorkerError as exc:
                 _say(f"  (progress not sent: {exc})")
-                return
+                return {}
             if answer.get("cancel_requested"):
                 with lock:
                     state["cancel"] = True
+            return answer
 
         def on_trial(result: Any) -> None:  # noqa: ANN401 - axor_eval TrialResult
             with lock:
@@ -494,17 +589,45 @@ class Worker:
             _say(f"  tree {tree_run} — under Agents → agent trees as it goes")
             send()
 
+        def on_note(line: str) -> None:
+            with lock:
+                state["notes"] = [*state.get("notes", []), line[:300]][-10:]
+            _say(f"  {line}")
+            send()
+
+        async def ask(what: dict) -> str:
+            """The tree waits after ``what["node"]``: the console shows its plan
+            with continue and stop, and the answer comes back on progress."""
+            with lock:
+                state["waiting"], state["plan"] = what.get("node") or "plan", what.get("plan", "")
+            _say(f"  waiting for you after {state['waiting']} — continue or stop it from the console")
+            try:
+                while True:
+                    answer = await asyncio.to_thread(send)
+                    if answer.get("cancel_requested"):
+                        return "stop"
+                    if answer.get("continue_requested"):
+                        _say("  continuing")
+                        return "continue"
+                    await asyncio.sleep(ASK_POLL_S)
+            finally:
+                with lock:
+                    state.pop("waiting", None)
+                    state.pop("plan", None)
+
         end, eval_id, error, result = "failed", None, "", None
         try:
             root = self.repo_for(spec)
             need_agents(kind, spec)
             # the repository is where it runs, not part of what runs
-            if "repo" in spec:
-                job = {**job, "spec": {k: v for k, v in spec.items() if k != "repo"}}
+            if "repo" in spec or "new_folder" in spec:
+                job = {**job, "spec": {k: v for k, v in spec.items()
+                                       if k not in ("repo", "new_folder")}}
                 if kind == "skill_eval":
                     job["spec"]["repo"] = "."
             if tree:
-                self.run_tree(job, root, self.plane_url, self.key, on_start=on_tree)
+                self.run_tree(job, root, self.plane_url, self.key, on_start=on_tree,
+                              ask=ask, on_note=on_note)
             elif health:
                 with _trial_env():
                     eval_id = self.run_health(job, root, on_health_run, self.plane_url,
@@ -520,13 +643,11 @@ class Worker:
                 end, error = "failed", f"the agent exited {result['returncode']}"
         except Cancelled:
             end, error = "cancelled", "cancelled from the Control Plane"
-        except NotHere as exc:
-            error = str(exc)
         except KeyboardInterrupt:
-            error = "stopped on the machine (Ctrl-C)"
+            error = "Stopped on the laptop (Ctrl-C) — run it again from the console."
             raise
         except Exception as exc:  # noqa: BLE001 - any failure ends the job, said so
-            error = f"{type(exc).__name__}: {exc}"
+            error = in_words(exc)
         finally:
             stop.set()
             body: dict[str, Any] = {"state": end, "error": error}
