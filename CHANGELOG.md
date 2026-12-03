@@ -2,7 +2,7 @@
 
 ## 0.5.1 — unreleased
 
-Pair a phone from the console: no terminal.
+Pair a phone from the console: no terminal. Trees queued from the console's recipes.
 
 ### Added
 
@@ -29,6 +29,38 @@ Pair a phone from the console: no terminal.
   agents from it (or later: Sessions → Pair a phone)"); Ctrl-C skips it. With
   no terminal (CI, a piped install) nothing waits: it says where to pair
   later. `qrcode` joins the `plane` and `remote` extras, so the QR is drawn.
+- **A new folder for a tree** (`new_folder` in the job): made under the
+  projects folder — `AXOR_PROJECTS_DIR`, else `~/projects` (on Windows
+  `%USERPROFILE%\projects`) — with pathlib, no shell; git-initialised with
+  one empty commit (the person's git identity, else `axor-wrap`) so worktrees
+  work; remembered with the machine's repositories, so the console offers it
+  next time. A folder of that name already there is used as it is. Only a
+  plain name is made: no separator, `..`, drive, trailing dot or space, or
+  Windows device name.
+- **A fallback agent per node** (`fallback`, `fallback_model`): when the
+  node's agent could not work at all — out of quota, rate-limited, not logged
+  in, not installed — the same prompt runs on the other agent, and the run
+  says so ("codex was out of quota → reviewed by claude-code", on the node's
+  run and in the job's progress). Read only from what a failed run said about
+  failing (Claude Code's result marked `is_error`, Codex's `error` /
+  `turn.failed` events, stderr), never from the answer: a run that failed at
+  the task is never rerun. With no fallback, or the fallback down too, the
+  node fails with that reason instead of passing on the CLI's error text as
+  its answer. On a free workspace a fallback to the other agent family is
+  left out (one family per tree), and said.
+- **Waiting after the plan** (`pause_after`): the tree pauses after that node
+  and the job shows its plan on the console; continue runs the rest, stop (or
+  the tree's own stop) ends it as cancelled.
+- The heartbeat says `tree_recipes` among its capabilities, so the plane
+  hands those trees only to a laptop that runs them.
+
+### Changed
+
+- **A job's failure reaches the console as one plain sentence** — what
+  happened and what to do — never an exception's name: "The job named no
+  folder, and this laptop has no default one — pick a folder under Where (or
+  New folder) and run it again" instead of "ValueError: the job names no
+  repository …".
 
 ### Fixed
 
@@ -37,6 +69,7 @@ Pair a phone from the console: no terminal.
   heartbeats racing) ended the daemon, and its supervisor started it again.
   Now it is said in the log and tried again five seconds later; the sessions
   keep flowing meanwhile.
+
 
 ## 0.5.0 — 2026-12-03
 
