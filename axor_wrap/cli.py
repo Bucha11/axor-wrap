@@ -298,7 +298,43 @@ def _cmd_connect(args: argparse.Namespace) -> int:
         from axor_wrap import service
 
         service.install_main(service.manager())
+    _offer_pairing()
     return EXIT_OK
+
+
+PAIR_LATER = "Sessions → Pair a phone, in the plane's console on this laptop"
+
+
+def _offer_pairing() -> None:
+    """Pair a phone now, while the person is at the laptop: the QR in this
+    terminal. Never in a run with no one to answer (no terminal)."""
+    from axor_wrap.windows import machine_traits
+
+    if "remote_sessions" not in machine_traits().get("capabilities", []):
+        return
+    try:
+        import cryptography  # noqa: F401 - the phone's sessions are end-to-end encrypted
+    except ImportError:
+        return
+    if not (sys.stdin.isatty() and sys.stdout.isatty()):
+        print(f"pair your phone later to drive this laptop's agents from it: {PAIR_LATER}")
+        return
+    from axor_wrap.remote.devices import Devices
+
+    if Devices().load():
+        print(f"a phone is paired already — another: {PAIR_LATER}")
+        return
+    print("scan with your phone to drive this laptop's agents from it "
+          "(or later: Sessions → Pair a phone)")
+    from axor_wrap.remote import host
+
+    try:
+        done = host.pair_main() == 0
+    except Exception as exc:  # noqa: BLE001 - connecting is done; pairing can wait
+        print(f"no pairing now ({exc})")
+        done = False
+    if not done:
+        print(f"pair it later: {PAIR_LATER}")
 
 
 def _install_hooks() -> None:

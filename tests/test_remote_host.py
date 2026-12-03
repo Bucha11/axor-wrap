@@ -485,3 +485,35 @@ def test_an_event_without_a_call_id_is_one_only_for_a_moment(
     assert client._first_run(event, raw) and not client._first_run(event, raw)
     # the same prompt typed again later is a new event
     assert client._first_run(event, raw, now=time.time() + client.SEEN_OTHER_S + 1)
+
+
+def test_a_failed_heartbeat_is_said_and_tried_again_never_fatal(
+        monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    """Found in a daemon.log: the plane refused the first heartbeat (an HTTP
+    500 while two first heartbeats raced) and the exception ended the daemon."""
+    import itertools
+    import threading
+
+    from axor_wrap.remote import host as host_mod
+    from axor_wrap.worker import WorkerError
+
+    monkeypatch.setattr(host_mod, "TICK_S", 0.001)
+    monkeypatch.setattr(host_mod, "INBOX_WAIT_S", 0)
+    stop = threading.Event()
+    beats: list[int] = []
+    ticks = itertools.count()
+
+    def beat() -> None:
+        beats.append(1)
+        if len(beats) == 1:
+            raise WorkerError("POST /v1/machines/heartbeat: HTTP 500 Internal Server Error")
+        stop.set()
+
+    clock = itertools.count(0, 2)       # two seconds a look: the retry comes in a few
+    plane = _Plane()
+    host = Host(plane, machine="h-test", backends=[], plaintext=True, load_profiles=lambda: None,
+                clock=lambda: float(next(clock)), beat=beat)
+    monkeypatch.setattr(host, "tick", lambda: next(ticks) and [])
+    host.run(stop)                       # returns: it did not raise
+    assert len(beats) == 2 and next(ticks) >= 1
+    assert "heartbeat: POST /v1/machines/heartbeat: HTTP 500" in capsys.readouterr().err

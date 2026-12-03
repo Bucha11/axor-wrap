@@ -130,10 +130,16 @@ def main() -> int:
          f"{', '.join(r['label'] for r in worker.repos()) or 'none yet'}")
     stop = threading.Event()
     threading.Thread(target=_work, args=(worker, stop), name="axor-jobs", daemon=True).start()
+    # the console's "Pair a phone", for the browser on this machine only
+    from axor_wrap.remote import local
+
+    api = local.start(http, machine, url)
     try:
         host.run(stop)
     except KeyboardInterrupt:
         pass
     finally:
         stop.set()
+        if api is not None:
+            api.close()
     return 0

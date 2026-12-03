@@ -33,6 +33,7 @@ from axor_wrap.remote.transcript import Reader
 from axor_wrap.windows import machine_traits
 
 HEARTBEAT_S = 15.0
+HEARTBEAT_RETRY_S = 5.0     # after a heartbeat the plane did not take
 ALIVE_TTL_S = 10.0     # how long "this pane still answers" is trusted
 TICK_S = 1.0
 INBOX_WAIT_S = 20
@@ -501,7 +502,6 @@ class Host:
     # ── the loop ─────────────────────────────────────────────────────────────
     def run(self, stop: threading.Event | None = None) -> None:
         stop = stop or threading.Event()
-        self.heartbeat()
         _say(f"machine {self.machine}: watching {registry.sessions_dir()}; terminals: "
              f"{', '.join(b.name for b in self.backends) or 'none (read-only)'}")
         if self._load_profiles() is None:
@@ -511,13 +511,18 @@ class Host:
                  "and every command the plane relays is carried out with no device's rights "
                  "checked. A development mode only: never on a machine you care about.")
         threading.Thread(target=self._inbox_loop, args=(stop,), daemon=True).start()
-        beat = self._clock()
+        beat: float | None = None
         backoff = 1.0
         while not stop.is_set():
-            try:
-                if self._clock() - beat >= HEARTBEAT_S:
+            if beat is None or self._clock() - beat >= HEARTBEAT_S:
+                try:
                     self.heartbeat()
                     beat = self._clock()
+                except Exception as exc:  # noqa: BLE001 - never fatal: said, tried again
+                    # (a first heartbeat refused once took the daemon down with it)
+                    _say(f"heartbeat: {exc}")
+                    beat = self._clock() - HEARTBEAT_S + HEARTBEAT_RETRY_S
+            try:
                 self.tick()
                 backoff = 1.0
             except Exception as exc:  # noqa: BLE001 - keep running, say why
@@ -565,10 +570,16 @@ def main(argv: Sequence[str] = ()) -> int:
     # the daemon's heartbeat, run here or not: one without the jobs would
     # take them off the console while the daemon runs beside this
     host = Host(http, machine=machine, beat=machine_worker(http, url, key, machine).heartbeat)
+    from axor_wrap.remote import local
+
+    api = local.start(http, machine, url)
     try:
         host.run()
     except KeyboardInterrupt:
         return 0
+    finally:
+        if api is not None:
+            api.close()
     return 0
 
 
