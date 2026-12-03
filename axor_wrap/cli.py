@@ -445,7 +445,11 @@ def _cmd_host(args: argparse.Namespace) -> int:
 
 
 def _cmd_daemon(args: argparse.Namespace) -> int:  # noqa: ARG001
-    from axor_wrap import daemon
+    from axor_wrap import daemon, service
+    from axor_wrap.windows import IS_WINDOWS
+
+    if IS_WINDOWS:
+        service.follow_supervisor()     # the scheduled task's: ends with it
 
     return daemon.main()
 

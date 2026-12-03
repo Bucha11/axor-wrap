@@ -11,7 +11,10 @@ this user's rights (no administrator), defined by ``~/.axor/axor-wrap-task.xml``
 The task runs :func:`supervise` under ``pythonw`` (no window), which runs the
 daemon with a console no one sees — so neither it nor the agents and git it
 starts open a window — writes its output to the same log, and starts it again
-when it ends, as ``Restart=always`` does. It runs with the PATH of the user's
+when it ends, as ``Restart=always`` does. The daemon ends when the supervisor
+does, however the task stops (``schtasks /End``, Stop-ScheduledTask, logoff):
+it watches the supervisor (:func:`follow_supervisor`); and a daemon a previous
+supervisor left behind is ended before a new one starts — never two daemons. It runs with the PATH of the user's
 logon, which is where PowerShell finds ``claude`` and ``codex`` too.
 
 Installing again rewrites the file and restarts the service: never a second
@@ -356,8 +359,63 @@ def main(action: str, found: Manager | None,
     return 0
 
 
+SUPERVISOR_ENV = "AXOR_SUPERVISOR_PID"
+
+
+def follow_supervisor(*, environ: dict[str, str] | None = None,
+                      wait: Callable[[int], bool] | None = None,
+                      leave: Callable[[], None] | None = None) -> bool:
+    """In the daemon (Windows): end when the supervisor that started it ends.
+    Stop-ScheduledTask, ``schtasks /End`` and logoff end only the supervisor, and
+    the venv's python.exe lets its children break away from any job, so nothing
+    else takes the daemon with it. Holds a handle to the supervisor (so a pid
+    used again later is not mistaken for it) and waits on it in a thread.
+    Returns whether it is following one."""
+    raw = (environ if environ is not None else os.environ).get(SUPERVISOR_ENV, "")
+    if not raw.isdigit():
+        return False
+    pid = int(raw)
+    wait = wait or _wait_for_exit
+    leave = leave or (lambda: os._exit(0))
+
+    def watch() -> None:
+        if wait(pid):
+            leave()
+    import threading
+
+    threading.Thread(target=watch, name="axor-supervisor", daemon=True).start()
+    return True
+
+
+def _wait_for_exit(pid: int) -> bool:
+    """Windows: block until process ``pid`` ends. True when it ended (or was
+    already gone); False when it cannot be watched."""
+    import ctypes
+
+    kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
+    handle = kernel32.OpenProcess(0x00100000, False, pid)  # SYNCHRONIZE
+    if not handle:
+        return True                     # gone already: its daemon is left behind
+    try:
+        return kernel32.WaitForSingleObject(handle, 0xFFFFFFFF) == 0
+    finally:
+        kernel32.CloseHandle(handle)
+
+
+def _end_left_behind(home: Path, run: Run, alive: Callable[[int], bool]) -> None:
+    """A daemon a previous supervisor started and did not take with it."""
+    try:
+        pid = int(pid_path(home).read_text(encoding="utf-8").strip())
+    except (OSError, ValueError):
+        return
+    if pid != os.getpid() and alive(pid):
+        run(["taskkill", "/PID", str(pid), "/T", "/F"])
+
+
 def supervise(*, home: Path | None = None, popen: Callable[..., subprocess.Popen] = subprocess.Popen,
-              rest: Callable[[float], None] = time.sleep, rounds: int | None = None) -> int:
+              rest: Callable[[float], None] = time.sleep, rounds: int | None = None,
+              run: Run | None = None,
+              alive: Callable[[int], bool] | None = None) -> int:
     """Windows: what the scheduled task runs (``pythonw -m axor_wrap.service``).
     Runs ``axor-wrap daemon`` with a console of its own that no one sees, its
     output to the log, and again ``RESTART_S`` after it ends."""
@@ -366,11 +424,13 @@ def supervise(*, home: Path | None = None, popen: Callable[..., subprocess.Popen
     python = Path(sys.executable).with_name("python.exe")
     argv = [str(python) if python.exists() else sys.executable,
             "-X", "utf8", "-m", "axor_wrap.cli", "daemon"]
+    _end_left_behind(home, run or _run, alive or _pid_alive)
     done = 0
     while rounds is None or done < rounds:
         with open(log_path(home), "ab") as log:
             child = popen(argv, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
-                          creationflags=CREATE_NO_WINDOW)
+                          creationflags=CREATE_NO_WINDOW,
+                          env={**os.environ, SUPERVISOR_ENV: str(os.getpid())})
             with contextlib.suppress(OSError):
                 pid_path(home).write_text(str(child.pid), encoding="utf-8")
             child.wait()
