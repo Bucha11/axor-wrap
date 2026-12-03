@@ -94,9 +94,6 @@ class Said(Exception):  # noqa: N818 - said to the owner as it is
     """A failure already said in the console's words: the error is the sentence."""
 
 
-_UPDATE = "uv tool install --upgrade 'axor-wrap[plane]'"
-
-
 def in_words(exc: BaseException) -> str:
     """A job's failure as the console shows it: one plain sentence — what
     happened and what to do — never an exception's name or a traceback."""
@@ -109,7 +106,7 @@ def in_words(exc: BaseException) -> str:
     if isinstance(exc, TreeSpecError):
         return f"The tree could not start: {text} — change it and run it again."
     return (f"The job stopped on the laptop: {text or 'no reason was given'} — run it again; "
-            f"if it stops the same way, update axor-wrap there ({_UPDATE}).")
+            "if it stops the same way, set the laptop up again from Connect.")
 
 
 Http = Callable[[str, str, dict | None], dict]

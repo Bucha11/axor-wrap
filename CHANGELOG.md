@@ -1,5 +1,37 @@
 # Changelog
 
+## 0.5.2 — unreleased
+
+The laptop's own browser sees its sessions. The one-command setup installs
+everything a connected laptop needs.
+
+### Added
+
+- **The browser on the laptop pairs itself**: `POST /v1/local/self-pair` on
+  the daemon's loopback API, `{device_id, device_pub, label}`. The console
+  page on the laptop sends its device key there and gets the laptop's key
+  back, both over loopback, and the device is paired as a scanned pairing
+  ends — control and starting sessions. No QR and no code to compare: it is
+  the same machine. The same checks as the rest of the API (the connected
+  plane's `Origin` only, no CORS headers for any other, `Host` 127.0.0.1 /
+  localhost on that port, JSON only); a device id other than `d-` and 16 hex
+  digits, or a key that is not a P-256 point, is refused.
+
+### Changed
+
+- **The `plane` extra carries what a connected laptop needs**: `axor-eval`
+  (skill evals, Context health) and `pyte` (the phone's terminal view) join
+  `httpx`, `cryptography` and `qrcode`. The one-command setup installs
+  `axor-wrap[plane]`, so nothing is left for the console to ask for later.
+  axor-eval depends on axor-wrap (no extras); pip and uv resolve the cycle.
+  The `eval` and `remote` extras stay for installs without the plane.
+- **No command where the console or the phone reads it**: a device that may
+  not type or start sessions is told to pair again (on the laptop: Sessions →
+  Pair a phone), not `axor-wrap host devices grant …`; a job that stopped
+  says to set the laptop up again from Connect, not `uv tool install …`;
+  `connect` with no phone in time and the daemon with every loopback port
+  taken no longer name `axor-wrap host pair`.
+
 ## 0.5.1 — 2026-12-03
 
 Pair a phone from the console: no terminal. Trees queued from the console's recipes.

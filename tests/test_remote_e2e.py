@@ -214,7 +214,9 @@ def test_a_watching_device_cannot_type_until_the_laptop_says_so(tmp_path: Path) 
                                   "text": "rm -rf ~"}, seq=1)]
     host.poll_inbox()
     (result,) = [f for f in phone.read(plane.posted) if f["type"] == "result"]
-    assert not result["ok"] and "grant" in result["error"]
+    # said in the console's terms: nothing for the phone to type on the laptop
+    assert not result["ok"] and "open Sessions and press Pair a phone" in result["error"]
+    assert "axor-wrap" not in result["error"]
     assert not [c for c in run.calls if c[2] == "send-text"]
 
     Devices().grant(phone.id, "control")

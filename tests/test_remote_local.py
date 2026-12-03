@@ -255,3 +255,58 @@ def test_a_taken_port_moves_to_the_next() -> None:
 ])
 def test_the_planes_origin(url: str, origin: str) -> None:
     assert local.origin_of(url) == origin
+
+
+# ── the browser on this laptop ───────────────────────────────────────────────
+def _browser() -> tuple[object, str, str]:
+    priv = e2e.new_private()
+    return priv, "d-" + "cd" * 8, e2e.b64e(e2e.public_raw(priv))
+
+
+def test_the_laptops_own_browser_pairs_itself_with_no_code(served: tuple) -> None:
+    api, plane = served
+    priv, device_id, pub = _browser()
+    status, headers, got = ask(api, "POST", "/v1/local/self-pair",
+                               {"device_id": device_id, "device_pub": pub, "label": "Linux · Chrome"})
+    assert status == 201 and headers["access-control-allow-origin"] == PLANE
+    # this laptop's own key, over loopback: the pair key both sides derive is the same
+    assert got["machine_id"] == MACHINE and got["host_pub"] == HostKey().public_b64()
+    browser_key = e2e.pair_key(e2e.shared_secret(priv, got["host_pub"]), MACHINE, device_id)
+    host_key = e2e.pair_key(e2e.shared_secret(HostKey().private(), pub), MACHINE, device_id)
+    assert browser_key == host_key
+    # paired as a scanned pairing ends: everything, at once
+    saved = Devices().load()[device_id]
+    assert (saved.pub, saved.label, saved.rights, saved.allow_spawn, saved.kind) == \
+        (pub, "Linux · Chrome", "control", True, "browser")
+    assert got["device"] == saved.public() and "pub" not in got["device"]
+    assert ask(api, "GET", "/v1/local/hello")[2]["devices"][0]["id"] == device_id
+    # the plane was asked nothing: there is no code, and no decision to relay
+    assert plane.decisions == []
+
+
+def test_self_pairing_is_refused_to_any_other_page(served: tuple) -> None:
+    api, _ = served
+    _priv, device_id, pub = _browser()
+    body = {"device_id": device_id, "device_pub": pub, "label": "x"}
+    for origin in ("https://evil.example", "https://plane.example.evil.example", "null", None):
+        status, headers, _ = ask(api, "POST", "/v1/local/self-pair", body, origin=origin)
+        assert status == 403 and "access-control-allow-origin" not in headers, origin
+    status, _h, _ = ask(api, "POST", "/v1/local/self-pair", body, host=f"evil.example:{api.port}")
+    assert status == 421
+    # a form post would skip the preflight
+    status, _h, _ = ask(api, "POST", "/v1/local/self-pair", body, headers={"Content-Type": "text/plain"})
+    assert status == 415
+    assert Devices().load() == {}
+
+
+@pytest.mark.parametrize("body", [
+    {"device_id": "phone-1", "device_pub": "x"},
+    {"device_id": "d-" + "cd" * 8, "device_pub": "not-a-key"},
+    {"device_id": "d-" + "cd" * 8},
+    {"device_id": ["d-" + "cd" * 8], "device_pub": 5},
+])
+def test_self_pairing_takes_only_a_device_id_and_a_real_key(served: tuple, body: dict) -> None:
+    api, _ = served
+    status, _h, got = ask(api, "POST", "/v1/local/self-pair", body)
+    assert status == 400 and got["error"]
+    assert Devices().load() == {}

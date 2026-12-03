@@ -444,10 +444,9 @@ class Host:
             # any paired device may ask, of itself or another: it only lowers
             return self.emit([{**self._rights(command, seq), **echo}], only=device)
         if not device.may(kind):
-            grant = "control --allow-spawn" if kind == "spawn" else "control"
             frames = [{"type": "result", "ref": seq, **echo, "ok": False,
-                       "error": f"this device may not {kind} here — on the laptop: "
-                                f"axor-wrap host devices grant {device.id} {grant}"}]
+                       "error": f"this device may not {kind} here — for full rights, pair it "
+                                "again: on the laptop, open Sessions and press Pair a phone"}]
             return self.emit(frames, only=device)
         if kind == "sync":
             self._last_devices = None
