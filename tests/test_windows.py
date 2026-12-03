@@ -217,14 +217,11 @@ def test_an_agent_exe_is_run_by_its_full_path_and_elsewhere_nothing_changes(
 
 def test_the_heartbeat_says_the_system_and_sessions_on_every_system(
         monkeypatch: pytest.MonkeyPatch) -> None:
-    """...and trees with recipes (new folders, fallbacks, waiting after the
-    plan): the plane hands those only to a laptop that says so."""
     monkeypatch.setattr(windows, "IS_WINDOWS", False)
-    assert windows.machine_traits()["capabilities"] == ["remote_sessions", "tree_recipes"]
+    assert windows.machine_traits()["capabilities"] == ["remote_sessions"]
     monkeypatch.setattr(windows, "IS_WINDOWS", True)
     monkeypatch.setattr("platform.system", lambda: "Windows")
-    assert windows.machine_traits() == {"platform": "windows",
-                                        "capabilities": ["remote_sessions", "tree_recipes"]}
+    assert windows.machine_traits() == {"platform": "windows", "capabilities": ["remote_sessions"]}
 
 
 # ── the rules read Windows paths ─────────────────────────────────────────────

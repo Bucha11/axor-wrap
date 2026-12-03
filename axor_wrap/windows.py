@@ -34,12 +34,11 @@ CREATE_NO_WINDOW = 0x08000000
 
 def machine_traits() -> dict[str, Any]:
     """What a machine's heartbeat says of it: its system, and what it offers
-    beyond jobs — remote sessions, on every system; and trees with recipes
-    (new folders, a fallback agent, waiting after the plan)."""
+    beyond jobs — remote sessions, on every system."""
     import platform
 
     return {"platform": platform.system().lower() or "unknown",
-            "capabilities": ["remote_sessions", "tree_recipes"]}
+            "capabilities": ["remote_sessions"]}
 
 
 def user_tag() -> str:

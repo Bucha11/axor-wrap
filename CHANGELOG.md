@@ -51,8 +51,6 @@ Pair a phone from the console: no terminal. Trees queued from the console's reci
 - **Waiting after the plan** (`pause_after`): the tree pauses after that node
   and the job shows its plan on the console; continue runs the rest, stop (or
   the tree's own stop) ends it as cancelled.
-- The heartbeat says `tree_recipes` among its capabilities, so the plane
-  hands those trees only to a laptop that runs them.
 
 ### Changed
 
