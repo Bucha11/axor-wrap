@@ -163,7 +163,7 @@ def pair(http: Http, machine: str, plane_url: str, *, devices: Devices | None = 
                 f"{device.id} view (revoke {device.id} to unpair)")
             return device
     say("No phone answered in time. Pair later from the plane's Sessions page on this "
-        "laptop (Pair a phone), or run `axor-wrap host pair` again.")
+        "laptop: Pair a phone.")
     return None
 
 

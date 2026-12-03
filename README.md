@@ -54,7 +54,7 @@ The split exists to make one guarantee structural instead of conventional: enfor
 
 ```bash
 pip install axor-wrap                # scanner, compiler, and the kernel-gated runtime
-pip install 'axor-wrap[plane]'       # + httpx/cryptography, to attach as a live Control-Plane node
+pip install 'axor-wrap[plane]'       # + all a laptop connected to a Control Plane runs (axor-eval, pyte, …)
 ```
 
 **axor-core comes with it, and is not optional.** This package's headline

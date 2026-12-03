@@ -12,6 +12,10 @@ itself; the plane only ever sees the phone's answer, as with
     POST /v1/local/pair                   a new code (any earlier one ends)
     GET  /v1/local/pair/<token>           waiting | confirm (+ sas) | paired | expired
     POST /v1/local/pair/<token>/confirm   {"yes": true|false}: the person's answer
+    POST /v1/local/self-pair              {device_id, device_pub, label}: the
+                                          browser asking is on this laptop — it
+                                          is paired, with no code to compare;
+                                          the answer is this laptop's key
 
 Who may ask:
 
@@ -27,7 +31,10 @@ Who may ask:
   used once and lives ``pairing.WINDOW_S``. The phone must still prove the
   code, through the plane, from the account that owns this machine; and the
   person at the laptop compares the fingerprint both screens show and says
-  yes here, as in the terminal.
+  yes here, as in the terminal;
+* the browser on the laptop itself pairs with no code: it sends its key here
+  and gets this laptop's key back, both over loopback, so neither passes
+  through the plane — the same two keys a scanned pairing exchanges.
 
 Nothing here is secret beyond the code: the key is never read or sent.
 """
@@ -49,11 +56,13 @@ from urllib.parse import urlsplit
 
 from axor_wrap.remote import pairing as pairing_mod
 from axor_wrap.remote import registry
-from axor_wrap.remote.devices import Devices, HostKey
+from axor_wrap.remote import e2e
+from axor_wrap.remote.devices import Device, Devices, HostKey, printable
 from axor_wrap.windows import IS_WINDOWS
 
 PORTS = (47821, 47822, 47823)
 MAX_BODY = 4096
+_DEVICE_ID = re.compile(r"^d-[0-9a-f]{16}$")
 _TOKEN = re.compile(r"^/v1/local/pair/([A-Za-z0-9_-]{16,64})(/confirm)?$")
 
 Http = Callable[[str, str, dict | None], dict]
@@ -138,6 +147,24 @@ class LocalApi:
         threading.Thread(target=self._wait, args=(job,), name="axor-pair", daemon=True).start()
         return {"pairing": job.token, "link": run.link, "machine_id": self.machine,
                 "expires_in": int(run.left())}
+
+    def self_pair(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        """The browser on this laptop, paired as a scanned pairing ends — with
+        everything — and this laptop's key for it to derive the pair key."""
+        device_id, device_pub = body.get("device_id"), body.get("device_pub")
+        if not isinstance(device_id, str) or not _DEVICE_ID.match(device_id):
+            return 400, {"error": "device_id is d- and 16 hex digits"}
+        try:
+            e2e.public_from_b64(device_pub if isinstance(device_pub, str) else "")
+        except e2e.E2EError:
+            return 400, {"error": "device_pub is not a valid key"}
+        label = printable(str(body.get("label") or ""))[:60] or "this laptop's browser"
+        device = Device(id=device_id, label=label, pub=device_pub, rights="control",
+                        allow_spawn=True)
+        self.devices.add(device)
+        _say(f"paired this laptop's browser {label!r} ({device_id}) from the console")
+        return 201, {"machine_id": self.machine, "host_pub": self.host_key.public_b64(),
+                     "device": device.public()}
 
     def _find(self, token: str) -> _Job | None:
         with self._lock:
@@ -349,6 +376,10 @@ class _Handler(BaseHTTPRequestHandler):
         if path == "/v1/local/pair":
             self._send(201, self.owner.start_pairing())
             return
+        if path == "/v1/local/self-pair":
+            status, payload = self.owner.self_pair(body)
+            self._send(status, payload)
+            return
         m = _TOKEN.match(path)
         if m and m.group(2):
             yes = body.get("yes")
@@ -370,8 +401,8 @@ def start(http: Http, machine: str, plane_url: str) -> LocalApi | None:
         return None
     port = api.serve()
     if not port:
-        _say(f"ports {', '.join(map(str, PORTS))} are all taken: the console cannot pair a "
-             "phone from this laptop (axor-wrap host pair still can)")
+        _say(f"ports {', '.join(map(str, PORTS))} are all taken: the console on this laptop "
+             "cannot pair a phone or itself until one is free")
         return None
     _say(f"the console pairs phones here: 127.0.0.1:{port}, for {api.origin} only")
     return api
