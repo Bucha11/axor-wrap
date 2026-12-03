@@ -357,11 +357,17 @@ def _install_hooks() -> None:
                and has_hooks(a, repo) for a in AGENTS):
             print(f"{repo}: project hooks for axor found — they stay; "
                   "each event is still judged once")
+    from axor_wrap.remote import accounts
+
     found = [a for a in AGENTS if agent_on_path(a)]
     for agent in found:
         path = install(agent, Path.cwd(), user=True)
         install_mcp(agent, Path.cwd(), user=True)
         print(f"{agent}: axor hooks in {path}")
+        # its other accounts too (~/.claude-work, …): their sessions are seen alike
+        others = [a for a in accounts.detect() if a["agent"] == agent and not a["standard"]]
+        for other in accounts.install_hooks(others):
+            print(f"{agent}: axor hooks in {other}")
         if agent == "codex":
             print("Codex runs new hooks only after you review and trust them: run /hooks in codex.")
     _install_windows_shims(found)

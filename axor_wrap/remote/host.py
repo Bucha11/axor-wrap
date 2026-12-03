@@ -27,6 +27,7 @@ import time
 from collections.abc import Callable, Sequence
 from typing import Any
 
+from axor_wrap.remote import accounts as accounts_mod
 from axor_wrap.remote import devices as devices_mod
 from axor_wrap.remote import e2e, profiles, registry, spawn, terminal
 from axor_wrap.remote.transcript import Reader
@@ -35,6 +36,7 @@ from axor_wrap.windows import machine_traits
 HEARTBEAT_S = 15.0
 HEARTBEAT_RETRY_S = 5.0     # after a heartbeat the plane did not take
 ALIVE_TTL_S = 10.0     # how long "this pane still answers" is trusted
+ACCOUNTS_S = 30.0      # how long the accounts found on disk are trusted
 TICK_S = 1.0
 INBOX_WAIT_S = 20
 MAX_FRAMES = 200
@@ -60,6 +62,7 @@ class Host:
                  backends: Sequence[Any] | None = None,
                  load_profiles: Callable[[], list[dict[str, Any]] | None] = profiles.load,
                  load_sessions: Callable[[], list[dict[str, Any]]] = registry.load_all,
+                 load_accounts: Callable[[], list[dict[str, Any]]] = accounts_mod.detect,
                  isdir: Callable[[str], bool] = os.path.isdir,
                  clock: Callable[[], float] = time.time,
                  spawner: spawn.Spawner | None = None,
@@ -74,6 +77,8 @@ class Host:
             b for b in terminal.backends() if b.available()]
         self._load_profiles = load_profiles
         self._load_sessions = load_sessions
+        self._load_accounts = load_accounts
+        self._accounts: tuple[float, list[dict[str, Any]]] | None = None
         self._isdir = isdir
         self._clock = clock
         self._lock = threading.Lock()
@@ -114,7 +119,8 @@ class Host:
             return
         self.http("POST", "/v1/machines/heartbeat", {
             "machine_id": self.machine, "host": socket.gethostname()[:120], "repo": "",
-            "agents": [a for a, b in AGENT_BINARIES.items() if _which(b)], **machine_traits()})
+            "agents": [a for a, b in AGENT_BINARIES.items() if _which(b)],
+            "accounts": accounts_mod.report(), **machine_traits()})
 
     def post(self, frames: list[dict[str, Any]]) -> None:
         for i in range(0, len(frames), MAX_FRAMES):
@@ -124,13 +130,15 @@ class Host:
     # ── what is running here ─────────────────────────────────────────────────
     def snapshot(self) -> list[dict[str, Any]]:
         configured = self._load_profiles()
+        accounts = self.accounts()
         out = []
         panes: dict[str, terminal.Pane] = {}
         envs: dict[str, dict[str, str]] = {}
         recent: list[tuple[terminal.Pane | None, dict[str, str]]] = []
         for rec in self._load_sessions():
             agent = rec.get("agent") or "claude-code"
-            prof = profiles.resolve(agent, rec.get("profile_inputs") or {}, configured)
+            ins = rec.get("profile_inputs") or {}
+            prof = profiles.resolve(agent, ins, configured)
             anchors = rec.get("terminal") or {}
             pane = self._live_pane(anchors) if rec.get("status") != "ended" else None
             sid = rec["id"]
@@ -145,6 +153,7 @@ class Host:
                 "title": os.path.basename((rec.get("cwd") or "").rstrip("/")) or sid,
                 "profile": prof["name"] if prof else None,
                 "profile_color": prof["color"] if prof else None,
+                "account": accounts_mod.of_session(agent, ins, accounts),
                 "_notify": prof.get("notify") if prof else None,
                 "status": rec.get("status") or "unknown",
                 "last_tool": rec.get("last_tool", ""),
@@ -157,6 +166,13 @@ class Host:
             self.panes, self.spawn_env, self.recent = panes, envs, recent
             self.sessions = {s["id"]: s for s in out}
         return out
+
+    def accounts(self) -> list[dict[str, Any]]:
+        """This machine's accounts, looked for again every ACCOUNTS_S."""
+        now = self._clock()
+        if self._accounts is None or now - self._accounts[0] > ACCOUNTS_S:
+            self._accounts = (now, self._load_accounts())
+        return self._accounts[1]
 
     def _live_pane(self, anchors: dict[str, str]) -> terminal.Pane | None:
         """The best channel that still answers (docs/mobile-app-v0.2.md
@@ -378,9 +394,15 @@ class Host:
         binary = AGENT_BINARIES.get(str(agent))
         if binary is None:
             raise ValueError(f"unknown agent {agent!r}")
-        prof = profiles.by_name(command.get("profile"), self._load_profiles())
-        if prof is None:
-            raise ValueError(f"no profile named {command.get('profile')!r} on this machine")
+        if command.get("account") not in (None, ""):
+            # the account chosen in New session: its own folder, by id
+            self._accounts = None           # one made a moment ago counts
+            account = accounts_mod.by_id(str(command["account"]), str(agent), self.accounts())
+            prof = {"env": accounts_mod.spawn_env(account)}
+        else:
+            prof = profiles.by_name(command.get("profile"), self._load_profiles())
+            if prof is None:
+                raise ValueError(f"no profile named {command.get('profile')!r} on this machine")
         prompt = str(command.get("prompt") or "")
         if prompt.lstrip().startswith("-"):
             # it goes to the agent as an argument: no flags from the phone
@@ -674,6 +696,9 @@ def doctor() -> int:
     on_path = str(bin_dir) in os.environ.get("PATH", "").split(os.pathsep)
     print(f"shim       {', '.join(shims) or 'none'}"
           + ("" if not shims or on_path else "  — not on PATH in this shell yet: open a new one"))
+    found = accounts_mod.detect()
+    words = [f"{a['name']} ({a['id']})" for a in found]
+    print(f"accounts   {', '.join(words) or 'none found'}")
     configured = profiles.load()
     print(f"profiles   {profiles.config_path()}: "
           f"{'none (every session is default)' if configured is None else len(configured)}")

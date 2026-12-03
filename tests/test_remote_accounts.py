@@ -1,0 +1,177 @@
+"""A laptop's agent accounts: found on disk, hooked, named on each session,
+and the one a new session from the phone starts with. A temporary home only."""
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+
+from axor_wrap.agents.events import parse_event
+from axor_wrap.remote import accounts, profiles, registry, terminal
+from axor_wrap.remote.host import Host
+
+REAL_REPORT = accounts.report      # conftest stands it in for every other test
+
+
+@pytest.fixture
+def home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
+    monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
+    monkeypatch.delenv("CODEX_HOME", raising=False)
+    monkeypatch.setenv(registry.ENV_DIR, str(tmp_path / "host"))
+    monkeypatch.setenv(profiles.ENV_FILE, str(tmp_path / "profiles.json"))
+    (home / ".claude").mkdir()
+    (home / ".claude-work").mkdir()
+    (home / ".claude-work" / ".credentials.json").write_text("{}")
+    (home / ".claude-old").mkdir()           # no config in it: not an account
+    (home / ".codex").mkdir()
+    return home
+
+
+def _ids(found: list[dict]) -> list[str]:
+    return [a["id"] for a in found]
+
+
+def test_every_claude_config_folder_is_an_account(home: Path, tmp_path: Path) -> None:
+    elsewhere = tmp_path / "rogii-claude"
+    elsewhere.mkdir()
+    found = accounts.detect(home, {"CLAUDE_CONFIG_DIR": str(elsewhere)})
+    assert _ids(found) == ["claude-code:.claude", "claude-code:.claude-work",
+                           "claude-code:rogii-claude", "codex:.codex"]
+    assert [a["name"] for a in found] == ["personal", "work", "rogii-claude", "personal"]
+    assert [a["standard"] for a in found] == [True, False, False, True]
+    # the heartbeat says no folder, no email, no key
+    assert set(accounts.wire(found)[1]) == {"id", "agent", "name", "standard"}
+    # CLAUDE_CONFIG_DIR naming a folder already found is not a second account
+    assert len(accounts.detect(home, {"CLAUDE_CONFIG_DIR": str(home / ".claude-work")})) == 3
+
+
+def test_a_session_belongs_to_the_account_its_hooks_saw(home: Path) -> None:
+    found = accounts.detect(home, {})
+    work = profiles.inputs({"HOME": str(home), "CLAUDE_CONFIG_DIR": str(home / ".claude-work")})
+    own = profiles.inputs({"HOME": str(home)})
+    assert accounts.of_session("claude-code", work, found) == "claude-code:.claude-work"
+    assert accounts.of_session("claude-code", own, found) == "claude-code:.claude"
+    assert accounts.of_session("codex", own, found) == "codex:.codex"
+    gone = profiles.inputs({"HOME": str(home), "CLAUDE_CONFIG_DIR": str(home / ".claude-x")})
+    assert accounts.of_session("claude-code", gone, found) is None
+
+
+def test_hooks_go_into_every_accounts_folder_keeping_its_settings(home: Path) -> None:
+    from axor_wrap.agents.install import MCP_NAME, has_hooks, install
+
+    work = home / ".claude-work"
+    (work / ".claude.json").write_text(json.dumps({"oauthAccount": {"emailAddress": "a@b.c"}}))
+    (work / "settings.json").write_text(json.dumps({"model": "opus", "hooks": {
+        "Stop": [{"hooks": [{"type": "command", "command": "say done"}]}]}}))
+    found = accounts.detect(home, {})
+    # the heartbeat writes nothing for an agent never connected here
+    assert REAL_REPORT() and not has_hooks("claude-code", home, config_dir=work)
+    install("claude-code", home, user=True)             # connect: the agent's own folder
+    REAL_REPORT()                                       # the next heartbeat: the others too
+    settings = json.loads((work / "settings.json").read_text())
+    assert settings["model"] == "opus"
+    assert [h["hooks"][0]["command"] for h in settings["hooks"]["Stop"]][0] == "say done"
+    assert has_hooks("claude-code", home, config_dir=work)
+    state = json.loads((work / ".claude.json").read_text())
+    assert MCP_NAME in state["mcpServers"] and state["oauthAccount"]
+    before = (work / "settings.json").read_text()
+    accounts.install_hooks([a for a in found if a["agent"] == "claude-code"])  # idempotent
+    assert (work / "settings.json").read_text() == before
+    assert not (home / ".claude-old" / "settings.json").exists()
+    assert not has_hooks("codex", home, user=True)      # codex was not connected
+
+
+def test_connect_hooks_every_account_of_an_agent_on_path(home: Path,
+                                                         monkeypatch: pytest.MonkeyPatch) -> None:
+    from axor_wrap import cli
+    from axor_wrap.agents import install
+
+    monkeypatch.setattr(install, "agent_on_path", lambda a: a == "claude-code")
+    monkeypatch.setattr(cli, "_repos_here", lambda: [])
+    cli._install_hooks()  # noqa: SLF001
+    assert install.has_hooks("claude-code", home, user=True)
+    assert install.has_hooks("claude-code", home, config_dir=home / ".claude-work")
+    # no .claude.json there: none is made (it would start Claude Code's onboarding)
+    assert not (home / ".claude-work" / ".claude.json").exists()
+    assert not (home / ".codex" / "hooks.json").exists()
+
+
+# ── the host ─────────────────────────────────────────────────────────────────
+class _Plane:
+    def __init__(self, commands: list[dict]) -> None:
+        self.posted: list[dict] = []
+        self.commands = commands
+
+    def __call__(self, method: str, path: str, body: dict | None) -> dict:
+        if path.endswith("/up"):
+            self.posted.extend(body["frames"])
+        if "/inbox" in path:
+            out, self.commands = self.commands, []
+            return {"commands": out, "next": out[-1]["seq"] if out else 0}
+        return {}
+
+
+class _Spawner:
+    conf: dict = {}
+
+    def __init__(self) -> None:
+        self.spawned: list[tuple] = []
+
+    def choose(self, asked: object, recent: object) -> str:
+        return "wezterm"
+
+    def spawn(self, name: str, agent: str, cwd: str, argv: list, env: dict, panes: list) -> None:
+        self.spawned.append((agent, argv, env))
+
+
+def test_the_host_names_each_sessions_account_and_starts_one_with_it(
+        home: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(terminal, "backends", lambda: [])
+    found = accounts.detect(home, {})
+    registry.record(parse_event("claude-code", {"hook_event_name": "UserPromptSubmit",
+                                                "session_id": "w1", "cwd": "/w"}),
+                    {"HOME": str(home), "CLAUDE_CONFIG_DIR": str(home / ".claude-work")})
+    registry.record(parse_event("claude-code", {"hook_event_name": "UserPromptSubmit",
+                                                "session_id": "p1", "cwd": "/p"}),
+                    {"HOME": str(home)})
+    plane = _Plane([
+        {"seq": 1, "type": "spawn", "agent": "claude-code", "cwd": "/w", "prompt": "",
+         "account": "claude-code:.claude-work"},
+        {"seq": 2, "type": "spawn", "agent": "claude-code", "cwd": "/p", "prompt": "",
+         "account": "claude-code:.claude"},
+        {"seq": 3, "type": "spawn", "agent": "claude-code", "cwd": "/p", "prompt": "",
+         "account": "claude-code:.claude-gone"},
+        {"seq": 4, "type": "spawn", "agent": "codex", "cwd": "/p", "prompt": "",
+         "account": "claude-code:.claude-work"},
+    ])
+    spawner = _Spawner()
+    host = Host(plane, machine="h-test", backends=[], plaintext=True, load_profiles=lambda: None,
+                load_accounts=lambda: found, isdir=lambda p: True, spawner=spawner)
+    by_id = {s["id"]: s for s in host.snapshot()}
+    assert by_id["claude-code:w1"]["account"] == "claude-code:.claude-work"
+    assert by_id["claude-code:p1"]["account"] == "claude-code:.claude"
+    assert by_id["claude-code:w1"]["profile"] == profiles.DEFAULT      # no profiles.json needed
+    results = host.poll_inbox()
+    assert [r["ok"] for r in results] == [True, True, False, False]
+    assert [env for _, _, env in spawner.spawned] == [
+        {"CLAUDE_CONFIG_DIR": str(home / ".claude-work")}, {}]
+    assert "no account 'claude-code:.claude-gone'" in results[2]["error"]
+    assert "personal, work" in results[2]["error"]
+    assert "not a codex account" in results[3]["error"]
+
+
+def test_the_daemons_heartbeat_reports_the_accounts(home: Path,
+                                                    monkeypatch: pytest.MonkeyPatch) -> None:
+    from axor_wrap import worker
+
+    monkeypatch.setattr(accounts, "report", REAL_REPORT)
+    sent: list[dict] = []
+    worker.Worker(lambda m, p, b: sent.append(b) or {}, None, plane_url="https://p.test",
+                  key="k", kinds=[], machine="h-1").heartbeat()
+    assert [a["id"] for a in sent[0]["accounts"]] == [
+        "claude-code:.claude", "claude-code:.claude-work", "codex:.codex"]

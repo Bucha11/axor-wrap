@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.5.5 — unreleased
+
+### Added
+
+- **A laptop's accounts, found and hooked.** Each Claude Code config folder
+  (`~/.claude`, every `~/.claude-*` holding a config, `CLAUDE_CONFIG_DIR`) and
+  each Codex home (`~/.codex`, `~/.codex-*`, `CODEX_HOME`) is an account,
+  `claude-code:.claude-work` by id and "work" by suggested name
+  (axor_wrap.remote.accounts). `connect` writes the axor hooks and `axor_pair`
+  into every one, keeping its own settings; one added later gets them with the
+  next heartbeat. The heartbeat lists them (id, agent, name — no path, key or
+  email), each session says its own (`account`, from the folder its hooks saw),
+  and a sealed `spawn` may name one: the agent starts with that account's
+  `CLAUDE_CONFIG_DIR` / `CODEX_HOME` (none for the agent's own folder), and an
+  id the laptop does not have is refused in words. No `profiles.json` needed.
+
 ## 0.5.4 — 2026-12-04
 
 ### Added

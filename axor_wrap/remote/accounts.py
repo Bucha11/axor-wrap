@@ -1,0 +1,156 @@
+"""This laptop's agent accounts: each Claude Code config folder, each Codex home.
+
+A developer with two Claude Code accounts keeps the second in its own config
+folder (``CLAUDE_CONFIG_DIR=~/.claude-work``); Codex the same with
+``CODEX_HOME``. So the accounts are found on disk, not configured:
+
+* Claude Code: ``~/.claude``, every ``~/.claude-*`` folder that holds a Claude
+  Code config (``settings.json``, ``.credentials.json``, ``.claude.json`` or
+  ``projects``), and ``CLAUDE_CONFIG_DIR`` when it is set;
+* Codex: ``~/.codex``, every ``~/.codex-*`` folder that holds a Codex home
+  (``config.toml``, ``auth.json``, ``hooks.json`` or ``sessions``), and
+  ``CODEX_HOME`` when it is set.
+
+An account's id is its agent and its folder's name (``claude-code:.claude``,
+``claude-code:.claude-work``); its suggested name is what the folder's name
+says (``.claude`` → personal, ``.claude-work`` → work). The heartbeat reports
+id, agent, name and whether it is the agent's own folder — never a path, a key
+or an email. A session belongs to the account whose folder its hooks saw
+(``claude_config_dir`` / ``codex_home``, axor_wrap.remote.profiles.inputs); a
+new session from the phone names an account by id and starts with that
+account's folder (none for the agent's own: no override).
+"""
+from __future__ import annotations
+
+import os
+import re
+from pathlib import Path
+from typing import Any
+
+# agent -> (its own folder in the home, the variable that moves it, what a config holds)
+_AGENTS: dict[str, tuple[str, str, tuple[str, ...]]] = {
+    "claude-code": (".claude", "CLAUDE_CONFIG_DIR",
+                    ("settings.json", ".credentials.json", ".claude.json", "projects")),
+    "codex": (".codex", "CODEX_HOME", ("config.toml", "auth.json", "hooks.json", "sessions")),
+}
+# the profiles input that names a session's folder, per agent
+INPUT = {"claude-code": "claude_config_dir", "codex": "codex_home"}
+_NAME = re.compile(r"[^A-Za-z0-9._-]")
+
+
+def _key(path: str) -> str:
+    """One folder however it is written (case folds on Windows)."""
+    return os.path.normcase(os.path.normpath(path))
+
+
+def _account(agent: str, path: Path, standard: bool) -> dict[str, Any]:
+    base, _, _ = _AGENTS[agent]
+    folder = path.name
+    if standard:
+        name = "personal"
+    elif folder.startswith(base + "-") and len(folder) > len(base) + 1:
+        name = folder[len(base) + 1:]
+    else:
+        name = folder.lstrip(".") or folder
+    return {"id": f"{agent}:{_NAME.sub('_', folder)[:60]}", "agent": agent,
+            "name": name[:40], "standard": standard, "dir": str(path)}
+
+
+def detect(home: Path | None = None, env: dict[str, str] | None = None) -> list[dict[str, Any]]:
+    """The accounts on this machine, the agent's own folder first; each
+    ``{"id", "agent", "name", "standard", "dir"}``."""
+    home = home or Path.home()
+    env = os.environ if env is None else env
+    out: list[dict[str, Any]] = []
+    for agent, (base, var, marks) in _AGENTS.items():
+        own = home / base
+        try:
+            others = sorted(p for p in home.iterdir() if p.name.startswith(base + "-")
+                            and any((p / m).exists() for m in marks))
+        except OSError:
+            others = []
+        moved = [Path(os.path.expanduser(env[var]))] if env.get(var) else []
+        seen: set[str] = set()
+        for path in [own, *others, *moved]:
+            standard = _key(str(path)) == _key(str(own))
+            account = _account(agent, path, standard)
+            # once each; a CLAUDE_CONFIG_DIR elsewhere named like one here is not a second
+            if _key(str(path)) in seen or account["id"] in seen or not path.is_dir():
+                continue
+            seen |= {_key(str(path)), account["id"]}
+            out.append(account)
+    return out
+
+
+def wire(accounts: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """What the heartbeat says of them: no folder."""
+    return [{k: a[k] for k in ("id", "agent", "name", "standard")} for a in accounts]
+
+
+def of_session(agent: str, inputs: dict[str, str],
+               accounts: list[dict[str, Any]]) -> str | None:
+    """The id of the account a session ran under: the one whose folder its
+    hooks saw; None when that folder is none of this machine's accounts."""
+    got = inputs.get(INPUT.get(agent, ""), "")
+    if not got:
+        return None
+    want = _key(got)
+    return next((a["id"] for a in accounts
+                 if a["agent"] == agent and _key(a["dir"]) == want), None)
+
+
+def spawn_env(account: dict[str, Any]) -> dict[str, str]:
+    """What a new session of this account starts with: the agent's own
+    folder needs nothing, any other is named."""
+    if account.get("standard"):
+        return {}
+    return {_AGENTS[account["agent"]][1]: account["dir"]}
+
+
+def by_id(account_id: str, agent: str, accounts: list[dict[str, Any]]) -> dict[str, Any]:
+    """The account a spawn names, or a ValueError in plain words."""
+    for a in accounts:
+        if a["id"] == account_id:
+            if a["agent"] != agent:
+                raise ValueError(f"the account {a['name']!r} is not a {agent} account")
+            return a
+    names = ", ".join(a["name"] for a in accounts if a["agent"] == agent) or "none"
+    raise ValueError(f"this laptop has no account {account_id!r} (its {agent} accounts: "
+                     f"{names}) — open New session again and pick one")
+
+
+def install_hooks(accounts: list[dict[str, Any]], *, missing_only: bool = False) -> list[Path]:
+    """The axor hooks (and axor_pair) in each account's folder, as ``agents
+    install --user`` writes them in the agent's own: every session of every
+    account is seen. Idempotent; the account's own settings are kept.
+
+    ``missing_only`` (the heartbeat): only where an agent's own folder has
+    them and this account's has none yet — a folder added since connecting
+    joins without asking again, and nothing is written for an agent the
+    developer never connected."""
+    from axor_wrap.agents.install import has_hooks, install, install_mcp
+
+    here = Path.cwd()
+    done: list[Path] = []
+    for a in accounts:
+        folder = None if a["standard"] else Path(a["dir"])
+        if missing_only and (folder is None or has_hooks(a["agent"], here, config_dir=folder)
+                             or not has_hooks(a["agent"], here, user=True)):
+            continue
+        try:
+            done.append(install(a["agent"], here, user=True, config_dir=folder))
+            # a Claude Code folder's .claude.json is its whole state: one is
+            # never made here (an empty one would start Claude Code's onboarding)
+            if folder is None or a["agent"] != "claude-code" \
+                    or (folder / ".claude.json").exists():
+                install_mcp(a["agent"], here, user=True, config_dir=folder)
+        except (OSError, ValueError):
+            continue        # a folder it cannot write (or a broken settings.json): left alone
+    return done
+
+
+def report() -> list[dict[str, Any]]:
+    """The heartbeat's accounts: found now, a new one's hooks written."""
+    found = detect()
+    install_hooks(found, missing_only=True)
+    return wire(found)
