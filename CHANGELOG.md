@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.5.2 — unreleased
+## 0.5.2 — 2026-12-03
 
 The laptop's own browser sees its sessions. The one-command setup installs
 everything a connected laptop needs.
