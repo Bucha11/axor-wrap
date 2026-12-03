@@ -231,13 +231,55 @@ def test_the_supervisor_runs_the_daemon_hidden_and_again_after_it_ends(home: Pat
         return Child()
 
     rests: list[float] = []
-    assert service.supervise(home=home, popen=popen, rest=rests.append, rounds=2) == 0
+    assert service.supervise(home=home, popen=popen, rest=rests.append, rounds=2, run=Ctl()) == 0
     assert len(started) == 2 and rests == [service.RESTART_S] * 2
     argv, kw = started[0]
     assert argv[-5:] == ["-X", "utf8", "-m", "axor_wrap.cli", "daemon"]
     assert kw["creationflags"] == 0x08000000                       # CREATE_NO_WINDOW
+    assert kw["env"][service.SUPERVISOR_ENV] == str(os.getpid())   # the daemon follows it
     assert service.pid_path(home).read_text() == "31337"
     assert service.log_path(home).exists()
+
+
+@pytest.mark.parametrize("alive,killed", [(True, True), (False, False)])
+def test_the_supervisor_ends_a_daemon_a_previous_one_left_behind(home: Path, alive: bool,
+                                                                 killed: bool) -> None:
+    """Stop-ScheduledTask ended only the supervisor: its daemon ran on, and every
+    restart added one more. A new supervisor ends the one the pid file names."""
+    service.pid_path(home).parent.mkdir(parents=True, exist_ok=True)
+    service.pid_path(home).write_text("4242", encoding="utf-8")
+    ctl = Ctl()
+
+    class Child:
+        pid = 31337
+
+        def wait(self) -> int:
+            return 0
+
+    order: list[str] = []
+    service.supervise(home=home, popen=lambda *a, **k: order.append("start") or Child(),
+                      rest=lambda _s: None, rounds=1,
+                      run=lambda argv: (order.append(" ".join(argv)), ctl(argv))[1],
+                      alive=lambda pid: alive and pid == 4242)
+    want = (["taskkill /PID 4242 /T /F"] if killed else []) + ["start"]
+    assert order == want
+
+
+def test_the_daemon_ends_when_its_supervisor_does() -> None:
+    import threading
+
+    left = threading.Event()
+    waited: list[int] = []
+    env = {service.SUPERVISOR_ENV: "777"}
+    assert service.follow_supervisor(environ=env, wait=lambda pid: waited.append(pid) or True,
+                                     leave=left.set)
+    assert left.wait(5) and waited == [777]
+    # not started by a supervisor (by hand, in a terminal): nothing to follow
+    assert not service.follow_supervisor(environ={}, wait=lambda pid: True, leave=left.set)
+    # a supervisor it cannot watch: it stays
+    stay = threading.Event()
+    service.follow_supervisor(environ=env, wait=lambda pid: False, leave=stay.set)
+    assert not stay.wait(0.3)
 
 
 def test_other_systems_have_no_service() -> None:

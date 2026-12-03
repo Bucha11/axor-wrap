@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.5.3 — unreleased
+
+### Fixed
+
+- **Windows: never two daemons.** Stopping the scheduled task (Stop-ScheduledTask,
+  `schtasks /End`, logoff) ended only the supervisor; the daemon it started ran
+  on, and each start added one more — several machines' worth of heartbeats and
+  job claims from one laptop, and the pairing port moving to 47822, 47823. The
+  daemon now holds a handle to its supervisor and ends when it does, and a new
+  supervisor ends a daemon a previous one left behind before it starts its own.
+
 ## 0.5.2 — 2026-12-03
 
 The laptop's own browser sees its sessions. The one-command setup installs
