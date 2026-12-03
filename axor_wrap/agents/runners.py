@@ -11,12 +11,18 @@ are checked and how its answer carries the taint of what it fetched.
 A read-only node is started read-only where the CLI allows it
 (``codex --sandbox read-only``, ``claude --disallowedTools Write,Edit,…``), and the
 sidecar refuses anything that is not a read on top of that (``AXOR_ACCESS=read``).
+
+A node may name a fallback agent. When its own agent could not work at all —
+out of quota, rate-limited, not logged in, not installed — the same prompt runs
+on the fallback (:func:`unavailable` says which; a run that failed at the task
+itself never falls back).
 """
 from __future__ import annotations
 
 import asyncio
 import json
 import os
+import re
 import tempfile
 from collections.abc import AsyncIterator, Callable
 from typing import Any
@@ -116,6 +122,71 @@ def parse_output(agent: str, stdout: str, last_message: str = "") -> tuple[str, 
 
 # a node's answer when it was stopped: the tree reads it as stopped, not done
 STOPPED = "[child stopped"
+# ...and when its agent (and its fallback, if it had one) could not work at all
+UNAVAILABLE = "[child unavailable"
+
+# Why an agent could not work, read from what it said on the way out — never
+# from its answer: a task about rate limiting answers about rate limits.
+_UNAVAILABLE = (
+    ("quota", re.compile(
+        r"usage limit|hit your limit|limit reached|usage_limit_reached|insufficient_quota|"
+        r"exceeded your current quota|quota exceeded|out of credits|"
+        r"credit balance is too low", re.I)),
+    ("rate", re.compile(r"\b429\b|rate[ _-]?limit|too many requests", re.I)),
+    ("login", re.compile(
+        r"not logged in|please run /login|invalid api key|authentication_error|"
+        r"\b401\b|unauthorized|codex login|oauth token (?:has )?expired|"
+        r"could not be refreshed|log ?in again|not authenticated", re.I)),
+)
+UNAVAILABLE_WORDS = {"quota": "was out of quota", "rate": "was rate-limited",
+                     "login": "was not logged in", "missing": "is not installed on this laptop"}
+
+
+def _error_text(agent: str, returncode: int, stdout: str, stderr: str) -> str:
+    """What the CLI said about failing, and only that: Claude Code's result
+    when it is marked an error, Codex's error events, and stderr — all only
+    when the run failed. "" when it did not."""
+    said: list[str] = []
+    failed = returncode != 0
+    if agent == "claude-code":
+        try:
+            data = json.loads(stdout)
+        except ValueError:
+            data = None
+        if isinstance(data, dict):
+            if data.get("is_error"):
+                failed = True
+                said.append(str(data.get("result", "")))
+        elif failed:
+            said.append(stdout[-2000:])
+    else:
+        for line in stdout.splitlines():
+            try:
+                event = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(event, dict):
+                continue
+            if event.get("type") == "error":
+                said.append(str(event.get("message", "")))
+            elif event.get("type") in ("turn.failed", "turn_failed"):
+                failed = True
+                err = event.get("error")
+                said.append(str(err.get("message", "") if isinstance(err, dict) else err))
+    if not failed:
+        return ""
+    said.append(stderr[-2000:])
+    return "\n".join(s for s in said if s)
+
+
+def unavailable(agent: str, returncode: int, stdout: str, stderr: str) -> str | None:
+    """Why the agent could not work at all — ``quota``, ``rate`` or
+    ``login`` — or None: it ran (whether or not it did the task). Conservative:
+    only a failed run, only what the CLI said about failing."""
+    text = _error_text(agent, returncode, stdout, stderr)
+    if not text:
+        return None
+    return next((kind for kind, pattern in _UNAVAILABLE if pattern.search(text)), None)
 
 
 class CliAgent(Invokable):
@@ -136,8 +207,15 @@ class CliAgent(Invokable):
         env: dict | None = None,
         context_store: str = "",
         on_start: Callable[[str, str], None] | None = None,
+        fallback: str = "",
+        fallback_model: str = "",
+        on_fallback: Callable[[str, str, str], None] | None = None,
     ) -> None:
         self.context_store = context_store
+        # the agent that runs the node when its own could not work at all, and
+        # (node_id, what happened, who runs it instead) once it did
+        self.fallback, self.fallback_model = fallback, fallback_model
+        self.on_fallback = on_fallback
         # (node_id, task) when a run of this node starts — how a tree learns
         # which plane node each of its runs is, while they run
         self.on_start = on_start
@@ -152,13 +230,49 @@ class CliAgent(Invokable):
     def label(self) -> str:
         return f"{self.agent}/{self.model}" if self.model else self.agent
 
-    def _argv(self, prompt: str, last_message_file: str) -> list[str]:
-        if self.command:
+    def _argv(self, prompt: str, last_message_file: str, agent: str = "",
+              model: str | None = None) -> list[str]:
+        if self.command and not agent:
             return [part.replace("{prompt}", prompt).replace("{model}", self.model)
                     for part in self.command]
-        return default_argv(self.agent, self.model, prompt, read_only=self.read_only,
+        return default_argv(agent or self.agent, self.model if model is None else model,
+                            prompt, read_only=self.read_only,
                             last_message_file=last_message_file,
                             context_store=self.context_store)
+
+    async def _run(self, prompt: str, env: dict, agent: str = "",
+                   model: str | None = None) -> tuple[str, dict, str | None]:
+        """One run of the CLI: (answer, usage, why it could not work or None)."""
+        who = agent or self.agent
+        label = f"{who}/{model}" if model else who if agent else self.label
+        fd, last_file = tempfile.mkstemp(prefix="axor-last-", suffix=".txt")
+        os.close(fd)
+        why: str | None = None
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                *cli_argv(self._argv(prompt, last_file, agent, model)), cwd=self.workspace,
+                env=env, stdin=asyncio.subprocess.DEVNULL,
+                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+            try:
+                out, err = await asyncio.wait_for(proc.communicate(), self.timeout)
+            except TimeoutError:
+                proc.kill()
+                await proc.wait()
+                text, usage = f"[{label} timed out after {self.timeout:.0f}s]", {}
+            else:
+                with open(last_file, encoding="utf-8", errors="replace") as fh:
+                    last = fh.read()
+                stdout, stderr = out.decode(errors="replace"), err.decode(errors="replace")
+                text, usage = parse_output(who, stdout, last)
+                why = unavailable(who, proc.returncode or 0, stdout, stderr)
+                if proc.returncode != 0 and not text:
+                    tail = stderr.strip()[-400:]
+                    text = f"[{label} exited {proc.returncode}: {tail}]"
+        except FileNotFoundError:
+            text, usage, why = f"[{label}: the {who} CLI is not installed here]", {}, "missing"
+        finally:
+            os.unlink(last_file)
+        return text, usage, why
 
     async def stream(self, envelope: Any) -> AsyncIterator[ExecutorEvent]:
         lineage = getattr(envelope, "lineage", None)
@@ -180,30 +294,24 @@ class CliAgent(Invokable):
                 self.on_start(envelope.node_id, envelope.task)
             except Exception:  # noqa: BLE001 - a view, never the run
                 pass
-        fd, last_file = tempfile.mkstemp(prefix="axor-last-", suffix=".txt")
-        os.close(fd)
-        try:
-            proc = await asyncio.create_subprocess_exec(
-                *cli_argv(self._argv(envelope.task, last_file)), cwd=self.workspace, env=env,
-                stdin=asyncio.subprocess.DEVNULL,
-                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
-            try:
-                out, err = await asyncio.wait_for(proc.communicate(), self.timeout)
-            except TimeoutError:
-                proc.kill()
-                await proc.wait()
-                text, usage = f"[{self.label} timed out after {self.timeout:.0f}s]", {}
+        text, usage, why = await self._run(envelope.task, env)
+        if why is not None:
+            said = f"{self.agent} {UNAVAILABLE_WORDS[why]}"
+            if self.fallback:
+                fell = f"{self.fallback}/{self.fallback_model}" if self.fallback_model \
+                    else self.fallback
+                if self.on_fallback is not None:
+                    try:
+                        self.on_fallback(envelope.node_id, said, fell)
+                    except Exception:  # noqa: BLE001 - a view, never the run
+                        pass
+                text, usage, again = await self._run(envelope.task, env, self.fallback,
+                                                     self.fallback_model)
+                if again is not None:
+                    text = (f"{UNAVAILABLE} — {said}, and {self.fallback} "
+                            f"{UNAVAILABLE_WORDS[again]}]")
             else:
-                with open(last_file, encoding="utf-8", errors="replace") as fh:
-                    last = fh.read()
-                text, usage = parse_output(self.agent, out.decode(errors="replace"), last)
-                if proc.returncode != 0 and not text:
-                    tail = err.decode(errors="replace").strip()[-400:]
-                    text = f"[{self.label} exited {proc.returncode}: {tail}]"
-        except FileNotFoundError:
-            text, usage = f"[{self.label}: the {self.agent} CLI is not installed here]", {}
-        finally:
-            os.unlink(last_file)
+                text = f"{UNAVAILABLE} — {said}]"
         if any("stopped from the Control Plane" in str(r[1] if len(r) > 1 else r)
                for r in self._report(envelope.node_id).get("refused", [])):
             # its answer is not the work asked for: the node was stopped

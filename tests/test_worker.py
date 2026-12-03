@@ -186,7 +186,7 @@ def test_a_tree_job_runs_the_tree_and_says_which_run_it_is(tmp_path: Path) -> No
     plane = FakePlane([TREE_JOB])
     ran = []
 
-    def run_tree(job, root, url, key, *, on_start):  # noqa: ANN001, ANN202
+    def run_tree(job, root, url, key, *, on_start, **_):  # noqa: ANN001, ANN202
         ran.append((job["spec"], root, url, key))
         on_start("tree-abc12345", 7)
         return "tree-abc12345"
@@ -207,7 +207,7 @@ def test_a_tree_job_runs_as_tree_run_does(tmp_path: Path, monkeypatch: pytest.Mo
     monkeypatch.setattr(tree, "_fetch_entitlements", lambda url, key: {"agent_families": None})
     seen = {}
 
-    async def run_tree(spec, workspace, *, plane_url=None, tree_run=None):  # noqa: ANN001, ANN202
+    async def run_tree(spec, workspace, *, plane_url=None, tree_run=None, **_):  # noqa: ANN001, ANN202
         seen.update(nodes=[n.name for n in spec.nodes], workspace=workspace, plane_url=plane_url,
                     tree_run=tree_run)
         return tree.TreeRun(tree_run, {"nodes": {"plan": [{"status": "ok"}]}}, [])
@@ -256,7 +256,7 @@ def test_a_tree_failing_a_node_ends_the_job_failed(tmp_path: Path,
     monkeypatch.setattr(tree, "run_tree", run_tree)
     one_family = {"task": "t", "nodes": {"plan": {"agent": "claude-code", "out": "plan"},
                                          "impl": {"agent": "claude-code"}}}
-    with pytest.raises(RuntimeError, match="impl"):
+    with pytest.raises(w.Said, match="impl"):
         w.run_tree_job({"spec": one_family}, tmp_path, "https://plane.test", "k")
 
 
@@ -475,7 +475,7 @@ def test_a_job_runs_in_the_repository_it_names(tmp_path: Path) -> None:
     ran = []
     plane = FakePlane([{**TREE_JOB, "spec": {**PRESET, "repo": str(web)}}, TREE_JOB])
     worker = _machine(plane, tmp_path, [api, web], api)
-    worker.run_tree = lambda job, root, url, key, *, on_start: ran.append((job["spec"], root))
+    worker.run_tree = lambda job, root, url, key, **_: ran.append((job["spec"], root))
     worker.loop(once=True)
     # named: there, and the path is not part of the tree; not named: the default one
     assert ran == [(PRESET, web), (PRESET, api)]
@@ -499,7 +499,11 @@ def test_without_a_default_repository_a_job_must_name_one(tmp_path: Path) -> Non
     worker.run_tree = lambda *a, **k: pytest.fail("ran")
     worker.loop(once=True)
     (done,) = plane.completed
-    assert done["state"] == "failed" and "names no repository" in done["error"]
+    # said as what to do, never as the exception it was (it reached the owner as
+    # "ValueError: the job names no repository …")
+    assert done["state"] == "failed" and "Error" not in done["error"]
+    assert done["error"] == ("The job named no folder, and this laptop has no default one — "
+                             "pick a folder under Where (or New folder) and run it again")
 
 
 def test_a_skill_eval_named_elsewhere_runs_its_spec_there(tmp_path: Path) -> None:

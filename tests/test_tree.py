@@ -310,3 +310,78 @@ async def test_a_tree_stopped_from_the_plane_runs_no_further_stage(workspace) ->
     assert [o["status"] for o in nodes["read"]] == ["stopped"] * 5
     assert [o["status"] for o in nodes["impl"]] == ["stopped"]
     assert snapshots[-1]["status"] == "stopped"
+
+
+# ── a queued tree's recipe: waiting after the plan, a fallback agent ─────────
+
+@pytest.mark.parametrize("answer", ["continue", "stop"])
+async def test_the_tree_waits_after_the_plan_until_its_owner_says(workspace, answer) -> None:
+    """"Ask me after the plan": the planner's steps are shown, and nothing
+    after it starts before the owner's word — continue runs the rest, stop
+    leaves it stopped."""
+    asked: list[dict] = []
+
+    async def ask(what: dict) -> str:
+        asked.append(what)
+        return answer
+
+    run = await run_tree(spec(pause_after="plan"), workspace, ask=ask)
+    assert [a["node"] for a in asked] == ["plan"]
+    assert "1. add a limiter" in asked[0]["plan"]
+    nodes = run.report["nodes"]
+    assert [o["status"] for o in nodes["plan"]] == ["ok"]
+    want = "ok" if answer == "continue" else "stopped"
+    assert [o["status"] for o in nodes["read"]] == [want] * 5
+    assert [o["status"] for o in nodes["impl"]] == [want]
+
+
+async def test_a_node_whose_agent_is_out_of_quota_runs_on_its_fallback(
+        workspace, tmp_path, monkeypatch) -> None:
+    """Codex's reader says it hit its usage limit: the same prompt runs on
+    Claude Code (a stand-in `claude` here), and the tree says so on the run."""
+    if os.name == "nt":
+        pytest.skip("the stand-in claude is a POSIX script")
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    claude = bin_dir / "claude"
+    claude.write_text(f"#!{sys.executable}\nimport json\n"
+                      "print(json.dumps({'type': 'result', 'result': json.dumps({'findings': []})}))\n")
+    claude.chmod(0o755)
+    monkeypatch.setenv("PATH", str(bin_dir) + os.pathsep + os.environ.get("PATH", ""))
+    quota = [sys.executable, "-c",
+             "import json, sys; print(json.dumps({'type': 'error', 'message': "
+             "\"You've hit your usage limit.\"})); sys.exit(1)"]
+    tree = spec()
+    tree.node("read").command = quota
+    tree.node("read").fallback = "claude-code"
+    snapshots: list[dict] = []
+
+    class _Plane:
+        class connector:  # noqa: N801
+            @staticmethod
+            async def post_tree(snap):
+                snapshots.append(snap)
+
+            @staticmethod
+            async def post_trace(lines, run_id):
+                pass
+
+        @staticmethod
+        def posture():
+            return "running"
+
+        @staticmethod
+        def submit(fn):
+            import asyncio
+
+            asyncio.get_event_loop().create_task(fn())
+
+    notes: list[str] = []
+    run = await run_tree(tree, workspace, plane=_Plane(), on_note=notes.append)
+    import asyncio
+
+    await asyncio.sleep(0.1)
+    assert [o["status"] for o in run.report["nodes"]["read"]] == ["ok"] * 5
+    assert notes == ["read: codex was out of quota → read by claude-code"] * 5
+    runs = snapshots[-1]["nodes"]["read"]["runs"]
+    assert [r.get("fallback") for r in runs] == ["codex was out of quota → read by claude-code"] * 5
