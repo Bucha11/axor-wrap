@@ -378,9 +378,6 @@ class Host:
         binary = AGENT_BINARIES.get(str(agent))
         if binary is None:
             raise ValueError(f"unknown agent {agent!r}")
-        cwd = os.path.expanduser(str(command.get("cwd") or ""))
-        if not self._isdir(cwd):
-            raise ValueError(f"no such folder on this machine: {cwd}")
         prof = profiles.by_name(command.get("profile"), self._load_profiles())
         if prof is None:
             raise ValueError(f"no profile named {command.get('profile')!r} on this machine")
@@ -393,6 +390,19 @@ class Host:
             recent, panes = list(self.recent), list(self.panes.values())
         asked = command.get("terminal") if isinstance(command.get("terminal"), str) else None
         name = self.spawner.choose(asked, recent)
+        if command.get("new_folder") not in (None, ""):
+            # a folder by its name, made here as a tree run's new folder is:
+            # no path comes from the phone
+            from axor_wrap.folders import FolderError, new_folder
+
+            try:
+                cwd = str(new_folder(command["new_folder"]))
+            except FolderError as exc:
+                raise ValueError(str(exc)) from None
+        else:
+            cwd = os.path.expanduser(str(command.get("cwd") or ""))
+            if not self._isdir(cwd):
+                raise ValueError(f"no such folder on this machine: {cwd}")
         from axor_wrap.agents.sidecar import ENV_EVAL_TRIAL
 
         env = dict(prof["env"])

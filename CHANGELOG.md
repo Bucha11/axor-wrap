@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.5.4 — unreleased
+
+### Added
+
+- **A new session in a new folder.** A session started from the phone may name
+  a new folder instead of an existing one (`new_folder` in the sealed `spawn`
+  command): the laptop makes it as a tree run's new folder — under
+  `AXOR_PROJECTS_DIR` or `~/projects`, git-initialised, remembered with its
+  repositories, plain names only — and starts the agent there.
+
 ## 0.5.3 — 2026-12-03
 
 ### Fixed

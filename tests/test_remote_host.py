@@ -406,6 +406,30 @@ def test_a_spawn_prompt_cannot_pass_flags_to_the_agent(posix_wezterm: None) -> N
     assert argv[-2:] == ["claude", "fix the -v flag"]
 
 
+def test_a_spawn_in_a_new_folder_makes_it_by_name(posix_wezterm: None, tmp_path: Path,
+                                                  monkeypatch: pytest.MonkeyPatch) -> None:
+    """The phone names the folder; the laptop makes it under its projects
+    folder, as a tree run's new folder, and starts the agent there."""
+    from axor_wrap import folders
+
+    monkeypatch.setenv(folders.ENV_PROJECTS, str(tmp_path / "projects"))
+    registry.record(_event(), ENV)
+    run = _Runner({"spawn": "9"})
+    host = _host(_Plane([
+        {"seq": 1, "type": "spawn", "agent": "codex", "new_folder": "../escape",
+         "prompt": "", "profile": None},
+        {"seq": 2, "type": "spawn", "agent": "codex", "new_folder": "my-app",
+         "prompt": "", "profile": None}]), run)
+    host.snapshot()
+    refused, done = host.poll_inbox()
+    assert not refused["ok"] and "not a folder name" in refused["error"]
+    assert done["ok"], done
+    made = tmp_path / "projects" / "my-app"
+    assert made.is_dir() and not (tmp_path / "escape").exists()
+    (argv, _env), = [c for c in run.calls if c[0][2] == "spawn"]
+    assert argv[argv.index("--cwd") + 1] == str(made)
+
+
 def test_the_plaintext_mode_says_so_loudly(capsys: pytest.CaptureFixture[str]) -> None:
     import threading
 
