@@ -212,3 +212,47 @@ def test_reconnecting_without_key_pins_when_nothing_is_pinned_yet(
     saved = connection.load()
     assert saved["key"] == "good" and saved["operator_keys"] == {"op_ui": "00" * 32}
     assert "signed posture: 1 operator key(s)" in capsys.readouterr().out
+
+
+def test_connect_without_a_terminal_says_where_to_pair_later(
+        plane: str, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    """install.sh in CI, or with no one at the keyboard: nothing waits."""
+    pytest.importorskip("cryptography")
+    from axor_wrap.remote import host
+
+    monkeypatch.setattr(host, "pair_main", lambda *a, **k: pytest.fail("no one can answer"))
+    assert main(["connect", plane, "--key", "good"]) == 0
+    out = capsys.readouterr().out
+    assert "pair your phone later to drive this laptop's agents from it: " \
+           "Sessions → Pair a phone" in out
+    assert "scan with your phone" not in out
+
+
+def test_connect_in_a_terminal_shows_the_pairing_qr(
+        plane: str, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    pytest.importorskip("cryptography")
+    pytest.importorskip("qrcode")
+    import functools
+    import sys
+
+    from axor_wrap.remote import pairing
+
+    asked: list[tuple[str, str]] = []
+
+    def fake_plane(method: str, path: str, body: dict | None = None) -> dict:
+        asked.append((method, path.split("?")[0]))
+        return {"requests": []} if "/pairings" in path else {}
+
+    monkeypatch.setattr(sys.stdin, "isatty", lambda: True, raising=False)
+    monkeypatch.setattr(sys.stdout, "isatty", lambda: True, raising=False)
+    monkeypatch.setattr("axor_wrap.worker.http_client", lambda url, key: fake_plane)
+    # no phone answers, and the window is over at once
+    monkeypatch.setattr(pairing, "pair", functools.partial(pairing.pair, window=0))
+    assert main(["connect", plane, "--key", "good"]) == 0
+    out = capsys.readouterr().out
+    assert "scan with your phone to drive this laptop's agents from it " \
+           "(or later: Sessions → Pair a phone)" in out
+    assert f"{plane}/#/sessions/pair?m=h-" in out
+    assert "█" in out or "▀" in out                       # the QR itself
+    assert ("POST", "/v1/machines/heartbeat") in asked      # the machine is the account's first
+    assert "pair it later: Sessions → Pair a phone" in out

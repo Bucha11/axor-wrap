@@ -24,8 +24,9 @@ KERNEL = "axor-core"
 
 # The plane's TRANSPORT is legitimately optional: a wrap that never attaches to
 # a Control Plane needs neither the HTTP client nor signature verification.
-# The kernel is not in that category.
-OPTIONAL_BY_DESIGN = frozenset({"httpx", "cryptography"})
+# The kernel is not in that category. Nor is the pairing QR `axor-wrap connect`
+# draws in the terminal (qrcode): without it, the link alone is printed.
+OPTIONAL_BY_DESIGN = frozenset({"httpx", "cryptography", "qrcode"})
 
 
 def _pyproject() -> dict[str, object]:

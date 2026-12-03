@@ -1,5 +1,43 @@
 # Changelog
 
+## 0.5.1 — unreleased
+
+Pair a phone from the console: no terminal.
+
+### Added
+
+- **"Pair a phone" on the console's Sessions page, on the laptop itself.** The
+  daemon (`axor-wrap daemon`, and `axor-wrap host`) serves a small API on
+  127.0.0.1 — the first free of ports 47821–47823, recorded in
+  `~/.axor/host/local.json` (0600; on Windows the same per-user ACL as the
+  sidecar's files). The page in the laptop's browser asks it for a pairing
+  and draws the QR itself, so the laptop's key and the one-time code still
+  reach the phone without passing through the plane. The person compares the
+  fingerprint both screens show and says yes on the page.
+  - Only the plane this machine is connected to may ask: any other `Origin`
+    is refused without CORS headers, a `Host` other than 127.0.0.1 /
+    localhost on that port is refused (no DNS rebinding), a POST must be JSON
+    (so a browser always preflights), and the preflight answers Chrome's
+    Private Network Access (`Access-Control-Allow-Private-Network`).
+  - Each pairing has a random token only the page that started it holds; its
+    code is used once and lives five minutes; a new pairing ends the old one.
+  - `GET /v1/local/hello` says which machine and plane this is and its paired
+    devices — no key, nothing secret — so the console can tell "open this on
+    the laptop itself" and "this laptop is connected to another workspace".
+- **`axor-wrap connect` offers to pair a phone at the end**: with a terminal,
+  the pairing QR and one line ("scan with your phone to drive this laptop's
+  agents from it (or later: Sessions → Pair a phone)"); Ctrl-C skips it. With
+  no terminal (CI, a piped install) nothing waits: it says where to pair
+  later. `qrcode` joins the `plane` and `remote` extras, so the QR is drawn.
+
+### Fixed
+
+- **A failed heartbeat no longer stops the daemon.** The first heartbeat of
+  `host.run` was outside its retry loop: a plane answering 500 once (two first
+  heartbeats racing) ended the daemon, and its supervisor started it again.
+  Now it is said in the log and tried again five seconds later; the sessions
+  keep flowing meanwhile.
+
 ## 0.5.0 — 2026-12-03
 
 Native Windows: one line in PowerShell, then the console — and the phone.

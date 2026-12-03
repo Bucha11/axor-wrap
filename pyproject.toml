@@ -56,6 +56,8 @@ dependencies = [
 plane = [
     "httpx>=0.27",
     "cryptography>=42.0",
+    # `axor-wrap connect` / `host pair`: the pairing QR, drawn in the terminal
+    "qrcode>=7.4",
 ]
 # `axor-wrap worker`: the skill evals queued from the plane's UI run through
 # axor-eval (which itself depends on this package — pip resolves the cycle).
@@ -68,6 +70,7 @@ remote = [
     "pyte>=0.8",
     # end-to-end encryption with paired devices (axor_wrap.remote.e2e)
     "cryptography>=42.0",
+    "qrcode>=7.4",
 ]
 dev = [
     "ruff>=0.5",
