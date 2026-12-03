@@ -191,13 +191,18 @@ host a wrapped session, on a 127.0.0.1 port with a token from a file only this
 user can read, instead of a unix socket. Agents you run inside WSL: install
 axor-wrap there, as on Linux.
 
-Pairing a phone is the one other command, once per phone:
+Pairing a phone is done once per phone, with no command: `axor-wrap connect`
+ends with the pairing QR when it runs in a terminal, and later the plane's
+Sessions page, opened on the laptop itself, has "Pair a phone" — the page asks
+the daemon on 127.0.0.1 (ports 47821–47823, for the plane's origin only) and
+draws the QR itself, so the code never passes through the plane. In a
+terminal it is still:
 
 ```bash
 axor-wrap host pair      # shows a link (a QR with qrcode installed) and a short code
 ```
 
-The phone shows the same code; you answer `y` once, and the phone may see,
+The phone shows the same code; you confirm once (on the page, or `y` here), and the phone may see,
 type into and start sessions on this laptop — no other step. From the console
 a paired device can take rights away (its own or another device's: watch only,
 no new sessions, unpaired), never add them; that is done here, with
