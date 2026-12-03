@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.5.1 — unreleased
+## 0.5.1 — 2026-12-03
 
 Pair a phone from the console: no terminal. Trees queued from the console's recipes.
 
