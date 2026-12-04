@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.5.6 — unreleased
+
+### Fixed
+
+- **The phone sees the laptop's sessions after a plane deploy.** The plane
+  keeps what the laptop reported in memory; `host` sent only changes, so after
+  a restart the phone showed "no sessions" until something changed. The plane
+  now names its process (`boot`) in every answer to the laptop, and a new one
+  sends everything again: devices, sessions, each chat from the top.
+- **A post the plane did not take is not lost.** A tick's frames that failed
+  (a 502 during a deploy) were marked sent; now the next tick sends the whole
+  picture again.
+- **Big transcripts no longer block everything.** The first post after a start
+  held devices, sessions and up to 1000 events of every chat in one body, far
+  over what the plane takes (nginx in front of it cuts a body over 1 MB, seen
+  as `EOF occurred in violation of protocol`), so devices and sessions never
+  arrived and the phone was told it was not paired. Posts now go in requests
+  of at most 512 KB, devices and sessions in their own first one, and a chat
+  frame carries the newest events that fit in 300 KB.
+
 ## 0.5.5 — 2026-12-04
 
 ### Added

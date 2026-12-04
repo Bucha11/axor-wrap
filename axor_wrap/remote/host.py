@@ -18,6 +18,7 @@ Phase 1.0 — what it is and is not yet:
 from __future__ import annotations
 
 import hashlib
+import json
 from urllib.parse import quote
 import os
 import socket
@@ -40,6 +41,11 @@ ACCOUNTS_S = 30.0      # how long the accounts found on disk are trusted
 TICK_S = 1.0
 INBOX_WAIT_S = 20
 MAX_FRAMES = 200
+# one request to the plane, as sent (JSON): under the 1 MB nginx takes in front
+# of it, which cuts a bigger body off mid-upload (the laptop sees only an EOF)
+BATCH_BYTES = 512_000
+# a chat frame's events, before sealing (base64 adds a third): the newest that fit
+CHAT_BYTES = 300_000
 # the plane keeps who is paired in memory: say it again now and then, so a
 # plane that restarted learns it without waiting for the set to change
 DEVICES_EVERY_S = 300.0
@@ -106,6 +112,11 @@ class Host:
         self._last_devices: tuple[bool, list[dict[str, Any]]] | None = None
         self._devices_at = 0.0
         self._seen_devices: set[str] = set()
+        # the plane keeps what it was told in memory: when it restarted (a new
+        # `boot` in its answer) or a post did not go through, everything goes
+        # out again at the next tick
+        self._boot: str | None = None
+        self._stale = False
         # the status each session had at the last tick: a push goes out when
         # one turns to waiting / permission, not while it stays there
         self._statuses: dict[str, str] | None = None
@@ -123,9 +134,35 @@ class Host:
             "accounts": accounts_mod.report(), **machine_traits()})
 
     def post(self, frames: list[dict[str, Any]]) -> None:
-        for i in range(0, len(frames), MAX_FRAMES):
-            self.http("POST", f"/v1/remote/hosts/{self.machine}/up",
-                      {"frames": frames[i:i + MAX_FRAMES]})
+        """In requests of at most MAX_FRAMES frames and BATCH_BYTES bytes."""
+        batch: list[dict[str, Any]] = []
+        size = 0
+        for frame in frames:
+            n = len(json.dumps(frame)) + 2
+            if batch and (len(batch) == MAX_FRAMES or size + n > BATCH_BYTES):
+                self._up(batch)
+                batch, size = [], 0
+            batch.append(frame)
+            size += n
+        if batch:
+            self._up(batch)
+
+    def _up(self, frames: list[dict[str, Any]]) -> None:
+        got = self.http("POST", f"/v1/remote/hosts/{self.machine}/up", {"frames": frames})
+        self._note_boot(got)
+
+    def _note_boot(self, got: Any) -> None:  # noqa: ANN401 - the plane's JSON
+        boot = got.get("boot") if isinstance(got, dict) else None
+        if not isinstance(boot, str) or not boot or boot == self._boot:
+            return
+        if self._boot is not None:
+            _say("the plane restarted: sending everything again")
+            self._mark_stale()
+        self._boot = boot
+
+    def _mark_stale(self) -> None:
+        with self._lock:
+            self._stale = True
 
     # ── what is running here ─────────────────────────────────────────────────
     def snapshot(self) -> list[dict[str, Any]]:
@@ -209,11 +246,16 @@ class Host:
         sessions = self.snapshot()
         frames: list[dict[str, Any]] = []
         paired = set(self._paired())
-        if paired - self._seen_devices:
-            # a device just paired: everything goes out again, so it starts
-            # with the whole picture (sessions, each chat from the top)
+        with self._lock:
+            stale, self._stale = self._stale, False
+        if stale or paired - self._seen_devices:
+            # a device just paired, the plane restarted or did not take the
+            # last post: everything goes out again, so the phone has the whole
+            # picture (devices, sessions, each chat from the top)
             self._last_snapshot = None
+            self._last_devices = None
             self.readers.clear()
+            self.screens.clear()
         self._seen_devices = paired
         self._notify_turns(sessions)
         wire = [{k: v for k, v in s.items() if not k.startswith("_")} for s in sessions]
@@ -232,8 +274,10 @@ class Host:
                 reader = self.readers[s["id"]] = Reader(s["_transcript"], s["agent"])
             events = reader.read()
             if events or first:
-                frames.append({"type": "chat", "session": s["id"], "events": events[-1000:],
-                               "reset": first})
+                fit = _fit(events)
+                # cut short: the phone starts over from these, with no gap
+                frames.append({"type": "chat", "session": s["id"], "events": fit,
+                               "reset": first or len(fit) < len(events)})
         for gone in [k for k in self.readers if k not in live]:
             del self.readers[gone]
         with self._lock:
@@ -312,20 +356,28 @@ class Host:
              only: devices_mod.Device | None = None) -> list[dict[str, Any]]:
         """Post frames: in the clear in dev mode, else sealed for each paired
         device (or ``only`` one); with none paired, no content at all."""
-        out: list[dict[str, Any]] = []
+        # devices and sessions go in a request of their own, ahead of any chat
+        parts: list[list[dict[str, Any]]] = [[], []]
+        for f in frames:
+            parts[f["type"] != "sessions"].append(f)
         if self.plaintext:
-            out = list(frames)
+            sent = parts
         else:
             paired = self._paired()
             state = (True, sorted((d.public() for d in paired.values()), key=lambda d: d["id"]))
-            if state != self._last_devices or time.monotonic() - self._devices_at > DEVICES_EVERY_S:
-                out.append({"type": "devices", "sealed": True, "devices": state[1]})
-                self._last_devices, self._devices_at = state, time.monotonic()
             targets = [only] if only is not None else list(paired.values())
-            out += [self.seal_for(d, f) for d in targets for f in frames]
-        if out:
-            self.post(out)
-        return out
+            sent = [[self.seal_for(d, f) for d in targets for f in part] for part in parts]
+            if state != self._last_devices or time.monotonic() - self._devices_at > DEVICES_EVERY_S:
+                sent[0].insert(0, {"type": "devices", "sealed": True, "devices": state[1]})
+                self._last_devices, self._devices_at = state, time.monotonic()
+        try:
+            for part in sent:
+                if part:
+                    self.post(part)
+        except Exception:
+            self._mark_stale()      # the next tick sends the whole picture again
+            raise
+        return sent[0] + sent[1]
 
     # ── what the owner typed ─────────────────────────────────────────────────
     def _backend(self, pane: terminal.Pane) -> Any:  # noqa: ANN401
@@ -445,6 +497,7 @@ class Host:
                 results.append(self.handle(command))
             # else: a clear command while encrypting — the plane should not
             # have relayed it; it is not carried out
+        self._note_boot(got)
         self.inbox_after = int(got.get("next") or 0)
         if results and self.plaintext:
             self.post(results)
@@ -521,7 +574,7 @@ class Host:
         # how the phone knows the history it asked for has come
         events = Reader(session["_transcript"], session["agent"]).read() \
             if session.get("_transcript") else []
-        out.append({"type": "chat", "session": sid, "events": events[-1000:], "reset": True})
+        out.append({"type": "chat", "session": sid, "events": _fit(events), "reset": True})
         if pane is not None:
             try:
                 out.append({"type": "screen", "session": sid,
@@ -573,6 +626,18 @@ class Host:
                 _say(f"inbox: {exc}")
                 stop.wait(backoff)
                 backoff = min(backoff * 2, 30.0)
+
+
+def _fit(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """The newest of the last 1000 events that fit in CHAT_BYTES (an event's
+    text is already cut to transcript.MAX_TEXT, so one always fits)."""
+    kept, size = 0, 0
+    for event in reversed(events[-1000:]):
+        size += len(json.dumps(event)) + 1
+        if size > CHAT_BYTES:
+            break
+        kept += 1
+    return events[len(events) - kept:]
 
 
 def _which(binary: str) -> bool:
