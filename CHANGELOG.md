@@ -1,5 +1,27 @@
 # Changelog
 
+## 0.5.8 — unreleased
+
+### Added
+
+- **The phone asks only for what came after the chat it has.** Chat frames
+  carry a `cursor`: the transcript's byte offset where the read stopped and a
+  fingerprint of the file there, so it holds across a host restart. `history`
+  takes `after: <cursor>` and reads from that offset (a seek, not a re-parse):
+  opening a 32 MB transcript's chat again reads the few new lines. A cursor
+  that no longer fits the file (rewritten, shorter, another file) or is more
+  than 2 MB behind gets the newest events with `reset`, as before.
+
+### Fixed
+
+- **A history answer the phone dropped.** The tick and the inbox thread sealed
+  and posted on their own, so a small tick frame sealed after the history
+  answer could reach the plane first; the phone, whose counter only goes up,
+  then dropped the answer as a replay and showed "loading…" until the
+  transcript next changed. Sealing and posting now happen in one order.
+- A Codex event without an id is named by its line's offset in the file, not
+  by its line number in one read, so it is the same event in every read.
+
 ## 0.5.6 — 2026-12-04
 
 ### Fixed
