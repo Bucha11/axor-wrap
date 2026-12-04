@@ -94,3 +94,12 @@ def _no_shim_on_connect(monkeypatch: pytest.MonkeyPatch) -> None:
     """No `connect` in a test installs the Windows shim: it would write the
     real user PATH (test_connect_windows_shim calls the real one)."""
     monkeypatch.setattr("axor_wrap.cli._install_windows_shims", lambda agents: None)
+
+
+@pytest.fixture(autouse=True)
+def _tests_folders_are_not_temporary(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Every test's folders live in the system's temporary one, which the
+    daemon never serves (a job's scratch copy): point it elsewhere."""
+    from axor_wrap import daemon
+
+    monkeypatch.setattr(daemon, "_temp_root", lambda: str(tmp_path / "system-temp"))

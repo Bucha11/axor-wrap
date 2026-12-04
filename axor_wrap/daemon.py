@@ -55,6 +55,20 @@ def repos_path() -> Path:
     return registry.base_dir() / "repos.json"
 
 
+def _temp_root() -> str:
+    import tempfile
+
+    return tempfile.gettempdir()
+
+
+def _temporary(folder: str) -> bool:
+    """A folder in the system's temporary one (a job's scratch repository,
+    an eval's copy): never a repository this machine serves."""
+    tmp = os.path.normcase(os.path.realpath(_temp_root()))
+    here = os.path.normcase(os.path.realpath(folder))
+    return here == tmp or here.startswith(tmp + os.sep)
+
+
 def known_repos(*, sessions: Callable[[], list[dict[str, Any]]] = registry.load_all,
                 toplevel: Callable[[str], str] = _toplevel) -> list[Path]:
     """The repositories this machine serves: connect's, those remembered,
@@ -76,7 +90,7 @@ def known_repos(*, sessions: Callable[[], list[dict[str, Any]]] = registry.load_
         top = _native(toplevel(cwd))
         if top and top not in found:
             found.append(top)
-    out = [r for r in found if os.path.isabs(r) and os.path.isdir(r)]
+    out = [r for r in found if os.path.isabs(r) and os.path.isdir(r) and not _temporary(r)]
     if out != seen:
         # the host's heartbeat and the worker's both get here: a whole file or none
         with contextlib.suppress(OSError):

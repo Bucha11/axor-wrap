@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.5.10 — unreleased
+
+### Fixed
+
+- **A job's scratch folder is never one of the machine's repositories.** Health
+  checks run before 0.5.9 left their temporary `axor-setup-health-*/repo`
+  copies recorded, so the console listed seven "repo" entries. Folders in the
+  system's temporary folder are dropped from what the machine serves.
+
 ## 0.5.9 — 2026-12-04
 
 ### Changed
