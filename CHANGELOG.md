@@ -24,6 +24,21 @@
 - A Codex event without an id is named by its line's offset in the file, not
   by its line number in one read, so it is the same event in every read.
 
+- **A session started from the phone no longer waits on Claude Code's trust
+  prompt.** The folder picked in New session is its owner's "Yes, I trust
+  this folder": before the agent starts, `host` records it as Claude Code
+  does (`projects[<path>].hasTrustDialogAccepted` in the account's
+  `.claude.json` — in `CLAUDE_CONFIG_DIR` when the account sets one, else
+  `~/.claude.json`; written whole, all else kept, never made when missing)
+  and as Codex does (`[projects."<path>"] trust_level = "trusted"` in the
+  account's `config.toml`, unless the folder already has a trust level).
+- **No session from the phone in the home folder.** Claude Code never records
+  trust for the home folder and asks every time, with nobody at the laptop to
+  answer: a spawn there (or at the root of a drive) is refused with "pick a
+  project folder". Each session `host` reports now says whether its folder is
+  the home folder (`home_folder`), so New session on the phone leaves it out.
+
+
 ## 0.5.6 — 2026-12-04
 
 ### Fixed

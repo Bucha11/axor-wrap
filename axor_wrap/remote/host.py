@@ -192,6 +192,8 @@ class Host:
                 "id": sid, "agent": agent, "session_id": rec.get("session_id", ""),
                 "cwd": rec.get("cwd", ""),
                 "title": os.path.basename((rec.get("cwd") or "").rstrip("/")) or sid,
+                # no folder for New session: a spawn there is refused (_spawn)
+                "home_folder": bool(rec.get("cwd")) and accounts_mod.is_home_or_root(rec["cwd"]),
                 "profile": prof["name"] if prof else None,
                 "profile_color": prof["color"] if prof else None,
                 "account": accounts_mod.of_session(agent, ins, accounts),
@@ -483,9 +485,14 @@ class Host:
             cwd = os.path.expanduser(str(command.get("cwd") or ""))
             if not self._isdir(cwd):
                 raise ValueError(f"no such folder on this machine: {cwd}")
+        if accounts_mod.is_home_or_root(cwd):
+            raise ValueError(f"{cwd} is not a project folder: pick a project folder — "
+                             "Claude Code asks again for the home folder every time")
         from axor_wrap.agents.sidecar import ENV_EVAL_TRIAL
 
         env = dict(prof["env"])
+        # the folder picked on the phone is its owner's "Yes, I trust this folder"
+        accounts_mod.trust_folder(str(agent), cwd, env)
         if os.environ.get(ENV_EVAL_TRIAL):
             # a skill eval runs in this process (axor-wrap daemon): a session
             # opened meanwhile is real work, and reports to the plane
