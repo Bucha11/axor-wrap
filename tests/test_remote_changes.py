@@ -45,7 +45,7 @@ def repo(tmp_path: Path, name: str = "repo") -> Path:
     r = tmp_path / name
     r.mkdir()
     git(r, "init", "-q", "-b", "main")
-    (r / "a.txt").write_text("one\ntwo\nthree\n", encoding="utf-8")
+    (r / "a.txt").write_bytes(("one\ntwo\nthree\n").encode("utf-8"))
     git(r, "add", "-A")
     git(r, "commit", "-q", "-m", "first")
     return r
@@ -55,10 +55,10 @@ def repo(tmp_path: Path, name: str = "repo") -> Path:
 def test_a_branch_shows_what_it_changed_since_the_default_branch(tmp_path: Path) -> None:
     r = repo(tmp_path)
     git(r, "checkout", "-q", "-b", "feat")
-    (r / "a.txt").write_text("one\nTWO\nthree\nfour\n", encoding="utf-8")
+    (r / "a.txt").write_bytes(("one\nTWO\nthree\nfour\n").encode("utf-8"))
     git(r, "commit", "-qam", "on the branch")
-    (r / "b.txt").write_text("привет\n", encoding="utf-8")        # uncommitted, untracked
-    (r / "a.txt").write_text("one\nTWO\nthree\nfour\nfive\n", encoding="utf-8")
+    (r / "b.txt").write_bytes(("привет\n").encode("utf-8"))        # uncommitted, untracked
+    (r / "a.txt").write_bytes(("one\nTWO\nthree\nfour\nfive\n").encode("utf-8"))
     got = changes.collect(str(r / ""))
     assert got["repo"] and got["branch"] == "feat" and got["base"] == "main"
     files = {f["path"]: f for f in got["files"]}
@@ -72,7 +72,7 @@ def test_a_branch_shows_what_it_changed_since_the_default_branch(tmp_path: Path)
 
 def test_on_the_default_branch_only_the_work_not_committed_shows(tmp_path: Path) -> None:
     r = repo(tmp_path)
-    (r / "a.txt").write_text("one\nthree\n", encoding="utf-8")
+    (r / "a.txt").write_bytes(("one\nthree\n").encode("utf-8"))
     (r / "new.bin").write_bytes(b"\x00\x01\x02")
     (r / "bad.txt").write_bytes("строка\n".encode("cp1251"))       # not UTF-8
     got = changes.collect(str(r))
@@ -93,7 +93,7 @@ def test_the_default_branch_is_origins_head_when_there_is_one(tmp_path: Path) ->
     git(tmp_path, "clone", "-q", str(origin), "clone")
     c = tmp_path / "clone"
     git(c, "checkout", "-q", "-b", "feat")
-    (c / "c.txt").write_text("x\n", encoding="utf-8")
+    (c / "c.txt").write_bytes(("x\n").encode("utf-8"))
     git(c, "add", "-A")
     git(c, "commit", "-qm", "c")
     got = changes.collect(str(c))
@@ -103,8 +103,8 @@ def test_the_default_branch_is_origins_head_when_there_is_one(tmp_path: Path) ->
 def test_a_big_diff_is_cut_and_says_so(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(changes, "CAP_BYTES", 2000)
     r = repo(tmp_path)
-    (r / "big.txt").write_text("x" * 50 + "\n" * 1, encoding="utf-8")
-    (r / "huge.txt").write_text("y\n" * 5000, encoding="utf-8")
+    (r / "big.txt").write_bytes(("x" * 50 + "\n" * 1).encode("utf-8"))
+    (r / "huge.txt").write_bytes(("y\n" * 5000).encode("utf-8"))
     got = changes.collect(str(r))
     files = {f["path"]: f for f in got["files"]}
     assert files["big.txt"]["diff"] and files["huge.txt"]["diff"] == "" and files["huge.txt"]["cut"]
@@ -122,8 +122,8 @@ def test_a_folder_that_is_not_a_repository_says_so(tmp_path: Path) -> None:
 # ── commit and PR, on their own ──────────────────────────────────────────────
 def test_commit_takes_the_paths_given_or_everything(tmp_path: Path) -> None:
     r = repo(tmp_path)
-    (r / "a.txt").write_text("changed\n", encoding="utf-8")
-    (r / "n.txt").write_text("new\n", encoding="utf-8")
+    (r / "a.txt").write_bytes(("changed\n").encode("utf-8"))
+    (r / "n.txt").write_bytes(("new\n").encode("utf-8"))
     done = changes.commit(str(r), "only the new file", ["n.txt"])
     assert done["branch"] == "main" and done["text"].startswith(f"Committed {done['sha']} on main")
     assert git(r, "show", "--name-only", "--format=%s", "HEAD").split() == \
@@ -174,7 +174,7 @@ def test_pr_pushes_the_branch_and_opens_one_with_gh(tmp_path: Path,
     git(r, "remote", "add", "origin", str(origin))
     git(r, "push", "-q", "origin", "main")
     git(r, "checkout", "-q", "-b", "feat")
-    (r / "a.txt").write_text("new\n", encoding="utf-8")
+    (r / "a.txt").write_bytes(("new\n").encode("utf-8"))
     git(r, "commit", "-qam", "change")
     path = os.environ["PATH"]
     monkeypatch.setenv("PATH", str(_fake_gh(tmp_path / "out", logged_in=False)) + os.pathsep + path)
@@ -222,7 +222,7 @@ def _ask(host: Host, phone: Phone, plane: Plane, command: dict, seq: int = 1) ->
 
 def test_the_phone_reads_the_changes_the_plane_cannot(tmp_path: Path) -> None:
     r = repo(tmp_path)
-    (r / "secret.txt").write_text("the secret plan\n", encoding="utf-8")
+    (r / "secret.txt").write_bytes(("the secret plan\n").encode("utf-8"))
     host, phone, plane = _host(tmp_path, r, rights="view")       # view is enough to read
     (got,) = _ask(host, phone, plane, {"type": "changes"})
     assert got["type"] == "changes" and got["id"] == "c1" and got["ok"] and got["repo"]
@@ -238,7 +238,7 @@ def test_the_phone_reads_the_changes_the_plane_cannot(tmp_path: Path) -> None:
 def test_a_commit_from_the_phone_shows_in_the_chat_and_the_plane_logs_only_the_act(
         tmp_path: Path) -> None:
     r = repo(tmp_path)
-    (r / "a.txt").write_text("the secret plan\n", encoding="utf-8")
+    (r / "a.txt").write_bytes(("the secret plan\n").encode("utf-8"))
     host, phone, plane = _host(tmp_path, r)
     frames = _ask(host, phone, plane, {"type": "commit", "message": "Secret fix"})
     act, chat = frames
@@ -264,7 +264,7 @@ def test_a_commit_from_the_phone_shows_in_the_chat_and_the_plane_logs_only_the_a
 def test_a_view_only_device_may_read_the_changes_but_not_commit_or_open_a_pr(
         tmp_path: Path) -> None:
     r = repo(tmp_path)
-    (r / "a.txt").write_text("changed\n", encoding="utf-8")
+    (r / "a.txt").write_bytes(("changed\n").encode("utf-8"))
     host, phone, plane = _host(tmp_path, r, rights="view")
     for seq, command in enumerate([{"type": "commit", "message": "m"}, {"type": "pr"}], 1):
         (got,) = _ask(host, phone, plane, command, seq)
