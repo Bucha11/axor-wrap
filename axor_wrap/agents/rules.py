@@ -419,7 +419,13 @@ def refusal(rule: Rule, *, team: bool = False) -> str:
 # description stay in the agent's context until the folder is removed.
 
 def _skill_path(name: str) -> re.Pattern[str]:
-    return re.compile(rf"(?:^|[\s/'\"=~])\.(?:claude|codex)/skills/{re.escape(name)}(?:/|$|[\s'\"])")
+    # a repository's .claude/skills, an account's own (~/.claude/skills,
+    # ~/.claude-work/skills, ~/.codex/skills) and a plugin's
+    # (~/.claude/plugins/cache/<market>/<plugin>/<version>/skills) — with
+    # Windows' separators too
+    return re.compile(rf"(?:^|[\s/\\'\"=~])\.(?:claude|codex)(?:-[A-Za-z0-9._-]+)?[/\\]+"
+                      rf"(?:plugins[/\\]+(?:[^/\\\s'\"]+[/\\]+)*?)?skills[/\\]+"
+                      rf"{re.escape(name)}(?:[/\\]|$|[\s'\"])")
 
 
 def skill_refusal(tool: str, args: dict, off: set[str] | frozenset[str]) -> str | None:

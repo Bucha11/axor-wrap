@@ -14,8 +14,8 @@ folder (``CLAUDE_CONFIG_DIR=~/.claude-work``); Codex the same with
 An account's id is its agent and its folder's name (``claude-code:.claude``,
 ``claude-code:.claude-work``); its suggested name is what the folder's name
 says (``.claude`` → personal, ``.claude-work`` → work). The heartbeat reports
-id, agent, name and whether it is the agent's own folder — never a path, a key
-or an email. A session belongs to the account whose folder its hooks saw
+id, agent, name, whether it is the agent's own folder and the names of the
+skills in its skills folder — never a path, a key or an email. A session belongs to the account whose folder its hooks saw
 (``claude_config_dir`` / ``codex_home``, axor_wrap.remote.profiles.inputs); a
 new session from the phone names an account by id and starts with that
 account's folder (none for the agent's own: no override).
@@ -86,8 +86,14 @@ def detect(home: Path | None = None, env: dict[str, str] | None = None) -> list[
 
 
 def wire(accounts: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """What the heartbeat says of them: no folder."""
-    return [{k: a[k] for k in ("id", "agent", "name", "standard")} for a in accounts]
+    """What the heartbeat says of them: no folder — and the names of the skills
+    in the account's own skills folder (``~/.claude/skills``,
+    ``$CLAUDE_CONFIG_DIR/skills``, ``$CODEX_HOME/skills``), which every
+    repository's sessions of that account get."""
+    from axor_wrap.worker import skills_under
+
+    return [{**{k: a[k] for k in ("id", "agent", "name", "standard")},
+             "skills": skills_under(Path(a["dir"]) / "skills")} for a in accounts]
 
 
 def of_session(agent: str, inputs: dict[str, str],

@@ -26,6 +26,14 @@
   for again every 10 s; a session of an unrecognised profile carries none. It
   also carries `started`.
 
+- **The heartbeat says each account's own skills.** Every agent account it
+  reports (`~/.claude`, each `~/.claude-*`, `CLAUDE_CONFIG_DIR`, `~/.codex`,
+  `CODEX_HOME`) now carries `skills`: the names of the folders with a
+  `SKILL.md` in that account's `skills` folder — the skills every repository's
+  sessions of that account get. The Control Plane's Skills page lists them
+  first, per account, before the picked repository's own. Names only, never a
+  path.
+
 ### Fixed
 
 - **A job runs under the account its folder has.** A context health check, a
@@ -44,6 +52,14 @@
   Sessions; they are on the job's page. While a job runs in `axor-wrap
   daemon`, what the host starts (a session from the phone, a terminal) gets
   the daemon's own environment, not the job's account or mark.
+
+- **A skill turned off is refused wherever it lives.** The hooks refused
+  reading or running a turned-off skill's files only under `.claude/skills`
+  or `.codex/skills` written with `/`. A second account's own skills
+  (`~/.claude-work/skills/<name>`), a plugin's
+  (`~/.claude/plugins/…/skills/<name>`) and Windows paths
+  (`C:\Users\…\.claude\skills\<name>`) are refused too now.
+
 
 ## 0.5.8 — 2026-12-04
 
