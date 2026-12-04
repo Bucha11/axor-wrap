@@ -47,7 +47,6 @@ import json
 import os
 import re
 import shutil
-import socket
 import sys
 import tempfile
 import threading
@@ -59,7 +58,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from axor_wrap.windows import machine_traits
+from axor_wrap.windows import host_name, machine_traits
 
 HEARTBEAT_S = 20.0
 KEEPALIVE_S = 60.0
@@ -137,7 +136,7 @@ def http_client(url: str, key: str) -> Http:
 
 def machine_id(root: Path) -> str:
     """This repository on this host — the same id every time it starts here."""
-    seed = f"{socket.gethostname()}:{root.resolve()}"
+    seed = f"{host_name()}:{root.resolve()}"
     return "m-" + hashlib.sha256(seed.encode()).hexdigest()[:16]
 
 
@@ -469,7 +468,7 @@ class Worker:
 
     def heartbeat(self) -> None:
         self.http("POST", "/v1/machines/heartbeat", {
-            "machine_id": self.machine, "host": socket.gethostname(),
+            "machine_id": self.machine, "host": host_name(),
             "repo": self._label(self.root.resolve()) if self.root else "",
             "agents": agents_here(), "jobs": self.kinds, "repos": self.repos(),
             "accounts": _accounts(), **machine_traits()})

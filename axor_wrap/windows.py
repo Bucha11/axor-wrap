@@ -32,6 +32,26 @@ CREATE_BREAKAWAY_FROM_JOB = 0x01000000
 CREATE_NO_WINDOW = 0x08000000
 
 
+def host_name() -> str:
+    """This machine's name for the console and its ids: the host name, and
+    " (WSL)" inside Windows' Linux — WSL shares the Windows host name, and is
+    a machine of its own (its own agents, folders and keys)."""
+    import socket
+
+    name = socket.gethostname()
+    return f"{name} (WSL)" if in_wsl() else name
+
+
+def in_wsl() -> bool:
+    """Running in WSL: its kernel says so (the same for a service as for a
+    terminal, unlike WSL_DISTRO_NAME)."""
+    try:
+        with open("/proc/sys/kernel/osrelease", encoding="utf-8") as f:
+            return "microsoft" in f.read().lower()
+    except OSError:
+        return False
+
+
 def machine_traits() -> dict[str, Any]:
     """What a machine's heartbeat says of it: its system, and what it offers
     beyond jobs — remote sessions, on every system."""

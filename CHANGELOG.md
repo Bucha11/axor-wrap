@@ -4,6 +4,11 @@
 
 ### Fixed
 
+- **WSL is a machine of its own.** WSL shares the Windows host name, so an
+  axor-wrap connected in WSL took the Windows laptop's machine id, and the two
+  would overwrite each other's sessions and keys. The name a machine goes by
+  (its id, the console's label) is now "KOMPUTER (WSL)" inside WSL.
+
 - **A job's scratch folder is never one of the machine's repositories.** Health
   checks run before 0.5.9 left their temporary `axor-setup-health-*/repo`
   copies recorded, so the console listed seven "repo" entries. Folders in the
