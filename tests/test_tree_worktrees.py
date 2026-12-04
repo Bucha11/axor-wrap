@@ -203,16 +203,31 @@ def test_an_attempts_worktree_shares_the_repositorys_sidecar(tmp_path) -> None:
     assert git(repo, "status", "--porcelain") == ""
 
 
-def test_a_folder_that_is_not_a_repository_is_made_one(tmp_path) -> None:
+@pytest.mark.parametrize("initialised", [False, True])
+def test_a_folder_without_a_commit_starts_from_its_files(tmp_path, initialised) -> None:
+    """Not a repository, or one with no commit: its files, as they are, are
+    the base commit — never an empty tree. What .gitignore leaves out stays out."""
     folder = tmp_path / "plain"
-    folder.mkdir()
-    (folder / "a.txt").write_text("x")
+    (folder / "src").mkdir(parents=True)
+    (folder / "src" / "a.txt").write_text("x\n")
+    (folder / ".gitignore").write_text("secret.txt\n")
+    (folder / "secret.txt").write_text("s\n")
+    if initialised:
+        git(folder, "init", "-q")
     tg = TreeGit.start(folder, TREE)
-    (tg.workdir / "b.txt").write_text("y")
+    assert git(folder, "log", "--format=%s") == "axor: the folder before the tree"
+    assert sorted(git(folder, "ls-files").splitlines()) == [".gitignore", "src/a.txt"]
+    assert (tg.workdir / "src" / "a.txt").read_text() == "x\n"
+    assert not (tg.workdir / "secret.txt").exists()
+    (tg.workdir / "b.txt").write_text("y\n")
     result = tg.finish()
-    assert (folder / ".git").exists()
+    assert result["base"] == git(folder, "rev-parse", "HEAD")
     assert [s["path"] for s in result["stat"]] == ["b.txt"]
-    assert any("was not a git repository" in n for n in result["notes"])
+    assert any("became a git repository: its files are the base commit" in n
+               for n in result["notes"])
+    # the folder's own files are where they were
+    assert (folder / "secret.txt").read_text() == "s\n"
+    assert git(folder, "status", "--porcelain") == ""
 
 
 def test_a_result_fits_what_the_plane_takes() -> None:

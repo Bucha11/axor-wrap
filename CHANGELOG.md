@@ -9,8 +9,10 @@
   `<repo>/.axor/worktrees/<tree run>` on a new branch `axor/tree-<id>`
   (git-ignored through `.git/info/exclude`). The person's checkout is never
   touched, and what is uncommitted there is not part of the run (the result
-  says so). A folder that is not a repository is made one first. Each stage's
-  changes are committed on the branch.
+  says so). Each stage's
+  changes are committed on the branch. A folder that is not a repository, or
+  has no commit yet, gets one: its files as they are ("axor: the folder before
+  the tree", .gitignore respected) are the base.
 - **Side-by-side runs that write each get a worktree.** A node with
   `count > 1` and `access: write` gives run *n* a worktree and branch
   `axor/tree-<id>-<node>-<n>` from the tree branch's commit; its changes are

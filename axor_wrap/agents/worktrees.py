@@ -153,19 +153,18 @@ class TreeGit:
     @classmethod
     def start(cls, folder: Path, tree_run: str, *, check: str = "",
               codex: bool = False) -> TreeGit:
-        from axor_wrap.folders import git_init
-
         folder = Path(folder)
         notes = []
         if not git(folder, "rev-parse", "--is-inside-work-tree", check=False):
-            if not git_init(folder):
-                raise GitError(f"{folder} is not a git repository and git could not make it "
-                               "one — install git, or run `git init` there")
-            notes.append(f"{folder} was not a git repository: it was made one, with an empty "
-                         "first commit — its files are not in it, so the tree started from "
-                         "an empty folder")
-        elif not git(folder, "rev-parse", "--verify", "-q", "HEAD", check=False):
-            git_init(folder)        # a repository with no commit: one to branch from
+            git(folder, "init", "-q")
+        if not git(folder, "rev-parse", "--verify", "-q", "HEAD", check=False):
+            # no commit to branch from: the folder's files, as they are, are the
+            # base (what .gitignore leaves out stays out) — never an empty tree
+            top = git(folder, "rev-parse", "--show-toplevel")
+            git(top, "add", "-A")
+            git(top, *_who(top), "commit", "-q", "--allow-empty", "--no-verify",
+                "-m", "axor: the folder before the tree")
+            notes.append(f"{top} became a git repository: its files are the base commit")
         top = Path(git(folder, "rev-parse", "--show-toplevel"))
         sub = os.path.relpath(Path(folder).resolve(), top.resolve())
         sub = "" if sub == "." or sub.startswith("..") else sub
