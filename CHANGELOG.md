@@ -36,6 +36,11 @@
 
 ### Fixed
 
+- **A background task's notice no longer shows as the person's message.** What
+  Claude Code itself puts in the user's turn — a monitor's or background task's
+  `<task-notification>` — reaches the phone's chat as one short line ("Monitor
+  event: …: job build_image: success"), and a `<system-reminder>` not at all.
+
 - **A job runs under the account its folder has.** A context health check, a
   skill eval, a tree or a skill's dry run in a folder Settings → machines
   gives to another account (`C:\work` → `.claude-work`) ran its agents under
