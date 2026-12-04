@@ -29,6 +29,7 @@ from typing import Any
 
 from axor_wrap.remote import accounts as accounts_mod
 from axor_wrap.remote import devices as devices_mod
+from axor_wrap.remote import changes as changes_mod
 from axor_wrap.remote import e2e, profiles, registry, spawn, terminal
 from axor_wrap.remote import transcript as transcript_mod
 from axor_wrap.remote.transcript import Reader
@@ -582,9 +583,61 @@ class Host:
                       for f in self._history(str(command.get("session") or ""),
                                              command.get("after"))]
             frames.append({"type": "result", "ref": seq, **echo, "ok": True, "error": None})
+        elif kind in ("changes", "commit", "pr"):
+            return self._git(kind, command, device, echo)
         else:
             frames = [{**self.handle({**command, "seq": seq}), **echo}]
         return self.emit(frames, only=device)
+
+    def _git(self, kind: str, command: dict[str, Any], device: devices_mod.Device,
+             echo: dict[str, Any]) -> list[dict[str, Any]]:
+        """The session's changes (its folder's git), for the device that asked;
+        a commit or a pull request also goes into the session's chat on every
+        paired device, and its name and outcome — never its content — to the
+        plane's audit log."""
+        sid = str(command.get("session") or "")
+        with self._lock:
+            session = self.sessions.get(sid)
+        if session is None or session["profile"] is None:
+            # an unrecognised profile's session passes no content, its diff neither
+            error = "this session's changes are not shown here"
+            if kind == "changes":
+                return self.emit([{"type": "changes", "session": sid, **echo, "ok": False,
+                                   "error": error}], only=device)
+            return self.emit([{"type": "act", "act": kind, "session": sid, **echo, "ok": False,
+                               "text": error}], only=device)
+        cwd = session.get("cwd") or ""
+        if kind == "changes":
+            try:
+                found = {"ok": True, "error": None, **changes_mod.collect(cwd)}
+            except changes_mod.GitError as exc:
+                found = {"ok": False, "error": str(exc)}
+            return self.emit([{"type": "changes", "session": sid, **echo, **found}], only=device)
+        try:
+            if kind == "commit":
+                paths = command.get("paths")
+                done = changes_mod.commit(cwd, command.get("message") or "",
+                                          paths if paths not in (None, []) else None)
+            else:
+                done = changes_mod.pr(cwd, command.get("title") or "", command.get("body") or "")
+            ok = True
+        except changes_mod.GitError as exc:
+            ok, done = False, {"text": str(exc)}
+        sent = self.emit([{"type": "act", "act": kind, "session": sid, **echo, "ok": ok, **done}],
+                         only=device)
+        who = devices_mod.printable(device.label) or device.id
+        what = "Commit" if kind == "commit" else "Pull request"
+        sent += self.emit([{"type": "chat", "session": sid, "events": [{
+            "id": f"axor-{kind}-{time.time_ns()}", "role": "tool", "tool": "git",
+            "text": f"{what} from {who}: {done['text']}" if ok
+            else f"{what} from {who} refused: {done['text']}",
+            "is_error": not ok, "ts": _iso(time.time())}]}])
+        try:
+            with self._send_lock:
+                self.post([{"type": "audit", "act": kind, "ok": ok, "device": device.id}])
+        except Exception as exc:  # noqa: BLE001 - the act is done; its record is said, not fatal
+            _say(f"audit of {kind}: {exc}")
+        return sent
 
     def _rights(self, command: dict[str, Any], seq: int) -> dict[str, Any]:
         target = str(command.get("device") or "")

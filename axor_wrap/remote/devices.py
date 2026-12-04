@@ -109,9 +109,9 @@ class Device:
     last_n: int = 0
 
     def may(self, command: str) -> bool:
-        if command in ("sync", "history", "screen"):
+        if command in ("sync", "history", "screen", "changes"):
             return True
-        if command in ("text", "keys"):
+        if command in ("text", "keys", "commit", "pr"):
             return self.rights == "control"
         if command == "spawn":
             return self.rights == "control" and self.allow_spawn
