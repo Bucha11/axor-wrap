@@ -48,6 +48,35 @@
   their branches stay.
 - **A tree job completes with its result**: `{branch, base, head, stat,
   diff (≤ 200 KB), attempts, notes}`.
+## Unreleased
+
+### Added
+
+- **A session's changes, on the phone.** Three new sealed commands, carried
+  out in the session's folder with git (argv lists, output read as UTF-8 with
+  errors replaced, so a cp1251 console changes nothing):
+  - `changes {session}` (any paired device, as viewing): the branch against
+    where it left the default branch (`origin/HEAD`, else `main`/`master`); on
+    the default branch, against `HEAD` — the work not committed yet. Answered
+    with a sealed `changes` frame: `{repo, branch, base, files: [{path,
+    old_path?, status, added, removed, binary, diff, cut?}], truncated, note}`;
+    untracked files count as added; the diffs together are cut at 300 KB, with
+    a note. Not a repository: `repo: false` and a sentence in `message`.
+  - `commit {session, message, paths?}` (control rights): `git add -A` of the
+    paths (or everything), then commit; nothing to commit is refused with a
+    sentence.
+  - `pr {session, title?, body?}` (control rights): pushes the current branch
+    with `-u` (never forced; refused on the default branch: "make a branch
+    first") and runs `gh pr create`; the URL comes back. gh missing or not
+    logged in is said in one sentence.
+  git and gh run on a worker thread, never on the one that types into the
+  sessions: a slow push holds nothing up; a second commit or PR for a session
+  while one runs is answered "still working on the last one".
+  Commit and PR answer with a sealed `act` frame `{act, ok, text, sha?, url?,
+  branch?}`, put a line in the session's chat on every paired device, and post
+  a clear `audit` frame `{act, ok, device}` — the act and its outcome, never
+  the message, the paths or the URL. Ship with the control plane that takes
+  `audit` frames and shows the Changes panel.
 
 ## 0.5.10 — 2026-12-05
 
