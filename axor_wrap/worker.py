@@ -19,7 +19,9 @@ repositories it serves too, with the skills in each (``.claude/skills``): a job
 may name one of them (``"repo": <path>``) and runs there; a path it did not
 name is refused. A job may instead ask for a new folder by its name
 (``"new_folder"``), made under the projects folder (axor_wrap.folders). A job
-that names neither runs in its default repository.
+that names neither runs in its default repository. Its agents run under the
+account its owner's settings give that folder (sent with the job), and carry
+the job's mark, so none of them shows in Sessions.
 
 A tree may ask its owner after one node ("ask me after the plan",
 ``pause_after``): it waits, paused, until the console says continue or stop.
@@ -398,6 +400,27 @@ def _trial_env():  # noqa: ANN202
             os.environ[ENV_EVAL_TRIAL] = before
 
 
+def job_env(job: dict, folder: Path) -> dict[str, str]:
+    """What a job's agents start with: the job's mark, so none of them shows
+    as a session (axor_wrap.remote.registry), and each agent's account as
+    its owner's settings pick it for the folder the job runs in — the folder
+    given to an account, else the default (accounts.for_folder): the rule
+    New session follows. The plane sends the settings with the job
+    (``account_rules``); the folder is known only here (a new folder, the
+    default repository)."""
+    from axor_wrap.remote import accounts
+    from axor_wrap.remote.registry import ENV_JOB
+
+    rules = job.get("account_rules") if isinstance(job.get("account_rules"), dict) else {}
+    env = {ENV_JOB: str(job["job_id"])}
+    found = accounts.detect()
+    for agent in AGENT_BINARIES:
+        account = accounts.for_folder(agent, str(folder), rules, found)
+        if account is not None:
+            env.update(accounts.spawn_env(account))
+    return env
+
+
 class Worker:
     """``root`` is the repository a job runs in when it names none (None: a
     job must name one); ``repos`` the repositories it serves (default: root
@@ -629,19 +652,22 @@ class Worker:
                                        if k not in ("repo", "new_folder")}}
                 if kind == "skill_eval":
                     job["spec"]["repo"] = "."
-            if tree:
-                self.run_tree(job, root, self.plane_url, self.key, on_start=on_tree,
-                              ask=ask, on_note=on_note)
-            elif health:
-                with _trial_env():
-                    eval_id = self.run_health(job, root, on_health_run, self.plane_url,
-                                              self.key, on_start=on_start)
-            elif kind in SKILL_KINDS:
-                result = self.run_skill(job, root, self.plane_url, self.key)
-            else:
-                with _trial_env():
-                    eval_id = self.run(job, root, on_trial, self.plane_url, self.key,
-                                       on_start=on_start)
+            from axor_wrap.remote.accounts import job_environ
+
+            with job_environ(job_env(job, root)):
+                if tree:
+                    self.run_tree(job, root, self.plane_url, self.key, on_start=on_tree,
+                                  ask=ask, on_note=on_note)
+                elif health:
+                    with _trial_env():
+                        eval_id = self.run_health(job, root, on_health_run, self.plane_url,
+                                                  self.key, on_start=on_start)
+                elif kind in SKILL_KINDS:
+                    result = self.run_skill(job, root, self.plane_url, self.key)
+                else:
+                    with _trial_env():
+                        eval_id = self.run(job, root, on_trial, self.plane_url, self.key,
+                                           on_start=on_start)
             end = "done"
             if result is not None and result.get("returncode"):
                 end, error = "failed", f"the agent exited {result['returncode']}"

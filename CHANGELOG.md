@@ -1,5 +1,26 @@
 # Changelog
 
+## 0.5.10 — unreleased
+
+### Fixed
+
+- **A job runs under the account its folder has.** A context health check, a
+  skill eval, a tree or a skill's dry run in a folder Settings → machines
+  gives to another account (`C:\work` → `.claude-work`) ran its agents under
+  the agent's own account. The plane now sends the owner's account settings
+  with each job (`account_rules`: defaults and folders) and the worker starts
+  the job's agents with the account they pick for the folder the job runs in
+  — the closest folder given to an account, else the default — as New
+  session does (`CLAUDE_CONFIG_DIR` / `CODEX_HOME`). It is resolved on the
+  laptop, which alone knows a new folder's path and its default
+  repository's. That account's hooks are the ones the heartbeat installs.
+- **A job's own runs are not sessions.** Every agent a job starts carries
+  `AXOR_JOB` (the job's id), and its hooks record no session for the host: a
+  health check's fifteen runs no longer appear as fifteen ended rows in
+  Sessions; they are on the job's page. While a job runs in `axor-wrap
+  daemon`, what the host starts (a session from the phone, a terminal) gets
+  the daemon's own environment, not the job's account or mark.
+
 ## 0.5.8 — 2026-12-04
 
 ### Added

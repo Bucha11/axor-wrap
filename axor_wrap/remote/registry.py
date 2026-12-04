@@ -29,6 +29,10 @@ from axor_wrap.windows import IS_WINDOWS, agent_process
 
 ENV_DIR = "AXOR_HOST_DIR"
 ENV_OFF = "AXOR_REMOTE"          # AXOR_REMOTE=0: record nothing
+# set by `axor-wrap worker` for every agent a job starts (an eval's trial, a
+# health check's run, a tree's node, a skill's dry run): the job's own work,
+# shown on its page — never one of the sessions, so none is recorded
+ENV_JOB = "AXOR_JOB"
 
 # terminal anchors a hook reports: which pane / window this agent runs in
 TERMINAL_ENV = ("WEZTERM_PANE", "WEZTERM_UNIX_SOCKET", "TMUX", "TMUX_PANE",
@@ -78,8 +82,9 @@ def _status(event: HookEvent, raw_message: str) -> str:
 def record(event: HookEvent, env: dict[str, str], *, message: str = "",
            now: float | None = None) -> Path | None:
     """Write (or update) this event's session record. Best effort: returns
-    None and writes nothing when turned off or the session is unnamed."""
-    if env.get(ENV_OFF, "") in ("0", "false", "off"):
+    None and writes nothing when turned off, the session is unnamed or a
+    job's own run."""
+    if env.get(ENV_OFF, "") in ("0", "false", "off") or env.get(ENV_JOB):
         return None
     if not event.session_id or event.session_id == "unknown" or event.subagent_id:
         # a subagent's events belong to its parent session's terminal

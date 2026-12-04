@@ -285,6 +285,20 @@ def test_the_host_reports_sessions_and_their_chat(tmp_path: Path) -> None:
     assert (frame["reset"], [e["text"] for e in frame["events"]]) == (False, ["hello"])
 
 
+def test_a_jobs_own_runs_are_never_sessions(tmp_path: Path) -> None:
+    """Every agent a job starts (a health check's runs, an eval's trials)
+    carries the job's mark: none is recorded, so none is reported; a
+    session of the owner's own beside them is."""
+    for n in range(3):
+        assert registry.record(_event(session=f"trial-{n}"),
+                               {**ENV, "AXOR_JOB": "job-h"}) is None
+    registry.record(_event(session="mine"), ENV)
+    plane = _Plane()
+    _host(plane, _Runner()).tick()
+    sessions = next(f for f in plane.posted if f["type"] == "sessions")["sessions"]
+    assert [s["id"] for s in sessions] == ["claude-code:mine"]
+
+
 def test_an_unnamed_accounts_content_goes_nowhere(tmp_path: Path) -> None:
     t = tmp_path / "s.jsonl"
     _jsonl(t, [{"type": "user", "uuid": "u1", "message": {"role": "user", "content": "secret"}}])
