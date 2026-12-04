@@ -12,6 +12,7 @@ from axor_wrap.remote import accounts, profiles, registry, terminal
 from axor_wrap.remote.host import Host
 
 REAL_REPORT = accounts.report      # conftest stands it in for every other test
+REAL_TRUST = accounts.trust_folder  # and this one
 
 
 @pytest.fixture
@@ -175,3 +176,86 @@ def test_the_daemons_heartbeat_reports_the_accounts(home: Path,
                   key="k", kinds=[], machine="h-1").heartbeat()
     assert [a["id"] for a in sent[0]["accounts"]] == [
         "claude-code:.claude", "claude-code:.claude-work", "codex:.codex"]
+
+
+# ── the folder picked on the phone is trusted, the home folder refused ───────
+def test_a_spawn_marks_its_folder_trusted_in_the_accounts_own_config(
+        home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Claude Code asks "Is this a project you trust?" in a folder its config
+    has no ``projects[<path>].hasTrustDialogAccepted`` for, and nobody at the
+    laptop answers: the spawn writes that answer into the config the session
+    starts with (CLAUDE_CONFIG_DIR's .claude.json, else ~/.claude.json),
+    keeping all else. Codex: ``[projects."<path>"] trust_level``."""
+    monkeypatch.setattr(accounts, "trust_folder", REAL_TRUST)
+    monkeypatch.setattr(terminal, "backends", lambda: [])
+    api, web = tmp_path / "work" / "api", tmp_path / "work" / "web"
+    api.mkdir(parents=True)
+    web.mkdir()
+    own = {"numStartups": 3, "oauthAccount": {"emailAddress": "a@b.c"},
+           "projects": {"/elsewhere": {"allowedTools": ["Bash"], "hasTrustDialogAccepted": True}}}
+    (home / ".claude.json").write_text(json.dumps(own))
+    (home / ".claude-work" / ".claude.json").write_text(json.dumps({"userID": "w"}))
+    (home / ".codex" / "config.toml").write_text('model = "o3"\n\n[projects."/elsewhere"]\n'
+                                                 'trust_level = "untrusted"\n')
+    found = accounts.detect(home, {})
+    spawner = _Spawner()
+    host = Host(_Plane([
+        {"seq": 1, "type": "spawn", "agent": "claude-code", "cwd": str(api), "prompt": "",
+         "account": "claude-code:.claude-work"},
+        {"seq": 2, "type": "spawn", "agent": "claude-code", "cwd": str(web), "prompt": "",
+         "account": "claude-code:.claude"},
+        {"seq": 3, "type": "spawn", "agent": "codex", "cwd": str(web), "prompt": "",
+         "account": "codex:.codex"},
+        {"seq": 4, "type": "spawn", "agent": "codex", "cwd": "/elsewhere", "prompt": "",
+         "account": "codex:.codex"},
+    ]), machine="h-test", backends=[], plaintext=True, load_profiles=lambda: None,
+        load_accounts=lambda: found, isdir=lambda p: True, spawner=spawner)
+    assert [r["ok"] for r in host.poll_inbox()] == [True] * 4
+
+    work = json.loads((home / ".claude-work" / ".claude.json").read_text())
+    assert work == {"userID": "w", "projects": {str(api): {"hasTrustDialogAccepted": True}}}
+    personal = json.loads((home / ".claude.json").read_text())
+    assert personal == {**own, "projects": {**own["projects"],
+                                            str(web): {"hasTrustDialogAccepted": True}}}
+    import tomllib
+
+    codex = tomllib.loads((home / ".codex" / "config.toml").read_text())
+    assert codex == {"model": "o3", "projects": {"/elsewhere": {"trust_level": "untrusted"},
+                                                 str(web): {"trust_level": "trusted"}}}
+
+
+def test_a_missing_claude_config_is_not_made(home: Path, tmp_path: Path) -> None:
+    """No .claude.json: none is made (it is Claude Code's whole state)."""
+    REAL_TRUST("claude-code", str(tmp_path), {"CLAUDE_CONFIG_DIR": str(home / ".claude-work")})
+    REAL_TRUST("claude-code", str(tmp_path), {})
+    assert not (home / ".claude-work" / ".claude.json").exists()
+    assert not (home / ".claude.json").exists()
+
+
+def test_a_spawn_in_the_home_folder_or_a_drives_root_is_refused(
+        home: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Claude Code asks again for the home folder every time (it never records
+    that trust): a session there would wait on a prompt nobody answers."""
+    monkeypatch.setattr(accounts, "trust_folder", REAL_TRUST)
+    monkeypatch.setattr(terminal, "backends", lambda: [])
+    (home / ".claude.json").write_text("{}")
+    spawner = _Spawner()
+    host = Host(_Plane([
+        {"seq": 1, "type": "spawn", "agent": "claude-code", "cwd": str(home), "prompt": ""},
+        {"seq": 2, "type": "spawn", "agent": "claude-code", "cwd": "~", "prompt": ""},
+        {"seq": 3, "type": "spawn", "agent": "codex", "cwd": str(home) + "/", "prompt": ""},
+        {"seq": 4, "type": "spawn", "agent": "claude-code", "cwd": "/", "prompt": ""},
+    ]), machine="h-test", backends=[], plaintext=True, load_profiles=lambda: None,
+        load_accounts=lambda: [], isdir=lambda p: True, spawner=spawner)
+    for sid, cwd in (("h1", str(home)), ("p1", str(home / "api"))):
+        registry.record(parse_event("claude-code", {"hook_event_name": "UserPromptSubmit",
+                                                    "session_id": sid, "cwd": cwd}),
+                        {"HOME": str(home)})
+    # the phone leaves a session's folder out of New session when it is the home
+    assert {s["session_id"]: s["home_folder"] for s in host.snapshot()} == {
+        "h1": True, "p1": False}
+    results = host.poll_inbox()
+    assert [r["ok"] for r in results] == [False] * 4
+    assert all("pick a project folder" in r["error"] for r in results)
+    assert spawner.spawned == []
+    assert json.loads((home / ".claude.json").read_text()) == {}

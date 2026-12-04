@@ -22,8 +22,10 @@ account's folder (none for the agent's own: no override).
 """
 from __future__ import annotations
 
+import json
 import os
 import re
+import tomllib
 from pathlib import Path
 from typing import Any
 
@@ -105,6 +107,60 @@ def spawn_env(account: dict[str, Any]) -> dict[str, str]:
     if account.get("standard"):
         return {}
     return {_AGENTS[account["agent"]][1]: account["dir"]}
+
+
+def is_home_or_root(folder: str) -> bool:
+    """The home folder or the root of a drive: no project folder. Claude Code
+    never records trust for the home folder (its dialog's Yes holds for one
+    session), so a session started there waits on a prompt nobody answers."""
+    real = os.path.realpath(folder)
+    return _key(real) == _key(os.path.realpath(Path.home())) or os.path.dirname(real) == real
+
+
+def trust_folder(agent: str, folder: str, env: dict[str, str]) -> None:
+    """Record ``folder`` as trusted in the config the agent will start with,
+    as the agent's own trust prompt does when its owner answers Yes: the
+    folder picked on the phone is that answer. ``env`` is what the session
+    starts with (its account's folder, if any). Best effort: a config that
+    cannot be read or written is left alone (the agent then asks)."""
+    _, var, _ = _AGENTS[agent]
+    moved = env.get(var) or os.environ.get(var)
+    real = os.path.realpath(folder)
+    try:
+        if agent == "claude-code":
+            # Claude Code: projects[<real path, "/" on Windows>].hasTrustDialogAccepted
+            # in .claude.json — in CLAUDE_CONFIG_DIR when set, else in the home
+            path = Path(os.path.expanduser(moved or "~")) / ".claude.json"
+            text = path.read_text(encoding="utf-8")   # none: never made (it is the whole state)
+            data = json.loads(text)
+            key = real.replace("\\", "/") if os.name == "nt" else real
+            project = data.setdefault("projects", {}).setdefault(key, {})
+            if project.get("hasTrustDialogAccepted") is True:
+                return
+            project["hasTrustDialogAccepted"] = True
+            _replace(path, json.dumps(data, indent=2, ensure_ascii=False))
+        else:
+            # Codex: [projects."<path>"] trust_level = "trusted" in config.toml
+            path = Path(os.path.expanduser(moved or "~/.codex")) / "config.toml"
+            text = path.read_text(encoding="utf-8") if path.exists() else ""
+            if real in (tomllib.loads(text).get("projects") or {}):
+                return      # its owner already answered (trusted or not)
+            added = (text.rstrip("\n") + "\n\n" if text.strip() else "") \
+                + f"[projects.{json.dumps(real)}]\ntrust_level = \"trusted\"\n"
+            tomllib.loads(added)                     # still a valid config, or nothing is written
+            path.parent.mkdir(parents=True, exist_ok=True)
+            _replace(path, added)
+    except (OSError, ValueError, AttributeError):
+        return
+
+
+def _replace(path: Path, text: str) -> None:
+    """Write ``path`` whole or not at all, keeping its mode."""
+    tmp = path.with_name(f".{path.name}.axor-{os.getpid()}")
+    tmp.write_text(text, encoding="utf-8")
+    if path.exists():
+        os.chmod(tmp, path.stat().st_mode & 0o777)
+    os.replace(tmp, path)
 
 
 def by_id(account_id: str, agent: str, accounts: list[dict[str, Any]]) -> dict[str, Any]:
