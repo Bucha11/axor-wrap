@@ -1,5 +1,71 @@
 # Changelog
 
+## 0.5.9 — unreleased
+
+### Changed
+
+- **A session that finished its turn no longer "waits for you".** Its status
+  was `waiting` whether the agent ended a turn or asked its person something,
+  so every idle session showed amber on the phone and pushed. Now a session
+  is `done` when a turn ended or it started (Stop, SessionStart, Claude Code's
+  `idle_prompt` notification), and `asks` only on an explicit prompt: an
+  `elicitation_dialog` / `elicitation_url_dialog` / `agent_needs_input`
+  notification, a permission prompt for `AskUserQuestion` or `ExitPlanMode`,
+  or a PreToolUse of either tool. Other permission prompts stay `permission`.
+  A last message that ends in a question is not a prompt. Pushes go out for
+  `asks` and `permission` only; `done` pushes nothing. Ship with the control
+  plane that knows these statuses.
+
+### Added
+
+- **Each session says what it is about.** Two sessions in one folder looked
+  the same on the phone. A session now carries a `topic`: its pane's title,
+  which Claude Code sets to the session's topic ("✳ WSS-5372" → "WSS-5372",
+  the leading status glyph stripped; WezTerm and tmux), else its transcript's
+  latest summary line, else its first prompt (80 characters at most). Looked
+  for again every 10 s; a session of an unrecognised profile carries none. It
+  also carries `started`.
+
+- **The heartbeat says each account's own skills.** Every agent account it
+  reports (`~/.claude`, each `~/.claude-*`, `CLAUDE_CONFIG_DIR`, `~/.codex`,
+  `CODEX_HOME`) now carries `skills`: the names of the folders with a
+  `SKILL.md` in that account's `skills` folder — the skills every repository's
+  sessions of that account get. The Control Plane's Skills page lists them
+  first, per account, before the picked repository's own. Names only, never a
+  path.
+
+### Fixed
+
+- **A background task's notice no longer shows as the person's message.** What
+  Claude Code itself puts in the user's turn — a monitor's or background task's
+  `<task-notification>` — reaches the phone's chat as one short line ("Monitor
+  event: …: job build_image: success"), and a `<system-reminder>` not at all.
+
+- **A job runs under the account its folder has.** A context health check, a
+  skill eval, a tree or a skill's dry run in a folder Settings → machines
+  gives to another account (`C:\work` → `.claude-work`) ran its agents under
+  the agent's own account. The plane now sends the owner's account settings
+  with each job (`account_rules`: defaults and folders) and the worker starts
+  the job's agents with the account they pick for the folder the job runs in
+  — the closest folder given to an account, else the default — as New
+  session does (`CLAUDE_CONFIG_DIR` / `CODEX_HOME`). It is resolved on the
+  laptop, which alone knows a new folder's path and its default
+  repository's. That account's hooks are the ones the heartbeat installs.
+- **A job's own runs are not sessions.** Every agent a job starts carries
+  `AXOR_JOB` (the job's id), and its hooks record no session for the host: a
+  health check's fifteen runs no longer appear as fifteen ended rows in
+  Sessions; they are on the job's page. While a job runs in `axor-wrap
+  daemon`, what the host starts (a session from the phone, a terminal) gets
+  the daemon's own environment, not the job's account or mark.
+
+- **A skill turned off is refused wherever it lives.** The hooks refused
+  reading or running a turned-off skill's files only under `.claude/skills`
+  or `.codex/skills` written with `/`. A second account's own skills
+  (`~/.claude-work/skills/<name>`), a plugin's
+  (`~/.claude/plugins/…/skills/<name>`) and Windows paths
+  (`C:\Users\…\.claude\skills\<name>`) are refused too now.
+
+
 ## 0.5.8 — 2026-12-04
 
 ### Added

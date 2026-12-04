@@ -79,11 +79,10 @@ class Backend(Protocol):
 
 
 def default_runner(argv: Sequence[str], env: dict[str, str] | None = None) -> str:
-    import os
-
+    from axor_wrap.remote.accounts import own_environ
     from axor_wrap.windows import CREATE_NO_WINDOW, IS_WINDOWS
 
-    full = {**os.environ, **(env or {})}
+    full = {**own_environ(), **(env or {})}
     # Windows: what the CLI prints is UTF-8 whatever the console's code page,
     # and a host with no console of its own opens no window for it
     extra: dict[str, Any] = {"encoding": "utf-8", "errors": "replace",
@@ -148,6 +147,17 @@ class WezTerm:
         except (TerminalError, ValueError):
             return False
         return any(str(p.get("pane_id")) == pane.ref for p in panes if isinstance(p, dict))
+
+    def title(self, pane: Pane) -> str:
+        """The pane's title: Claude Code sets it to the session's topic."""
+        import json
+
+        try:
+            panes = json.loads(self._cli(pane, "list", "--format", "json") or "[]")
+        except (TerminalError, ValueError):
+            return ""
+        return next((str(p.get("title") or "") for p in panes
+                     if isinstance(p, dict) and str(p.get("pane_id")) == pane.ref), "")
 
     def foreground(self, pane: Pane) -> str:
         import json

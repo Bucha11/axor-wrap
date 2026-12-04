@@ -14,14 +14,15 @@ folder (``CLAUDE_CONFIG_DIR=~/.claude-work``); Codex the same with
 An account's id is its agent and its folder's name (``claude-code:.claude``,
 ``claude-code:.claude-work``); its suggested name is what the folder's name
 says (``.claude`` → personal, ``.claude-work`` → work). The heartbeat reports
-id, agent, name and whether it is the agent's own folder — never a path, a key
-or an email. A session belongs to the account whose folder its hooks saw
+id, agent, name, whether it is the agent's own folder and the names of the
+skills in its skills folder — never a path, a key or an email. A session belongs to the account whose folder its hooks saw
 (``claude_config_dir`` / ``codex_home``, axor_wrap.remote.profiles.inputs); a
 new session from the phone names an account by id and starts with that
 account's folder (none for the agent's own: no override).
 """
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import re
@@ -85,8 +86,14 @@ def detect(home: Path | None = None, env: dict[str, str] | None = None) -> list[
 
 
 def wire(accounts: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """What the heartbeat says of them: no folder."""
-    return [{k: a[k] for k in ("id", "agent", "name", "standard")} for a in accounts]
+    """What the heartbeat says of them: no folder — and the names of the skills
+    in the account's own skills folder (``~/.claude/skills``,
+    ``$CLAUDE_CONFIG_DIR/skills``, ``$CODEX_HOME/skills``), which every
+    repository's sessions of that account get."""
+    from axor_wrap.worker import skills_under
+
+    return [{**{k: a[k] for k in ("id", "agent", "name", "standard")},
+             "skills": skills_under(Path(a["dir"]) / "skills")} for a in accounts]
 
 
 def of_session(agent: str, inputs: dict[str, str],
@@ -109,6 +116,66 @@ def spawn_env(account: dict[str, Any]) -> dict[str, str]:
     return {_AGENTS[account["agent"]][1]: account["dir"]}
 
 
+def for_folder(agent: str, folder: str, rules: dict[str, Any],
+               accounts: list[dict[str, Any]]) -> dict[str, Any] | None:
+    """The account work in ``folder`` runs under, as its owner set it in the
+    console (``{"defaults": {agent: id}, "folders": [{"path", "account"}]}``):
+    the closest folder given to one of the agent's accounts, else the
+    agent's default, else its own folder — the rule New session follows."""
+    mine = {a["id"]: a for a in accounts if a["agent"] == agent}
+    want = _key(folder)
+    best: dict[str, Any] | None = None
+    for f in rules.get("folders") or []:
+        if not isinstance(f, dict) or f.get("account") not in mine \
+                or not isinstance(f.get("path"), str):
+            continue
+        base = _key(f["path"])
+        if (want == base or want.startswith(base.rstrip(os.sep) + os.sep)) \
+                and (best is None or len(base) > len(_key(best["path"]))):
+            best = f
+    if best is not None:
+        return mine[best["account"]]
+    chosen = (rules.get("defaults") or {}).get(agent)
+    return mine.get(chosen) or next((a for a in mine.values() if a["standard"]),
+                                    next(iter(mine.values()), None))
+
+
+# what a job of `axor-wrap worker` set in this process's environment for the
+# agents it starts, each with what it was before (None: not set): the
+# daemon's sessions host runs in this process too, and a session opened from
+# the phone meanwhile is not the job's
+_JOB_SET: dict[str, str | None] = {}
+
+
+@contextlib.contextmanager
+def job_environ(env: dict[str, str]):  # noqa: ANN201
+    """``env`` in this process's environment while a job runs: the eval
+    runners start its agents with the environment they find."""
+    _JOB_SET.update({k: os.environ.get(k) for k in env if k not in _JOB_SET})
+    os.environ.update(env)
+    try:
+        yield
+    finally:
+        for k in env:
+            before = _JOB_SET.pop(k, None)
+            if before is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = before
+
+
+def own_environ() -> dict[str, str]:
+    """This process's environment without what a running job set in it: what
+    anything else it starts (a session from the phone, a terminal) gets."""
+    out = dict(os.environ)
+    for k, before in _JOB_SET.items():
+        if before is None:
+            out.pop(k, None)
+        else:
+            out[k] = before
+    return out
+
+
 def is_home_or_root(folder: str) -> bool:
     """The home folder or the root of a drive: no project folder. Claude Code
     never records trust for the home folder (its dialog's Yes holds for one
@@ -124,7 +191,7 @@ def trust_folder(agent: str, folder: str, env: dict[str, str]) -> None:
     starts with (its account's folder, if any). Best effort: a config that
     cannot be read or written is left alone (the agent then asks)."""
     _, var, _ = _AGENTS[agent]
-    moved = env.get(var) or os.environ.get(var)
+    moved = env.get(var) or own_environ().get(var)
     real = os.path.realpath(folder)
     try:
         if agent == "claude-code":

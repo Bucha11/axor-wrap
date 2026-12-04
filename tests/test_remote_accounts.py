@@ -46,9 +46,32 @@ def test_every_claude_config_folder_is_an_account(home: Path, tmp_path: Path) ->
     assert [a["name"] for a in found] == ["personal", "work", "rogii-claude", "personal"]
     assert [a["standard"] for a in found] == [True, False, False, True]
     # the heartbeat says no folder, no email, no key
-    assert set(accounts.wire(found)[1]) == {"id", "agent", "name", "standard"}
+    assert set(accounts.wire(found)[1]) == {"id", "agent", "name", "standard", "skills"}
     # CLAUDE_CONFIG_DIR naming a folder already found is not a second account
     assert len(accounts.detect(home, {"CLAUDE_CONFIG_DIR": str(home / ".claude-work")})) == 3
+
+
+def test_each_account_says_the_skills_in_its_own_folder(home: Path, tmp_path: Path) -> None:
+    def skill(folder: Path, name: str, md: str = "SKILL.md") -> None:
+        (folder / "skills" / name).mkdir(parents=True)
+        (folder / "skills" / name / md).write_text(f"# {name}")
+
+    skill(home / ".claude", "test-first")
+    skill(home / ".claude", "review")
+    skill(home / ".claude", "notes", md="README.md")     # no SKILL.md: not a skill
+    (home / ".claude" / "skills" / ".hidden").mkdir()
+    skill(home / ".claude-work", "jira-triage")
+    skill(home / ".codex", "lint-fix")
+    elsewhere = tmp_path / "rogii-claude"
+    skill(elsewhere, "release-notes")
+    said = {a["id"]: a["skills"] for a in accounts.wire(
+        accounts.detect(home, {"CLAUDE_CONFIG_DIR": str(elsewhere)}))}
+    assert said == {"claude-code:.claude": ["review", "test-first"],
+                    "claude-code:.claude-work": ["jira-triage"],
+                    "claude-code:rogii-claude": ["release-notes"],
+                    "codex:.codex": ["lint-fix"]}
+    # and the heartbeat carries them
+    assert {a["id"]: a["skills"] for a in REAL_REPORT()}["claude-code:.claude"] == ["review", "test-first"]
 
 
 def test_a_session_belongs_to_the_account_its_hooks_saw(home: Path) -> None:

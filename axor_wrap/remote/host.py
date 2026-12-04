@@ -31,6 +31,7 @@ from typing import Any
 from axor_wrap.remote import accounts as accounts_mod
 from axor_wrap.remote import devices as devices_mod
 from axor_wrap.remote import e2e, profiles, registry, spawn, terminal
+from axor_wrap.remote import transcript as transcript_mod
 from axor_wrap.remote.transcript import Reader
 from axor_wrap.windows import machine_traits
 
@@ -38,6 +39,7 @@ HEARTBEAT_S = 15.0
 HEARTBEAT_RETRY_S = 5.0     # after a heartbeat the plane did not take
 ALIVE_TTL_S = 10.0     # how long "this pane still answers" is trusted
 ACCOUNTS_S = 30.0      # how long the accounts found on disk are trusted
+TOPIC_TTL_S = 10.0     # how long a session's topic (its pane's title, its transcript) is trusted
 TICK_S = 1.0
 INBOX_WAIT_S = 20
 MAX_FRAMES = 200
@@ -97,6 +99,7 @@ class Host:
         self._last_snapshot: tuple[list[dict[str, Any]], list[str]] | None = None
         self.inbox_after = 0
         self._alive: dict[terminal.Pane, tuple[float, bool]] = {}
+        self._topics: dict[str, tuple[float, str]] = {}     # session id -> (when, topic)
         self.spawner = spawner or spawn.Spawner(self.backends)
         # (pane, anchors) of the sessions here, most recently used first
         self.recent: list[tuple[terminal.Pane | None, dict[str, str]]] = []
@@ -122,7 +125,7 @@ class Host:
         self._boot: str | None = None
         self._stale = False
         # the status each session had at the last tick: a push goes out when
-        # one turns to waiting / permission, not while it stays there
+        # one turns to asks / permission, not while it stays there
         self._statuses: dict[str, str] | None = None
         self._local_minutes: Callable[[], int] = lambda: (
             time.localtime().tm_hour * 60 + time.localtime().tm_min)
@@ -202,6 +205,10 @@ class Host:
                 "last_tool": rec.get("last_tool", ""),
                 "terminal": pane.backend if pane else "",
                 "controllable": pane is not None and prof is not None,
+                # content: an unrecognised profile's session passes none
+                "topic": self._topic(sid, agent, pane, rec.get("transcript_path", ""))
+                if prof is not None else "",
+                "started": _iso(float(rec.get("started") or 0)),
                 "updated": _iso(float(rec.get("updated") or 0)),
                 "_transcript": rec.get("transcript_path", ""),
             })
@@ -216,6 +223,22 @@ class Host:
         if self._accounts is None or now - self._accounts[0] > ACCOUNTS_S:
             self._accounts = (now, self._load_accounts())
         return self._accounts[1]
+
+    def _topic(self, sid: str, agent: str, pane: terminal.Pane | None, transcript: str) -> str:
+        """What tells a session from another in the same folder: its pane's
+        title (Claude Code's topic), else its transcript's summary or first
+        prompt. Looked for again every TOPIC_TTL_S."""
+        now = self._clock()
+        seen = self._topics.get(sid)
+        if seen is not None and now - seen[0] <= TOPIC_TTL_S:
+            return seen[1]
+        named = ""
+        backend = self._backend(pane) if pane is not None else None
+        if backend is not None and hasattr(backend, "title"):
+            named = transcript_mod.pane_topic(backend.title(pane))
+        found = named or (transcript_mod.topic(transcript, agent) if transcript else "")
+        self._topics[sid] = (now, found)
+        return found
 
     def _live_pane(self, anchors: dict[str, str]) -> terminal.Pane | None:
         """The best channel that still answers (docs/mobile-app-v0.2.md
@@ -300,8 +323,9 @@ class Host:
                 frames.append({"type": "screen", "session": sid, "text": text})
         return self.emit(frames)
 
-    # ── push: a session turned to wait for its person ────────────────────────
-    _NOTICE = {"waiting": ("session_waiting", "Waits for you"),
+    # ── push: a session turned to ask its person something ───────────────────
+    # (a turn that ended — `done` — pushes nothing: no category for it yet)
+    _NOTICE = {"asks": ("session_waiting", "Waits for you"),
                "permission": ("session_permission", "Asks for permission")}
 
     def _notify_turns(self, sessions: list[dict[str, Any]]) -> None:

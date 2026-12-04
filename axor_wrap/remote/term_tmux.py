@@ -78,6 +78,14 @@ class Tmux:
             return False
         return out.strip() == pane.ref
 
+    def title(self, pane: Pane) -> str:
+        """The pane's title: Claude Code sets it to the session's topic."""
+        try:
+            return self._tmux(self.socket(pane), "display-message", "-p", "-t", pane.ref,
+                              "#{pane_title}").strip()
+        except TerminalError:
+            return ""
+
     def foreground(self, pane: Pane) -> str:
         return self._tmux(self.socket(pane), "display-message", "-p", "-t", pane.ref,
                           "#{pane_current_command}").strip()

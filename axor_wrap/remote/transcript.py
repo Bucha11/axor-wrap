@@ -21,6 +21,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 from dataclasses import dataclass
 from typing import Any
 
@@ -66,6 +67,23 @@ def _event(eid: str, role: str, text: str, ts: str, tool: str = "",
             "is_error": is_error, "ts": ts}
 
 
+_NOTE = re.compile(r"<(summary|event|status|result)>(.*?)</\1>", re.S)
+
+
+def _notice(text: str) -> str | None:
+    """What Claude Code put in the user's turn itself (a background task's or
+    a monitor's ``<task-notification>``, a ``<system-reminder>``): one short
+    line for the chat, not the person's words. None: it is the person's."""
+    if text.startswith("<system-reminder>"):
+        return ""
+    if not text.startswith("<task-notification>"):
+        return None
+    parts = {k: " ".join(v.split()) for k, v in _NOTE.findall(text)}
+    said = parts.get("summary") or parts.get("status") or "a background task"
+    more = parts.get("event") or parts.get("result") or ""
+    return _cut(f"{said}: {more}" if more else said, 300)
+
+
 def claude_events(line: dict[str, Any]) -> list[dict[str, Any]]:
     kind = line.get("type")
     if kind not in ("user", "assistant") or line.get("isSidechain") or line.get("isMeta"):
@@ -80,6 +98,9 @@ def claude_events(line: dict[str, Any]) -> list[dict[str, Any]]:
         text = content.strip()
         if not text or text.startswith("<command-") or text.startswith("<local-command"):
             return []
+        note = _notice(text) if kind == "user" else None
+        if note is not None:
+            return [_event(uid, "tool", note, ts, "notification")] if note else []
         return [_event(uid, kind, text, ts)]
     out: list[dict[str, Any]] = []
     for n, block in enumerate(content if isinstance(content, list) else []):
@@ -88,7 +109,12 @@ def claude_events(line: dict[str, Any]) -> list[dict[str, Any]]:
         eid = f"{uid}:{n}"
         btype = block.get("type")
         if btype == "text" and str(block.get("text", "")).strip():
-            out.append(_event(eid, kind, str(block["text"]).strip(), ts))
+            text = str(block["text"]).strip()
+            note = _notice(text) if kind == "user" else None
+            if note is None:
+                out.append(_event(eid, kind, text, ts))
+            elif note:
+                out.append(_event(eid, "tool", note, ts, "notification"))
         elif btype == "tool_use":
             name = str(block.get("name") or "tool")
             out.append(_event(eid, "tool", _tool_summary(name, block.get("input")), ts, name))
@@ -124,6 +150,51 @@ def codex_events(line: dict[str, Any], at: int) -> list[dict[str, Any]]:
             out = out.get("content") or json.dumps(out)
         return [_event(f"{eid}:out", "tool_result", str(out or ""), ts)]
     return []
+
+
+TOPIC_READ = 256 * 1024          # the head (first prompt) and tail (latest summary) read
+TOPIC_LEN = 80
+# what an agent's pane is called before it has a topic of its own
+_UNTITLED = {"", "claude", "claude code", "codex", "node"}
+
+
+def pane_topic(title: str) -> str:
+    """A pane title as a topic: "✳ WSS-5372" → "WSS-5372" (the leading status
+    glyph — ✳, ◐, a spinner — stripped); "" for a title that is no topic."""
+    text = re.sub(r"^[\W_]+", "", title.strip()).strip()
+    return "" if text.lower() in _UNTITLED else _cut(" ".join(text.split()), TOPIC_LEN)
+
+
+def topic(path: str, agent: str) -> str:
+    """A session's topic from its transcript: Claude Code's latest summary
+    line, else the first prompt; "" when there is neither."""
+    try:
+        with open(path, "rb") as f:
+            head = f.read(TOPIC_READ)
+            size = os.fstat(f.fileno()).st_size
+            f.seek(max(size - TOPIC_READ, len(head)))
+            tail = f.read(TOPIC_READ)
+    except OSError:
+        return ""
+    lines = []
+    for chunk in (head, tail):
+        for raw in chunk.split(b"\n"):
+            try:
+                line = json.loads(raw)
+            except ValueError:
+                continue                 # a cut line at a chunk's edge
+            if isinstance(line, dict):
+                lines.append(line)
+    summary = next((str(ln["summary"]) for ln in reversed(lines)
+                    if ln.get("type") == "summary" and ln.get("summary")), "")
+    text = summary
+    if not text:
+        for n, line in enumerate(lines):
+            events = claude_events(line) if agent == "claude-code" else codex_events(line, n)
+            text = next((e["text"] for e in events if e["role"] == "user"), "")
+            if text:
+                break
+    return _cut(" ".join(text.split()), TOPIC_LEN)
 
 
 def cursor_at(path: str, offset: int) -> str:
