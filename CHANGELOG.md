@@ -10,7 +10,9 @@
   takes `after: <cursor>` and reads from that offset (a seek, not a re-parse):
   opening a 32 MB transcript's chat again reads the few new lines. A cursor
   that no longer fits the file (rewritten, shorter, another file) or is more
-  than 2 MB behind gets the newest events with `reset`, as before.
+  than 2 MB behind gets the newest events with `reset`, as before. The chat
+  frame answering `history` carries the command's `id`, so the phone can tell
+  it from the tick's chat frames.
 
 ### Fixed
 

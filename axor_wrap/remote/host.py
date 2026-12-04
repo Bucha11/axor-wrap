@@ -546,7 +546,11 @@ class Host:
                                     for s in self.snapshot()]},
                       {"type": "result", "ref": seq, **echo, "ok": True, "error": None}]
         elif kind == "history":
-            frames = self._history(str(command.get("session") or ""), command.get("after"))
+            # the chat answering it names the command too: the phone tells it
+            # from the tick's chat frames, which it holds until the answer is in
+            frames = [{**f, **echo} if f["type"] == "chat" else f
+                      for f in self._history(str(command.get("session") or ""),
+                                             command.get("after"))]
             frames.append({"type": "result", "ref": seq, **echo, "ok": True, "error": None})
         else:
             frames = [{**self.handle({**command, "seq": seq}), **echo}]

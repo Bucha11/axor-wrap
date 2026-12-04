@@ -366,12 +366,13 @@ def _line(n: int) -> str:
 
 def _history(host: Host, plane: Plane, phone: Phone, after: object = None) -> dict:
     plane.posted.clear()
-    command = {"type": "history", "session": "claude-code:s1"}
+    command = {"type": "history", "session": "claude-code:s1", "id": "c-h"}
     if after is not None:
         command["after"] = after
     plane.commands = [phone.send(command)]
     host.poll_inbox()
     (chat,) = [f for f in phone.read(plane.posted) if f["type"] == "chat"]
+    assert chat.pop("id") == "c-h"          # the answer names the command it answers
     return chat
 
 
