@@ -122,7 +122,7 @@ class Host:
         self._boot: str | None = None
         self._stale = False
         # the status each session had at the last tick: a push goes out when
-        # one turns to waiting / permission, not while it stays there
+        # one turns to asks / permission, not while it stays there
         self._statuses: dict[str, str] | None = None
         self._local_minutes: Callable[[], int] = lambda: (
             time.localtime().tm_hour * 60 + time.localtime().tm_min)
@@ -300,8 +300,9 @@ class Host:
                 frames.append({"type": "screen", "session": sid, "text": text})
         return self.emit(frames)
 
-    # ── push: a session turned to wait for its person ────────────────────────
-    _NOTICE = {"waiting": ("session_waiting", "Waits for you"),
+    # ── push: a session turned to ask its person something ───────────────────
+    # (a turn that ended — `done` — pushes nothing: no category for it yet)
+    _NOTICE = {"asks": ("session_waiting", "Waits for you"),
                "permission": ("session_permission", "Asks for permission")}
 
     def _notify_turns(self, sessions: list[dict[str, Any]]) -> None:

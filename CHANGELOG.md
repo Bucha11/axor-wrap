@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.5.9 — unreleased
+
+### Changed
+
+- **A session that finished its turn no longer "waits for you".** Its status
+  was `waiting` whether the agent ended a turn or asked its person something,
+  so every idle session showed amber on the phone and pushed. Now a session
+  is `done` when a turn ended or it started (Stop, SessionStart, Claude Code's
+  `idle_prompt` notification), and `asks` only on an explicit prompt: an
+  `elicitation_dialog` / `elicitation_url_dialog` / `agent_needs_input`
+  notification, a permission prompt for `AskUserQuestion` or `ExitPlanMode`,
+  or a PreToolUse of either tool. Other permission prompts stay `permission`.
+  A last message that ends in a question is not a prompt. Pushes go out for
+  `asks` and `permission` only; `done` pushes nothing. Ship with the control
+  plane that knows these statuses.
 ## 0.5.8 — 2026-12-04
 
 ### Added

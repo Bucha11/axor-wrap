@@ -490,7 +490,7 @@ def test_a_session_that_turns_to_wait_pushes_a_notice_only_its_phone_reads(
     Devices().add(Device(id=phone.id, label="iPhone", pub=phone.pub))
     host.tick()                                  # the first look: no notice
     assert plane.notices == []
-    _turn(tmp_path, "Notification", "Claude needs your permission to use Bash")
+    _turn(tmp_path, "Notification", "permission_prompt Claude needs your permission to use Bash")
     host.tick()
     (notice,) = plane.notices
     assert (notice["device"], notice["kind"]) == (phone.id, "session_permission")
@@ -502,9 +502,17 @@ def test_a_session_that_turns_to_wait_pushes_a_notice_only_its_phone_reads(
     assert inner["url"] == "/#/sessions/h-test/claude-code%3As1"
     host.tick()                                  # still waiting: said once
     assert len(plane.notices) == 1
-    _turn(tmp_path, "Stop")
+    _turn(tmp_path, "Stop")                      # a turn that ended asks nothing: no push
+    host.tick()
+    assert len(plane.notices) == 1
+    _turn(tmp_path, "Notification", "idle_prompt Claude is waiting for your input")
+    host.tick()
+    assert len(plane.notices) == 1
+    _turn(tmp_path, "Notification", "elicitation_dialog Claude Code needs your input")
     host.tick()
     assert [n["kind"] for n in plane.notices] == ["session_permission", "session_waiting"]
+    inner = e2e.open_sealed(phone.key, e2e.H2P, MACHINE, phone.id, plane.notices[1]["sealed"])
+    assert inner["title"] == "Waits for you · api"
 
 
 def test_a_profiles_quiet_hours_hold_its_notices(tmp_path: Path) -> None:
@@ -520,7 +528,7 @@ def test_a_profiles_quiet_hours_hold_its_notices(tmp_path: Path) -> None:
     phone = Phone(host.host_key.public_b64())
     Devices().add(Device(id=phone.id, label="iPhone", pub=phone.pub))
     host.tick()
-    _turn(tmp_path, "Stop")
+    _turn(tmp_path, "Notification", "elicitation_dialog Claude Code needs your input")
     host.tick()
     assert plane.notices == []
     assert profiles.notify_now("22:00-08:00", 23 * 60) and profiles.notify_now("22:00-08:00", 60)

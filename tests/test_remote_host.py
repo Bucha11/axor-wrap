@@ -69,10 +69,42 @@ def test_status_follows_the_session() -> None:
     assert registry.load_all(now=4.0)[0]["status"] == "permission"
     registry.record(_event("Stop"), ENV, now=5.0)
     rec = registry.load_all(now=6.0)[0]
-    assert (rec["status"], rec["last_tool"]) == ("waiting", "")
+    assert (rec["status"], rec["last_tool"]) == ("done", "")
     registry.record(_event("SessionEnd"), ENV, now=7.0)
     assert registry.load_all(now=8.0)[0]["status"] == "ended"
     assert registry.load_all(now=7.0 + 601) == []        # ended long ago: gone
+
+
+# real Notification payloads: Claude Code sends `notification_type` and `message`
+@pytest.mark.parametrize(("ntype", "message", "status"), [
+    ("permission_prompt", "Claude needs your permission to use Bash", "permission"),
+    ("permission_prompt", "Claude needs your permission to use AskUserQuestion", "asks"),
+    ("permission_prompt", "Claude needs your permission to use ExitPlanMode", "asks"),
+    ("elicitation_dialog", "Claude Code needs your input", "asks"),
+    ("elicitation_url_dialog", "An MCP server needs your input", "asks"),
+    ("idle_prompt", "Claude is waiting for your input", "done"),
+    ("auth_success", "Signed in", "working"),          # not a question: the status stays
+])
+def test_only_an_explicit_prompt_asks(ntype: str, message: str, status: str) -> None:
+    registry.record(_event("UserPromptSubmit"), ENV, now=1.0)
+    registry.record(_event("Notification"), ENV, message=f"{ntype} {message}", now=2.0)
+    assert registry.load_all(now=3.0)[0]["status"] == status
+
+
+def test_a_turn_that_ended_or_started_is_done_not_asking() -> None:
+    registry.record(_event("SessionStart"), ENV, now=1.0)
+    assert registry.load_all(now=2.0)[0]["status"] == "done"
+    registry.record(_event("UserPromptSubmit"), ENV, now=3.0)
+    # the last message ends in a question: still only a turn that ended
+    registry.record(_event("Stop", last_assistant_message="Shall I go on?"), ENV, now=4.0)
+    assert registry.load_all(now=5.0)[0]["status"] == "done"
+
+
+def test_a_question_tool_asks_until_it_is_answered() -> None:
+    registry.record(_event("PreToolUse", tool_name="AskUserQuestion"), ENV, now=1.0)
+    assert registry.load_all(now=2.0)[0]["status"] == "asks"
+    registry.record(_event("PostToolUse", tool_name="AskUserQuestion"), ENV, now=3.0)
+    assert registry.load_all(now=4.0)[0]["status"] == "working"
 
 
 def test_subagents_and_opt_out_record_nothing() -> None:
@@ -90,6 +122,7 @@ def test_a_notification_is_recorded_but_never_reaches_the_sidecar(
     monkeypatch.setattr(client, "decide", no_sidecar)
     monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps({
         "hook_event_name": "Notification", "session_id": "s9", "cwd": "/x",
+        "notification_type": "permission_prompt",
         "message": "Claude needs your permission to use Bash"})))
     assert client.hook_main("claude-code") == 0
     assert capsys.readouterr().out == ""

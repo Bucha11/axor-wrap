@@ -37,15 +37,17 @@ TERMINAL_ENV = ("WEZTERM_PANE", "WEZTERM_UNIX_SOCKET", "TMUX", "TMUX_PANE",
                 "ALACRITTY_WINDOW_ID", "WT_SESSION", "TERMINAL_EMULATOR",
                 "AXOR_SESSION")
 
-# event kind -> what the phone shows
+# event kind -> what the phone shows: `done` is a turn that ended (or a
+# session that started) with nothing asked; `asks` / `permission` are the
+# agent asking its person something, explicitly — a dialog on screen
 _STATUS = {
-    "session_start": "waiting",
+    "session_start": "done",
     "prompt": "working",
     "pre_tool": "working",
     "post_tool": "working",
     "subagent_start": "working",
     "subagent_stop": "working",
-    "stop": "waiting",
+    "stop": "done",
     "session_end": "ended",
 }
 _SAFE = re.compile(r"[^A-Za-z0-9_.-]")
@@ -67,11 +69,32 @@ def _path(agent: str, session_id: str) -> Path:
     return sessions_dir() / f"{_SAFE.sub('_', agent)}-{_SAFE.sub('_', session_id)}.json"
 
 
+# Claude Code's tools that put a question to the person: a question with
+# choices, a plan to approve
+_ASKING_TOOLS = ("AskUserQuestion", "ExitPlanMode")
+# Claude Code's Notification hook, by `notification_type`: a dialog that waits
+# for an answer, or the idle reminder after a turn ended. Any other type
+# (auth_success, elicitation_complete, …) leaves the status as it is.
+_NOTICE_STATUS = {
+    "permission_prompt": "permission",
+    "worker_permission_prompt": "permission",
+    "elicitation_dialog": "asks",
+    "elicitation_url_dialog": "asks",
+    "agent_needs_input": "asks",
+    "idle_prompt": "done",
+}
+
+
 def _status(event: HookEvent, raw_message: str) -> str:
+    """``raw_message``: a notification's ``"<notification_type> <message>"``."""
     if event.kind == "notification":
-        # Claude Code's Notification hook: asking for a permission, or idle
-        text = raw_message.lower()
-        return "permission" if "permission" in text or "approve" in text else "waiting"
+        kind, _, text = raw_message.partition(" ")
+        status = _NOTICE_STATUS.get(kind, "")
+        if status == "permission" and any(t in text for t in _ASKING_TOOLS):
+            return "asks"       # "Claude needs your permission to use AskUserQuestion"
+        return status
+    if event.kind == "pre_tool" and event.tool in _ASKING_TOOLS:
+        return "asks"
     return _STATUS.get(event.kind, "")
 
 
@@ -100,7 +123,7 @@ def record(event: HookEvent, env: dict[str, str], *, message: str = "",
         "transcript_path": event.transcript_path or old.get("transcript_path", ""),
         "status": status,
         "last_tool": event.tool if event.kind == "pre_tool" else
-        ("" if status in ("waiting", "ended") else old.get("last_tool", "")),
+        ("" if status in ("done", "ended") else old.get("last_tool", "")),
         "terminal": _anchors(env) or old.get("terminal", {}),
         "profile_inputs": profiles.inputs(env) if event.kind in (
             "session_start", "prompt", "pre_tool") or not old.get("profile_inputs")
