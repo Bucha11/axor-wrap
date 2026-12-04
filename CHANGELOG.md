@@ -21,6 +21,9 @@
     with `-u` (never forced; refused on the default branch: "make a branch
     first") and runs `gh pr create`; the URL comes back. gh missing or not
     logged in is said in one sentence.
+  git and gh run on a worker thread, never on the one that types into the
+  sessions: a slow push holds nothing up; a second commit or PR for a session
+  while one runs is answered "still working on the last one".
   Commit and PR answer with a sealed `act` frame `{act, ok, text, sha?, url?,
   branch?}`, put a line in the session's chat on every paired device, and post
   a clear `audit` frame `{act, ok, device}` — the act and its outcome, never

@@ -6,6 +6,8 @@ import json
 import os
 import subprocess
 import sys
+import threading
+import time
 from pathlib import Path
 
 import pytest
@@ -16,7 +18,7 @@ from axor_wrap.agents.events import parse_event  # noqa: E402
 from axor_wrap.remote import changes, registry  # noqa: E402
 from axor_wrap.remote.devices import Device, Devices  # noqa: E402
 from axor_wrap.remote.host import Host  # noqa: E402
-from tests.test_remote_e2e import MACHINE, Phone, Plane  # noqa: E402
+from tests.test_remote_e2e import MACHINE, Phone, Plane, Runner, Wez  # noqa: E402
 
 SID = "claude-code:s1"
 
@@ -205,10 +207,16 @@ def _host(tmp_path: Path, cwd: Path, rights: str = "control") -> tuple[Host, Pho
     return host, phone, plane
 
 
+def _workers() -> list[threading.Thread]:
+    return [t for t in threading.enumerate() if t.name.startswith("axor-git-")]
+
+
 def _ask(host: Host, phone: Phone, plane: Plane, command: dict, seq: int = 1) -> list[dict]:
     plane.posted.clear()
     plane.commands = [phone.send({"session": SID, "id": f"c{seq}", **command}, seq)]
     host.poll_inbox()
+    for t in _workers():          # git runs on a worker thread; its answer comes after
+        t.join(30)
     return phone.read(plane.posted)
 
 
@@ -264,3 +272,53 @@ def test_a_view_only_device_may_read_the_changes_but_not_commit_or_open_a_pr(
         assert f"this device may not {command['type']} here" in got["error"]
         assert not [f for f in plane.posted if f["type"] == "audit"]
     assert git(r, "log", "--format=%s").split() == ["first"]
+
+
+@pytest.mark.skipif(os.name == "nt", reason="the fake gh is a script with a shebang")
+def test_a_slow_pr_never_holds_up_typing_into_another_session(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    r = repo(tmp_path)
+    git(r, "checkout", "-q", "-b", "feat")
+    release = tmp_path / "release"
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    gh = bin_dir / "gh"
+    gh.write_text(f"""#!{sys.executable}
+import os, sys, time
+while not os.path.exists({str(release)!r}):
+    time.sleep(0.05)
+sys.exit(1)
+""")
+    gh.chmod(0o755)
+    monkeypatch.setenv("PATH", str(bin_dir) + os.pathsep + os.environ["PATH"])
+    # a second session, in a terminal this host types into
+    t = tmp_path / "s2.jsonl"
+    t.write_text("")
+    registry.record(parse_event("claude-code", {
+        "hook_event_name": "Stop", "session_id": "s2", "cwd": str(r),
+        "transcript_path": str(t)}), {"HOME": "/h", "WEZTERM_PANE": "7"})
+    host, phone, plane = _host(tmp_path, r)
+    run = Runner()
+    host.backends = [Wez(run)]
+    host.snapshot()
+    try:
+        plane.commands = [phone.send({"type": "pr", "session": SID, "id": "c1"}, 1)]
+        started = time.monotonic()
+        host.poll_inbox()
+        assert time.monotonic() - started < 2 and _workers()       # gh still runs
+        plane.commands = [phone.send({"type": "text", "session": "claude-code:s2",
+                                      "text": "go on", "id": "c2"}, 2)]
+        host.poll_inbox()
+        assert ["wezterm", "cli", "send-text", "--pane-id", "7", "--", "go on"] in run.calls
+        plane.posted.clear()
+        plane.commands = [phone.send({"type": "pr", "session": SID, "id": "c3"}, 3)]
+        host.poll_inbox()
+        (busy,) = phone.read(plane.posted)
+        assert busy["id"] == "c3" and not busy["ok"] and busy["text"].startswith("still working")
+    finally:
+        release.write_text("")
+    plane.posted.clear()
+    for w in _workers():
+        w.join(30)
+    act = next(f for f in phone.read(plane.posted) if f["type"] == "act")
+    assert act["id"] == "c1" and not act["ok"] and "gh is not logged in" in act["text"]

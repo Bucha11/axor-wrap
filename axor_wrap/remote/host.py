@@ -127,6 +127,8 @@ class Host:
         # the status each session had at the last tick: a push goes out when
         # one turns to asks / permission, not while it stays there
         self._statuses: dict[str, str] | None = None
+        # sessions with a commit or a pull request under way (one at a time each)
+        self._git_busy: set[str] = set()
         self._local_minutes: Callable[[], int] = lambda: (
             time.localtime().tm_hour * 60 + time.localtime().tm_min)
 
@@ -584,10 +586,34 @@ class Host:
                                              command.get("after"))]
             frames.append({"type": "result", "ref": seq, **echo, "ok": True, "error": None})
         elif kind in ("changes", "commit", "pr"):
-            return self._git(kind, command, device, echo)
+            # git and gh can take a while (a push): never on this thread, which
+            # types into the sessions; the answer goes out when they are done
+            sid = str(command.get("session") or "")
+            if kind != "changes":
+                with self._lock:
+                    busy = sid in self._git_busy
+                    self._git_busy.add(sid)
+                if busy:
+                    return self.emit([{"type": "act", "act": kind, "session": sid, **echo,
+                                       "ok": False, "text": "still working on the last one — "
+                                                            "wait for its answer"}], only=device)
+            threading.Thread(target=self._git_job, args=(kind, command, device, echo),
+                             name=f"axor-git-{kind}", daemon=True).start()
+            return []
         else:
             frames = [{**self.handle({**command, "seq": seq}), **echo}]
         return self.emit(frames, only=device)
+
+    def _git_job(self, kind: str, command: dict[str, Any], device: devices_mod.Device,
+                 echo: dict[str, Any]) -> None:
+        try:
+            self._git(kind, command, device, echo)
+        except Exception as exc:  # noqa: BLE001 - a worker thread: said, never raised
+            _say(f"{kind}: {exc}")
+        finally:
+            if kind != "changes":
+                with self._lock:
+                    self._git_busy.discard(str(command.get("session") or ""))
 
     def _git(self, kind: str, command: dict[str, Any], device: devices_mod.Device,
              echo: dict[str, Any]) -> list[dict[str, Any]]:
