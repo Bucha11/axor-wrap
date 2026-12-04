@@ -61,6 +61,14 @@ from axor_wrap.remote.devices import Device, Devices, HostKey, printable
 from axor_wrap.windows import IS_WINDOWS, host_name
 
 PORTS = (47821, 47822, 47823)
+
+
+def local_ports() -> tuple[int, ...]:
+    """The ports to try here. WSL leaves the first to Windows: the browser
+    on Windows reaches a WSL port only when Windows has not taken it."""
+    from axor_wrap.windows import in_wsl
+
+    return PORTS[1:] if in_wsl() else PORTS
 MAX_BODY = 4096
 _DEVICE_ID = re.compile(r"^d-[0-9a-f]{16}$")
 _TOKEN = re.compile(r"^/v1/local/pair/([A-Za-z0-9_-]{16,64})(/confirm)?$")
@@ -229,14 +237,14 @@ class LocalApi:
 
     # ── HTTP ─────────────────────────────────────────────────────────────────
     def serve(self, ports: tuple[int, ...] | None = None) -> int:
-        """Listen on the first free port of ``ports`` (default ``PORTS``;
+        """Listen on the first free port of ``ports`` (default ``local_ports()``;
         127.0.0.1 only); the port, or 0 when every one is taken."""
         api = self
 
         class Handler(_Handler):
             owner = api
 
-        for port in ports or PORTS:
+        for port in ports or local_ports():
             try:
                 server = _Server(("127.0.0.1", port), Handler)
             except OSError:
@@ -401,7 +409,7 @@ def start(http: Http, machine: str, plane_url: str) -> LocalApi | None:
         return None
     port = api.serve()
     if not port:
-        _say(f"ports {', '.join(map(str, PORTS))} are all taken: the console on this laptop "
+        _say(f"ports {', '.join(map(str, local_ports()))} are all taken: the console on this laptop "
              "cannot pair a phone or itself until one is free")
         return None
     _say(f"the console pairs phones here: 127.0.0.1:{port}, for {api.origin} only")

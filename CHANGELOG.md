@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.5.11 — unreleased
+
+### Fixed
+
+- **The console on Windows can pair a phone with WSL.** Both listened on
+  127.0.0.1:47821, and the Windows browser reaches a WSL port only when
+  Windows has not taken it, so it always found the Windows machine. Inside WSL
+  the pairing API now starts at 47822.
+
 ## 0.5.10 — 2026-12-05
 
 ### Fixed

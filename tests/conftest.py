@@ -30,7 +30,7 @@ def _no_service(monkeypatch: pytest.MonkeyPatch) -> None:
 def _no_fixed_ports(monkeypatch: pytest.MonkeyPatch) -> None:
     """The daemon's loopback API (axor_wrap.remote.local) listens on a port
     the system picks in tests, never on the real daemon's fixed ones."""
-    monkeypatch.setattr("axor_wrap.remote.local.PORTS", (0,))
+    monkeypatch.setattr("axor_wrap.remote.local.local_ports", lambda: (0,))
 
 
 @pytest.fixture(autouse=True)
