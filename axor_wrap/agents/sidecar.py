@@ -37,7 +37,7 @@ from typing import Any
 from axor_wrap.agents import checks, rules, taxonomy, team_skills
 from axor_wrap.agents.repo import repo_identity
 from axor_wrap.agents.events import HookEvent
-from axor_wrap.windows import IS_WINDOWS, protect, user_tag
+from axor_wrap.windows import IS_WINDOWS, host_slug, protect, user_tag
 
 _log = logging.getLogger("axor.wrap.agents.sidecar")
 
@@ -379,7 +379,7 @@ class Sidecar:
     def _node_id(self, event: HookEvent) -> str:
         if event.node_id:
             return event.node_id
-        return f"{event.agent}-{socket.gethostname()}-{event.session_id[:8]}"
+        return f"{event.agent}-{host_slug()}-{event.session_id[:8]}"
 
     def _session(self, event: HookEvent) -> _Session:
         if event.subagent_id:

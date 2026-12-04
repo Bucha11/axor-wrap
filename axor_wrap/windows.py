@@ -42,6 +42,11 @@ def host_name() -> str:
     return f"{name} (WSL)" if in_wsl() else name
 
 
+def host_slug() -> str:
+    """``host_name()`` for an id: "KOMPUTER (WSL)" → "KOMPUTER-WSL"."""
+    return re.sub(r"[^A-Za-z0-9_.-]+", "-", host_name()).strip("-") or "host"
+
+
 def in_wsl() -> bool:
     """Running in WSL: its kernel says so (the same for a service as for a
     terminal, unlike WSL_DISTRO_NAME)."""
