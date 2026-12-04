@@ -11,6 +11,11 @@
 - **A WSL run is named for WSL.** Runs from WSL were named
   `claude-code-KOMPUTER-…`, like the Windows laptop's; now
   `claude-code-KOMPUTER-WSL-…`.
+- **A tool's whole answer reaches the plane.** A step's answer was shipped as
+  its first 120 characters, so the console showed it cut mid-word and could
+  never show more. It now ships whole up to 16 KB (UTF-8, whole characters);
+  a longer one ships its first 16 KB with `preview_of`, the full size in
+  bytes, so the console says it was cut.
 
 ## 0.5.10 — 2026-12-05
 
