@@ -403,11 +403,11 @@ def test_history_after_a_cursor_reads_only_what_came_after_it(
 
     with t.open("a") as f:
         f.writelines([_line(3000), _line(3001)])
+    again = _host(plane, Runner())              # the host restarted: the cursor holds
+    again.snapshot()                            # (its topic read from the head, once)
     parsed: list[dict] = []
     real = transcript.claude_events
     monkeypatch.setattr(transcript, "claude_events", lambda line: parsed.append(line) or real(line))
-    again = _host(plane, Runner())              # the host restarted: the cursor holds
-    again.snapshot()
     got = _history(again, plane, phone, first["cursor"])
     assert not got["reset"]
     assert [e["text"] for e in got["events"]] == ["message 3000", "message 3001"]

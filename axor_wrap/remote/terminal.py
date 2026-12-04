@@ -149,6 +149,17 @@ class WezTerm:
             return False
         return any(str(p.get("pane_id")) == pane.ref for p in panes if isinstance(p, dict))
 
+    def title(self, pane: Pane) -> str:
+        """The pane's title: Claude Code sets it to the session's topic."""
+        import json
+
+        try:
+            panes = json.loads(self._cli(pane, "list", "--format", "json") or "[]")
+        except (TerminalError, ValueError):
+            return ""
+        return next((str(p.get("title") or "") for p in panes
+                     if isinstance(p, dict) and str(p.get("pane_id")) == pane.ref), "")
+
     def foreground(self, pane: Pane) -> str:
         import json
 

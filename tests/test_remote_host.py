@@ -14,7 +14,7 @@ from pathlib import Path
 import pytest
 
 from axor_wrap.agents.events import parse_event
-from axor_wrap.remote import profiles, registry, terminal
+from axor_wrap.remote import profiles, registry, terminal, transcript
 from axor_wrap.remote.host import Host
 from axor_wrap.remote.transcript import Reader
 
@@ -288,6 +288,44 @@ class _Wez(terminal.WezTerm):
 def _host(plane: _Plane, run: _Runner, profiles_list: list | None = None) -> Host:
     return Host(plane, machine="h-test", backends=[_Wez(run)], plaintext=True,
                 load_profiles=lambda: profiles_list, isdir=lambda p: p == "/home/ada/api")
+
+
+# ── what tells two sessions in one folder apart ─────────────────────────────
+def test_a_sessions_topic_is_its_panes_title_without_the_glyph(tmp_path: Path) -> None:
+    t = tmp_path / "s.jsonl"
+    _jsonl(t, [{"type": "user", "uuid": "u1", "message": {"role": "user", "content": "hi"}}])
+    registry.record(_event(transcript=str(t)), ENV)
+    run = _Runner({"list": '[{"pane_id": 7, "tty_name": "/dev/pts/7", '
+                           '"title": "\u2733 \u041c\u0430\u0441\u0441\u043e\u0432\u044b\u0435 '
+                           '\u043e\u0442\u043a\u043b\u0438\u043a\u0438"}]'})
+    (s,) = _host(_Plane(), run).snapshot()
+    assert s["topic"] == "Массовые отклики"
+    assert s["started"] and s["updated"]
+    for title, topic in (("◐ WSS-5372", "WSS-5372"), ("⠂ fix the tests", "fix the tests"),
+                         ("✳ Claude Code", ""), ("claude", "")):
+        assert transcript.pane_topic(title) == topic
+
+
+def test_without_a_pane_title_the_topic_is_the_summary_else_the_first_prompt(
+        tmp_path: Path) -> None:
+    first = tmp_path / "a.jsonl"
+    _jsonl(first, [
+        {"type": "user", "uuid": "u0", "isMeta": True, "message": {"role": "user", "content": "meta"}},
+        {"type": "user", "uuid": "u1", "message": {"role": "user", "content":
+            "add rate limiting to the login endpoint and cover it with a test, please, "
+            "then run the whole suite"}},
+        {"type": "user", "uuid": "u2", "message": {"role": "user", "content": "and the docs"}}])
+    summed = tmp_path / "b.jsonl"
+    _jsonl(summed, [{"type": "summary", "summary": "Old work"},
+                    {"type": "user", "uuid": "u1", "message": {"role": "user", "content": "hi"}},
+                    {"type": "summary", "summary": "Rate limiter for login"}])
+    registry.record(_event(transcript=str(first)), ENV)
+    registry.record(_event(session="s2", transcript=str(summed)), ENV)
+    run = _Runner({"list": '[{"pane_id": 7, "tty_name": "/dev/pts/7", "title": "claude"}]'})
+    topics = {s["session_id"]: s["topic"] for s in _host(_Plane(), run).snapshot()}
+    assert topics["s1"].startswith("add rate limiting to the login endpoint")
+    assert len(topics["s1"]) <= 80
+    assert topics["s2"] == "Rate limiter for login"
 
 
 def test_the_host_reports_sessions_and_their_chat(tmp_path: Path) -> None:

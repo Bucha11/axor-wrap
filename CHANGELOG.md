@@ -15,6 +15,16 @@
   A last message that ends in a question is not a prompt. Pushes go out for
   `asks` and `permission` only; `done` pushes nothing. Ship with the control
   plane that knows these statuses.
+
+### Added
+
+- **Each session says what it is about.** Two sessions in one folder looked
+  the same on the phone. A session now carries a `topic`: its pane's title,
+  which Claude Code sets to the session's topic ("✳ WSS-5372" → "WSS-5372",
+  the leading status glyph stripped; WezTerm and tmux), else its transcript's
+  latest summary line, else its first prompt (80 characters at most). Looked
+  for again every 10 s; a session of an unrecognised profile carries none. It
+  also carries `started`.
 ## 0.5.8 — 2026-12-04
 
 ### Added

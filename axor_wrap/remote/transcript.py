@@ -21,6 +21,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 from dataclasses import dataclass
 from typing import Any
 
@@ -124,6 +125,51 @@ def codex_events(line: dict[str, Any], at: int) -> list[dict[str, Any]]:
             out = out.get("content") or json.dumps(out)
         return [_event(f"{eid}:out", "tool_result", str(out or ""), ts)]
     return []
+
+
+TOPIC_READ = 256 * 1024          # the head (first prompt) and tail (latest summary) read
+TOPIC_LEN = 80
+# what an agent's pane is called before it has a topic of its own
+_UNTITLED = {"", "claude", "claude code", "codex", "node"}
+
+
+def pane_topic(title: str) -> str:
+    """A pane title as a topic: "✳ WSS-5372" → "WSS-5372" (the leading status
+    glyph — ✳, ◐, a spinner — stripped); "" for a title that is no topic."""
+    text = re.sub(r"^[\W_]+", "", title.strip()).strip()
+    return "" if text.lower() in _UNTITLED else _cut(" ".join(text.split()), TOPIC_LEN)
+
+
+def topic(path: str, agent: str) -> str:
+    """A session's topic from its transcript: Claude Code's latest summary
+    line, else the first prompt; "" when there is neither."""
+    try:
+        with open(path, "rb") as f:
+            head = f.read(TOPIC_READ)
+            size = os.fstat(f.fileno()).st_size
+            f.seek(max(size - TOPIC_READ, len(head)))
+            tail = f.read(TOPIC_READ)
+    except OSError:
+        return ""
+    lines = []
+    for chunk in (head, tail):
+        for raw in chunk.split(b"\n"):
+            try:
+                line = json.loads(raw)
+            except ValueError:
+                continue                 # a cut line at a chunk's edge
+            if isinstance(line, dict):
+                lines.append(line)
+    summary = next((str(ln["summary"]) for ln in reversed(lines)
+                    if ln.get("type") == "summary" and ln.get("summary")), "")
+    text = summary
+    if not text:
+        for n, line in enumerate(lines):
+            events = claude_events(line) if agent == "claude-code" else codex_events(line, n)
+            text = next((e["text"] for e in events if e["role"] == "user"), "")
+            if text:
+                break
+    return _cut(" ".join(text.split()), TOPIC_LEN)
 
 
 def cursor_at(path: str, offset: int) -> str:
