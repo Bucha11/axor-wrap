@@ -1087,7 +1087,7 @@ class Sidecar:
             if tool in taxonomy.UNTRUSTED_SOURCES:
                 session.sources.add("mcp" if tool == "mcp_tool" else "web")
         if tool == "bash":
-            # read the whole output here — only 120 characters of it ship
+            # read the whole output here — only its first 16 KB ship
             response = event.tool_response if isinstance(event.tool_response, dict) else {}
             code = response.get("exit_code", response.get("exitCode"))
             # the runner's own text, unescaped: Claude Code's stdout/stderr on
