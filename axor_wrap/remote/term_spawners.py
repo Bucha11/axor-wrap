@@ -17,6 +17,7 @@ import subprocess
 import sys
 from collections.abc import Callable, Sequence
 
+from axor_wrap.remote.accounts import own_environ
 from axor_wrap.remote.terminal import Runner, TerminalError, default_runner
 from axor_wrap.windows import (
     CREATE_BREAKAWAY_FROM_JOB,
@@ -31,7 +32,7 @@ Popen = Callable[[Sequence[str], dict[str, str] | None], None]
 def default_popen(argv: Sequence[str], env: dict[str, str] | None = None) -> None:
     """Start ``argv`` detached from the host: own session, no stdio."""
     try:
-        subprocess.Popen(list(argv), env={**os.environ, **(env or {})},
+        subprocess.Popen(list(argv), env={**own_environ(), **(env or {})},
                          stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                          stderr=subprocess.DEVNULL, start_new_session=True)
     except OSError as exc:
@@ -177,9 +178,10 @@ class WindowsConsole:
         flags = CREATE_NEW_CONSOLE | CREATE_NEW_PROCESS_GROUP
         try:
             try:
-                self._popen(list(argv), cwd=cwd, env={**os.environ, **env},
+                self._popen(list(argv), cwd=cwd, env={**own_environ(), **env},
                             creationflags=flags | CREATE_BREAKAWAY_FROM_JOB)
             except OSError:
-                self._popen(list(argv), cwd=cwd, env={**os.environ, **env}, creationflags=flags)
+                self._popen(list(argv), cwd=cwd, env={**own_environ(), **env},
+                            creationflags=flags)
         except OSError as exc:
             raise TerminalError(f"{argv[0]}: {exc}") from exc

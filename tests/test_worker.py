@@ -3,6 +3,9 @@ reported after every run, and finished — and a cancel stops it between runs.""
 from __future__ import annotations
 
 import json
+import os
+import shutil
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -10,6 +13,8 @@ import pytest
 
 from axor_wrap import worker as w
 from axor_wrap.agents.tree import parse_tree
+
+REAL_WHICH = shutil.which
 
 JOB = {"job_id": "job-1", "created_by": "ada@acme.io", "kind": "skill_eval",
        "spec": {"skills": ["./skills/changelog"], "agent": "claude-code", "trials": 2,
@@ -657,3 +662,142 @@ def test_a_check_where_no_run_reached_the_agent_is_not_posted(
     monkeypatch.setattr(cli, "post_to_plane", lambda *a: pytest.fail("posted"))
     with pytest.raises(RuntimeError, match="no run reached the agent.*Not logged in"):
         w.run_setup_health(HEALTH_JOB, tmp_path, lambda r: None, "https://plane.test", "k")
+
+
+# ── whose account a job's agents run under ───────────────────────────────────
+
+WORK = "claude-code:.claude-work"
+
+
+@pytest.fixture
+def two_accounts(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """A home with the personal Claude Code account and a work one
+    (``~/.claude-work``); no account named in this process's environment;
+    the hooks' session records under tmp_path."""
+    from axor_wrap.remote import registry
+
+    home = tmp_path / "home"
+    (home / ".claude").mkdir(parents=True)
+    (home / ".claude-work").mkdir()
+    (home / ".claude-work" / "settings.json").write_text("{}")
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: home))
+    for var in ("CLAUDE_CONFIG_DIR", "CODEX_HOME", "AXOR_JOB"):
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.setenv(registry.ENV_DIR, str(tmp_path / "host"))
+    return home
+
+
+# the agent: what a hook of its session does (it records the session for the
+# host, with the agent's environment), and the account it was started with
+FAKE_CLAUDE = """\
+import json, os, sys, uuid
+from axor_wrap.agents.client import _remember
+from axor_wrap.agents.events import HookEvent
+_remember(HookEvent("claude-code", "session_start", uuid.uuid4().hex, cwd=os.getcwd()), "{{}}")
+with open({log!r}, "a") as f:
+    f.write(json.dumps({{k: os.environ.get(k) for k in ("CLAUDE_CONFIG_DIR", "AXOR_JOB")}}) + "\\n")
+"""
+
+
+@pytest.mark.skipif(os.name == "nt", reason="the fake agent is a POSIX script")
+@pytest.mark.parametrize("rules,config_dir", [
+    # C:\work → work: a repository under it runs under the work account
+    ({"folders": [{"path": "{tmp}/work", "account": WORK}]}, "{home}/.claude-work"),
+    # the closest folder wins over a default
+    ({"defaults": {"claude-code": WORK},
+      "folders": [{"path": "{tmp}/work/api", "account": "claude-code:.claude"}]}, None),
+    ({"defaults": {"claude-code": WORK}}, "{home}/.claude-work"),
+    # nothing set: the agent's own folder, as before
+    ({}, None),
+])
+def test_a_health_checks_runs_go_under_the_account_its_folder_has(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, two_accounts: Path,
+        rules: dict, config_dir: str | None) -> None:
+    """Every run of a real check (each probe, two trials each) starts the
+    agent with the account the owner's settings pick for the repository, and
+    carries the job's mark: none of them is left as a session for the host."""
+    pytest.importorskip("axor_eval.setup_health")
+    from axor_eval.setup_health import __main__ as cli
+    from axor_eval.setup_health import setup
+    from axor_eval.setup_health.probes import PROBES
+
+    from axor_wrap.remote import registry
+
+    repo = tmp_path / "work" / "api"
+    repo.mkdir(parents=True)
+    log = tmp_path / "seen.jsonl"
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    fake = bin_dir / "claude"
+    fake.write_text(f"#!{sys.executable}\n" + FAKE_CLAUDE.format(log=str(log)))
+    fake.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
+    monkeypatch.setattr(w.shutil, "which", lambda b, *a, **k: str(fake) if b == "claude"
+                        else None if b == "codex" else REAL_WHICH(b, *a, **k))
+    monkeypatch.setattr(cli, "_baseline_from_plane", lambda url, key: None)
+    monkeypatch.setattr(setup, "memory_from_plane", lambda repo, url, key: [])
+    monkeypatch.setattr(cli, "post_to_plane", lambda report, url, key: "sh-1")
+    fill = {"tmp": str(tmp_path), "home": str(two_accounts)}
+    rules = json.loads(json.dumps(rules).replace("{tmp}", fill["tmp"]))
+    job = {**HEALTH_JOB, "spec": {"agent": "claude-code", "trials": 2}, "account_rules": rules}
+
+    plane = FakePlane([job])
+    worker = w.Worker(plane, repo, plane_url="https://plane.test", key="k",
+                      kinds=list(w.KINDS), sleep=lambda _s: None)
+    worker.heartbeat = lambda: None
+    worker.loop(once=True)
+
+    assert plane.completed == [{"state": "done", "error": "", "eval_id": "sh-1"}]
+    seen = [json.loads(line) for line in log.read_text().splitlines()]
+    want = config_dir.format(**fill) if config_dir else None
+    assert len(seen) == len(PROBES) * 2
+    assert seen == [{"CLAUDE_CONFIG_DIR": want, "AXOR_JOB": "job-h"}] * len(seen)
+    assert registry.load_all() == []                       # no run is a session
+    assert "CLAUDE_CONFIG_DIR" not in w.os.environ and "AXOR_JOB" not in w.os.environ
+
+
+@pytest.mark.parametrize("folder,config_dir", [("work/web", ".claude-work"),
+                                                ("personal/notes", None)])
+def test_a_skill_evals_trials_go_under_the_account_its_folder_has(
+        tmp_path: Path, two_accounts: Path, folder: str, config_dir: str | None) -> None:
+    import subprocess
+
+    repo = tmp_path / folder
+    repo.mkdir(parents=True)
+    rules = {"folders": [{"path": str(tmp_path / "work"), "account": WORK}]}
+    seen: list[dict] = []
+
+    def run(job, root, on_trial, url, key, *, on_start):  # noqa: ANN001, ANN202
+        for _ in range(3):                                  # each trial: an agent of its own
+            out = subprocess.run([sys.executable, "-c", "import json, os; print(json.dumps("
+                                  "[os.environ.get('CLAUDE_CONFIG_DIR'), "
+                                  "os.environ.get('AXOR_JOB')]))"],
+                                 capture_output=True, text=True, check=True).stdout
+            seen.append(json.loads(out))
+        return "se-1"
+
+    worker = w.Worker(FakePlane([{**JOB, "account_rules": rules}]), repo,
+                      plane_url="https://plane.test", key="k", run=run,
+                      kinds=list(w.KINDS), sleep=lambda _s: None)
+    worker.heartbeat = lambda: None
+    worker.loop(once=True)
+    want = str(two_accounts / config_dir) if config_dir else None
+    assert seen == [[want, "job-1"]] * 3
+
+
+def test_a_session_opened_while_a_job_runs_is_not_the_jobs(two_accounts: Path) -> None:
+    """The daemon's host runs beside the worker: a session from the phone
+    gets neither the job's account nor its mark."""
+    from axor_wrap.remote import accounts, term_spawners
+    from axor_wrap.remote.registry import ENV_JOB
+
+    opened: list[dict] = []
+    console = term_spawners.WindowsConsole(
+        popen=lambda argv, **kw: opened.append(kw["env"]))
+    with accounts.job_environ({ENV_JOB: "job-1",
+                               "CLAUDE_CONFIG_DIR": str(two_accounts / ".claude-work")}):
+        assert w.os.environ[ENV_JOB] == "job-1"
+        console.open(str(two_accounts), ["claude"], {})
+    assert ENV_JOB not in opened[0] and "CLAUDE_CONFIG_DIR" not in opened[0]
+    assert ENV_JOB not in w.os.environ
