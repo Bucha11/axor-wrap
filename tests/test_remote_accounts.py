@@ -188,30 +188,6 @@ def test_a_spawn_marks_its_folder_trusted_in_the_accounts_own_config(
     keeping all else. Codex: ``[projects."<path>"] trust_level``."""
     monkeypatch.setattr(accounts, "trust_folder", REAL_TRUST)
     monkeypatch.setattr(terminal, "backends", lambda: [])
-    api, web = tmp_path / "work" / "api", tmp_path / "work" / "web"
-    api.mkdir(parents=True)
-    web.mkdir()
-    own = {"numStartups": 3, "oauthAccount": {"emailAddress": "a@b.c"},
-           "projects": {"/elsewhere": {"allowedTools": ["Bash"], "hasTrustDialogAccepted": True}}}
-    (home / ".claude.json").write_text(json.dumps(own))
-    (home / ".claude-work" / ".claude.json").write_text(json.dumps({"userID": "w"}))
-    (home / ".codex" / "config.toml").write_text('model = "o3"\n\n[projects."/elsewhere"]\n'
-                                                 'trust_level = "untrusted"\n')
-    found = accounts.detect(home, {})
-    spawner = _Spawner()
-    host = Host(_Plane([
-        {"seq": 1, "type": "spawn", "agent": "claude-code", "cwd": str(api), "prompt": "",
-         "account": "claude-code:.claude-work"},
-        {"seq": 2, "type": "spawn", "agent": "claude-code", "cwd": str(web), "prompt": "",
-         "account": "claude-code:.claude"},
-        {"seq": 3, "type": "spawn", "agent": "codex", "cwd": str(web), "prompt": "",
-         "account": "codex:.codex"},
-        {"seq": 4, "type": "spawn", "agent": "codex", "cwd": "/elsewhere", "prompt": "",
-         "account": "codex:.codex"},
-    ]), machine="h-test", backends=[], plaintext=True, load_profiles=lambda: None,
-        load_accounts=lambda: found, isdir=lambda p: True, spawner=spawner)
-    assert [r["ok"] for r in host.poll_inbox()] == [True] * 4
-
     import os
 
     def claude_key(p: Path) -> str:
@@ -221,6 +197,32 @@ def test_a_spawn_marks_its_folder_trusted_in_the_accounts_own_config(
         real = os.path.realpath(p)
         return real[0].lower() + real[1:] if os.name == "nt" and real[1:2] == ":" else real
 
+    api, web = tmp_path / "work" / "api", tmp_path / "work" / "web"
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    api.mkdir(parents=True)
+    web.mkdir()
+    own = {"numStartups": 3, "oauthAccount": {"emailAddress": "a@b.c"},
+           "projects": {"/elsewhere": {"allowedTools": ["Bash"], "hasTrustDialogAccepted": True}}}
+    (home / ".claude.json").write_text(json.dumps(own))
+    (home / ".claude-work" / ".claude.json").write_text(json.dumps({"userID": "w"}))
+    (home / ".codex" / "config.toml").write_text(
+        f'model = "o3"\n\n[projects.{json.dumps(codex_key(elsewhere))}]\ntrust_level = "untrusted"\n')
+    found = accounts.detect(home, {})
+    spawner = _Spawner()
+    host = Host(_Plane([
+        {"seq": 1, "type": "spawn", "agent": "claude-code", "cwd": str(api), "prompt": "",
+         "account": "claude-code:.claude-work"},
+        {"seq": 2, "type": "spawn", "agent": "claude-code", "cwd": str(web), "prompt": "",
+         "account": "claude-code:.claude"},
+        {"seq": 3, "type": "spawn", "agent": "codex", "cwd": str(web), "prompt": "",
+         "account": "codex:.codex"},
+        {"seq": 4, "type": "spawn", "agent": "codex", "cwd": str(elsewhere), "prompt": "",
+         "account": "codex:.codex"},
+    ]), machine="h-test", backends=[], plaintext=True, load_profiles=lambda: None,
+        load_accounts=lambda: found, isdir=lambda p: True, spawner=spawner)
+    assert [r["ok"] for r in host.poll_inbox()] == [True] * 4
+
     work = json.loads((home / ".claude-work" / ".claude.json").read_text())
     assert work == {"userID": "w", "projects": {claude_key(api): {"hasTrustDialogAccepted": True}}}
     personal = json.loads((home / ".claude.json").read_text())
@@ -229,7 +231,7 @@ def test_a_spawn_marks_its_folder_trusted_in_the_accounts_own_config(
     import tomllib
 
     codex = tomllib.loads((home / ".codex" / "config.toml").read_text())
-    assert codex == {"model": "o3", "projects": {"/elsewhere": {"trust_level": "untrusted"},
+    assert codex == {"model": "o3", "projects": {codex_key(elsewhere): {"trust_level": "untrusted"},
                                                  codex_key(web): {"trust_level": "trusted"}}}
 
 
