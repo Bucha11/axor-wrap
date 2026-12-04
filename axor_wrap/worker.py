@@ -199,7 +199,12 @@ def kinds_here() -> list[str]:
 
 def skills_in(repo: Path) -> list[str]:
     """The skills in a repository: the folders under .claude/skills with a SKILL.md."""
-    base = repo / ".claude" / "skills"
+    return skills_under(repo / ".claude" / "skills")
+
+
+def skills_under(base: Path) -> list[str]:
+    """The skills in a skills folder (a repository's .claude/skills, an
+    account's own skills): its folders with a SKILL.md."""
     try:
         folders = sorted(p for p in base.iterdir() if p.is_dir() and _SKILL.match(p.name))
     except OSError:
