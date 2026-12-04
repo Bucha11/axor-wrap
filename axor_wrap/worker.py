@@ -353,18 +353,28 @@ def drop_paid_fallbacks(spec: Any, plane_url: str, key: str) -> str:  # noqa: AN
 def run_tree_job(job: dict, root: Path, plane_url: str, key: str, *,
                  on_start: Callable[[str, int], None] = lambda _id, _total: None,
                  ask: Any = None,  # noqa: ANN401 - async (dict) -> "continue" | "stop"
-                 on_note: Callable[[str], None] = lambda _line: None) -> str:
+                 on_note: Callable[[str], None] = lambda _line: None,
+                 on_result: Callable[[dict], None] = lambda _result: None) -> str:
     """Run one tree job here, as `axor-wrap tree run` would — the same plan
     check first; the tree run's id. ``on_start`` gets that id and the number of
     agent runs before the first node starts; ``ask`` is how it waits for its
     owner after ``pause_after``; ``on_note`` hears a line for the run (a node
-    taken over by its fallback)."""
+    taken over by its fallback).
+
+    The tree runs on a branch of its own, ``axor/tree-<id>``, in a git worktree
+    under ``.axor/worktrees`` (axor_wrap.agents.worktrees): the folder's own
+    checkout is never touched. ``on_result`` gets, however the run ended, what
+    is on that branch: ``{branch, base, head, stat, diff, attempts, notes}``."""
     from axor_wrap.agents.tree import TreeSpecError, parse_tree, plan_check, run_tree
+    from axor_wrap.agents.worktrees import GitError, TreeGit
 
     spec = parse_tree(job["spec"])
     if any(n.command for n in spec.nodes):
         # the plane never queues one; a tree from the UI is Claude Code or Codex
         raise TreeSpecError("a queued tree runs Claude Code or Codex, never a command")
+    if spec.check and not job.get("created_by"):
+        # the check is the owner's own command: only a job its owner queued runs it
+        raise TreeSpecError("a tree's check runs only in a job its owner queued")
     blocked = plan_check(spec, plane_url, key)
     if blocked:
         raise TreeSpecError(blocked)
@@ -372,9 +382,22 @@ def run_tree_job(job: dict, root: Path, plane_url: str, key: str, *,
     if left_out:
         on_note(left_out)
     tree_run = f"tree-{uuid.uuid4().hex[:8]}"
+    codex = any(n.agent == "codex" or n.fallback == "codex" for n in spec.nodes)
+    try:
+        git = TreeGit.start(root, tree_run, check=spec.check, codex=codex)
+    except GitError as exc:
+        raise Said(f"The tree needs a git branch of its own in {root}, and git said: "
+                   f"{exc} — fix that, then run it again.") from None
+    _say(f"  on branch {git.branch}, in {git.path}")
     on_start(tree_run, sum(n.count for n in spec.nodes))
-    run = asyncio.run(run_tree(spec, str(root), plane_url=plane_url, tree_run=tree_run,
-                               ask=ask, on_note=on_note))
+    try:
+        run = asyncio.run(run_tree(spec, str(git.workdir), plane_url=plane_url,
+                                   tree_run=tree_run, ask=ask, on_note=on_note, git=git))
+    finally:
+        try:
+            on_result(git.finish())
+        except GitError as exc:
+            on_note(f"what the tree changed could not be read from {git.branch} ({exc})")
     outcomes = run.report["nodes"]
     if any(o.get("status") == "stopped" for outs in outcomes.values() for o in outs):
         raise Cancelled
@@ -541,6 +564,8 @@ class Worker:
                 _say(f"  recipe: {recipe['name']}" + (f" — {recipe['why']}" if recipe.get("why") else ""))
             if spec.get("pause_after"):
                 _say(f"  waits for you after {spec['pause_after']}")
+            if spec.get("check"):
+                _say(f"  check: {spec['check']}")
             for name, node in (spec.get("nodes") or {}).items():
                 _say(f"  {name}: {node.get('agent')}{'/' + node['model'] if node.get('model') else ''}"
                      f"{' ×' + str(node['count']) if node.get('count', 1) != 1 else ''}"
@@ -658,10 +683,14 @@ class Worker:
                     job["spec"]["repo"] = "."
             from axor_wrap.remote.accounts import job_environ
 
+            def on_result(found: dict) -> None:
+                nonlocal result
+                result = found
+
             with job_environ(job_env(job, root)):
                 if tree:
                     self.run_tree(job, root, self.plane_url, self.key, on_start=on_tree,
-                                  ask=ask, on_note=on_note)
+                                  ask=ask, on_note=on_note, on_result=on_result)
                 elif health:
                     with _trial_env():
                         eval_id = self.run_health(job, root, on_health_run, self.plane_url,

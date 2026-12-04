@@ -206,7 +206,7 @@ class CliAgent(Invokable):
         report: Callable[[str], dict] | None = None,
         env: dict | None = None,
         context_store: str = "",
-        on_start: Callable[[str, str], None] | None = None,
+        on_start: Callable[[str, str], str | None] | None = None,
         fallback: str = "",
         fallback_model: str = "",
         on_fallback: Callable[[str, str, str], None] | None = None,
@@ -217,7 +217,8 @@ class CliAgent(Invokable):
         self.fallback, self.fallback_model = fallback, fallback_model
         self.on_fallback = on_fallback
         # (node_id, task) when a run of this node starts — how a tree learns
-        # which plane node each of its runs is, while they run
+        # which plane node each of its runs is, while they run; it answers
+        # where the run works when that is not the node's workspace
         self.on_start = on_start
         self.agent, self.model = agent, model
         self.workspace, self.tree_run, self.role = workspace, tree_run, role
@@ -241,7 +242,8 @@ class CliAgent(Invokable):
                             context_store=self.context_store)
 
     async def _run(self, prompt: str, env: dict, agent: str = "",
-                   model: str | None = None) -> tuple[str, dict, str | None]:
+                   model: str | None = None,
+                   cwd: str = "") -> tuple[str, dict, str | None]:
         """One run of the CLI: (answer, usage, why it could not work or None)."""
         who = agent or self.agent
         label = f"{who}/{model}" if model else who if agent else self.label
@@ -250,7 +252,8 @@ class CliAgent(Invokable):
         why: str | None = None
         try:
             proc = await asyncio.create_subprocess_exec(
-                *cli_argv(self._argv(prompt, last_file, agent, model)), cwd=self.workspace,
+                *cli_argv(self._argv(prompt, last_file, agent, model)),
+                cwd=cwd or self.workspace,
                 env=env, stdin=asyncio.subprocess.DEVNULL,
                 stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
             try:
@@ -289,12 +292,14 @@ class CliAgent(Invokable):
         package_parent = str(__import__("pathlib").Path(__file__).resolve().parents[2])
         env["PYTHONPATH"] = os.pathsep.join(
             p for p in (package_parent, env.get("PYTHONPATH", "")) if p)
+        # where this run works: a run of its own may have a worktree of its own
+        cwd = self.workspace
         if self.on_start is not None:
             try:
-                self.on_start(envelope.node_id, envelope.task)
+                cwd = self.on_start(envelope.node_id, envelope.task) or cwd
             except Exception:  # noqa: BLE001 - a view, never the run
                 pass
-        text, usage, why = await self._run(envelope.task, env)
+        text, usage, why = await self._run(envelope.task, env, cwd=cwd)
         if why is not None:
             said = f"{self.agent} {UNAVAILABLE_WORDS[why]}"
             if self.fallback:
@@ -306,7 +311,7 @@ class CliAgent(Invokable):
                     except Exception:  # noqa: BLE001 - a view, never the run
                         pass
                 text, usage, again = await self._run(envelope.task, env, self.fallback,
-                                                     self.fallback_model)
+                                                     self.fallback_model, cwd)
                 if again is not None:
                     text = (f"{UNAVAILABLE} — {said}, and {self.fallback} "
                             f"{UNAVAILABLE_WORDS[again]}]")
