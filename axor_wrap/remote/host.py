@@ -21,7 +21,6 @@ import hashlib
 import json
 from urllib.parse import quote
 import os
-import socket
 import sys
 import threading
 import time
@@ -33,7 +32,7 @@ from axor_wrap.remote import devices as devices_mod
 from axor_wrap.remote import e2e, profiles, registry, spawn, terminal
 from axor_wrap.remote import transcript as transcript_mod
 from axor_wrap.remote.transcript import Reader
-from axor_wrap.windows import machine_traits
+from axor_wrap.windows import host_name, machine_traits
 
 HEARTBEAT_S = 15.0
 HEARTBEAT_RETRY_S = 5.0     # after a heartbeat the plane did not take
@@ -58,7 +57,7 @@ Http = Callable[[str, str, dict | None], dict]
 
 def machine_id() -> str:
     """This laptop — one id per host name, whatever folder it starts in."""
-    return "h-" + hashlib.sha256(socket.gethostname().encode()).hexdigest()[:16]
+    return "h-" + hashlib.sha256(host_name().encode()).hexdigest()[:16]
 
 
 def _say(text: str) -> None:
@@ -136,7 +135,7 @@ class Host:
             self._beat()        # axor-wrap daemon: the worker's, which names its jobs
             return
         self.http("POST", "/v1/machines/heartbeat", {
-            "machine_id": self.machine, "host": socket.gethostname()[:120], "repo": "",
+            "machine_id": self.machine, "host": host_name()[:120], "repo": "",
             "agents": [a for a, b in AGENT_BINARIES.items() if _which(b)],
             "accounts": accounts_mod.report(), **machine_traits()})
 

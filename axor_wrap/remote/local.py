@@ -58,7 +58,7 @@ from axor_wrap.remote import pairing as pairing_mod
 from axor_wrap.remote import registry
 from axor_wrap.remote import e2e
 from axor_wrap.remote.devices import Device, Devices, HostKey, printable
-from axor_wrap.windows import IS_WINDOWS
+from axor_wrap.windows import IS_WINDOWS, host_name
 
 PORTS = (47821, 47822, 47823)
 MAX_BODY = 4096
@@ -130,7 +130,7 @@ class LocalApi:
     # ── what the page asks ───────────────────────────────────────────────────
     def hello(self) -> dict[str, Any]:
         return {"axor": "axor-wrap", "version": self.version, "machine_id": self.machine,
-                "host": socket.gethostname()[:120], "plane": self.origin,
+                "host": host_name()[:120], "plane": self.origin,
                 "devices": [d.public() for d in self.devices.load().values()]}
 
     def start_pairing(self) -> dict[str, Any]:

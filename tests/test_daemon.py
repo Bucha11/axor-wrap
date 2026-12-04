@@ -61,6 +61,17 @@ def test_a_repository_seen_once_stays_while_its_folder_is_there(tmp_path: Path) 
     assert json.loads(daemon.repos_path().read_text()) == {"repos": [str(api)]}
 
 
+def test_a_jobs_scratch_repository_in_the_temporary_folder_is_never_served(
+        tmp_path: Path) -> None:
+    api = _git_repo(tmp_path / "api")
+    scratch = _git_repo(tmp_path / "system-temp" / "axor-setup-health-69q70w80" / "repo")
+    daemon.repos_path().parent.mkdir(parents=True, exist_ok=True)
+    daemon.repos_path().write_text(json.dumps({"repos": [str(api), str(scratch)]}))
+    _session(scratch, "s1")                     # a health check's run, recorded before 0.5.9
+    assert daemon.known_repos() == [api]
+    assert json.loads(daemon.repos_path().read_text()) == {"repos": [str(api)]}
+
+
 def test_a_session_inside_a_known_repository_costs_no_git(tmp_path: Path) -> None:
     api = _git_repo(tmp_path / "api")
     connection.save("https://plane.test", "k", repo=str(api))
