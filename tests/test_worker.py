@@ -221,7 +221,10 @@ def test_a_tree_job_runs_as_tree_run_does(tmp_path: Path, monkeypatch: pytest.Mo
     started = []
     got = w.run_tree_job(TREE_JOB, tmp_path, "https://plane.test", "k",
                          on_start=lambda i, n: started.append((i, n)))
-    assert seen == {"nodes": ["plan", "read", "impl"], "workspace": str(tmp_path),
+    # in the tree's own worktree, never the folder's checkout
+    workspace = Path(seen.pop("workspace"))
+    assert workspace.resolve() == (tmp_path / ".axor" / "worktrees" / got).resolve()
+    assert seen == {"nodes": ["plan", "read", "impl"],
                     "plane_url": "https://plane.test", "tree_run": got}
     assert started == [(got, 7)] and got.startswith("tree-")
 

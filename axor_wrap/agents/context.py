@@ -39,7 +39,7 @@ def tokens(text: str) -> int:
 class Item:
     ref: str
     node: str
-    kind: str                    # plan | finding | text
+    kind: str                    # plan | finding | text | attempt | diff
     text: str
     file: str = ""
     line: Any = None
@@ -120,6 +120,23 @@ class ContextStore:
         self.save()
         return made
 
+    def add_change(self, node: str, index: int, summary: str, diff: str) -> list[Item]:
+        """What one side-by-side run changed in its worktree: a summary
+        (branch, files, check) and its diff, carrying the provenance of that
+        run's answer — none to vouch for it (the run failed), untrusted."""
+        answer = self.items.get(f"{node}#{index}")
+        made = [Item(f"{node}#{index}/attempt", node, "attempt", summary),
+                Item(f"{node}#{index}/diff", node, "diff", diff)]
+        for item in made:
+            if answer is not None:
+                item.untrusted, item.sources, item.raw = \
+                    answer.untrusted, list(answer.sources), answer.raw
+            else:
+                item.untrusted, item.sources, item.raw = True, ["unknown"], item.text
+            self.items[item.ref] = item
+        self.save()
+        return made
+
     def questions(self, plan_node: str) -> list[str]:
         """The planner's questions, to share out among readers — instructions,
         so they are handed on only from a plan that is trusted and not cut. A
@@ -162,7 +179,7 @@ class ContextStore:
         def score(item: Item) -> tuple:
             words = extract_query_keywords(f"{item.file} {item.text}")
             overlap = len(want & words) / (1 + len(words) ** 0.5)
-            return (item.kind != "plan", not item.verified if item.kind == "finding" else 0,
+            return (item.kind not in ("plan", "attempt"), not item.verified if item.kind == "finding" else 0,
                     -overlap)
 
         live = [i for i in self.items.values() if i.node in nodes and not i.excised]

@@ -16,6 +16,38 @@
   never show more. It now ships whole up to 16 KB (UTF-8, whole characters);
   a longer one ships its first 16 KB with `preview_of`, the full size in
   bytes, so the console says it was cut.
+## Unreleased
+
+### Changed
+
+- **A queued tree runs on a branch of its own.** `run_tree_job` records the
+  folder's HEAD and runs the whole tree in a git worktree at
+  `<repo>/.axor/worktrees/<tree run>` on a new branch `axor/tree-<id>`
+  (git-ignored through `.git/info/exclude`). The person's checkout is never
+  touched, and what is uncommitted there is not part of the run (the result
+  says so). Each stage's
+  changes are committed on the branch. A folder that is not a repository, or
+  has no commit yet, gets one: its files as they are ("axor: the folder before
+  the tree", .gitignore respected) are the base.
+- **Side-by-side runs that write each get a worktree.** A node with
+  `count > 1` and `access: write` gives run *n* a worktree and branch
+  `axor/tree-<id>-<node>-<n>` from the tree branch's commit; its changes are
+  committed there when it ends.
+- **`check`: the owner's own test command, per attempt.** A tree may name
+  `check: "<command>"`; after a side-by-side stage it runs (split with shlex,
+  never a shell string, 600 s timeout) in each attempt's worktree, and its
+  pass/fail and last 2 KB are recorded. A job not queued by its owner is
+  refused when it has a check.
+- **Keep is merged by the worker.** The node that keeps one attempt is shown
+  each attempt's branch, file stat, diff (within its context budget, a
+  pointer beyond) and check, and names one on its last line, `KEEP: <n>`.
+  The worker merges that branch into the tree's (`git merge --no-ff`); on a
+  conflict the keep node applies it by hand. With a check, failing attempts
+  are never merged, a single passing one is kept whatever keep says, and if
+  every attempt fails nothing is merged. Attempt worktrees are removed after;
+  their branches stay.
+- **A tree job completes with its result**: `{branch, base, head, stat,
+  diff (≤ 200 KB), attempts, notes}`.
 
 ## 0.5.10 — 2026-12-05
 
