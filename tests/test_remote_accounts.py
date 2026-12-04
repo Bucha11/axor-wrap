@@ -212,16 +212,25 @@ def test_a_spawn_marks_its_folder_trusted_in_the_accounts_own_config(
         load_accounts=lambda: found, isdir=lambda p: True, spawner=spawner)
     assert [r["ok"] for r in host.poll_inbox()] == [True] * 4
 
+    import os
+
+    def claude_key(p: Path) -> str:
+        return os.path.realpath(p).replace("\\", "/") if os.name == "nt" else os.path.realpath(p)
+
+    def codex_key(p: Path) -> str:
+        real = os.path.realpath(p)
+        return real[0].lower() + real[1:] if os.name == "nt" and real[1:2] == ":" else real
+
     work = json.loads((home / ".claude-work" / ".claude.json").read_text())
-    assert work == {"userID": "w", "projects": {str(api): {"hasTrustDialogAccepted": True}}}
+    assert work == {"userID": "w", "projects": {claude_key(api): {"hasTrustDialogAccepted": True}}}
     personal = json.loads((home / ".claude.json").read_text())
     assert personal == {**own, "projects": {**own["projects"],
-                                            str(web): {"hasTrustDialogAccepted": True}}}
+                                            claude_key(web): {"hasTrustDialogAccepted": True}}}
     import tomllib
 
     codex = tomllib.loads((home / ".codex" / "config.toml").read_text())
     assert codex == {"model": "o3", "projects": {"/elsewhere": {"trust_level": "untrusted"},
-                                                 str(web): {"trust_level": "trusted"}}}
+                                                 codex_key(web): {"trust_level": "trusted"}}}
 
 
 def test_a_missing_claude_config_is_not_made(home: Path, tmp_path: Path) -> None:

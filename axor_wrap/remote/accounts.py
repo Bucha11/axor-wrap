@@ -143,6 +143,8 @@ def trust_folder(agent: str, folder: str, env: dict[str, str]) -> None:
             # Codex: [projects."<path>"] trust_level = "trusted" in config.toml
             path = Path(os.path.expanduser(moved or "~/.codex")) / "config.toml"
             text = path.read_text(encoding="utf-8") if path.exists() else ""
+            if os.name == "nt" and real[1:2] == ":":
+                real = real[0].lower() + real[1:]    # as Codex writes it: c:\\projects
             if real in (tomllib.loads(text).get("projects") or {}):
                 return      # its owner already answered (trusted or not)
             added = (text.rstrip("\n") + "\n\n" if text.strip() else "") \
