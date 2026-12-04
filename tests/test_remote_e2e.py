@@ -643,3 +643,89 @@ def test_a_rights_command_the_host_cannot_apply_says_why(tmp_path: Path, command
     result = _rights(phone, plane, host, 1, **{"device": phone.id, **command})
     assert not result["ok"] and why in result["error"]
     assert Devices().load()[phone.id].rights == "control"
+
+
+# ── the plane forgets, or does not take a post: the laptop says it all again ──
+class FlakyPlane(Plane):
+    """A plane with a boot id, that can be down, and that cuts off a body over
+    `limit` bytes (nginx in front of the real one: 1 MB) instead of taking it."""
+
+    def __init__(self, limit: int = 1_000_000) -> None:
+        super().__init__()
+        self.boot, self.down, self.limit = "boot-1", False, limit
+        self.requests: list[list[dict]] = []
+
+    def __call__(self, method: str, path: str, body: dict | None) -> dict:
+        if self.down or len(json.dumps(body)) > self.limit:
+            raise OSError("EOF occurred in violation of protocol")
+        if path.endswith("/up"):
+            self.requests.append(body["frames"])
+        return {**super().__call__(method, path, body), "boot": self.boot}
+
+
+def _paired(plane: Plane, tmp_path: Path) -> tuple[Host, Phone]:
+    _session(tmp_path)
+    host = _host(plane, Runner())
+    phone = Phone(host.host_key.public_b64())
+    Devices().add(Device(id=phone.id, label="iPhone", pub=phone.pub))
+    return host, phone
+
+
+def test_a_post_the_plane_did_not_take_is_followed_by_the_whole_picture(tmp_path: Path) -> None:
+    """Found on a deploy: a tick's frames lost to a 502 never went out again."""
+    plane = FlakyPlane()
+    host, phone = _paired(plane, tmp_path)
+    plane.down = True
+    with pytest.raises(OSError):
+        host.tick()
+    plane.down = False
+    host.tick()
+    assert plane.posted[0]["type"] == "devices"
+    frames = phone.read(plane.posted)
+    assert [f["type"] for f in frames] == ["sessions", "chat"]
+    assert frames[1]["reset"] and frames[1]["events"][0]["text"] == "the secret plan"
+
+
+def test_a_restarted_plane_gets_the_whole_picture_again(tmp_path: Path) -> None:
+    """The plane keeps it all in memory: after a deploy the phone saw no
+    sessions while the laptop had two, until something changed."""
+    plane = FlakyPlane()
+    host, phone = _paired(plane, tmp_path)
+    host.tick()
+    host.poll_inbox()
+    plane.posted.clear()
+    host.tick()
+    assert plane.posted == []                       # the same plane: nothing new to say
+    plane.boot = "boot-2"                           # it restarted
+    host.poll_inbox()
+    host.tick()
+    assert plane.posted[0]["type"] == "devices"
+    frames = phone.read(plane.posted)
+    assert [f["type"] for f in frames] == ["sessions", "chat"]
+    assert frames[1]["reset"] and frames[1]["events"][0]["text"] == "the secret plan"
+
+
+def test_big_transcripts_go_out_in_pieces_the_plane_takes(tmp_path: Path) -> None:
+    """Found on a laptop with a 32 MB transcript: the first post (devices,
+    sessions, every chat) was one body far over the limit, cut off every time."""
+    for sid in ("s1", "s2"):
+        t = tmp_path / f"{sid}.jsonl"
+        t.write_text("".join(json.dumps({"type": "user", "uuid": f"{sid}-{i}", "message": {
+            "role": "user", "content": f"{i} " + "x" * 3500}}) + "\n" for i in range(1500)))
+        registry.record(parse_event("claude-code", {
+            "hook_event_name": "Stop", "session_id": sid, "cwd": "/w",
+            "transcript_path": str(t)}), {"HOME": "/h", "WEZTERM_PANE": "7"})
+    plane = FlakyPlane()
+    host = _host(plane, Runner())
+    phone = Phone(host.host_key.public_b64())
+    Devices().add(Device(id=phone.id, label="iPhone", pub=phone.pub))
+    host.tick()
+    first = plane.requests[0]
+    assert first[0]["type"] == "devices"
+    assert [f["type"] for f in phone.read(first)] == ["sessions"]   # on its own, first
+    chats = [f for f in phone.read(plane.posted) if f["type"] == "chat"]
+    assert sorted(c["session"] for c in chats) == ["claude-code:s1", "claude-code:s2"]
+    for chat in chats:                              # the newest that fit
+        assert 0 < len(chat["events"]) < 1000
+        assert chat["events"][-1]["text"].startswith("1499 ")
+    assert len(plane.requests) >= 3
