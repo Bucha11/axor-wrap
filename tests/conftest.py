@@ -60,6 +60,14 @@ def _no_accounts_written(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr("axor_wrap.remote.accounts.report", lambda: [])
 
 
+@pytest.fixture(autouse=True)
+def _no_trust_written(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A spawn marks its folder trusted in the agent's config: in tests it
+    writes nothing (tests/test_remote_accounts.py calls the real one, in a
+    temporary home)."""
+    monkeypatch.setattr("axor_wrap.remote.accounts.trust_folder", lambda *a: None)
+
+
 @pytest.fixture
 def stop_sidecar():  # noqa: ANN201
     """Ends the sidecar a test started at ``sock``: by its command line
