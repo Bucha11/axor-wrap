@@ -58,7 +58,7 @@ def machine_traits() -> dict[str, Any]:
     import platform
 
     return {"platform": platform.system().lower() or "unknown",
-            "capabilities": ["remote_sessions"]}
+            "capabilities": ["remote_sessions", "tree_worktrees"]}
 
 
 def user_tag() -> str:
