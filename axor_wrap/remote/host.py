@@ -109,6 +109,10 @@ class Host:
             else plaintext
         self._keys: dict[tuple[str, str], bytes] = {}     # (device id, pub) -> pair key
         self._counter = e2e.Counter()
+        # the tick and the inbox thread both send: a frame sealed later must
+        # not reach the plane first, or the phone drops the earlier one as a
+        # replay (its counter `n` only goes up) — a history answer, typically
+        self._send_lock = threading.Lock()
         self._last_devices: tuple[bool, list[dict[str, Any]]] | None = None
         self._devices_at = 0.0
         self._seen_devices: set[str] = set()
@@ -279,7 +283,8 @@ class Host:
                 fit = _fit(events)
                 # cut short: the phone starts over from these, with no gap
                 frames.append({"type": "chat", "session": s["id"], "events": fit,
-                               "reset": first or len(fit) < len(events)})
+                               "reset": first or len(fit) < len(events),
+                               "cursor": reader.cursor()})
         for gone in [k for k in self.readers if k not in live]:
             del self.readers[gone]
         with self._lock:
@@ -358,27 +363,28 @@ class Host:
              only: devices_mod.Device | None = None) -> list[dict[str, Any]]:
         """Post frames: in the clear in dev mode, else sealed for each paired
         device (or ``only`` one); with none paired, no content at all."""
-        # devices and sessions go in a request of their own, ahead of any chat
-        parts: list[list[dict[str, Any]]] = [[], []]
-        for f in frames:
-            parts[f["type"] != "sessions"].append(f)
-        if self.plaintext:
-            sent = parts
-        else:
-            paired = self._paired()
-            state = (True, sorted((d.public() for d in paired.values()), key=lambda d: d["id"]))
-            targets = [only] if only is not None else list(paired.values())
-            sent = [[self.seal_for(d, f) for d in targets for f in part] for part in parts]
-            if state != self._last_devices or time.monotonic() - self._devices_at > DEVICES_EVERY_S:
-                sent[0].insert(0, {"type": "devices", "sealed": True, "devices": state[1]})
-                self._last_devices, self._devices_at = state, time.monotonic()
-        try:
-            for part in sent:
-                if part:
-                    self.post(part)
-        except Exception:
-            self._mark_stale()      # the next tick sends the whole picture again
-            raise
+        with self._send_lock:
+            # devices and sessions go in a request of their own, ahead of any chat
+            parts: list[list[dict[str, Any]]] = [[], []]
+            for f in frames:
+                parts[f["type"] != "sessions"].append(f)
+            if self.plaintext:
+                sent = parts
+            else:
+                paired = self._paired()
+                state = (True, sorted((d.public() for d in paired.values()), key=lambda d: d["id"]))
+                targets = [only] if only is not None else list(paired.values())
+                sent = [[self.seal_for(d, f) for d in targets for f in part] for part in parts]
+                if state != self._last_devices or time.monotonic() - self._devices_at > DEVICES_EVERY_S:
+                    sent[0].insert(0, {"type": "devices", "sealed": True, "devices": state[1]})
+                    self._last_devices, self._devices_at = state, time.monotonic()
+            try:
+                for part in sent:
+                    if part:
+                        self.post(part)
+            except Exception:
+                self._mark_stale()      # the next tick sends the whole picture again
+                raise
         return sent[0] + sent[1]
 
     # ── what the owner typed ─────────────────────────────────────────────────
@@ -547,7 +553,11 @@ class Host:
                                     for s in self.snapshot()]},
                       {"type": "result", "ref": seq, **echo, "ok": True, "error": None}]
         elif kind == "history":
-            frames = self._history(str(command.get("session") or ""))
+            # the chat answering it names the command too: the phone tells it
+            # from the tick's chat frames, which it holds until the answer is in
+            frames = [{**f, **echo} if f["type"] == "chat" else f
+                      for f in self._history(str(command.get("session") or ""),
+                                             command.get("after"))]
             frames.append({"type": "result", "ref": seq, **echo, "ok": True, "error": None})
         else:
             frames = [{**self.handle({**command, "seq": seq}), **echo}]
@@ -570,7 +580,10 @@ class Host:
             return {"type": "result", "ref": seq, "ok": True, "error": None}
         return {"type": "result", "ref": seq, "ok": False, "error": error}
 
-    def _history(self, sid: str) -> list[dict[str, Any]]:
+    def _history(self, sid: str, after: Any = None) -> list[dict[str, Any]]:  # noqa: ANN401
+        """The chat after the phone's cursor (what it has cached), read from
+        there; with none, or one that no longer fits the transcript, the
+        newest events from its tail, with reset."""
         with self._lock:
             session = self.sessions.get(sid)
             pane = self.panes.get(sid)
@@ -579,9 +592,19 @@ class Host:
         out: list[dict[str, Any]] = []
         # always a chat frame, empty when there is no transcript yet: it is
         # how the phone knows the history it asked for has come
-        events = Reader(session["_transcript"], session["agent"]).read() \
-            if session.get("_transcript") else []
-        out.append({"type": "chat", "session": sid, "events": _fit(events), "reset": True})
+        path = session.get("_transcript") or ""
+        if not path:
+            out.append({"type": "chat", "session": sid, "events": [], "reset": True,
+                        "cursor": None})
+        else:
+            reader = Reader.after(path, session["agent"], after) if after else None
+            reset = reader is None
+            if reader is None:
+                reader = Reader(path, session["agent"])
+            events = reader.read()
+            fit = _fit(events)
+            out.append({"type": "chat", "session": sid, "events": fit,
+                        "reset": reset or len(fit) < len(events), "cursor": reader.cursor()})
         if pane is not None:
             try:
                 out.append({"type": "screen", "session": sid,

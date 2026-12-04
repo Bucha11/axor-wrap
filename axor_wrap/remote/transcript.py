@@ -10,9 +10,15 @@ message under ``message`` with ``content`` a string or a list of blocks
 Neither format is documented, so the reader is forgiving by design: a line it
 does not understand is skipped, never fatal, and a half-written last line is
 left for the next read.
+
+Where a read stopped is a *cursor* the phone keeps with the chat it caches: the
+byte offset in the file and a fingerprint of the file there, so it means the
+same after the host restarts, and a file rewritten (or another one) does not
+pass for it. Asked for what came after it, the host reads from that offset.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 from dataclasses import dataclass
@@ -20,6 +26,7 @@ from typing import Any
 
 MAX_TEXT = 4000
 MAX_READ = 2 * 1024 * 1024       # a first read takes at most the file's tail
+CURSOR_PROBE = 64                # bytes before a cursor's offset, in its fingerprint
 
 
 def _cut(text: str, limit: int = MAX_TEXT) -> str:
@@ -92,14 +99,14 @@ def claude_events(line: dict[str, Any]) -> list[dict[str, Any]]:
     return out
 
 
-def codex_events(line: dict[str, Any], n: int) -> list[dict[str, Any]]:
+def codex_events(line: dict[str, Any], at: int) -> list[dict[str, Any]]:
     if line.get("type") != "response_item":
         return []
     p = line.get("payload")
     if not isinstance(p, dict):
         return []
     ts = str(line.get("timestamp") or "")
-    eid = str(p.get("id") or p.get("call_id") or f"codex-{n}")
+    eid = str(p.get("id") or p.get("call_id") or f"codex-{at}")   # the line's offset
     ptype = p.get("type")
     if ptype == "message" and p.get("role") in ("user", "assistant"):
         text = _blocks_text(p.get("content")).strip()
@@ -119,6 +126,35 @@ def codex_events(line: dict[str, Any], n: int) -> list[dict[str, Any]]:
     return []
 
 
+def cursor_at(path: str, offset: int) -> str:
+    """The cursor for ``offset`` in the file as it is now."""
+    try:
+        with open(path, "rb") as f:
+            f.seek(max(0, offset - CURSOR_PROBE))
+            before = f.read(min(offset, CURSOR_PROBE))
+    except OSError:
+        before = b""
+    digest = hashlib.sha256(path.encode() + b"\0" + before).hexdigest()[:16]
+    return f"{offset}:{digest}"
+
+
+def offset_of(path: str, cursor: Any) -> int | None:  # noqa: ANN401 - the phone's JSON
+    """The offset a cursor names, if it still fits the file: not past its end,
+    the same bytes before it. None: rewritten, another file, or not a cursor."""
+    if not isinstance(cursor, str) or ":" not in cursor:
+        return None
+    head = cursor.split(":", 1)[0]
+    if not head.isdigit():
+        return None
+    offset = int(head)
+    try:
+        if offset > os.path.getsize(path):
+            return None
+    except OSError:
+        return None
+    return offset if cursor_at(path, offset) == cursor else None
+
+
 @dataclass
 class Reader:
     """Incremental: ``read()`` returns the events added since the last call."""
@@ -126,7 +162,23 @@ class Reader:
     path: str
     agent: str
     offset: int = 0
-    lines: int = 0
+
+    @classmethod
+    def after(cls, path: str, agent: str, cursor: Any) -> Reader | None:  # noqa: ANN401
+        """A reader that starts where ``cursor`` stopped; None when the cursor
+        no longer fits the file, or what came after it is more than a first
+        read takes (the phone starts over from the tail then)."""
+        offset = offset_of(path, cursor)
+        try:
+            if offset is None or os.path.getsize(path) - offset > MAX_READ:
+                return None
+        except OSError:
+            return None
+        return cls(path, agent, offset)
+
+    def cursor(self) -> str:
+        """Where the last read stopped."""
+        return cursor_at(self.path, self.offset)
 
     def read(self) -> list[dict[str, Any]]:
         try:
@@ -134,7 +186,7 @@ class Reader:
         except OSError:
             return []
         if size < self.offset:            # rewritten (compaction): start over
-            self.offset = self.lines = 0
+            self.offset = 0
         if self.offset == 0 and size > MAX_READ:
             self.offset = size - MAX_READ
             skip_partial = True
@@ -149,14 +201,14 @@ class Reader:
         end = data.rfind(b"\n")
         if end < 0:
             return []
-        chunk = data[: end + 1]
+        start = self.offset
         self.offset += end + 1
-        raw_lines = chunk.splitlines()
-        if skip_partial and raw_lines:
-            raw_lines = raw_lines[1:]         # the cut line in the middle of the file
         events: list[dict[str, Any]] = []
-        for raw in raw_lines:
-            self.lines += 1
+        for raw in data[:end].split(b"\n"):
+            at, start = start, start + len(raw) + 1
+            if skip_partial:
+                skip_partial = False          # the cut line in the middle of the file
+                continue
             try:
                 line = json.loads(raw)
             except ValueError:
@@ -164,5 +216,5 @@ class Reader:
             if not isinstance(line, dict):
                 continue
             events.extend(claude_events(line) if self.agent == "claude-code"
-                          else codex_events(line, self.lines))
+                          else codex_events(line, at))
         return events

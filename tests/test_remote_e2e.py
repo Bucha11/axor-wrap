@@ -354,7 +354,123 @@ def test_history_of_a_session_without_a_transcript_still_answers(tmp_path: Path)
     plane.commands = [phone.send({"type": "history", "session": "claude-code:s2"})]
     host.poll_inbox()
     chat = [f for f in phone.read(plane.posted) if f["type"] == "chat"]
-    assert chat == [{"type": "chat", "session": "claude-code:s2", "events": [], "reset": True}]
+    assert chat == [{"type": "chat", "session": "claude-code:s2", "events": [], "reset": True,
+                     "cursor": None}]
+
+
+# ── the chat after the phone's cursor ────────────────────────────────────────
+def _line(n: int) -> str:
+    return json.dumps({"type": "user", "uuid": f"u{n}", "message": {
+        "role": "user", "content": f"message {n}"}}) + "\n"
+
+
+def _history(host: Host, plane: Plane, phone: Phone, after: object = None) -> dict:
+    plane.posted.clear()
+    command = {"type": "history", "session": "claude-code:s1", "id": "c-h"}
+    if after is not None:
+        command["after"] = after
+    plane.commands = [phone.send(command)]
+    host.poll_inbox()
+    (chat,) = [f for f in phone.read(plane.posted) if f["type"] == "chat"]
+    assert chat.pop("id") == "c-h"          # the answer names the command it answers
+    return chat
+
+
+def _paired_host(plane: Plane) -> tuple[Host, Phone]:
+    host = _host(plane, Runner())
+    phone = Phone(host.host_key.public_b64(), "d-0123456789abcdef")
+    Devices().add(Device(id=phone.id, label="iPhone", pub=phone.pub))
+    host.snapshot()
+    return host, phone
+
+
+def test_history_after_a_cursor_reads_only_what_came_after_it(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The phone keeps the chat and its cursor; opening it again asks only for
+    what came since — read from the cursor's offset, not the whole file, and
+    by a host that restarted in between too."""
+    from axor_wrap.remote import transcript
+
+    _session(tmp_path)
+    t = tmp_path / "s.jsonl"
+    with t.open("a") as f:
+        f.writelines(_line(n) for n in range(3000))
+    plane = Plane()
+    host, phone = _paired_host(plane)
+    first = _history(host, plane, phone)
+    assert first["reset"] and first["events"][-1]["text"] == "message 2999"
+    assert first["cursor"] == f"{t.stat().st_size}:" + first["cursor"].split(":")[1]
+
+    with t.open("a") as f:
+        f.writelines([_line(3000), _line(3001)])
+    parsed: list[dict] = []
+    real = transcript.claude_events
+    monkeypatch.setattr(transcript, "claude_events", lambda line: parsed.append(line) or real(line))
+    again = _host(plane, Runner())              # the host restarted: the cursor holds
+    again.snapshot()
+    got = _history(again, plane, phone, first["cursor"])
+    assert not got["reset"]
+    assert [e["text"] for e in got["events"]] == ["message 3000", "message 3001"]
+    assert len(parsed) == 2                       # two lines read, not 3000
+    assert got["cursor"] != first["cursor"]
+    # nothing since: nothing sent, still no reset
+    nothing = _history(again, plane, phone, got["cursor"])
+    assert nothing == {**got, "events": []}
+
+
+@pytest.mark.parametrize("change", ["rewritten", "shorter", "not a cursor"])
+def test_a_cursor_that_no_longer_fits_the_transcript_starts_over(tmp_path: Path,
+                                                                change: str) -> None:
+    _session(tmp_path)
+    t = tmp_path / "s.jsonl"
+    with t.open("a") as f:
+        f.writelines(_line(n) for n in range(5))
+    plane = Plane()
+    host, phone = _paired_host(plane)
+    cursor = _history(host, plane, phone)["cursor"]
+    if change == "rewritten":       # compacted: as long or longer, other bytes
+        t.write_text("".join(_line(n) for n in range(100, 110)))
+    elif change == "shorter":
+        t.write_text(_line(200))
+    else:
+        cursor = "12345"
+    got = _history(host, plane, phone, cursor)
+    assert got["reset"]
+    assert got["events"][-1]["text"] == {"rewritten": "message 109", "shorter": "message 200",
+                                         "not a cursor": "message 4"}[change]
+
+
+def test_a_frame_sealed_later_never_reaches_the_plane_first(tmp_path: Path) -> None:
+    """The phone drops a frame whose counter is not above the last it opened:
+    the tick's frames must not overtake the history answer sealed before them
+    (the phone then waited for a history it had dropped)."""
+    import threading
+
+    _session(tmp_path)
+    t = tmp_path / "s.jsonl"
+    plane = Plane()
+    host, phone = _paired_host(plane)
+    host.tick()
+    plane.posted.clear()
+    ticks: list[threading.Thread] = []
+    up = plane.__call__
+
+    def slow_history_post(method: str, path: str, body: dict | None) -> dict:
+        if path.endswith("/up") and not ticks:
+            # the history's answer is on its way when the tick finds a new line
+            with t.open("a") as f:
+                f.write(_line(1))
+            ticks.append(threading.Thread(target=host.tick))
+            ticks[0].start()
+            ticks[0].join(timeout=1.0)
+        return up(method, path, body)
+
+    host.http = slow_history_post
+    plane.commands = [phone.send({"type": "history", "session": "claude-code:s1"})]
+    host.poll_inbox()
+    ticks[0].join()
+    ns = [f["n"] for f in plane.posted if f["type"] == "sealed"]
+    assert len(ns) >= 3 and ns == sorted(ns)
 
 
 
