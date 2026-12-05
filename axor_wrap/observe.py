@@ -108,6 +108,8 @@ class ToolRecord:
     allowed_by: dict | None = None
     # a call held by a control (paused / stopped / budget), not refused by a rule
     control: str = ""
+    # refused, and its developer asked to allow it once (the plane's ask)
+    asked: bool = False
 
 
 @dataclass
@@ -189,6 +191,8 @@ class RunRecorder:
                 line: dict = {"kind": "tool_call", "payload": call}
                 if rec.control:
                     call["control"] = rec.control
+                if rec.asked:
+                    call["asked"] = True
                 if rec.status == "denied":
                     line.update(verdict="deny", gate=rec.gate or "budget")
                     if rec.reason:

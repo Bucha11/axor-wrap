@@ -778,14 +778,15 @@ class Sidecar:
         if ids:
             link.submit(lambda: link.connector.post_notes_delivered(ids, event.tool))
 
-    def _ask(self, session: _Session, rule: Any, tool: str, args: dict,  # noqa: ANN401
-             team: bool) -> str:
-        """Refused by a rule: ask the session's developer (their phone) to
-        allow exactly this call once, and tell the agent so. Asked once per
+    def _ask(self, session: _Session, tool: str, args: dict, rule_id: str, what: str,
+             said: str) -> tuple[str, bool]:
+        """Refused by a rule or by the governor (a command built from outside
+        text): ask the session's developer (their phone) to allow exactly this
+        call once, and tell the agent so — ``(reason, asked)``. Asked once per
         call while it waits; with no plane, nobody to ask."""
         link = session.link
         if link is None:
-            return rules.refusal(rule, team=team)
+            return said, False
         key = call_key(tool, args)
         if key not in session.asked:
             detail = str(args.get("command") or args.get("path") or args.get("url")
@@ -796,12 +797,12 @@ class Sidecar:
                 sources = sorted(getattr(s, "value", str(s)) for s in carried.sources)
             except Exception:  # noqa: BLE001 - provenance is best-effort
                 sources = []
-            ask = {"tool": tool, "args_hash": key, "detail": detail, "rule": rule.id,
-                   "rule_what": rule.what, "sources": sources}
+            ask = {"tool": tool, "args_hash": key, "detail": detail, "rule": rule_id,
+                   "rule_what": what[:255], "sources": sources}
             post = getattr(link.connector, "post_ask", None)
             if post is not None:
                 link.submit(lambda: post(ask))
-        return rules.refusal(rule, team=team, asked=True)
+        return f"{said} {rules.ASKED}", True
 
     @staticmethod
     def _agent_message_line(session: _Session, n: dict, text: str,
@@ -970,7 +971,7 @@ class Sidecar:
             f"does not show it — {why}. {ask}")}
 
     def _deny(self, session: _Session, event: HookEvent, reason: str, gate: str,
-              control: str = "", halt: bool = True) -> dict:
+              control: str = "", halt: bool = True, *, asked: bool = False) -> dict:
         session.refused.append((event.tool, reason))
         record = session.recorder.begin_tool(event.tool_use_id, event.tool, event.tool_input)
         record.gate = gate
@@ -978,6 +979,9 @@ class Sidecar:
         # held by someone's control (a pause, a stop, a budget, the team's
         # brake) — not a rule refusing the call: the plane does not count it
         record.control = control
+        # its developer was asked to allow it once: their phone rings for the
+        # ask, not for "a call was refused" as well
+        record.asked = asked
         session.recorder.end_tool(record, "", status="denied")
         self._ship(session)
         answer: dict = {"allow": False, "reason": f"axor: {reason}"}
@@ -1053,10 +1057,13 @@ class Sidecar:
             # the developer allowed exactly this call once, from their phone
             once = self._allowed_once(session, event, tool, args)
             if once is None:
-                return self._deny(session, event,
-                                  self._ask(session, rule, tool, args, team is not None),
-                                  "consequence")
+                said, asked = self._ask(session, tool, args, rule.id, rule.what,
+                                        rules.refusal(rule, team=team is not None))
+                return self._deny(session, event, said, "consequence", asked=asked)
             rule = None
+        # not asked: what a skill's script does is read from its file, which can
+        # change between the ask and the repeat — the command line an allow
+        # names would not say what runs
         if tool == "bash" and "skill_scripts" not in allowed and enforce and once is None:
             # a skill's script is one call: what its lines do was read before
             from axor_wrap.agents.skills import dangerous_script, script_refusal
@@ -1067,8 +1074,14 @@ class Sidecar:
         decision = session.governor.evaluate(tool, args)
         trusted = (rules.trusted_host(str(args.get("url", "")), rules.trusted_sources(policy))
                    if tool == "web_fetch" else None)
-        if not decision.allowed and (once is not None or _refetch_ok(
-                decision, tool, args, trusted, self.fetched, session.sources)):
+        if not decision.allowed and _refetch_ok(decision, tool, args, trusted,
+                                                self.fetched, session.sources):
+            decision = _Allowed(decision)
+        if not decision.allowed and enforce and once is None:
+            # a command built from outside text (a web page, a tool's answer):
+            # the developer may allow exactly it once, as a rule's refusal
+            once = self._allowed_once(session, event, tool, args)
+        if not decision.allowed and once is not None:
             # allowed once: the developer saw the call and where it came from
             decision = _Allowed(decision)
         if skill is not None:
@@ -1086,8 +1099,11 @@ class Sidecar:
             except ValueError:
                 gate = "capability"
             if enforce:
-                return self._deny(session, event,
-                                  _plain_refusal(str(decision.reason), gate, args, session.sources), gate)
+                said, asked = self._ask(
+                    session, tool, args, "outside_text",
+                    "is built from text that came from outside",
+                    _plain_refusal(str(decision.reason), gate, args, session.sources))
+                return self._deny(session, event, said, gate, asked=asked)
             note = f"axor (observe only) would deny this call: {decision.reason}"
             would = {"gate": gate, "reason": str(decision.reason)}
         else:

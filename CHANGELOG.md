@@ -23,6 +23,13 @@
   plane's; the call is recorded as `allowed_by: {allow_once: {ask_id, rule}}`.
   Pair news fetched at that moment is kept for the next step instead of
   being overwritten.
+  A call the governor refuses for where its values came from (a command
+  built from a web page, a tool's answer) is asked the same way (`rule:
+  "outside_text"`, its taint sources) and the same allow lets it through
+  once. A skill script's refusal is not asked: what the script does is read
+  from its file, which can change between the ask and the repeat. A refused
+  call that was asked is shipped with `asked: true`, so the plane sends the
+  ask's push instead of its generic "a call was refused" one.
 
 - **A session's changes, on the phone.** Three new sealed commands, carried
   out in the session's folder with git (argv lists, output read as UTF-8 with
