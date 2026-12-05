@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- **`axor-wrap connect` with a team runner's key offers no phone to pair.**
+  The plane's Settings → runners gives a runner's install command; a machine
+  connected with that key is the team's, and the plane pairs no person's phone
+  with it. Connect asks the plane (`GET /v1/auth/status`, `runner`) and says
+  "a team runner — it takes the jobs the team queues from the console; no
+  phone is paired with it" instead of showing the pairing QR. Everything else
+  is as for a laptop: the daemon, the hooks, one job at a time.
+
 ## 0.5.12 — 2026-12-05
 
 ### Added

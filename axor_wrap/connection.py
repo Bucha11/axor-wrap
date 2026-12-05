@@ -147,3 +147,18 @@ def fetch_operator_keys(url: str, key: str | None, *, timeout: float = 10.0) -> 
             raise ConnectError(f"the plane lists a malformed operator key for {op!r}")
         out[str(op)] = str(hexkey).lower()
     return out
+
+
+def is_runner(url: str, key: str | None, *, timeout: float = 10.0) -> bool:
+    """Whether the plane says ``key`` is a team runner's (Settings → runners):
+    the machine is the team's, not a person's, so no phone is paired with it.
+    False when it cannot tell."""
+    if not key:
+        return False
+    req = urllib.request.Request(f"{url.rstrip('/')}/v1/auth/status")
+    req.add_header("Authorization", f"Bearer {key}")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:  # noqa: S310 - the user's own plane
+            return json.loads(resp.read()).get("runner") is True
+    except (urllib.error.URLError, OSError, ValueError, AttributeError):
+        return False
