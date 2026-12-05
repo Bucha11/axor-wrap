@@ -111,6 +111,25 @@ def signed_note(keys: dict[str, str], note: dict, node_id: str) -> bool:
         and payload.get("node_id") == node_id and payload.get("text") == note.get("text")
 
 
+def allow_once(keys: dict[str, str], statement: Any, node_id: str,  # noqa: ANN401
+               *, signed_posture: bool) -> dict | None:
+    """The developer's "allow once" for one refused call of this session:
+    ``{kind: allow_once, node_id, ask_id, tool, args_hash, rule, expires_ts}``.
+    It widens, so in the signed posture only as an operator signed it; in the
+    open posture the plane's word, like the rest of the policy. None when it is
+    not one, not for this session, or not signed where a signature is needed."""
+    if signed_posture:
+        payload = verify(keys, statement)
+    else:
+        payload = statement.get("payload") if isinstance(statement, dict) else None
+    if not isinstance(payload, dict) or payload.get("kind") != "allow_once" \
+            or payload.get("node_id") != node_id or not isinstance(payload.get("ask_id"), int) \
+            or not all(isinstance(payload.get(k), str) and payload[k]
+                       for k in ("tool", "args_hash", "expires_ts")):
+        return None
+    return payload
+
+
 def fingerprint(keys: dict[str, str]) -> str:
     """A short digest of a keyset to compare by eye — the same the plane's
     Connect page shows (axor_backend.signing.fingerprint)."""
