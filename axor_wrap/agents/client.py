@@ -17,6 +17,7 @@ import sys
 import time
 from pathlib import Path
 
+from axor_wrap import issued
 from axor_wrap.agents.events import HookEvent, parse_event, render_decision
 from axor_wrap.agents.sidecar import Sidecar, dial, socket_path
 from axor_wrap.windows import spawn_detached
@@ -59,7 +60,8 @@ def _start_sidecar(root: str, path: str) -> None:
     # the sidecar imports THIS axor_wrap, wherever it was loaded from — it runs
     # with the workspace as cwd, where the package is usually not importable
     package_parent = str(Path(__file__).resolve().parents[2])
-    env = dict(os.environ)
+    # it outlives the job that started it: never with a secret issued to one
+    env = issued.without(dict(os.environ))
     env["PYTHONPATH"] = os.pathsep.join(
         p for p in (package_parent, env.get("PYTHONPATH", "")) if p)
     with open(log, "ab") as out:
@@ -201,7 +203,9 @@ def _first_run(event: HookEvent, raw: str, *, now: float | None = None) -> bool:
 
 
 def hook_main(agent: str) -> int:
-    raw = sys.stdin.read()
+    # a secret issued to this job (axor_wrap.issued) never reaches the sidecar
+    # in what the agent called or got back: the sidecar outlives the job
+    raw = issued.redact_text(sys.stdin.read())
     try:
         event = parse_event(agent, raw, dict(os.environ))
     except (ValueError, TypeError) as exc:

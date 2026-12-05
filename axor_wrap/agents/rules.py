@@ -45,9 +45,20 @@ _READERS = ("cat", "less", "more", "head", "tail", "bat", "grep", "rg", "awk", "
             "xxd", "base64", "od", "nl", "source", ".", "export", "jq")
 # printing the environment, or a secret variable, into the context — using a
 # token in a request ($GITHUB_TOKEN in a header) is not reading it
+_SECRET_NAME = r"[A-Z_]*(?:TOKEN|SECRET|PASSWORD|PASSWD|API_KEY|ACCESS_KEY|PRIVATE_KEY)[A-Z_]*"
 SECRET_ENV = re.compile(
-    r"^\s*(?:printenv|env|set|export\s+-p)\s*(?:$|\||>)"
-    r"|\b(?:echo|printf)\b[^\n|;]*\$\{?[A-Z_]*(?:TOKEN|SECRET|PASSWORD|PASSWD|API_KEY|ACCESS_KEY|PRIVATE_KEY)[A-Z_]*", re.M)
+    # the whole environment, at the start of any command on the line
+    r"(?:^|[;&|(`]|\$\()\s*(?:printenv|env|set|export(?:\s+-p)?|declare\s+-[a-z]*[px][a-z]*"
+    r"|typeset\s+-[a-z]*x[a-z]*)\s*(?:$|[|;&>)`])"
+    rf"|\b(?:echo|printf)\b[^\n|;]*\$\{{?{_SECRET_NAME}"
+    rf"|\bprintenv\s+(?:-\S+\s+)*{_SECRET_NAME}"
+    # the GitHub CLI says its token (GH_TOKEN, on a team runner) when asked
+    r"|\bgh\s+auth\s+token\b|\bgh\s+auth\s+status\b[^\n|;]*(?:\s-t\b|--show-token)"
+    # a process's environment, read from /proc
+    r"|/proc/(?:self|\d+|\$\$|\*|\$\{?\w+\}?)/environ\b"
+    # PowerShell and cmd
+    rf"|(?i:\b(?:echo|Write-Output|Write-Host|printf)\b[^\n|;]*(?:\$env:{_SECRET_NAME}|%{_SECRET_NAME}%))"
+    r"|(?i:\b(?:gci|ls|dir|Get-ChildItem|Get-Item)\s+env:(?:\s|$|\||;|\*))", re.M)
 
 UPLOAD = re.compile(
     rf"{_FETCH}[^\n]*?(?:\s-d\s*@|\s--data(?:-binary|-raw|-urlencode)?[\s=]+@|\s-F\s*['\"]?[\w.-]+=@"

@@ -1,5 +1,46 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- **A team runner's secrets, for its jobs only.** The heartbeat reports the
+  machine's host key (`seal_key`, P-256, `~/.axor/host/key.json`). The plane's
+  Settings → runners seals the runner's GitHub token to it in the admin's
+  browser; the plane keeps only that. When a runner claims a job, the plane
+  hands it back still sealed; the worker opens it in memory
+  (`axor_wrap.issued`, `axor-runner-secret-v1`) and the job's agents get it
+  as `GH_TOKEN` (the agent CLI and `gh` read it from there), with
+  `AXOR_ISSUED=GH_TOKEN`. It is never written to disk or printed, and it
+  leaves the environment when the job ends; a session or terminal opened
+  meanwhile never sees it. A value sealed to another key stops the job with
+  "set it again in Settings → runners".
+- **A runner's job starts from a clean environment.** Only what runs things
+  passes — PATH, HOME, user and shell, locale, TERM, TZ, TMPDIR, XDG dirs,
+  proxies and CA bundles, Windows' system variables, the daemon's own
+  (`AXOR_PLANE_URL`, `AXOR_INGEST_KEY`, `AXOR_HOST_DIR`, `AXOR_HOST_CONFIG`,
+  `AXOR_PROJECTS_DIR`, `AXOR_PTY_DIR`, `AXOR_SUPERVISOR_PID`,
+  `AXOR_OPERATOR_KEYS`, `AXOR_FAIL_CLOSED`) — plus the job's mark, its
+  account and its secrets. Personal variables of whoever installed the runner
+  (an `ANTHROPIC_API_KEY`, cloud keys, `AXOR_ALLOW_RULES`, `AXOR_ENFORCE`) do
+  not reach its jobs. A laptop's jobs are unchanged.
+
+### Changed
+
+- **Issued secrets are redacted from everything that leaves.** The value of
+  each variable named in `AXOR_ISSUED` — and anything shaped like a GitHub
+  token (`github_pat_…`, `ghp_…`, `gho_…`, `ghs_…`, `ghu_…`, `ghr_…`) — is
+  replaced with `[redacted]` in a job's progress, result and error, in every
+  JSON body the plane client sends (traces, profiles, asks), and in each hook
+  event before the sidecar sees it. The sidecar starts without the issued
+  secrets: it outlives the job.
+- **The `secrets` rule refuses more ways of printing a token:** `env`,
+  `printenv`, `set`, `export`, `declare -x` anywhere on the line (`cd x && env`,
+  `x=$(env)`), `printenv GH_TOKEN`, `gh auth token`, `gh auth status -t`,
+  `/proc/*/environ`, PowerShell `$env:GH_TOKEN` and `gci env:`, cmd
+  `%GH_TOKEN%`. Using a token (`gh pr create`, `$GH_TOKEN` in a header)
+  passes as before.
+
 ## 0.5.13 — 2026-12-05
 
 ### Changed
