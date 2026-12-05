@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.5.13 — unreleased
+
+### Fixed
+
+- **A WSL session in a Windows WezTerm tab can be typed into from the phone.**
+  WSL has no `wezterm` of its own, so such a session was read only ("a
+  terminal Axor cannot type into"). In WSL the host now drives the Windows
+  WezTerm through its `wezterm.exe` (which reaches the GUI's panes), asks
+  whether the agent still runs by its process (no tty there for `ps`), and
+  never opens a new pane on Windows for a WSL session.
+
 ## 0.5.12 — 2026-12-05
 
 ### Added

@@ -25,7 +25,7 @@ from typing import Any
 from axor_wrap.agents.events import HookEvent
 from axor_wrap.remote import profiles
 from axor_wrap.remote.terminal import AGENT_ANCHOR
-from axor_wrap.windows import IS_WINDOWS, agent_process
+from axor_wrap.windows import IS_WINDOWS, agent_process, in_wsl
 
 ENV_DIR = "AXOR_HOST_DIR"
 ENV_OFF = "AXOR_REMOTE"          # AXOR_REMOTE=0: record nothing
@@ -173,7 +173,7 @@ def _asked_tool(message: str) -> str:
 
 def _anchors(env: dict[str, str]) -> dict[str, str]:
     out = {k: env[k] for k in TERMINAL_ENV if env.get(k)}
-    if IS_WINDOWS and out.get("WEZTERM_PANE"):
+    if (IS_WINDOWS or in_wsl()) and out.get("WEZTERM_PANE"):
         # no tty there for the host to ask what runs in the pane: the agent's
         # process is named instead, to ask whether it still runs
         proc = agent_process()

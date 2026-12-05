@@ -128,6 +128,7 @@ def test_a_windows_hook_in_wezterm_names_its_agent(tmp_path: Path,
     env = {"WEZTERM_PANE": "3", "WEZTERM_UNIX_SOCKET": r"C:\Users\ada\gui-sock-1"}
 
     monkeypatch.setattr(registry, "IS_WINDOWS", False)                # elsewhere: as before
+    monkeypatch.setattr(registry, "in_wsl", lambda: False)
     rec = json.loads(registry.record(event, env).read_text(encoding="utf-8"))
     assert AGENT_ANCHOR not in rec["terminal"]
     monkeypatch.setattr(registry, "IS_WINDOWS", True)

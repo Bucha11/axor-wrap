@@ -263,7 +263,7 @@ def agent_process() -> str:
     ``ps`` about) is asked instead whether this process still runs. "" when
     there is none to name."""
     if not IS_WINDOWS:
-        return ""
+        return _agent_process_proc() if in_wsl() else ""
     try:
         k32 = _kernel32()
         procs = _processes(k32)
@@ -285,13 +285,58 @@ def agent_process() -> str:
     return ""
 
 
+def _proc_started(pid: int) -> int | None:
+    """Linux: when ``pid`` started (clock ticks since boot, /proc/<pid>/stat)."""
+    try:
+        with open(f"/proc/{pid}/stat", encoding="utf-8") as f:
+            stat = f.read()
+        return int(stat.rpartition(")")[2].split()[19])
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def _agent_process_proc() -> str:
+    """``agent_process`` in WSL: a pane of the Windows WezTerm has no tty
+    there to ask ``ps`` about either, so the agent is named the same way."""
+    try:
+        pid, child_start = os.getpid(), _proc_started(os.getpid())
+        for _ in range(16):
+            with open(f"/proc/{pid}/stat", encoding="utf-8") as f:
+                parent = int(f.read().rpartition(")")[2].split()[1])
+            start = _proc_started(parent)
+            if parent <= 1 or start is None or child_start is None or start > child_start:
+                return ""
+            with open(f"/proc/{parent}/comm", encoding="utf-8") as f:
+                image = f.read().strip()
+            if image.lower() not in _NOT_AGENT and not image.lower().startswith("python"):
+                return f"{parent}:{start}:{image}"
+            pid, child_start = parent, start
+    except (OSError, ValueError, IndexError):
+        return ""
+    return ""
+
+
+def wsl_wezterm() -> str:
+    """WSL: the Windows WezTerm's own ``wezterm.exe`` (its CLI reaches the
+    GUI's panes, a WSL tab's too); "" when it is not installed."""
+    found = shutil.which("wezterm.exe")
+    if found:
+        return found
+    for exe in (Path("/mnt/c/Program Files/WezTerm/wezterm.exe"),):
+        if exe.is_file():
+            return str(exe)
+    return ""
+
+
 def process_running(tag: str) -> str:
     """The image name of the process ``agent_process`` named, while that very
     process (not a later one given its pid) runs; "" otherwise."""
     pid, _, rest = tag.partition(":")
     start, _, image = rest.partition(":")
-    if not IS_WINDOWS or not pid.isdigit() or not start.isdigit():
+    if not pid.isdigit() or not start.isdigit():
         return ""
+    if not IS_WINDOWS:
+        return image if _proc_started(int(pid)) == int(start) else ""
     try:
         return image if _started(_kernel32(), int(pid)) == int(start) else ""
     except (OSError, AttributeError, ValueError):
