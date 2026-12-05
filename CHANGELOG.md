@@ -1,5 +1,35 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- **A session's question, as buttons on the phone.** When a session waits on
+  a dialog — Claude Code's permission menu ("1. Yes / 2. Yes, and don't ask
+  again … / 3. No, and tell Claude what to do differently"), its
+  AskUserQuestion, its plan approval, Codex's approval — the host reads the
+  menu off the pane's screen and sends a sealed `prompt` frame: `{session,
+  id, kind: permission | question | plan, title, detail, tool?, options:
+  [{key, label, more?, text?, checked?}], multi?}`. What the hooks saw says
+  it better than the cut screen: the whole command (the registry now keeps a
+  session's last three calls, arguments cut to 16 KB, and the tool a
+  permission notice named), a question's header and its options'
+  descriptions, the plan. When the dialog is gone a `prompt_gone {session,
+  id}` follows, and each session in `sessions` names its open prompt's id
+  (`prompt`, "" for none), so a phone that missed a frame drops the card
+  too; `sync` sends the open prompts again. Claude Code sessions are read
+  while they ask (status `asks` / `permission`), Codex sessions — which have
+  no hook that says so — while they work.
+  A new sealed command, `answer {session, prompt_id, choice, text?}`
+  (control rights): the host reads the screen again and types the option's
+  key (Claude Code: its number; Codex: its own shortcut — y, p, a, esc) only
+  while the pane shows that same dialog, else it refuses "the question
+  changed — look again"; an option that leads to typing ("No, and tell
+  Claude what to do differently", "Type something", "No, keep planning")
+  takes `text`, typed after it with Enter. A view-only device may look, not
+  answer. Sealed only: the clear dev mode sends no prompts. Keys `a`–`z` are
+  keys the host types (a dialog's shortcuts).
+
 ## 0.5.11 — 2026-12-05
 
 ### Added
