@@ -50,6 +50,7 @@ def test_wsl_types_into_the_windows_wezterm(monkeypatch: pytest.MonkeyPatch,
 
     exe = tmp_path / "wezterm.exe"
     exe.write_bytes(b"")
+    monkeypatch.setattr(windows, "IS_WINDOWS", False)         # WSL is Linux, also on Windows CI
     monkeypatch.setattr(windows, "in_wsl", lambda: True)
     monkeypatch.setattr(windows, "wsl_wezterm", lambda: str(exe))
     real_which = shutil.which
