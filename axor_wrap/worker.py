@@ -489,9 +489,12 @@ class Worker:
         return [{"path": str(p), "label": self._label(p), "skills": skills_in(p)}
                 for p in self._repos()]
 
-    def heartbeat(self) -> None:
+    def heartbeat(self, sessions: int | None = None) -> None:
+        """``sessions``: the host's working sessions, when the daemon beats for
+        it (a lone worker leaves the plane's last count)."""
+        extra = {} if sessions is None else {"sessions": sessions}
         self.http("POST", "/v1/machines/heartbeat", {
-            "machine_id": self.machine, "host": host_name(),
+            "machine_id": self.machine, "host": host_name(), **extra,
             "repo": self._label(self.root.resolve()) if self.root else "",
             "agents": agents_here(), "jobs": self.kinds, "repos": self.repos(),
             "accounts": _accounts(), **machine_traits()})

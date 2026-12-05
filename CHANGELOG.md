@@ -63,6 +63,9 @@
 
 ### Fixed
 
+- **The plane knows what stops when a laptop goes quiet.** The heartbeat now
+  carries `sessions`, the sessions working at the last tick, so the plane can
+  push "KOMPUTER went quiet — 2 agents stopped".
 - **The console on Windows can pair a phone with WSL.** Both listened on
   127.0.0.1:47821, and the Windows browser reaches a WSL port only when
   Windows has not taken it, so it always found the Windows machine. Inside WSL

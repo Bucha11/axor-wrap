@@ -106,6 +106,11 @@ def test_one_heartbeat_names_the_machine_its_jobs_and_repositories(tmp_path: Pat
     assert body["machine_id"] == "h-laptop" and body["jobs"] == worker.kinds
     assert body["repos"] == [{"path": str(api), "label": "api", "skills": ["changelog"]}]
     assert worker.root == api            # a job that names none runs where connect ran
+    assert body["sessions"] == 0
+    # what stops if the laptop goes quiet: the sessions working at the last tick
+    host._statuses = {"a": "working", "b": "done", "c": "working", "d": "asks"}
+    host.heartbeat()
+    assert plane.calls[-1][2]["sessions"] == 2
 
 
 def test_without_connect_the_daemon_says_how(capsys: pytest.CaptureFixture[str]) -> None:

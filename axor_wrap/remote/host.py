@@ -133,12 +133,17 @@ class Host:
             time.localtime().tm_hour * 60 + time.localtime().tm_min)
 
     # ── the plane ────────────────────────────────────────────────────────────
+    def running(self) -> int:
+        """Sessions working at the last tick: what stops if this laptop goes quiet."""
+        return sum(1 for s in (self._statuses or {}).values() if s == "working")
+
     def heartbeat(self) -> None:
         if self._beat is not None:
-            self._beat()        # axor-wrap daemon: the worker's, which names its jobs
+            self._beat(sessions=self.running())   # the daemon: the worker's, naming its jobs
             return
         self.http("POST", "/v1/machines/heartbeat", {
             "machine_id": self.machine, "host": host_name()[:120], "repo": "",
+            "sessions": self.running(),
             "agents": [a for a, b in AGENT_BINARIES.items() if _which(b)],
             "accounts": accounts_mod.report(), **machine_traits()})
 
