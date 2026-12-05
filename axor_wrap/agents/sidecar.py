@@ -79,6 +79,23 @@ def _args_key(args: Any) -> str:  # noqa: ANN401
                           ).hexdigest()
 
 
+def call_key(tool: str, args: dict) -> str:
+    """What an "allow once" names a call by: the hash of its canonical tool and
+    arguments (taxonomy.canonical) — a Bash call's description is not part of
+    it, its command is, byte for byte."""
+    return _args_key({"tool": tool, "args": args})
+
+
+def _expired(expires_ts: str) -> bool:
+    from datetime import UTC, datetime
+
+    try:
+        at = datetime.fromisoformat(expires_ts.replace("Z", "+00:00"))
+    except ValueError:
+        return True
+    return (at if at.tzinfo else at.replace(tzinfo=UTC)) <= datetime.now(UTC)
+
+
 def socket_path(root: str) -> str:
     """Per-user, per-workspace. Under XDG_RUNTIME_DIR when there is one; the
     directory is created 0700 so no other user can reach the socket. On
@@ -303,6 +320,12 @@ class _Session:
     # subagents this session launched and that have not shown up yet:
     # (type, what it was asked to do), for the subagent's title
     launched: list = field(default_factory=list)
+    # calls a rule refused that the developer was asked to allow once:
+    # call_key → what the call does (its command, its path), said back when
+    # the allow arrives
+    asked: dict = field(default_factory=dict)
+    # "allow once" taken from the developer and not used yet: call_key → payload
+    allowances: dict = field(default_factory=dict)
 
 
 class Sidecar:
@@ -373,6 +396,9 @@ class Sidecar:
         # axor_pair calls seen in a PreToolUse hook, waiting for the MCP server
         # to ask for them: (seen at, tool, args key, node_id)
         self._pair_calls: list[tuple[float, str, str, str]] = []
+        # every "allow once" taken here, (node, ask id): each is good for one
+        # call, however often the plane hands it over
+        self._allows_seen: set[tuple[str, int]] = set()
 
     # ── sessions ──────────────────────────────────────────────────────────────
 
@@ -656,6 +682,9 @@ class Sidecar:
         lines = []
         for n in notes:
             text = str(n.get("text", ""))
+            if n.get("allow") is not None:
+                lines.append(self._allow_note(session, n))
+                continue
             unsigned = False
             if self.signed_posture and not n.get("from_node"):
                 from axor_wrap.agents.signed import signed_note
@@ -694,6 +723,85 @@ class Sidecar:
                  "they let watch this session live:\n")) + "\n".join(lines)
         prior = answer.get("note")
         return {**answer, "note": f"{prior}\n\n{note}" if prior else note}
+
+    def _allow_note(self, session: _Session, n: dict) -> str:
+        """Take the developer's "allow once" a note carries; the line the agent
+        is given for it — said by this sidecar, never the plane's text."""
+        from axor_wrap.agents.signed import allow_once
+
+        payload = allow_once(self.operator_keys, n.get("allow"), session.node_id,
+                             signed_posture=self.signed_posture)
+        if payload is None:
+            return ("- an answer to a refused call arrived that no operator signed — "
+                    "ignored: that call stays refused")
+        seen = (session.node_id, payload["ask_id"])
+        if seen in self._allows_seen:
+            return "- that allow was taken already — it lets one call through, once"
+        if _expired(payload["expires_ts"]):
+            return "- an allow for a refused call came too late — that call stays refused"
+        self._allows_seen.add(seen)
+        key = payload["args_hash"]
+        session.allowances[key] = payload
+        what = session.asked.pop(key, "")
+        return ("- from the developer: allowed once — repeat exactly the call that was "
+                f"refused{f' ({what[:300]})' if what else ''} now; it passes once")
+
+    def _allowed_once(self, session: _Session, event: HookEvent, tool: str,
+                      args: dict) -> dict | None:
+        """The developer's "allow once" for exactly this call, used up as it is
+        taken. Not held here yet: the plane is asked for it now — the agent
+        repeats the call when it is told, and that note may not have reached it."""
+        key = call_key(tool, args)
+        if key not in session.allowances and session.link is not None:
+            self._take_allows(session, event)
+        payload = session.allowances.pop(key, None)
+        if payload is None or payload.get("tool") != tool or _expired(payload["expires_ts"]):
+            return None
+        return payload
+
+    def _take_allows(self, session: _Session, event: HookEvent) -> None:
+        """Only the notes that carry an allow: the others wait for the agent's
+        next step, as before."""
+        link = session.link
+        deliver = getattr(link, "deliver", None)
+        if deliver is None:
+            return
+        try:
+            notes = deliver(lambda: link.connector.get_notes(), 1.5)
+        except Exception:  # noqa: BLE001 - a plane outage never stops the agent
+            notes = None
+        taken = [n for n in notes if isinstance(n, dict) and n.get("allow") is not None] \
+            if isinstance(notes, list) else []
+        for n in taken:
+            self._allow_note(session, n)
+        ids = [n["id"] for n in taken if isinstance(n.get("id"), int)]
+        if ids:
+            link.submit(lambda: link.connector.post_notes_delivered(ids, event.tool))
+
+    def _ask(self, session: _Session, rule: Any, tool: str, args: dict,  # noqa: ANN401
+             team: bool) -> str:
+        """Refused by a rule: ask the session's developer (their phone) to
+        allow exactly this call once, and tell the agent so. Asked once per
+        call while it waits; with no plane, nobody to ask."""
+        link = session.link
+        if link is None:
+            return rules.refusal(rule, team=team)
+        key = call_key(tool, args)
+        if key not in session.asked:
+            detail = str(args.get("command") or args.get("path") or args.get("url")
+                         or json.dumps(args, ensure_ascii=False, default=str))[:4000]
+            session.asked[key] = detail
+            try:
+                carried = session.taint.derive_carried(args)
+                sources = sorted(getattr(s, "value", str(s)) for s in carried.sources)
+            except Exception:  # noqa: BLE001 - provenance is best-effort
+                sources = []
+            ask = {"tool": tool, "args_hash": key, "detail": detail, "rule": rule.id,
+                   "rule_what": rule.what, "sources": sources}
+            post = getattr(link.connector, "post_ask", None)
+            if post is not None:
+                link.submit(lambda: post(ask))
+        return rules.refusal(rule, team=team, asked=True)
 
     @staticmethod
     def _agent_message_line(session: _Session, n: dict, text: str,
@@ -940,10 +1048,16 @@ class Sidecar:
         if excepted is not None:
             # the admin let exactly this through, for the team
             rule = None
+        once = None
         if rule is not None and enforce:
-            return self._deny(session, event, rules.refusal(rule, team=team is not None),
-                              "consequence")
-        if tool == "bash" and "skill_scripts" not in allowed and enforce:
+            # the developer allowed exactly this call once, from their phone
+            once = self._allowed_once(session, event, tool, args)
+            if once is None:
+                return self._deny(session, event,
+                                  self._ask(session, rule, tool, args, team is not None),
+                                  "consequence")
+            rule = None
+        if tool == "bash" and "skill_scripts" not in allowed and enforce and once is None:
             # a skill's script is one call: what its lines do was read before
             from axor_wrap.agents.skills import dangerous_script, script_refusal
 
@@ -953,8 +1067,9 @@ class Sidecar:
         decision = session.governor.evaluate(tool, args)
         trusted = (rules.trusted_host(str(args.get("url", "")), rules.trusted_sources(policy))
                    if tool == "web_fetch" else None)
-        if not decision.allowed and _refetch_ok(decision, tool, args, trusted,
-                                                self.fetched, session.sources):
+        if not decision.allowed and (once is not None or _refetch_ok(
+                decision, tool, args, trusted, self.fetched, session.sources)):
+            # allowed once: the developer saw the call and where it came from
             decision = _Allowed(decision)
         if skill is not None:
             note = f"axor (observe only) would deny this call: {skill}"
@@ -989,7 +1104,10 @@ class Sidecar:
             record.carries = sorted(getattr(s, "value", str(s)) for s in carried.sources)
         except Exception:  # noqa: BLE001 - provenance is best-effort, never a refusal
             record.carries = []
-        if excepted is not None:
+        if once is not None:
+            record.allowed_by = {"allow_once": {"ask_id": once["ask_id"],
+                                                "rule": once.get("rule", "")}}
+        elif excepted is not None:
             record.allowed_by = {"exception": {k: excepted[k] for k in
                                                ("rule", "path", "command") if excepted.get(k)}}
         elif trusted:

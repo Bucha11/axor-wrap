@@ -335,8 +335,24 @@ class PlaneClient:
         # what the developer is told in their own agent: who joined a pair on
         # this session, who asks to (taken by the sidecar, said once)
         if isinstance(news, list):
-            self.pair_news = [str(n) for n in news if isinstance(n, str)]
+            # added to, not replaced: a fetch for an allow at a refused call
+            # does not take them, and they are said once all the same
+            self.pair_news += [str(n) for n in news if isinstance(n, str)]
         return [n for n in notes if isinstance(n, dict)] if isinstance(notes, list) else None
+
+    async def post_ask(self, ask: dict) -> bool:
+        """A call a rule refused: ask the session's developer to allow it once
+        (``{tool, args_hash, detail, rule, rule_what, sources}``). Their answer
+        comes back as a note (an allow carries an operator's signature)."""
+        httpx = _httpx()
+        try:
+            async with httpx.AsyncClient(timeout=10.0) as client:
+                response = await client.post(
+                    f"{self._base}/v1/coding/notes/{self.session.node_id}/ask",
+                    json=ask, headers=self._auth())
+        except httpx.HTTPError:
+            return False
+        return response.status_code < 300
 
     async def post_notes_delivered(self, ids: list[int], at: str) -> bool:
         """Tell the plane these notes were given to the agent, and where."""

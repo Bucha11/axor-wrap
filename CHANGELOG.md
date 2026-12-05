@@ -4,6 +4,26 @@
 
 ### Added
 
+- **Allow once, from the phone.** A call a rule refuses (`curl … | sh`, a
+  read of `~/.aws/credentials`, a force push) is still refused — and, with a
+  Control Plane, the sidecar asks the session's developer to allow exactly
+  that call once (`POST /v1/coding/notes/{node}/ask`: canonical tool, the
+  hash of its canonical arguments, the command or path, the rule, the taint
+  sources its values carry). The refusal tells the agent so: carry on with
+  something else, or wait; if allowed, repeat exactly the same call. The
+  answer comes as a note carrying an `allow_once` statement (`node_id`,
+  `ask_id`, `tool`, `args_hash`, `rule`, `expires_ts`); with operator keys it
+  is taken only as an operator signed it (`signed.allow_once`), without them
+  as the plane says, like the rest of the policy. It lets through exactly
+  that tool and argument hash, in that session, once, before it expires —
+  another argument, a second use, a re-delivered or expired allow are
+  refused. When the agent repeats the call before the note reached it, the
+  sidecar asks the plane for allows right there (other notes wait for the
+  next step). The agent is told in the sidecar's own words, never the
+  plane's; the call is recorded as `allowed_by: {allow_once: {ask_id, rule}}`.
+  Pair news fetched at that moment is kept for the next step instead of
+  being overwritten.
+
 - **A session's changes, on the phone.** Three new sealed commands, carried
   out in the session's folder with git (argv lists, output read as UTF-8 with
   errors replaced, so a cp1251 console changes nothing):
