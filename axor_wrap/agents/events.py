@@ -60,6 +60,9 @@ class HookEvent:
     # one, and its type ("Explore", "general-purpose", a custom agent's name)
     subagent_id: str = ""
     subagent_type: str = ""
+    # the plane's job this agent runs for (AXOR_JOB, set by `axor-wrap worker`):
+    # on a team runner its asks go to the runner's on-call, not a developer
+    job: str = ""
 
     def to_wire(self) -> dict:
         return dict(self.__dict__)
@@ -105,6 +108,7 @@ def parse_event(agent: str, raw: str | dict, env: dict | None = None) -> HookEve
         hook=str(data.get("hook_event_name") or ""),
         subagent_id=str(data.get("agent_id") or ""),
         subagent_type=str(data.get("agent_type") or "") if data.get("agent_id") else "",
+        job=env.get("AXOR_JOB", ""),
     )
 
 

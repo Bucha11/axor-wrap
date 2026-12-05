@@ -198,7 +198,8 @@ class PlaneClient:
             return response.json()
 
     async def post_profile(self, kind: str, agent: str = "", developer: str = "",
-                           repo: str = "", repo_label: str = "", parent: str = "") -> bool:
+                           repo: str = "", repo_label: str = "", parent: str = "",
+                           job: str = "") -> bool:
         """Say what this node is — ``agent`` (production), ``coding`` (a coding
         agent session) or ``tree`` (a tree run) — once. The plane meters coding
         sessions by developer instead of counting them as governed nodes."""
@@ -211,6 +212,8 @@ class PlaneClient:
                           **({"repo": repo, "repo_label": repo_label} if repo else {}),
                           # a subagent: the session that started it
                           **({"parent": parent} if parent else {}),
+                          # the plane's job it runs for (a team runner's on-call answers)
+                          **({"job": job} if job else {}),
                           # a production agent says whether it is a test bench, so
                           # the plane offers to break its tools only when it is
                           **({"test_bench": bool(self.session.test_bench)} if kind == "agent" else {})},

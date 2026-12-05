@@ -11,6 +11,11 @@
   "a team runner — it takes the jobs the team queues from the console; no
   phone is paired with it" instead of showing the pairing QR. Everything else
   is as for a laptop: the daemon, the hooks, one job at a time.
+- **A job's agent names its job.** An agent `axor-wrap worker` starts for a
+  job (`AXOR_JOB`) says the job id in each "allow once" ask and in its
+  session's profile (subagents too), so the plane asks a team runner's
+  on-call rather than a developer, and pushes the node's incidents to them.
+  Sessions nobody started for a job send nothing new.
 
 ## 0.5.12 — 2026-12-05
 
