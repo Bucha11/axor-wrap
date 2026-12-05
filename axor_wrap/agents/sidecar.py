@@ -320,6 +320,7 @@ class _Session:
     # judged by its session's governor: it works on what the session was asked
     parent: Any = None
     kind: str = ""                 # its type: "Explore", "general-purpose", …
+    job: str = ""                  # the plane's job it runs for (AXOR_JOB), if any
     # subagents this session launched and that have not shown up yet:
     # (type, what it was asked to do), for the subagent's title
     launched: list = field(default_factory=list)
@@ -452,11 +453,15 @@ class Sidecar:
         session = _Session(event.agent, event.session_id, node_id, governor,
                            RunRecorder(node_id))
         session.taint = taint
+        session.job = event.job
         session.link = self._open_link(node_id)
         if session.link is not None and self._link_factory is None:
             link, agent, dev = session.link, event.agent, self.developer
-            repo, label = self.repo, self.repo_label
-            link.submit(lambda: link.connector.post_profile("coding", agent, dev, repo, label))
+            repo, label, job = self.repo, self.repo_label, event.job
+            # a job's session says which job: the plane routes what it asks
+            # (and its incidents) to a team runner's on-call
+            link.submit(lambda: link.connector.post_profile("coding", agent, dev, repo, label,
+                                                            **({"job": job} if job else {})))
         self.sessions[key] = session
         self.by_node[node_id] = session
         return session
@@ -480,6 +485,7 @@ class Sidecar:
         session = _Session(event.agent, event.session_id, node_id, parent.governor,
                            RunRecorder(node_id), parent=parent, kind=kind)
         session.taint = parent.taint
+        session.job = parent.job
         session.link = self._open_link(node_id)
         asked = next((d for t, d in parent.launched if t == kind), None)
         if asked is None and parent.launched:
@@ -489,7 +495,9 @@ class Sidecar:
         if profile is not None:
             agent, dev, repo, label, up = (event.agent, self.developer, self.repo,
                                            self.repo_label, parent.node_id)
-            session.link.submit(lambda: profile("coding", agent, dev, repo, label, parent=up))
+            more = {"job": parent.job} if parent.job else {}
+            session.link.submit(lambda: profile("coding", agent, dev, repo, label, parent=up,
+                                                **more))
         if session.link is not None and asked:
             session.titled = True
             post = getattr(getattr(session.link, "connector", None), "post_title", None)
@@ -801,7 +809,9 @@ class Sidecar:
             except Exception:  # noqa: BLE001 - provenance is best-effort
                 sources = []
             ask = {"tool": tool, "args_hash": key, "detail": detail, "rule": rule_id,
-                   "rule_what": what[:255], "sources": sources}
+                   "rule_what": what[:255], "sources": sources,
+                   # a job's call: the plane asks the runner's on-call
+                   **({"job": session.job} if session.job else {})}
             post = getattr(link.connector, "post_ask", None)
             if post is not None:
                 link.submit(lambda: post(ask))

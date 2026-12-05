@@ -298,7 +298,12 @@ def _cmd_connect(args: argparse.Namespace) -> int:
         from axor_wrap import service
 
         service.install_main(service.manager())
-    _offer_pairing()
+    if connection.is_runner(url, key):
+        # the team's machine: the plane pairs no person's phone with it
+        print("a team runner — it takes the jobs the team queues from the console; "
+              "no phone is paired with it")
+    else:
+        _offer_pairing()
     return EXIT_OK
 
 

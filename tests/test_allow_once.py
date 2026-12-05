@@ -276,3 +276,43 @@ def test_a_refusal_with_no_plane_is_not_marked_asked(monkeypatch) -> None:
     car.handle(bash(CMD, "t1"))
     rec = car.sessions["codex:s1"].recorder
     assert not any(line.get("payload", {}).get("asked") for line in rec.pending_lines())
+
+
+def test_a_job_runs_ask_names_its_job(monkeypatch, op) -> None:
+    """An agent `axor-wrap worker` started for a job (AXOR_JOB): the ask says
+    which job, so the plane asks a team runner's on-call, not a developer."""
+    keys, _ = op
+    car, link = _car(monkeypatch, keys)
+    event = parse_event("codex", {"session_id": "s1", "cwd": "/repo",
+                                  "hook_event_name": "PreToolUse", "tool_name": "Bash",
+                                  "tool_input": {"command": CMD}, "tool_use_id": "t1"},
+                        {"AXOR_JOB": "job-abc123"})
+    assert event.job == "job-abc123"
+    assert car.handle(event)["allow"] is False
+    (ask,) = link.asks
+    assert ask["job"] == "job-abc123" and ask["detail"] == CMD
+    # a session nobody started for a job names none
+    car2, link2 = _car(monkeypatch, keys)
+    car2.handle(bash(CMD, "t1"))
+    assert "job" not in link2.asks[0]
+
+
+def test_a_job_runs_profile_names_its_job() -> None:
+    """The connector passes the job on with the session's profile, so the
+    plane knows the node is a job's from its first report."""
+    import asyncio
+
+    from axor_wrap.connect import PlaneConnector
+
+    sent: list[tuple[tuple, dict]] = []
+
+    class _Client:
+        async def post_profile(self, *a, **k):
+            sent.append((a, k))
+            return True
+
+    conn = PlaneConnector.__new__(PlaneConnector)
+    conn._client = _Client()
+    assert asyncio.run(conn.post_profile("coding", "codex", "dev", job="job-abc123"))
+    assert asyncio.run(conn.post_profile("coding", "codex", "dev"))
+    assert sent[0][1] == {"job": "job-abc123"} and sent[1][1] == {}

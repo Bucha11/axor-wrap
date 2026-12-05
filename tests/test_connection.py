@@ -256,3 +256,43 @@ def test_connect_in_a_terminal_shows_the_pairing_qr(
     assert "█" in out or "▀" in out                       # the QR itself
     assert ("POST", "/v1/machines/heartbeat") in asked      # the machine is the account's first
     assert "pair it later: Sessions → Pair a phone" in out
+
+
+def test_a_team_runner_offers_no_phone_to_pair(
+        monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    """A runner key (the plane's Settings → runners) makes the machine the
+    team's: the plane pairs no person's phone with it, so connect offers none."""
+    pytest.importorskip("cryptography")
+    import sys
+
+    from axor_wrap.remote import host
+
+    class H(http.server.BaseHTTPRequestHandler):
+        def do_GET(self) -> None:  # noqa: N802
+            if self.headers.get("Authorization") != "Bearer runner-key":
+                self.send_response(401)
+                body: dict = {}
+            else:
+                self.send_response(200)
+                body = {"runner": True} if self.path == "/v1/auth/status" else {}
+            self.end_headers()
+            self.wfile.write(json.dumps(body).encode())
+
+        def log_message(self, *a: object) -> None:
+            pass
+
+    srv = http.server.HTTPServer(("127.0.0.1", 0), H)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        url = f"http://127.0.0.1:{srv.server_port}"
+        assert connection.is_runner(url, "runner-key") is True
+        assert connection.is_runner(url, "someone-else") is False
+        monkeypatch.setattr(sys.stdin, "isatty", lambda: True, raising=False)
+        monkeypatch.setattr(sys.stdout, "isatty", lambda: True, raising=False)
+        monkeypatch.setattr(host, "pair_main", lambda *a, **k: pytest.fail("a runner pairs no phone"))
+        assert main(["connect", url, "--key", "runner-key"]) == 0
+        out = capsys.readouterr().out
+        assert "a team runner — it takes the jobs the team queues from the console" in out
+        assert "scan with your phone" not in out and "pair your phone later" not in out
+    finally:
+        srv.shutdown()
