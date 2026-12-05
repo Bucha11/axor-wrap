@@ -58,6 +58,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+from axor_wrap import issued
 from axor_wrap.windows import host_name, machine_traits
 
 HEARTBEAT_S = 20.0
@@ -461,7 +462,8 @@ class Worker:
                  kinds: list[str] | None = None,
                  machine: str | None = None,
                  repos: Callable[[], list[Path]] | None = None,
-                 sleep: Callable[[float], None] = time.sleep) -> None:
+                 sleep: Callable[[float], None] = time.sleep,
+                 host_key: Any = None) -> None:  # noqa: ANN401 - remote.devices.HostKey
         self.http = http
         self.root = root
         self.machine = machine or machine_id(root or Path.cwd())
@@ -476,6 +478,23 @@ class Worker:
         self._labels: dict[str, str] = {}
         self.sleep = sleep
         self._passed: set[str] = set()
+        # the key a team runner's secrets are sealed to (axor_wrap.issued)
+        self._host_key = host_key
+
+    def host_key(self) -> Any:  # noqa: ANN401
+        if self._host_key is None:
+            from axor_wrap.remote.devices import HostKey
+
+            self._host_key = HostKey()
+        return self._host_key
+
+    def seal_key(self) -> str:
+        """The public key a secret for this machine is sealed to; "" when
+        this install cannot hold one (no `cryptography`) or it cannot be read."""
+        try:
+            return self.host_key().public_b64()
+        except (ImportError, RuntimeError, OSError, ValueError):
+            return ""
 
     def _label(self, path: Path) -> str:
         from axor_wrap.agents.repo import repo_identity
@@ -497,7 +516,7 @@ class Worker:
             "machine_id": self.machine, "host": host_name(), **extra,
             "repo": self._label(self.root.resolve()) if self.root else "",
             "agents": agents_here(), "jobs": self.kinds, "repos": self.repos(),
-            "accounts": _accounts(), **machine_traits()})
+            "accounts": _accounts(), "seal_key": self.seal_key(), **machine_traits()})
 
     def repo_for(self, spec: dict) -> Path:
         """Where a job runs: a new folder it asks for, made here; the
@@ -581,10 +600,15 @@ class Worker:
                 _say(f"  task: {t.get('prompt')}")
                 _say(f"  done when: {t.get('check')}")
         try:
-            self.http("POST", self._path(job_id, "claim"), {})
+            claimed = self.http("POST", self._path(job_id, "claim"), {}) or {}
         except WorkerError as exc:
             _say(f"  not taken: {exc}")
             return "skipped"
+        # a team runner's job: a clean environment, and the secrets the plane
+        # issued with it (sealed to this machine; opened below, in memory only)
+        runner = claimed.get("runner") is True or job.get("runner") is True
+        sealed = claimed.get("secrets") if runner else None
+        issued_values: list[str] = []
 
         state: dict[str, Any] = {"done": 0, "solved": 0, "total": 0, "cancel": False}
         lock = threading.Lock()
@@ -599,7 +623,8 @@ class Worker:
             if current:
                 progress["current"] = current
             try:
-                answer = self.http("POST", self._path(job_id, "progress"), {"progress": progress})
+                answer = self.http("POST", self._path(job_id, "progress"),
+                                   {"progress": issued.redact(progress, issued_values)})
             except WorkerError as exc:
                 _say(f"  (progress not sent: {exc})")
                 return {}
@@ -649,6 +674,7 @@ class Worker:
             send()
 
         def on_note(line: str) -> None:
+            line = issued.redact_text(line, issued_values)
             with lock:
                 state["notes"] = [*state.get("notes", []), line[:300]][-10:]
             _say(f"  {line}")
@@ -678,6 +704,14 @@ class Worker:
         try:
             root = self.repo_for(spec)
             need_agents(kind, spec)
+            try:
+                secrets = issued.open_all(self.host_key().private(), self.machine, sealed) \
+                    if sealed else {}
+            except issued.IssuedError as exc:
+                raise Said(str(exc)) from exc
+            issued_values[:] = issued.values({**secrets, issued.ENV_ISSUED: ",".join(secrets)})
+            if secrets:
+                _say(f"  with {', '.join(sorted(secrets))} (this runner's, for this job only)")
             # the repository is where it runs, not part of what runs
             if "repo" in spec or "new_folder" in spec:
                 job = {**job, "spec": {k: v for k, v in spec.items()
@@ -690,7 +724,12 @@ class Worker:
                 nonlocal result
                 result = found
 
-            with job_environ(job_env(job, root)):
+            env = job_env(job, root)
+            if secrets:
+                env.update(secrets)
+                env[issued.ENV_ISSUED] = ",".join(sorted(secrets))
+            del secrets
+            with job_environ(env, clean=runner):
                 if tree:
                     self.run_tree(job, root, self.plane_url, self.key, on_start=on_tree,
                                   ask=ask, on_note=on_note, on_result=on_result)
@@ -716,13 +755,14 @@ class Worker:
             error = in_words(exc)
         finally:
             stop.set()
+            error = issued.redact_text(error, issued_values)
             body: dict[str, Any] = {"state": end, "error": error}
             if eval_id:
                 body["eval_id"] = eval_id
             if result is not None:
                 body["result"] = result
             with contextlib.suppress(WorkerError):
-                self.http("POST", self._path(job_id, "complete"), body)
+                self.http("POST", self._path(job_id, "complete"), issued.redact(body, issued_values))
             _say(f"■ job {job_id}: {end}" + (f" · {error}" if error else "")
                  + (f" · report {eval_id}" if eval_id else ""))
         return end

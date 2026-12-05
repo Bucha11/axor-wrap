@@ -19,6 +19,7 @@ import logging
 import os
 import uuid
 from collections.abc import Callable
+from typing import Any
 
 from axor_wrap.plane.session import PlaneSession
 
@@ -47,7 +48,32 @@ def _httpx():  # noqa: ANN202 - module import guard
             "the plane client needs httpx — install the plane extra: "
             "pip install 'axor-wrap[plane]'"
         ) from exc
-    return httpx
+    return _Redacting(httpx)
+
+
+class _Redacting:
+    """httpx, whose clients redact every JSON body they send: a secret issued
+    to a team runner's job — and anything shaped like a GitHub token — never
+    reaches the plane in a trace, a profile or an ask (axor_wrap.issued)."""
+
+    def __init__(self, httpx: Any) -> None:  # noqa: ANN401
+        self._httpx = httpx
+
+    def AsyncClient(self, *args: Any, **kw: Any) -> Any:  # noqa: ANN401, N802 - httpx's name
+        from axor_wrap import issued
+
+        client = self._httpx.AsyncClient(*args, **kw)
+        send = client.request
+
+        # post/put/… all go through request(): one place, on this client only
+        async def request(method: str, url: Any, *, json: Any = None, **more: Any) -> Any:  # noqa: ANN401
+            return await send(method, url, json=issued.redact(json), **more)
+
+        client.request = request
+        return client
+
+    def __getattr__(self, name: str) -> Any:  # noqa: ANN401
+        return getattr(self._httpx, name)
 
 
 def _consumed_key(event: dict) -> str | None:
