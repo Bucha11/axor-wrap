@@ -11,8 +11,15 @@ a Windows console's code page (cp1251) never decides how a diff reads.
 * :func:`commit` — ``git add`` the paths given (or everything), then commit.
 * :func:`pr` — push the current branch (``-u``, never forced) and open a pull
   request with ``gh``; never from the default branch.
+* :func:`git_identity` — ``git config --global user.name / user.email``, when
+  git does not know who commits on this laptop.
+* :func:`branch` — ``git switch -c``: a branch to open the pull request from.
+* :func:`pull` — ``git pull --rebase``, when the remote has newer commits;
+  a conflict is undone and said, never left half-done.
 
-A refusal is a :class:`GitError` whose message is the sentence for the phone.
+A refusal is a :class:`GitError` whose message is the sentence for the phone;
+its ``code`` says which one (the phone offers the way out: set the identity,
+pull first, make a branch), its ``copy`` a command to run on the laptop.
 """
 from __future__ import annotations
 
@@ -35,8 +42,29 @@ _DIFF = ["-c", "core.quotepath=false", "diff", "--no-color", "--no-ext-diff", "-
 _URL = re.compile(r"https://\S+/pull/\d+")
 
 
+_EMAIL = re.compile(r"^[^\s@<>]+@[^\s@<>]+\.[^\s@<>]+$")
+MAX_BRANCH = 100
+
+
 class GitError(ValueError):
-    """Refused or failed; the message is the sentence for the phone."""
+    """Refused or failed; the message is the sentence for the phone. ``code``:
+    ``no_identity``, ``behind``, ``conflict``, ``dirty``, ``gh_auth``, ``no_gh``,
+    ``detached``, ``default_branch``, ``nothing``, ``exists`` — or "" for
+    anything else; ``copy``: a command for the person to run on the laptop."""
+
+    def __init__(self, message: str, code: str = "", copy: str = "") -> None:
+        super().__init__(message)
+        self.code, self.copy = code, copy
+
+    def frame(self) -> dict[str, Any]:
+        """The refusal as the act frame carries it."""
+        return {"text": str(self), **({"code": self.code} if self.code else {}),
+                **({"copy": self.copy} if self.copy else {})}
+
+
+NO_IDENTITY = "Git doesn't know who you are on this laptop — set it?"
+BEHIND = "the remote has newer commits — pull first?"
+GH_AUTH = "gh isn't signed in on this laptop: run `gh auth login` there"
 
 
 def _run(argv: list[str], cwd: str, timeout: float = 60) -> tuple[int, str, str]:
@@ -222,8 +250,41 @@ def collect(cwd: str) -> dict[str, Any]:
                      f"{'s' if cut != 1 else ''} not shown here — see them on the laptop")
     if more:
         notes.append(f"{more} more files not listed")
-    return {"repo": True, "branch": branch, "base": base_name,
+    return {"repo": True, "branch": branch, "base": base_name, **_header(top, branch),
             "files": files, "truncated": bool(cut or more), "note": "; ".join(notes)}
+
+
+def _header(top: str, branch: str) -> dict[str, Any]:
+    """The panel's header: how far the branch is ahead of and behind its
+    upstream (``upstream``; else the default branch it left), and its last
+    commit. ``ahead``/``behind`` are None with nothing to count against."""
+    found = _ok(top, "log", "-1", "--format=%h%x00%s")
+    last = None
+    if found:
+        sha, _, subject = found.partition("\0")
+        last = {"sha": sha, "subject": subject[:200]}
+    against = _ok(top, "rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{upstream}") \
+        if branch else None
+    if not against and last:
+        default = default_branch(top)
+        against = default if default and branch != _short(default) else None
+    ahead = behind = None
+    counted = _ok(top, "rev-list", "--left-right", "--count", f"{against}...HEAD") \
+        if against else None
+    if counted:
+        left, _, right = counted.partition("\t")
+        behind, ahead = int(left or 0), int(right or 0)
+    return {"ahead": ahead, "behind": behind, "upstream": against or None,
+            "last_commit": last}
+
+
+def _identity(top: str) -> bool:
+    """Whether git knows who commits here: a name and an email, from its
+    config or the environment git reads them from."""
+    name = _ok(top, "config", "user.name") or os.environ.get("GIT_AUTHOR_NAME")
+    email = (_ok(top, "config", "user.email") or os.environ.get("GIT_AUTHOR_EMAIL")
+             or os.environ.get("EMAIL"))
+    return bool(name and email)
 
 
 def commit(cwd: str, message: str, paths: list[str] | None = None) -> dict[str, Any]:
@@ -239,17 +300,80 @@ def commit(cwd: str, message: str, paths: list[str] | None = None) -> dict[str, 
                 and ".." not in p.replace("\\", "/").split("/") for p in paths):
             raise GitError("paths are the repository's own files, as the Changes panel lists them")
     top = _top(cwd)
+    branch = current_branch(top)
+    if not branch and _ok(top, "rev-parse", "--verify", "--quiet", "HEAD") is not None:
+        raise GitError("HEAD is detached — a commit here would be on no branch; make a "
+                       "branch first", "detached")
+    if not _identity(top):
+        raise GitError(NO_IDENTITY, "no_identity")
     spec = ["--", *paths] if paths else []
     _git(top, "add", "-A", *spec)
     if _ok(top, "diff", "--cached", "--quiet", *spec) is not None:
         raise GitError("nothing to commit — there are no changes"
-                       + (" in those files" if paths else ""))
-    _git(top, "commit", "-q", "-m", message, *spec, timeout=120)
+                       + (" in those files" if paths else ""), "nothing")
+    code, _, err = _run(["git", "commit", "-q", "-m", message, *spec], top, timeout=120)
+    if code != 0:
+        if re.search(r"tell me who you are|empty ident|unable to auto-detect email", err, re.I):
+            raise GitError(NO_IDENTITY, "no_identity")
+        raise GitError(_last(err) or "git commit failed")
     sha = _ok(top, "rev-parse", "--short", "HEAD") or ""
     branch = current_branch(top)
     first = message.splitlines()[0][:120]
-    return {"sha": sha, "branch": branch,
-            "text": f"Committed {sha} on {branch or 'a detached HEAD'}: {first}"}
+    return {"sha": sha, "branch": branch, "text": f"Committed {sha} on {branch}: {first}"}
+
+
+def git_identity(cwd: str, name: str, email: str) -> dict[str, Any]:
+    """Tell git who commits on this laptop: ``git config --global``."""
+    name = " ".join(name.split()) if isinstance(name, str) else ""
+    email = email.strip() if isinstance(email, str) else ""
+    if not name or len(name) > 100 or any(ord(c) < 32 for c in name):
+        raise GitError("a name is 1 to 100 characters on one line")
+    if len(email) > 254 or not _EMAIL.match(email):
+        raise GitError("that is not an email address")
+    top = _top(cwd)
+    _git(top, "config", "--global", "user.name", name)
+    _git(top, "config", "--global", "user.email", email)
+    return {"name": name, "email": email,
+            "text": f"Git now knows you as {name} <{email}> on this laptop"}
+
+
+def branch(cwd: str, name: str) -> dict[str, Any]:
+    """``git switch -c name``: a new branch from here, the work not committed
+    coming along."""
+    name = name.strip() if isinstance(name, str) else ""
+    top = _top(cwd)
+    if not name or len(name) > MAX_BRANCH or name.startswith("-") \
+            or _ok(top, "check-ref-format", "--branch", name) is None:
+        raise GitError(f"{name!r} cannot be a branch name" if name else "a branch needs a name")
+    if _ok(top, "rev-parse", "--verify", "--quiet", f"refs/heads/{name}") is not None:
+        raise GitError(f"a branch named {name} already exists", "exists")
+    _git(top, "switch", "-q", "-c", name)
+    return {"branch": name, "text": f"Switched to a new branch {name}"}
+
+
+def pull(cwd: str) -> dict[str, Any]:
+    """``git pull --rebase`` of the current branch. A conflict is undone (the
+    rebase aborted) and said: the branch is as it was."""
+    top = _top(cwd)
+    name = current_branch(top)
+    if not name:
+        raise GitError("HEAD is detached — make a branch first", "detached")
+    if _ok(top, "status", "--porcelain", "--untracked-files=no"):
+        raise GitError("there are changes not committed — commit them first, then pull",
+                       "dirty")
+    code, _, err = _run(["git", "pull", "--rebase", "--no-autostash"], top, timeout=180)
+    if code != 0:
+        gitdir = _ok(top, "rev-parse", "--absolute-git-dir") or ""
+        if "conflict" in err.lower() or any(
+                os.path.isdir(os.path.join(gitdir, d)) for d in ("rebase-merge", "rebase-apply")):
+            _run(["git", "rebase", "--abort"], top)
+            raise GitError("the remote's commits conflict with yours — nothing was changed; "
+                           "resolve it on the laptop", "conflict")
+        if "no tracking information" in err:
+            raise GitError(f"{name} has no remote branch to pull from yet")
+        raise GitError(f"git pull: {_last(err) or 'failed'}")
+    return {"branch": name, **_header(top, name),
+            "text": f"Pulled the remote's commits into {name}"}
 
 
 def pr(cwd: str, title: str = "", body: str = "",
@@ -261,20 +385,26 @@ def pr(cwd: str, title: str = "", body: str = "",
     top = _top(cwd)
     branch = current_branch(top)
     if not branch:
-        raise GitError("HEAD is detached — check out a branch first")
+        raise GitError("HEAD is detached — make a branch first", "detached")
     default = default_branch(top)
     if default is not None and branch == _short(default):
-        raise GitError(f"this is the default branch ({branch}) — make a branch first")
+        raise GitError(f"this is the default branch ({branch}) — make a branch first",
+                       "default_branch")
     gh = (which or shutil.which)("gh")
     if gh is None:
         raise GitError("gh (the GitHub CLI) is not installed on the laptop — install it and "
-                       "run gh auth login there")
+                       "run `gh auth login` there", "no_gh", "gh auth login")
     if _run([gh, "auth", "status"], top, timeout=30)[0] != 0:
-        raise GitError("gh is not logged in on the laptop — run gh auth login there")
+        raise GitError(GH_AUTH, "gh_auth", "gh auth login")
     remote = _ok(top, "config", f"branch.{branch}.remote") or "origin"
     if _ok(top, "remote", "get-url", remote) is None:
         raise GitError(f"the repository has no remote {remote!r} to push to")
-    _git(top, "push", "-u", remote, f"refs/heads/{branch}:refs/heads/{branch}", timeout=180)
+    code, _, err = _run(["git", "push", "-u", remote,
+                         f"refs/heads/{branch}:refs/heads/{branch}"], top, timeout=180)
+    if code != 0:
+        if re.search(r"\[rejected\]|non-fast-forward|fetch first", err):
+            raise GitError(BEHIND, "behind")
+        raise GitError(_last(err) or "git push failed")
     args = ["--title", title, "--body", body] if title else ["--fill"]
     code, out, err = _run([gh, "pr", "create", "--head", branch, *args], top, timeout=120)
     found = _URL.search(out) or _URL.search(err)

@@ -1,5 +1,50 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- **A refusal says: do not work around it.** Every refusal the sidecar gives
+  the agent (a rule, outside text driving the call, a skill turned off, a
+  skill's script, a read-only node, and the allow-once ask) ends with one
+  shared sentence (`rules.NO_WORKAROUND`): do not suggest the person run it
+  themselves (no `! <command>`, no "run it yourself") or paste its output, do
+  not reach it another way (another tool, an encoding, a different path) —
+  say what was refused and why, then continue another way or stop. The
+  outside-text refusal no longer says "If you want it, run it yourself: …",
+  and a skill script's no longer says "if you trust it, run it yourself" (the
+  developer can review it, or allow skill scripts).
+  Holds (pause, stop, budget) are not refusals and do not carry it.
+- **Git from the phone says what went wrong and offers the way out.** An act
+  that fails carries a `code` (and `copy`, a command to run on the laptop):
+  `no_identity` ("Git doesn't know who you are on this laptop — set it?"),
+  `behind` (a rejected, non-fast-forward push: "the remote has newer commits —
+  pull first?"), `gh_auth` ("gh isn't signed in on this laptop: run `gh auth
+  login` there", `copy: "gh auth login"`), `detached`, `default_branch`,
+  `nothing`, `conflict`, `dirty`, `exists`, `no_gh`. A commit on a detached
+  HEAD is refused.
+
+### Added
+
+- **"Proposed a workaround".** When the agent's words to its person (what it
+  says on the way, read from its transcript, and its final answer) hand them
+  a call refused in the last 30 minutes of that session — a `! <command>` or
+  a "run … yourself" naming the refused command or its path
+  (`~/.aws/credentials`, `$HOME/.aws/credentials` and
+  `/home/me/.aws/credentials` all name `.aws/credentials`) — the sidecar
+  ships an `intent` line with `role: "workaround"` (`refused`, `reason`, and
+  the words, unless `AXOR_SHARE_CONVERSATION=0`), once per refused call. Prose
+  that only names what was refused is not one.
+- **New sealed commands for a session's git** (control rights):
+  `git_identity {name, email}` (`git config --global user.name/user.email`),
+  `branch {name}` (`git switch -c`, the work not committed coming along) and
+  `pull` (`git pull --rebase`; a conflict is aborted and said, the branch left
+  as it was; refused with changes not committed). Each answers with an `act`
+  frame, goes into the session's chat and the plane's audit log like a commit.
+- **The `changes` answer carries the panel's header:** `ahead` / `behind`
+  (against the branch's upstream, else the default branch it left; null with
+  nothing to count against), `upstream`, and `last_commit` `{sha, subject}`.
+
 ## 0.5.11 — 2026-12-05
 
 ### Added

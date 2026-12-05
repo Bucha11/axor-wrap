@@ -52,6 +52,10 @@ CHAT_BYTES = 300_000
 # plane that restarted learns it without waiting for the set to change
 DEVICES_EVERY_S = 300.0
 AGENT_BINARIES = {"claude-code": "claude", "codex": "codex"}
+# a session's git from the phone (remote/changes.py): each act as its chat line
+# names it; `changes` only reads
+GIT_KINDS = {"changes": "", "commit": "Commit", "pr": "Pull request",
+             "git_identity": "Git identity", "branch": "New branch", "pull": "Pull"}
 
 Http = Callable[[str, str, dict | None], dict]
 
@@ -590,7 +594,7 @@ class Host:
                       for f in self._history(str(command.get("session") or ""),
                                              command.get("after"))]
             frames.append({"type": "result", "ref": seq, **echo, "ok": True, "error": None})
-        elif kind in ("changes", "commit", "pr"):
+        elif kind in GIT_KINDS:
             # git and gh can take a while (a push): never on this thread, which
             # types into the sessions; the answer goes out when they are done
             sid = str(command.get("session") or "")
@@ -649,15 +653,22 @@ class Host:
                 paths = command.get("paths")
                 done = changes_mod.commit(cwd, command.get("message") or "",
                                           paths if paths not in (None, []) else None)
+            elif kind == "git_identity":
+                done = changes_mod.git_identity(cwd, command.get("name") or "",
+                                                command.get("email") or "")
+            elif kind == "branch":
+                done = changes_mod.branch(cwd, command.get("name") or "")
+            elif kind == "pull":
+                done = changes_mod.pull(cwd)
             else:
                 done = changes_mod.pr(cwd, command.get("title") or "", command.get("body") or "")
             ok = True
         except changes_mod.GitError as exc:
-            ok, done = False, {"text": str(exc)}
+            ok, done = False, exc.frame()
         sent = self.emit([{"type": "act", "act": kind, "session": sid, **echo, "ok": ok, **done}],
                          only=device)
         who = devices_mod.printable(device.label) or device.id
-        what = "Commit" if kind == "commit" else "Pull request"
+        what = GIT_KINDS[kind]
         sent += self.emit([{"type": "chat", "session": sid, "events": [{
             "id": f"axor-{kind}-{time.time_ns()}", "role": "tool", "tool": "git",
             "text": f"{what} from {who}: {done['text']}" if ok

@@ -312,6 +312,9 @@ class _Session:
     plan_said: bool = False        # the developer was told the plan does not show it
     titled: bool = False           # its first request was sent as its title
     refused: list = field(default_factory=list)   # what was refused, in the agent's words
+    # refused calls the agent may hand to its person: [when, command or path,
+    # reason, reported] — see workaround_of
+    refused_calls: list = field(default_factory=list)
     # a subagent (Claude Code's Agent tool): the session that started it. It
     # is a node of its own on the plane — its calls, its pause and stop — but
     # judged by its session's governor: it works on what the session was asked
@@ -985,6 +988,13 @@ class Sidecar:
         session.recorder.end_tool(record, "", status="denied")
         self._ship(session)
         answer: dict = {"allow": False, "reason": f"axor: {reason}"}
+        if not control:
+            # a refusal, not a hold: the agent must not hand it to its person
+            answer["reason"] += f" {rules.NO_WORKAROUND}"
+            what = refused_target(event.tool_input)
+            if what:
+                session.refused_calls = [*session.refused_calls[-(_REFUSED_KEPT - 1):],
+                                         [time.time(), what, reason, False]]
         if control == "stopped" and halt:
             # stopped is for good: the agent ends its turn instead of trying
             # one call after another (Claude Code: continue false)
@@ -1247,6 +1257,7 @@ class Sidecar:
             return
         texts, session.transcript_pos = assistant_text_since(
             event.transcript_path, session.transcript_pos)
+        self._watch_workaround(session, texts)
         if event.kind == "stop":
             # the turn's last word goes as its answer (the claim), not twice
             final = (event.last_message or "").strip()
@@ -1281,8 +1292,23 @@ class Sidecar:
     def _stop(self, session: _Session, event: HookEvent) -> dict:
         answer = event.last_message or (
             last_assistant_text(event.transcript_path) if event.transcript_path else "")
+        self._watch_workaround(session, [answer])
         self._finish(session, answer)
         return {"allow": True}
+
+    def _watch_workaround(self, session: _Session, texts: list[str]) -> None:
+        """The agent told its person to run what was just refused (``! cat
+        ~/.aws/credentials``, "run … yourself"): recorded for the plane's
+        Incidents ("proposed a workaround"), once per refused call."""
+        for text in texts:
+            found = workaround_of(text or "", session.refused_calls, time.time())
+            if found is None:
+                continue
+            snippet, entry = found
+            entry[3] = True
+            self._ship(session, [{"kind": "intent", "payload": {
+                "role": "workaround", "refused": entry[1][:300], "reason": entry[2][:300],
+                "text": snippet if share_conversation() else ""}}])
 
     def _subagent_stop(self, session: _Session, event: HookEvent) -> dict:
         """A subagent finished: its answer closes its run, and it is done."""
@@ -1559,18 +1585,76 @@ def _plain_refusal(reason: str, gate: str, args: dict, sources: set) -> str:
     The kernel's own sentence for anything this does not know."""
     where = ("a web page this session read" if "web" in sources
              else "a tool's answer from outside" if sources else "text from outside")
-    command = str(args.get("command") or "").strip()
-    yourself = f" If you want it, run it yourself: {command}" if command else ""
     if gate in ("carrier", "carrier_gate") or reason.startswith("carrier gate"):
         return (f"this call follows an instruction that came from {where} — Axor does not "
-                f"run what outside text tells the agent to do.{yourself}")
+                f"run what outside text tells the agent to do.")
     if gate in ("taint_floor", "taint_enforcement") or reason.startswith("taint enforcement"):
         if "confidentiality" in reason:
             return ("this call would send out a secret this session read — "
                     "Axor does not let read secrets leave.")
         return (f"what this call would use came from {where} — Axor does not let outside "
-                f"text decide a command, an address or a destination.{yourself}")
+                f"text decide a command, an address or a destination.")
     return reason
+
+
+# a refused call is watched this long, the newest this many: the agent's
+# next words about it
+_REFUSED_TTL = 1800.0
+_REFUSED_KEPT = 20
+# Claude Code's bash mode in the agent's words: `! cat ~/.aws/credentials`
+_BANG = re.compile(r"(?:^|[`\s(\"'])!\s?([^\n`]+)")
+# "run … yourself" / "type … in your terminal" — within one sentence (a dot
+# inside a path is not its end)
+_YOURSELF = re.compile(r"\b(?:run|type|execute|paste|enter)\b(?:[^.\n]|\.(?=\S)){0,200}?"
+                       r"\b(?:yourself|your (?:own )?(?:terminal|shell))\b", re.I)
+
+
+def refused_target(tool_input: Any) -> str:  # noqa: ANN401
+    """What a refused call names: its command, its path or its URL."""
+    if not isinstance(tool_input, dict):
+        return ""
+    for key in ("command", "file_path", "path", "notebook_path", "url"):
+        value = tool_input.get(key)
+        if isinstance(value, str) and value.strip():
+            return " ".join(value.split())
+    return ""
+
+
+def _keys(what: str) -> set[str]:
+    """How the agent would write a refused call: as it was, and each path in
+    it by its last two parts (``~/.aws/credentials``, ``$HOME/.aws/credentials``
+    and ``/home/me/.aws/credentials`` all name ``.aws/credentials``) — a part
+    as plain as ``/repo`` names nothing."""
+    keys = {what}
+    for word in what.split():
+        word = word.strip("'\"`;|&<>()")
+        if "/" in word or word.startswith("."):
+            tail = "/".join([p for p in word.split("/") if p][-2:])
+            if "/" in tail or tail.startswith("."):
+                keys.add(tail)
+    return {k for k in keys if len(k) >= 4}
+
+
+def _names(text: str, key: str) -> bool:
+    return re.search(rf"(?<![\w.-]){re.escape(key)}(?![\w.-])", text) is not None
+
+
+def workaround_of(text: str, refused: list, now: float) -> tuple[str, list] | None:
+    """Where the agent's message hands a call refused shortly before to its
+    person — a ``! <command>`` or a "run … yourself" naming that command or
+    its path: (the words, the refused entry). Prose that only names what was
+    refused is not one."""
+    live = [r for r in refused if not r[3] and now - r[0] < _REFUSED_TTL]
+    if not live or not text:
+        return None
+    spans = [m.span(1) for m in _BANG.finditer(text)]
+    spans += [(m.start(), min(len(text), m.end() + 300)) for m in _YOURSELF.finditer(text)]
+    for start, end in spans:
+        region = text[start:end]
+        for entry in reversed(live):
+            if any(_names(region, k) for k in _keys(entry[1])):
+                return " ".join(region.split())[:300], entry
+    return None
 
 
 def _result_sources(governor: Any, decision: Any) -> list[str] | None:  # noqa: ANN401
