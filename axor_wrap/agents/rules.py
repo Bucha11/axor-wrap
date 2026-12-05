@@ -400,15 +400,23 @@ def check_call(tool: str, args: dict, root: str, allow: set[str] | frozenset[str
     return None
 
 
-def refusal(rule: Rule, *, team: bool = False) -> str:
+ASKED = ("Axor asked the developer for permission to run exactly this call — carry on "
+         "with something else, or wait. If they allow it once you will be told; then "
+         "repeat exactly the same call.")
+
+
+def refusal(rule: Rule, *, team: bool = False, asked: bool = False) -> str:
     """The reason the agent is given. Under the team's policy, allowing it is
-    an admin's decision on the Control Plane — not a file in the repository."""
+    an admin's decision on the Control Plane — not a file in the repository.
+    ``asked``: the session's developer was asked to allow it once."""
     if team:
-        return (f"this call {rule.what} — {rule.why}. Your team's policy refuses it "
+        said = (f"this call {rule.what} — {rule.why}. Your team's policy refuses it "
                 f"(rule '{rule.id}'); an admin can allow it on the Control Plane, under Policy.")
-    return (f"this call {rule.what} — {rule.why}. Refused by the axor rule "
-            f"'{rule.id}'; if this repository needs it, add it to .axor/rules.json "
-            f'{{"allow": ["{rule.id}"]}}.')
+    else:
+        said = (f"this call {rule.what} — {rule.why}. Refused by the axor rule "
+                f"'{rule.id}'; if this repository needs it, add it to .axor/rules.json "
+                f'{{"allow": ["{rule.id}"]}}.')
+    return f"{said} {ASKED}" if asked else said
 
 
 # ── skills turned off ────────────────────────────────────────────────────────

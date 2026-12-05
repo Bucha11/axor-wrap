@@ -612,7 +612,7 @@ def test_a_failed_heartbeat_is_said_and_tried_again_never_fatal(
     beats: list[int] = []
     ticks = itertools.count()
 
-    def beat() -> None:
+    def beat(sessions: int = 0) -> None:
         beats.append(1)
         if len(beats) == 1:
             raise WorkerError("POST /v1/machines/heartbeat: HTTP 500 Internal Server Error")

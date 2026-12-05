@@ -29,6 +29,7 @@ from typing import Any
 
 from axor_wrap.remote import accounts as accounts_mod
 from axor_wrap.remote import devices as devices_mod
+from axor_wrap.remote import changes as changes_mod
 from axor_wrap.remote import e2e, profiles, registry, spawn, terminal
 from axor_wrap.remote import transcript as transcript_mod
 from axor_wrap.remote.transcript import Reader
@@ -126,16 +127,23 @@ class Host:
         # the status each session had at the last tick: a push goes out when
         # one turns to asks / permission, not while it stays there
         self._statuses: dict[str, str] | None = None
+        # sessions with a commit or a pull request under way (one at a time each)
+        self._git_busy: set[str] = set()
         self._local_minutes: Callable[[], int] = lambda: (
             time.localtime().tm_hour * 60 + time.localtime().tm_min)
 
     # ── the plane ────────────────────────────────────────────────────────────
+    def running(self) -> int:
+        """Sessions working at the last tick: what stops if this laptop goes quiet."""
+        return sum(1 for s in (self._statuses or {}).values() if s == "working")
+
     def heartbeat(self) -> None:
         if self._beat is not None:
-            self._beat()        # axor-wrap daemon: the worker's, which names its jobs
+            self._beat(sessions=self.running())   # the daemon: the worker's, naming its jobs
             return
         self.http("POST", "/v1/machines/heartbeat", {
             "machine_id": self.machine, "host": host_name()[:120], "repo": "",
+            "sessions": self.running(),
             "agents": [a for a, b in AGENT_BINARIES.items() if _which(b)],
             "accounts": accounts_mod.report(), **machine_traits()})
 
@@ -582,9 +590,85 @@ class Host:
                       for f in self._history(str(command.get("session") or ""),
                                              command.get("after"))]
             frames.append({"type": "result", "ref": seq, **echo, "ok": True, "error": None})
+        elif kind in ("changes", "commit", "pr"):
+            # git and gh can take a while (a push): never on this thread, which
+            # types into the sessions; the answer goes out when they are done
+            sid = str(command.get("session") or "")
+            if kind != "changes":
+                with self._lock:
+                    busy = sid in self._git_busy
+                    self._git_busy.add(sid)
+                if busy:
+                    return self.emit([{"type": "act", "act": kind, "session": sid, **echo,
+                                       "ok": False, "text": "still working on the last one — "
+                                                            "wait for its answer"}], only=device)
+            threading.Thread(target=self._git_job, args=(kind, command, device, echo),
+                             name=f"axor-git-{kind}", daemon=True).start()
+            return []
         else:
             frames = [{**self.handle({**command, "seq": seq}), **echo}]
         return self.emit(frames, only=device)
+
+    def _git_job(self, kind: str, command: dict[str, Any], device: devices_mod.Device,
+                 echo: dict[str, Any]) -> None:
+        try:
+            self._git(kind, command, device, echo)
+        except Exception as exc:  # noqa: BLE001 - a worker thread: said, never raised
+            _say(f"{kind}: {exc}")
+        finally:
+            if kind != "changes":
+                with self._lock:
+                    self._git_busy.discard(str(command.get("session") or ""))
+
+    def _git(self, kind: str, command: dict[str, Any], device: devices_mod.Device,
+             echo: dict[str, Any]) -> list[dict[str, Any]]:
+        """The session's changes (its folder's git), for the device that asked;
+        a commit or a pull request also goes into the session's chat on every
+        paired device, and its name and outcome — never its content — to the
+        plane's audit log."""
+        sid = str(command.get("session") or "")
+        with self._lock:
+            session = self.sessions.get(sid)
+        if session is None or session["profile"] is None:
+            # an unrecognised profile's session passes no content, its diff neither
+            error = "this session's changes are not shown here"
+            if kind == "changes":
+                return self.emit([{"type": "changes", "session": sid, **echo, "ok": False,
+                                   "error": error}], only=device)
+            return self.emit([{"type": "act", "act": kind, "session": sid, **echo, "ok": False,
+                               "text": error}], only=device)
+        cwd = session.get("cwd") or ""
+        if kind == "changes":
+            try:
+                found = {"ok": True, "error": None, **changes_mod.collect(cwd)}
+            except changes_mod.GitError as exc:
+                found = {"ok": False, "error": str(exc)}
+            return self.emit([{"type": "changes", "session": sid, **echo, **found}], only=device)
+        try:
+            if kind == "commit":
+                paths = command.get("paths")
+                done = changes_mod.commit(cwd, command.get("message") or "",
+                                          paths if paths not in (None, []) else None)
+            else:
+                done = changes_mod.pr(cwd, command.get("title") or "", command.get("body") or "")
+            ok = True
+        except changes_mod.GitError as exc:
+            ok, done = False, {"text": str(exc)}
+        sent = self.emit([{"type": "act", "act": kind, "session": sid, **echo, "ok": ok, **done}],
+                         only=device)
+        who = devices_mod.printable(device.label) or device.id
+        what = "Commit" if kind == "commit" else "Pull request"
+        sent += self.emit([{"type": "chat", "session": sid, "events": [{
+            "id": f"axor-{kind}-{time.time_ns()}", "role": "tool", "tool": "git",
+            "text": f"{what} from {who}: {done['text']}" if ok
+            else f"{what} from {who} refused: {done['text']}",
+            "is_error": not ok, "ts": _iso(time.time())}]}])
+        try:
+            with self._send_lock:
+                self.post([{"type": "audit", "act": kind, "ok": ok, "device": device.id}])
+        except Exception as exc:  # noqa: BLE001 - the act is done; its record is said, not fatal
+            _say(f"audit of {kind}: {exc}")
+        return sent
 
     def _rights(self, command: dict[str, Any], seq: int) -> dict[str, Any]:
         target = str(command.get("device") or "")

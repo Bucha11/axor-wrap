@@ -440,6 +440,13 @@ class PlaneConnector:
         assert self._client is not None
         return await self._client.get_agent_thread(peer)
 
+    async def post_ask(self, ask: dict) -> bool:
+        """(PlaneClient.post_ask)."""
+        if self._client is None:
+            self.connect()
+        assert self._client is not None
+        return await self._client.post_ask(ask)
+
     async def post_notes_delivered(self, ids: list[int], at: str) -> bool:
         """(PlaneClient.post_notes_delivered)."""
         if self._client is None:

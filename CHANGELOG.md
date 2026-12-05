@@ -1,5 +1,111 @@
 # Changelog
 
+## 0.5.11 — unreleased
+
+### Added
+
+- **Allow once, from the phone.** A call a rule refuses (`curl … | sh`, a
+  read of `~/.aws/credentials`, a force push) is still refused — and, with a
+  Control Plane, the sidecar asks the session's developer to allow exactly
+  that call once (`POST /v1/coding/notes/{node}/ask`: canonical tool, the
+  hash of its canonical arguments, the command or path, the rule, the taint
+  sources its values carry). The refusal tells the agent so: carry on with
+  something else, or wait; if allowed, repeat exactly the same call. The
+  answer comes as a note carrying an `allow_once` statement (`node_id`,
+  `ask_id`, `tool`, `args_hash`, `rule`, `expires_ts`); with operator keys it
+  is taken only as an operator signed it (`signed.allow_once`), without them
+  as the plane says, like the rest of the policy. It lets through exactly
+  that tool and argument hash, in that session, once, before it expires —
+  another argument, a second use, a re-delivered or expired allow are
+  refused. When the agent repeats the call before the note reached it, the
+  sidecar asks the plane for allows right there (other notes wait for the
+  next step). The agent is told in the sidecar's own words, never the
+  plane's; the call is recorded as `allowed_by: {allow_once: {ask_id, rule}}`.
+  Pair news fetched at that moment is kept for the next step instead of
+  being overwritten.
+  A call the governor refuses for where its values came from (a command
+  built from a web page, a tool's answer) is asked the same way (`rule:
+  "outside_text"`, its taint sources) and the same allow lets it through
+  once. A skill script's refusal is not asked: what the script does is read
+  from its file, which can change between the ask and the repeat. A refused
+  call that was asked is shipped with `asked: true`, so the plane sends the
+  ask's push instead of its generic "a call was refused" one.
+
+- **A session's changes, on the phone.** Three new sealed commands, carried
+  out in the session's folder with git (argv lists, output read as UTF-8 with
+  errors replaced, so a cp1251 console changes nothing):
+  - `changes {session}` (any paired device, as viewing): the branch against
+    where it left the default branch (`origin/HEAD`, else `main`/`master`); on
+    the default branch, against `HEAD` — the work not committed yet. Answered
+    with a sealed `changes` frame: `{repo, branch, base, files: [{path,
+    old_path?, status, added, removed, binary, diff, cut?}], truncated, note}`;
+    untracked files count as added; the diffs together are cut at 300 KB, with
+    a note. Not a repository: `repo: false` and a sentence in `message`.
+  - `commit {session, message, paths?}` (control rights): `git add -A` of the
+    paths (or everything), then commit; nothing to commit is refused with a
+    sentence.
+  - `pr {session, title?, body?}` (control rights): pushes the current branch
+    with `-u` (never forced; refused on the default branch: "make a branch
+    first") and runs `gh pr create`; the URL comes back. gh missing or not
+    logged in is said in one sentence.
+  git and gh run on a worker thread, never on the one that types into the
+  sessions: a slow push holds nothing up; a second commit or PR for a session
+  while one runs is answered "still working on the last one".
+  Commit and PR answer with a sealed `act` frame `{act, ok, text, sha?, url?,
+  branch?}`, put a line in the session's chat on every paired device, and post
+  a clear `audit` frame `{act, ok, device}` — the act and its outcome, never
+  the message, the paths or the URL. Ship with the control plane that takes
+  `audit` frames and shows the Changes panel.
+
+### Changed
+
+- **A queued tree runs on a branch of its own.** `run_tree_job` records the
+  folder's HEAD and runs the whole tree in a git worktree at
+  `<repo>/.axor/worktrees/<tree run>` on a new branch `axor/tree-<id>`
+  (git-ignored through `.git/info/exclude`). The person's checkout is never
+  touched, and what is uncommitted there is not part of the run (the result
+  says so). Each stage's
+  changes are committed on the branch. A folder that is not a repository, or
+  has no commit yet, gets one: its files as they are ("axor: the folder before
+  the tree", .gitignore respected) are the base.
+- **Side-by-side runs that write each get a worktree.** A node with
+  `count > 1` and `access: write` gives run *n* a worktree and branch
+  `axor/tree-<id>-<node>-<n>` from the tree branch's commit; its changes are
+  committed there when it ends.
+- **`check`: the owner's own test command, per attempt.** A tree may name
+  `check: "<command>"`; after a side-by-side stage it runs (split with shlex,
+  never a shell string, 600 s timeout) in each attempt's worktree, and its
+  pass/fail and last 2 KB are recorded. A job not queued by its owner is
+  refused when it has a check.
+- **Keep is merged by the worker.** The node that keeps one attempt is shown
+  each attempt's branch, file stat, diff (within its context budget, a
+  pointer beyond) and check, and names one on its last line, `KEEP: <n>`.
+  The worker merges that branch into the tree's (`git merge --no-ff`); on a
+  conflict the keep node applies it by hand. With a check, failing attempts
+  are never merged, a single passing one is kept whatever keep says, and if
+  every attempt fails nothing is merged. Attempt worktrees are removed after;
+  their branches stay.
+- **A tree job completes with its result**: `{branch, base, head, stat,
+  diff (≤ 200 KB), attempts, notes}`.
+
+### Fixed
+
+- **The plane knows what stops when a laptop goes quiet.** The heartbeat now
+  carries `sessions`, the sessions working at the last tick, so the plane can
+  push "KOMPUTER went quiet — 2 agents stopped".
+- **The console on Windows can pair a phone with WSL.** Both listened on
+  127.0.0.1:47821, and the Windows browser reaches a WSL port only when
+  Windows has not taken it, so it always found the Windows machine. Inside WSL
+  the pairing API now starts at 47822.
+- **A WSL run is named for WSL.** Runs from WSL were named
+  `claude-code-KOMPUTER-…`, like the Windows laptop's; now
+  `claude-code-KOMPUTER-WSL-…`.
+- **A tool's whole answer reaches the plane.** A step's answer was shipped as
+  its first 120 characters, so the console showed it cut mid-word and could
+  never show more. It now ships whole up to 16 KB (UTF-8, whole characters);
+  a longer one ships its first 16 KB with `preview_of`, the full size in
+  bytes, so the console says it was cut.
+
 ## 0.5.10 — 2026-12-05
 
 ### Fixed

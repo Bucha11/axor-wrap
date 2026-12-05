@@ -20,7 +20,7 @@ import asyncio
 import atexit
 import logging
 import os
-import socket
+from axor_wrap.windows import host_slug
 import threading
 from collections.abc import Callable
 from typing import Any
@@ -49,7 +49,7 @@ def _saved_key(url: str) -> str | None:
 
 
 def default_node_id(prefix: str = "agent") -> str:
-    return os.environ.get(ENV_NODE) or f"{prefix}-{socket.gethostname()}"
+    return os.environ.get(ENV_NODE) or f"{prefix}-{host_slug()}"
 
 
 class PlaneLink:
