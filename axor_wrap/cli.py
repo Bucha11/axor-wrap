@@ -302,6 +302,12 @@ def _cmd_connect(args: argparse.Namespace) -> int:
         # the team's machine: the plane pairs no person's phone with it
         print("a team runner — it takes the jobs the team queues from the console; "
               "no phone is paired with it")
+        from axor_wrap.issued import own_seal_fingerprint
+
+        fp = own_seal_fingerprint()
+        if fp:
+            print(f"its seal key: {fp} — Settings → runners shows the same; if it ever "
+                  "asks you to accept a new key, compare it with `axor-wrap daemon`'s line")
     else:
         _offer_pairing()
     return EXIT_OK

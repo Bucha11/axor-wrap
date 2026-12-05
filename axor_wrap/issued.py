@@ -93,6 +93,29 @@ _BASE = frozenset({
 })
 
 
+def seal_fingerprint(seal_key: str) -> str:
+    """The runner's seal key as people compare it — the same the plane's
+    Settings → runners shows: SHA-256 of the raw public point (65 bytes,
+    uncompressed), its first 10 bytes in hex, groups of four."""
+    if not seal_key:
+        return ""
+    import hashlib
+
+    raw = base64.urlsafe_b64decode(seal_key + "=" * (-len(seal_key) % 4))
+    digest = hashlib.sha256(raw).hexdigest()[:20]
+    return " ".join(digest[i:i + 4] for i in range(0, len(digest), 4))
+
+
+def own_seal_fingerprint() -> str:
+    """This machine's seal key fingerprint; "" when it holds none."""
+    try:
+        from axor_wrap.remote.devices import HostKey
+
+        return seal_fingerprint(HostKey().public_b64())
+    except (ImportError, RuntimeError, OSError, ValueError):
+        return ""
+
+
 class IssuedError(ValueError):
     """A sealed secret that does not open on this machine; the error is the sentence."""
 

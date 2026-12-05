@@ -24,6 +24,11 @@
   Running a command under `env FOO=1 …` and using a token in a request still
   pass.
 
+- **A team runner shows its seal key's fingerprint** (`axor-wrap connect` and
+  the daemon's first lines), in the same form Settings → runners shows
+  (`3f2a 9c01 77be 0d4e a912`): the plane now pins a runner's key, and an
+  admin compares the two before accepting a new one.
+
 ### Fixed
 
 - **"Allow once" is taken only for a call this session asked about.** An allow
