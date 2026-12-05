@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- **After the context is compacted, the phone's chat shows one line
+  ("context compacted") instead of Claude Code's whole summary as if the
+  person had written it.**
+
 ## 0.5.13 — 2026-12-05
 
 ### Changed

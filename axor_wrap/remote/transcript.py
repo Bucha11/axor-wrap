@@ -93,6 +93,11 @@ def claude_events(line: dict[str, Any]) -> list[dict[str, Any]]:
         return []
     uid = str(line.get("uuid") or "")
     ts = str(line.get("timestamp") or "")
+    if line.get("isCompactSummary"):
+        # the summary Claude Code writes when it compacts the context: the
+        # agent's own notes, not the person's words — one line in the chat
+        return [_event(uid, "tool", "context compacted: the earlier conversation was summarized",
+                       ts, "notification")]
     content = msg.get("content")
     if isinstance(content, str):
         text = content.strip()
