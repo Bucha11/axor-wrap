@@ -28,3 +28,12 @@ def test_a_system_reminder_is_left_out_and_the_persons_words_stay() -> None:
     assert claude_events(_line("<system-reminder>\nsomething\n</system-reminder>")) == []
     [event] = claude_events(_line("перезапусти test"))
     assert event["role"] == "user" and event["text"] == "перезапусти test"
+
+
+def test_a_compaction_summary_is_one_line_not_the_persons_message() -> None:
+    summary = "This session is being continued from a previous conversation...\nSummary: ..."
+    for content in (summary, [{"type": "text", "text": summary}]):
+        line = {**_line(content), "isCompactSummary": True, "isVisibleInTranscriptOnly": True}
+        [event] = claude_events(line)
+        assert event["role"] == "tool"
+        assert "Summary" not in event["text"] and "compacted" in event["text"]

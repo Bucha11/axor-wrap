@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### Fixed
+
+- **After the context is compacted, the phone's chat shows one line
+  ("context compacted") instead of Claude Code's whole summary as if the
+  person had written it.**
 ### Added
 
 - **A team runner's secrets, for its jobs only.** The heartbeat reports the
