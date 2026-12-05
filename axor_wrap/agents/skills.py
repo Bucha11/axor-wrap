@@ -313,8 +313,8 @@ def script_refusal(found: Finding) -> str:
     skill = rel.split("/", 1)[0]
     return (f"this runs the {skill} skill's {rel.split('/', 1)[-1]}, which {found.what} "
             f"(line {line}: {found.snippet[:120]}). A script is one call to Axor: its lines "
-            f"were read before it runs. Read it; if you trust it, run it yourself — or allow "
-            f'skill scripts in this repository: .axor/rules.json {{"allow": ["skill_scripts"]}}.')
+            f"were read before it runs. The developer can review it, or allow skill scripts "
+            f'in this repository: .axor/rules.json {{"allow": ["skill_scripts"]}}.')
 
 
 def read_folder(root: Path, *, limit_bytes: int = 512_000) -> list[tuple[str, str]]:

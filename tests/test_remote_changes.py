@@ -178,7 +178,7 @@ def test_pr_pushes_the_branch_and_opens_one_with_gh(tmp_path: Path,
     git(r, "commit", "-qam", "change")
     path = os.environ["PATH"]
     monkeypatch.setenv("PATH", str(_fake_gh(tmp_path / "out", logged_in=False)) + os.pathsep + path)
-    with pytest.raises(changes.GitError, match="gh is not logged in on the laptop"):
+    with pytest.raises(changes.GitError, match="gh isn't signed in on this laptop"):
         changes.pr(str(r), "Title")
     assert git(origin, "branch", "--list", "feat") == ""          # nothing pushed
     monkeypatch.setenv("PATH", str(_fake_gh(tmp_path / "in")) + os.pathsep + path)
@@ -321,4 +321,163 @@ sys.exit(1)
     for w in _workers():
         w.join(30)
     act = next(f for f in phone.read(plane.posted) if f["type"] == "act")
-    assert act["id"] == "c1" and not act["ok"] and "gh is not logged in" in act["text"]
+    assert act["id"] == "c1" and not act["ok"] and "gh isn't signed in" in act["text"]
+    assert act["code"] == "gh_auth" and act["copy"] == "gh auth login"
+
+
+# ── when git says no: a sentence and the way out ─────────────────────────────
+def _no_identity(monkeypatch: pytest.MonkeyPatch) -> None:
+    for k in ("AUTHOR", "COMMITTER"):
+        monkeypatch.delenv(f"GIT_{k}_NAME", raising=False)
+        monkeypatch.delenv(f"GIT_{k}_EMAIL", raising=False)
+    monkeypatch.delenv("EMAIL", raising=False)
+
+
+def test_no_identity_is_asked_for_then_set_and_the_commit_goes_through(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    r = repo(tmp_path)
+    (r / "a.txt").write_bytes(b"changed\n")
+    _no_identity(monkeypatch)
+    host, phone, plane = _host(tmp_path, r)
+    act, chat = _ask(host, phone, plane, {"type": "commit", "message": "Fix"})
+    assert not act["ok"] and act["code"] == "no_identity"
+    assert act["text"] == "Git doesn't know who you are on this laptop — set it?"
+    assert git(r, "log", "--format=%s").split() == ["first"]
+    # a bad address is refused before git is asked
+    act, _ = _ask(host, phone, plane, {"type": "git_identity", "name": "Ann",
+                                       "email": "not an address"}, 2)
+    assert not act["ok"] and "not an email address" in act["text"]
+    act, chat = _ask(host, phone, plane, {"type": "git_identity", "name": "Ann Lee",
+                                          "email": "ann@example.com"}, 3)
+    assert act["ok"] and act["act"] == "git_identity"
+    assert act["text"] == "Git now knows you as Ann Lee <ann@example.com> on this laptop"
+    # --global: the laptop's git config (here GIT_CONFIG_GLOBAL), not the repository's
+    assert "ann@example.com" in (tmp_path / "gitconfig").read_text()
+    assert subprocess.run(["git", "config", "--local", "user.email"], cwd=r,
+                          capture_output=True).returncode != 0
+    assert [f for f in plane.posted if f["type"] == "audit"] == [
+        {"type": "audit", "act": "git_identity", "ok": True, "device": phone.id}]
+    act, _ = _ask(host, phone, plane, {"type": "commit", "message": "Fix"}, 4)
+    assert act["ok"], act
+    assert git(r, "log", "-1", "--format=%an <%ae> %s").strip() == "Ann Lee <ann@example.com> Fix"
+
+
+def test_a_new_branch_from_the_phone_then_a_pr_is_not_refused_as_the_default(
+        tmp_path: Path) -> None:
+    r = repo(tmp_path)
+    (r / "a.txt").write_bytes(b"work in progress\n")
+    host, phone, plane = _host(tmp_path, r)
+    act, _ = _ask(host, phone, plane, {"type": "pr"})
+    assert not act["ok"] and act["code"] == "default_branch"
+    act, chat = _ask(host, phone, plane, {"type": "branch", "name": "axor/fix-the-login"}, 2)
+    assert act["ok"] and act["branch"] == "axor/fix-the-login"
+    assert chat["events"][0]["text"].startswith("New branch from Pixel: Switched to a new branch")
+    assert git(r, "branch", "--show-current").strip() == "axor/fix-the-login"
+    assert "a.txt" in git(r, "status", "--porcelain")            # the work came along
+    act, _ = _ask(host, phone, plane, {"type": "branch", "name": "axor/fix-the-login"}, 3)
+    assert not act["ok"] and act["code"] == "exists"
+    for bad in ("a b", "-x", "x..y", ""):
+        with pytest.raises(changes.GitError):
+            changes.branch(str(r), bad)
+    # a view-only device may do none of it
+    git(r, "switch", "-q", "main")
+    host, phone, plane = _host(tmp_path, r, rights="view")
+    for seq, command in enumerate([{"type": "git_identity", "name": "A", "email": "a@b.co"},
+                                   {"type": "branch", "name": "x"}, {"type": "pull"}], 10):
+        (got,) = _ask(host, phone, plane, command, seq)
+        assert got["type"] == "result" and not got["ok"]
+        assert f"this device may not {command['type']} here" in got["error"]
+    assert git(r, "branch", "--show-current").strip() == "main"
+
+
+def test_a_commit_on_a_detached_head_is_refused(tmp_path: Path) -> None:
+    r = repo(tmp_path)
+    git(r, "checkout", "-q", "--detach")
+    (r / "a.txt").write_bytes(b"x\n")
+    with pytest.raises(changes.GitError, match="HEAD is detached") as err:
+        changes.commit(str(r), "m")
+    assert err.value.code == "detached"
+    with pytest.raises(changes.GitError) as err:
+        changes.pr(str(r), "t")
+    assert err.value.code == "detached"
+
+
+def test_nothing_to_commit_has_its_code(tmp_path: Path) -> None:
+    r = repo(tmp_path)
+    with pytest.raises(changes.GitError, match="nothing to commit") as err:
+        changes.commit(str(r), "m")
+    assert err.value.code == "nothing"
+
+
+def _diverged(tmp_path: Path, *, same_line: bool) -> tuple[Path, Path]:
+    """A branch pushed, then a teammate's commit on the remote, and ours."""
+    origin = tmp_path / "origin.git"
+    git(tmp_path, "init", "-q", "--bare", "-b", "main", str(origin))
+    r = repo(tmp_path)
+    git(r, "remote", "add", "origin", str(origin))
+    git(r, "push", "-q", "origin", "main")
+    git(r, "checkout", "-q", "-b", "feat")
+    git(r, "push", "-q", "-u", "origin", "feat")
+    other = tmp_path / "other"
+    git(tmp_path, "clone", "-q", "-b", "feat", str(origin), str(other))
+    (other / ("a.txt" if same_line else "theirs.txt")).write_bytes(b"theirs\n")
+    git(other, "add", "-A")
+    git(other, "commit", "-qm", "theirs")
+    git(other, "push", "-q", "origin", "feat")
+    (r / "a.txt").write_bytes(b"ours\n")
+    git(r, "commit", "-qam", "ours")
+    git(r, "fetch", "-q", "origin")
+    return r, origin
+
+
+@pytest.mark.skipif(os.name == "nt", reason="the fake gh is a script with a shebang")
+def test_a_rejected_push_says_pull_first_and_pull_rebase_fixes_it(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    r, origin = _diverged(tmp_path, same_line=False)
+    monkeypatch.setenv("PATH", str(_fake_gh(tmp_path / "gh")) + os.pathsep + os.environ["PATH"])
+    head = changes.collect(str(r))
+    assert (head["ahead"], head["behind"], head["upstream"]) == (1, 1, "origin/feat")
+    with pytest.raises(changes.GitError) as err:
+        changes.pr(str(r), "Title")
+    assert err.value.code == "behind" and str(err.value) == changes.BEHIND
+    done = changes.pull(str(r))
+    assert done["text"] == "Pulled the remote's commits into feat"
+    assert (done["ahead"], done["behind"]) == (1, 0)
+    assert (r / "theirs.txt").read_bytes() == b"theirs\n"
+    assert changes.pr(str(r), "Title")["url"].endswith("/pull/42")
+
+
+def test_a_pull_that_conflicts_is_undone_and_said(tmp_path: Path) -> None:
+    r, _ = _diverged(tmp_path, same_line=True)
+    before = git(r, "rev-parse", "HEAD")
+    with pytest.raises(changes.GitError, match="conflict with yours") as err:
+        changes.pull(str(r))
+    assert err.value.code == "conflict"
+    assert git(r, "rev-parse", "HEAD") == before and git(r, "status", "--porcelain") == ""
+    assert (r / "a.txt").read_bytes() == b"ours\n"
+    (r / "a.txt").write_bytes(b"dirty\n")
+    with pytest.raises(changes.GitError) as err:
+        changes.pull(str(r))
+    assert err.value.code == "dirty"
+
+
+def test_the_header_has_ahead_behind_and_the_last_commit(tmp_path: Path) -> None:
+    r = repo(tmp_path)
+    got = changes.collect(str(r))
+    # on the default branch, with no upstream: nothing to count against
+    assert (got["ahead"], got["behind"], got["upstream"]) == (None, None, None)
+    assert got["last_commit"]["subject"] == "first"
+    assert got["last_commit"]["sha"] == git(r, "rev-parse", "--short", "HEAD").strip()
+    git(r, "checkout", "-q", "-b", "feat")
+    (r / "a.txt").write_bytes(b"new\n")
+    host, phone, plane = _host(tmp_path, r)
+    _ask(host, phone, plane, {"type": "commit", "message": "Second one"})
+    (got,) = _ask(host, phone, plane, {"type": "changes"}, 2)
+    assert (got["ahead"], got["behind"], got["upstream"]) == (1, 0, "main")
+    assert got["last_commit"]["subject"] == "Second one"
+    # no commits yet: no last commit
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    git(empty, "init", "-q", "-b", "main")
+    got = changes.collect(str(empty))
+    assert got["last_commit"] is None and got["ahead"] is None

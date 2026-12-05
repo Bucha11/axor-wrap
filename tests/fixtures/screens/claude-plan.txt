@@ -1,0 +1,16 @@
+ Ready to code?
+
+ Here is Claude's plan:
+╭──────────────────────────────────────────────────────────────╮
+│ Add retries to the fetch client                              │
+│                                                              │
+│ 1. Wrap fetch in a retry helper (3 tries, backoff)           │
+│ 2. Add tests for the retry path                              │
+╰──────────────────────────────────────────────────────────────╯
+
+ Would you like to proceed?
+
+ ❯ 1. Yes, and auto-accept edits
+   2. Yes, and manually approve edits
+   3. No, keep planning
+
