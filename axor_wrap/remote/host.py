@@ -30,7 +30,7 @@ from typing import Any
 from axor_wrap.remote import accounts as accounts_mod
 from axor_wrap.remote import devices as devices_mod
 from axor_wrap.remote import changes as changes_mod
-from axor_wrap.remote import e2e, profiles, registry, spawn, terminal
+from axor_wrap.remote import e2e, profiles, prompts, registry, spawn, terminal
 from axor_wrap.remote import transcript as transcript_mod
 from axor_wrap.remote.transcript import Reader
 from axor_wrap.windows import host_name, machine_traits
@@ -133,6 +133,9 @@ class Host:
         self._statuses: dict[str, str] | None = None
         # sessions with a commit or a pull request under way (one at a time each)
         self._git_busy: set[str] = set()
+        # what each session's pane asks its person now (prompts.build), as sent
+        self.prompts: dict[str, dict[str, Any]] = {}
+        self._sleep: Callable[[float], None] = time.sleep
         self._local_minutes: Callable[[], int] = lambda: (
             time.localtime().tm_hour * 60 + time.localtime().tm_min)
 
@@ -222,6 +225,8 @@ class Host:
                 "started": _iso(float(rec.get("started") or 0)),
                 "updated": _iso(float(rec.get("updated") or 0)),
                 "_transcript": rec.get("transcript_path", ""),
+                "_calls": rec.get("calls") or [],
+                "_asked": rec.get("asked_tool", ""),
             })
         with self._lock:
             self.panes, self.spawn_env, self.recent = panes, envs, recent
@@ -296,8 +301,10 @@ class Host:
             self._last_devices = None
             self.readers.clear()
             self.screens.clear()
+            self.prompts.clear()
         self._seen_devices = paired
         self._notify_turns(sessions)
+        asked, seen = self._look_for_prompts(sessions)
         wire = [{k: v for k, v in s.items() if not k.startswith("_")} for s in sessions]
         terminals = self.terminals()
         if (wire, terminals) != self._last_snapshot:
@@ -324,15 +331,80 @@ class Host:
         with self._lock:
             watching = [w for w in self.watching if w in self.panes
                         and self.sessions.get(w, {}).get("profile") is not None]
+        frames += asked
         for sid in watching:
             try:
-                text = self._backend(self.panes[sid]).screen(self.panes[sid])
+                text = seen[sid] if sid in seen else \
+                    self._backend(self.panes[sid]).screen(self.panes[sid])
             except terminal.TerminalError:
                 continue
             if text != self.screens.get(sid):
                 self.screens[sid] = text
                 frames.append({"type": "screen", "session": sid, "text": text})
         return self.emit(frames)
+
+    # ── a dialog on a session's screen, as buttons ──────────────────────────
+    def _look_for_prompts(self, sessions: list[dict[str, Any]]
+                          ) -> tuple[list[dict[str, Any]], dict[str, str]]:
+        """Read the screen of each session that may be asking (a question,
+        a permission; Codex has no hook that says so, so while it works too)
+        and of each that was: a ``prompt`` frame when what it asks changed,
+        ``prompt_gone`` when it no longer asks. Each wire session names its
+        prompt's id (``prompt``), so a phone that missed a frame still drops
+        a card that is gone. Sealed only: the clear protocol has no prompt.
+        Returns the frames and the screens read, for the watched ones."""
+        frames: list[dict[str, Any]] = []
+        seen: dict[str, str] = {}
+        if self.plaintext:
+            return frames, seen
+        with self._lock:
+            panes = dict(self.panes)
+        for s in sessions:
+            sid, pane = s["id"], panes.get(s["id"])
+            may_ask = s["status"] in ("asks", "permission") or (
+                s["agent"] == "codex" and s["status"] == "working")
+            found = None
+            if pane is not None and s["profile"] is not None and (may_ask or sid in self.prompts):
+                try:
+                    seen[sid] = self._backend(pane).screen(pane)
+                except terminal.TerminalError:
+                    s["prompt"] = self.prompts.get(sid, {}).get("id", "")
+                    continue                    # not read: what was asked stays
+                found = prompts.build(sid, s["agent"], seen[sid], s["_calls"], s["_asked"])
+            old = self.prompts.get(sid)
+            if found != old:
+                if found is None:
+                    del self.prompts[sid]
+                    frames.append({"type": "prompt_gone", "session": sid, "id": old["id"]})
+                else:
+                    self.prompts[sid] = found
+                    frames.append({"type": "prompt", "session": sid, **found})
+            s["prompt"] = found["id"] if found else ""
+        live = {s["id"] for s in sessions}
+        for sid in [k for k in self.prompts if k not in live]:
+            frames.append({"type": "prompt_gone", "session": sid, "id": self.prompts.pop(sid)["id"]})
+        return frames, seen
+
+    def _answer(self, backend: Any, pane: terminal.Pane,  # noqa: ANN401
+                session: dict[str, Any], command: dict[str, Any]) -> None:
+        """Pick an option of the dialog on the pane: only while the pane
+        still shows the very dialog the phone answers (its id), read now."""
+        found = prompts.build(session["id"], session["agent"], backend.screen(pane),
+                              session.get("_calls") or [], session.get("_asked", ""))
+        if found is None or found["id"] != command.get("prompt_id"):
+            raise ValueError("the question changed — look again")
+        choice = str(command.get("choice") or "")
+        option = next((o for o in found["options"] if o["key"] == choice), None)
+        if option is None or choice not in terminal.KEY_BYTES:
+            raise ValueError("that is not one of the question's options")
+        text = str(command.get("text") or "")
+        if text and not option.get("text"):
+            raise ValueError("that option takes no text")
+        backend.send_keys(pane, [choice])
+        if text:
+            self._sleep(0.3)        # the option opens its text field first
+            backend.send_text(pane, text)
+            backend.send_keys(pane, ["enter"])
 
     # ── push: a session turned to ask its person something ───────────────────
     # (a turn that ended — `done` — pushes nothing: no category for it yet)
@@ -452,7 +524,7 @@ class Host:
         if pane is None or session is None or session["profile"] is None:
             raise ValueError("this session cannot be typed into from here")
         backend = self._backend(pane)
-        if kind in ("text", "keys") and not self._agent_runs(backend, pane):
+        if kind in ("text", "keys", "answer") and not self._agent_runs(backend, pane):
             # the agent died without a SessionEnd hook, or the pane id went to
             # another program: typing now would land in whatever runs there
             registry.end(session["agent"], session["session_id"])
@@ -468,6 +540,8 @@ class Host:
             if not keys:
                 raise ValueError("no keys this host knows")
             backend.send_keys(pane, keys)
+        elif kind == "answer":
+            self._answer(backend, pane, session, command)
         else:
             raise ValueError(f"unknown command {kind!r}")
 
@@ -586,6 +660,7 @@ class Host:
             frames = [{"type": "sessions", "terminals": self.terminals(),
                        "sessions": [{k: v for k, v in s.items() if not k.startswith("_")}
                                     for s in self.snapshot()]},
+                      *[{"type": "prompt", "session": sid, **p} for sid, p in list(self.prompts.items())],
                       {"type": "result", "ref": seq, **echo, "ok": True, "error": None}]
         elif kind == "history":
             # the chat answering it names the command too: the phone tells it

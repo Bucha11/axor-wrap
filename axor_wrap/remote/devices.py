@@ -111,7 +111,7 @@ class Device:
     def may(self, command: str) -> bool:
         if command in ("sync", "history", "screen", "changes"):
             return True
-        if command in ("text", "keys", "commit", "pr", "git_identity", "branch", "pull"):
+        if command in ("text", "keys", "answer", "commit", "pr", "git_identity", "branch", "pull"):
             return self.rights == "control"
         if command == "spawn":
             return self.rights == "control" and self.allow_spawn

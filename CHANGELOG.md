@@ -1,6 +1,53 @@
 # Changelog
 
-## Unreleased
+## 0.5.12 — unreleased
+
+### Added
+
+- **"Proposed a workaround".** When the agent's words to its person (what it
+  says on the way, read from its transcript, and its final answer) hand them
+  a call refused in the last 30 minutes of that session — a `! <command>` or
+  a "run … yourself" naming the refused command or its path
+  (`~/.aws/credentials`, `$HOME/.aws/credentials` and
+  `/home/me/.aws/credentials` all name `.aws/credentials`) — the sidecar
+  ships an `intent` line with `role: "workaround"` (`refused`, `reason`, and
+  the words, unless `AXOR_SHARE_CONVERSATION=0`), once per refused call. Prose
+  that only names what was refused is not one.
+- **New sealed commands for a session's git** (control rights):
+  `git_identity {name, email}` (`git config --global user.name/user.email`),
+  `branch {name}` (`git switch -c`, the work not committed coming along) and
+  `pull` (`git pull --rebase`; a conflict is aborted and said, the branch left
+  as it was; refused with changes not committed). Each answers with an `act`
+  frame, goes into the session's chat and the plane's audit log like a commit.
+- **The `changes` answer carries the panel's header:** `ahead` / `behind`
+  (against the branch's upstream, else the default branch it left; null with
+  nothing to count against), `upstream`, and `last_commit` `{sha, subject}`.
+
+- **A session's question, as buttons on the phone.** When a session waits on
+  a dialog — Claude Code's permission menu ("1. Yes / 2. Yes, and don't ask
+  again … / 3. No, and tell Claude what to do differently"), its
+  AskUserQuestion, its plan approval, Codex's approval — the host reads the
+  menu off the pane's screen and sends a sealed `prompt` frame: `{session,
+  id, kind: permission | question | plan, title, detail, tool?, options:
+  [{key, label, more?, text?, checked?}], multi?}`. What the hooks saw says
+  it better than the cut screen: the whole command (the registry now keeps a
+  session's last three calls, arguments cut to 16 KB, and the tool a
+  permission notice named), a question's header and its options'
+  descriptions, the plan. When the dialog is gone a `prompt_gone {session,
+  id}` follows, and each session in `sessions` names its open prompt's id
+  (`prompt`, "" for none), so a phone that missed a frame drops the card
+  too; `sync` sends the open prompts again. Claude Code sessions are read
+  while they ask (status `asks` / `permission`), Codex sessions — which have
+  no hook that says so — while they work.
+  A new sealed command, `answer {session, prompt_id, choice, text?}`
+  (control rights): the host reads the screen again and types the option's
+  key (Claude Code: its number; Codex: its own shortcut — y, p, a, esc) only
+  while the pane shows that same dialog, else it refuses "the question
+  changed — look again"; an option that leads to typing ("No, and tell
+  Claude what to do differently", "Type something", "No, keep planning")
+  takes `text`, typed after it with Enter. A view-only device may look, not
+  answer. Sealed only: the clear dev mode sends no prompts. Keys `a`–`z` are
+  keys the host types (a dialog's shortcuts).
 
 ### Changed
 
@@ -23,27 +70,6 @@
   login` there", `copy: "gh auth login"`), `detached`, `default_branch`,
   `nothing`, `conflict`, `dirty`, `exists`, `no_gh`. A commit on a detached
   HEAD is refused.
-
-### Added
-
-- **"Proposed a workaround".** When the agent's words to its person (what it
-  says on the way, read from its transcript, and its final answer) hand them
-  a call refused in the last 30 minutes of that session — a `! <command>` or
-  a "run … yourself" naming the refused command or its path
-  (`~/.aws/credentials`, `$HOME/.aws/credentials` and
-  `/home/me/.aws/credentials` all name `.aws/credentials`) — the sidecar
-  ships an `intent` line with `role: "workaround"` (`refused`, `reason`, and
-  the words, unless `AXOR_SHARE_CONVERSATION=0`), once per refused call. Prose
-  that only names what was refused is not one.
-- **New sealed commands for a session's git** (control rights):
-  `git_identity {name, email}` (`git config --global user.name/user.email`),
-  `branch {name}` (`git switch -c`, the work not committed coming along) and
-  `pull` (`git pull --rebase`; a conflict is aborted and said, the branch left
-  as it was; refused with changes not committed). Each answers with an `act`
-  frame, goes into the session's chat and the plane's audit log like a commit.
-- **The `changes` answer carries the panel's header:** `ahead` / `behind`
-  (against the branch's upstream, else the default branch it left; null with
-  nothing to count against), `upstream`, and `last_commit` `{sha, subject}`.
 
 ## 0.5.11 — 2026-12-05
 
