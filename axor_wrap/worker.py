@@ -36,6 +36,12 @@ job before it starts, so what runs in this terminal is never a surprise.
 Progress goes back after every run, and every minute during one (so a long run
 does not let the job's lease lapse). A cancel from the UI stops the job after
 the run in progress: a run cannot be interrupted halfway.
+
+A plane that refuses the machine's key while a job runs (401/403 on its
+progress: the runner was removed from the workspace, or its key revoked) is
+not a hiccup to ride out: the job stops there — its agents and every process
+they started (found by the job's mark, ``AXOR_JOB``) are ended, what was
+issued to it leaves the environment, and the job ends failed, said so.
 """
 from __future__ import annotations
 
@@ -81,7 +87,22 @@ _SKILL = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,99}$")
 
 
 class WorkerError(RuntimeError):
-    """The plane could not be reached, or refused the worker."""
+    """The plane could not be reached, or refused the worker. ``status``: the
+    HTTP status it answered with (None: it was not reached)."""
+
+    def __init__(self, message: str, *, status: int | None = None) -> None:
+        super().__init__(message)
+        self.status = status
+
+    @property
+    def refused(self) -> bool:
+        """The plane refused the key itself: removed, or revoked."""
+        return self.status in (401, 403)
+
+
+REVOKED = ("This machine's key was refused by the Control Plane while the job ran (the runner "
+           "was removed from the workspace, or its key revoked) — the job was stopped here. "
+           "Connect it again to run jobs on it.")
 
 
 class NotHere(Exception):  # noqa: N818 - said to the owner as it is
@@ -127,7 +148,8 @@ def http_client(url: str, key: str) -> Http:
                 raw = resp.read()
         except urllib.error.HTTPError as exc:
             detail = exc.read().decode(errors="replace")[:300]
-            raise WorkerError(f"{method} {path}: HTTP {exc.code} {detail}") from exc
+            raise WorkerError(f"{method} {path}: HTTP {exc.code} {detail}",
+                              status=exc.code) from exc
         except (urllib.error.URLError, OSError) as exc:
             raise WorkerError(f"{method} {path}: {exc}") from exc
         return json.loads(raw) if raw else {}
@@ -449,6 +471,78 @@ def job_env(job: dict, folder: Path) -> dict[str, str]:
     return env
 
 
+def job_processes(job_id: str) -> list[int]:
+    """The processes that carry this job's mark (``AXOR_JOB=<job id>``) in
+    the environment they started with: its agents and whatever they started
+    (a shell, a test run, a server) — never this process, a session opened
+    from the phone meanwhile (accounts.own_environ) or the workspace sidecar
+    (started without it). Linux reads /proc, macOS ``ps -E``; on Windows the
+    environment of another process is not read, and none is found."""
+    from axor_wrap.remote.registry import ENV_JOB
+
+    mark = f"{ENV_JOB}={job_id}".encode()
+    found: list[int] = []
+    if os.path.isdir("/proc/self"):
+        for entry in os.scandir("/proc"):
+            if not entry.name.isdigit() or int(entry.name) == os.getpid():
+                continue
+            try:
+                with open(f"/proc/{entry.name}/environ", "rb") as f:
+                    if mark in f.read().split(b"\0"):
+                        found.append(int(entry.name))
+            except OSError:
+                continue
+        return found
+    if sys.platform == "win32":
+        return found
+    import subprocess
+
+    try:
+        out = subprocess.run(["ps", "-E", "-ww", "-ax", "-o", "pid=,command="],
+                             capture_output=True, timeout=10, check=False).stdout
+    except (OSError, subprocess.SubprocessError):
+        return found
+    for line in out.splitlines():
+        pid, _, rest = line.strip().partition(b" ")
+        if pid.isdigit() and int(pid) != os.getpid() and mark in rest.split(b" "):
+            found.append(int(pid))
+    return found
+
+
+def stop_job_processes(job_id: str, *, grace: float = 3.0) -> int:
+    """End the job's processes (job_processes): asked to stop, then, after
+    ``grace`` seconds, killed. How many there were."""
+    import signal
+
+    pids = job_processes(job_id)
+    for pid in pids:
+        with contextlib.suppress(OSError):
+            os.kill(pid, signal.SIGTERM)
+    deadline = time.monotonic() + grace
+    left = list(pids)
+    while left and time.monotonic() < deadline:
+        time.sleep(0.1)
+        left = [p for p in left if _alive(p)]
+    for pid in left:
+        with contextlib.suppress(OSError):
+            os.kill(pid, getattr(signal, "SIGKILL", signal.SIGTERM))
+    return len(pids)
+
+
+def _alive(pid: int) -> bool:
+    try:
+        # a child of this process that ended is a zombie until reaped
+        if os.waitpid(pid, os.WNOHANG) != (0, 0):
+            return False
+    except (ChildProcessError, OSError):
+        pass
+    try:
+        os.kill(pid, 0)
+    except OSError:
+        return False
+    return True
+
+
 class Worker:
     """``root`` is the repository a job runs in when it names none (None: a
     job must name one); ``repos`` the repositories it serves (default: root
@@ -463,7 +557,8 @@ class Worker:
                  machine: str | None = None,
                  repos: Callable[[], list[Path]] | None = None,
                  sleep: Callable[[float], None] = time.sleep,
-                 host_key: Any = None) -> None:  # noqa: ANN401 - remote.devices.HostKey
+                 host_key: Any = None,  # noqa: ANN401 - remote.devices.HostKey
+                 stop_processes: Callable[[str], int] = stop_job_processes) -> None:
         self.http = http
         self.root = root
         self.machine = machine or machine_id(root or Path.cwd())
@@ -480,6 +575,8 @@ class Worker:
         self._passed: set[str] = set()
         # the key a team runner's secrets are sealed to (axor_wrap.issued)
         self._host_key = host_key
+        # how a job is stopped when the plane refuses this machine's key
+        self.stop_processes = stop_processes
 
     def host_key(self) -> Any:  # noqa: ANN401
         if self._host_key is None:
@@ -608,10 +705,34 @@ class Worker:
         # issued with it (sealed to this machine; opened below, in memory only)
         runner = claimed.get("runner") is True or job.get("runner") is True
         sealed = claimed.get("secrets") if runner else None
-        issued_values: list[str] = []
+        # the job's own key to the plane (ingest only, revoked when it ends):
+        # its agents report with it, never with this machine's key
+        job_key = claimed.get("job_key") if isinstance(claimed.get("job_key"), str) else ""
+        if runner and not job_key:
+            _say("  warning: the plane issued no key for this job alone — its agents get "
+                 "this runner's key (update the Control Plane to stop that)")
+        # redacted from whatever the job sends back: what was issued to it,
+        # and this machine's own key, should an agent have found it
+        issued_values: list[str] = issued.values(
+            {"K": self.key, "J": job_key, issued.ENV_ISSUED: "K,J"})
 
         state: dict[str, Any] = {"done": 0, "solved": 0, "total": 0, "cancel": False}
         lock = threading.Lock()
+
+        def revoked() -> None:
+            """The plane refused this machine's key: stop the job here, now."""
+            with lock:
+                if state.get("revoked"):
+                    return
+                state["revoked"] = state["cancel"] = True
+                names = list(state.get("issued_names", ()))
+            _say("  the plane refused this machine's key — stopping the job")
+            # nothing issued to it is handed to anything started from now on
+            for name in names:
+                os.environ.pop(name, None)
+            stopped = self.stop_processes(str(job_id))
+            if stopped:
+                _say(f"  stopped {stopped} of the job's processes")
 
         def send(current: str = "") -> dict:
             with lock:
@@ -626,6 +747,9 @@ class Worker:
                 answer = self.http("POST", self._path(job_id, "progress"),
                                    {"progress": issued.redact(progress, issued_values)})
             except WorkerError as exc:
+                if exc.refused:
+                    revoked()
+                    return {"cancel_requested": True}
                 _say(f"  (progress not sent: {exc})")
                 return {}
             if answer.get("cancel_requested"):
@@ -689,7 +813,7 @@ class Worker:
             try:
                 while True:
                     answer = await asyncio.to_thread(send)
-                    if answer.get("cancel_requested"):
+                    if answer.get("cancel_requested") or state.get("revoked"):
                         return "stop"
                     if answer.get("continue_requested"):
                         _say("  continuing")
@@ -709,7 +833,8 @@ class Worker:
                     if sealed else {}
             except issued.IssuedError as exc:
                 raise Said(str(exc)) from exc
-            issued_values[:] = issued.values({**secrets, issued.ENV_ISSUED: ",".join(secrets)})
+            issued_values[:] = sorted({*issued_values, *issued.values(
+                {**secrets, issued.ENV_ISSUED: ",".join(secrets)})}, key=len, reverse=True)
             if secrets:
                 _say(f"  with {', '.join(sorted(secrets))} (this runner's, for this job only)")
             # the repository is where it runs, not part of what runs
@@ -725,10 +850,20 @@ class Worker:
                 result = found
 
             env = job_env(job, root)
+            if job_key:
+                # the job's key, in place of this machine's: issued like a
+                # secret, so the sidecar (which outlives the job) never holds it
+                secrets = {**secrets, issued.ENV_KEY: job_key}
             if secrets:
                 env.update(secrets)
                 env[issued.ENV_ISSUED] = ",".join(sorted(secrets))
+            if runner:
+                env[issued.ENV_RUNNER] = "1"
+            with lock:
+                state["issued_names"] = [*secrets, issued.ENV_ISSUED] if secrets else []
             del secrets
+            if state.get("revoked"):
+                raise Cancelled
             with job_environ(env, clean=runner):
                 if tree:
                     self.run_tree(job, root, self.plane_url, self.key, on_start=on_tree,
@@ -755,6 +890,9 @@ class Worker:
             error = in_words(exc)
         finally:
             stop.set()
+            if state.get("revoked"):
+                # however the run ended once its processes were stopped
+                end, error = "failed", REVOKED
             error = issued.redact_text(error, issued_values)
             body: dict[str, Any] = {"state": end, "error": error}
             if eval_id:

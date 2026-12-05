@@ -108,7 +108,7 @@ def test_a_revoked_key_is_said_by_connect_and_at_session_start(
     assert main(["connect"]) != 0
     assert "refused this key" in capsys.readouterr().out
     car = Sidecar(str(home), enforce=True)
-    car._open_link = lambda node_id: None   # no telemetry in this test
+    car._open_link = lambda node_id, key="": None   # no telemetry in this test
     ev = parse_event("claude-code", {"hook_event_name": "SessionStart", "session_id": "s1",
                                      "cwd": str(home)})
     out, code = render_decision(ev, car.handle(ev))

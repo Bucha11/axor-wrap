@@ -63,6 +63,13 @@ class HookEvent:
     # the plane's job this agent runs for (AXOR_JOB, set by `axor-wrap worker`):
     # on a team runner its asks go to the runner's on-call, not a developer
     job: str = ""
+    # a team runner's job (AXOR_RUNNER, set by the worker): a repository's
+    # own .axor/rules.json allows nothing there (axor_wrap.agents.rules)
+    runner: bool = False
+    # the job's own key to the plane (AXOR_INGEST_KEY, when the worker issued
+    # it — named in AXOR_ISSUED): the sidecar reports the job's sessions with
+    # it, not with the machine's. Never printed (repr) and never shipped.
+    job_key: str = field(default="", repr=False)
 
     def to_wire(self) -> dict:
         return dict(self.__dict__)
@@ -109,7 +116,19 @@ def parse_event(agent: str, raw: str | dict, env: dict | None = None) -> HookEve
         subagent_id=str(data.get("agent_id") or ""),
         subagent_type=str(data.get("agent_type") or "") if data.get("agent_id") else "",
         job=env.get("AXOR_JOB", ""),
+        runner=env.get("AXOR_RUNNER", "") not in ("", "0"),
+        job_key=_job_key(env),
     )
+
+
+def _job_key(env: dict) -> str:
+    """The key the worker issued to this job, if it did: AXOR_INGEST_KEY in
+    a job's environment that names it among what was issued (AXOR_ISSUED).
+    The machine's own key, where an older plane issued none, is not one."""
+    issued = {n.strip() for n in env.get("AXOR_ISSUED", "").split(",") if n.strip()}
+    if not env.get("AXOR_JOB") or "AXOR_INGEST_KEY" not in issued:
+        return ""
+    return env.get("AXOR_INGEST_KEY", "")
 
 
 def render_decision(event: HookEvent, decision: dict) -> tuple[str, int]:
