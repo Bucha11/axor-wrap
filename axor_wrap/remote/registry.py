@@ -129,6 +129,13 @@ def record(event: HookEvent, env: dict[str, str], *, message: str = "",
         "status": status,
         "last_tool": event.tool if event.kind == "pre_tool" else
         ("" if status in ("done", "ended") else old.get("last_tool", "")),
+        # the session's last calls, newest first: what a dialog on its screen
+        # is about (axor_wrap.remote.prompts), said in full on the phone
+        "calls": ([{"tool": event.tool, "input": _bounded(event.tool_input)}]
+                  + list(old.get("calls") or [])[:CALLS - 1])
+        if event.kind == "pre_tool" and event.tool else list(old.get("calls") or []),
+        "asked_tool": _asked_tool(message) if status == "permission"
+        else ("" if status != old.get("status") else old.get("asked_tool", "")),
         "terminal": _anchors(env) or old.get("terminal", {}),
         "profile_inputs": profiles.inputs(env) if event.kind in (
             "session_start", "prompt", "pre_tool") or not old.get("profile_inputs")
@@ -137,6 +144,31 @@ def record(event: HookEvent, env: dict[str, str], *, message: str = "",
         "updated": ts,
     }
     return path if _write(path, rec) else None
+
+
+CALLS = 3
+CALL_BYTES = 16_000
+_ASKED = re.compile(r"permission to use (\S+)")
+
+
+def _bounded(args: dict[str, Any]) -> dict[str, Any]:
+    """A call's arguments, small enough to keep: a file's whole content is
+    not what a person decides on."""
+    if len(json.dumps(args, default=str)) <= CALL_BYTES:
+        return args
+
+    def cut(v: Any) -> Any:  # noqa: ANN401 - a JSON value
+        if isinstance(v, str):
+            return v[:2000] + "…" if len(v) > 2000 else v
+        return v if isinstance(v, (int, float, bool)) or v is None else \
+            json.dumps(v, default=str)[:2000]
+    return {k: cut(v) for k, v in list(args.items())[:20]}
+
+
+def _asked_tool(message: str) -> str:
+    """"permission_prompt Claude needs your permission to use Bash" → Bash."""
+    m = _ASKED.search(message)
+    return m.group(1).rstrip(".") if m else ""
 
 
 def _anchors(env: dict[str, str]) -> dict[str, str]:

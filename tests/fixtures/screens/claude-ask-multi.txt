@@ -1,0 +1,12 @@
+────────────────────────────────────────────────────────────────────────────────
+←  ☐ Features  ✔ Submit  →
+
+Which features do you want to enable?
+
+  1. [✔] Dark mode
+     Follow the system theme
+❯ 2. [ ] Offline cache
+  3. [ ] Push notices
+  4. [ ] Type something
+
+Enter to select · Tab/Arrow keys to navigate · Esc to cancel

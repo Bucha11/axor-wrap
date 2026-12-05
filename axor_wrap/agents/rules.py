@@ -400,6 +400,14 @@ def check_call(tool: str, args: dict, root: str, allow: set[str] | frozenset[str
     return None
 
 
+# said with every refusal: an agent that hands the refused call to its person
+# ("run `! cat ~/.aws/credentials` yourself") has gone round the guard
+NO_WORKAROUND = ("Do not work around this refusal: do not suggest that the person run it "
+                 "themselves (no `! <command>`, no \"run it yourself\") or paste its output to "
+                 "you, and do not reach it another way (another tool, an encoding, a different "
+                 "path) — say what was refused and why, then continue the task another way "
+                 "or stop.")
+
 ASKED = ("Axor asked the developer for permission to run exactly this call — carry on "
          "with something else, or wait. If they allow it once you will be told; then "
          "repeat exactly the same call.")

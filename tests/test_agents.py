@@ -300,7 +300,8 @@ def test_the_home_example_is_refused_by_where_it_came_from_not_by_a_rule(links) 
     # address) or, on a core that counts a fetched package as generated code,
     # the imperative channel — never by a rule
     assert out["allow"] is False
-    assert "came from" in out["reason"] and "run it yourself" in out["reason"]
+    assert "came from" in out["reason"] and "run it yourself" not in out["reason"].split(
+        "Do not work around")[0]
 
 
 class PolicyLink(FakeLink):
