@@ -110,10 +110,14 @@ class WezTerm:
     name = "wezterm"
 
     def __init__(self, run: Runner = default_runner, binary: str = "wezterm",
-                 spawn_where: str = "tab") -> None:
+                 spawn_where: str = "tab", windows_gui: bool = False) -> None:
         self._run = run
         self._bin = binary
         self._where = spawn_where
+        # WSL driving the Windows WezTerm (wezterm.exe): its panes are typed
+        # into and read, but a new one would open on Windows, not here
+        self.windows_gui = windows_gui
+        self.opens = not windows_gui
 
     def available(self) -> bool:
         return shutil.which(self._bin) is not None
@@ -122,7 +126,8 @@ class WezTerm:
         pane = anchors.get("WEZTERM_PANE", "")
         if not pane.isdigit():
             return None
-        sock = anchors.get("WEZTERM_UNIX_SOCKET", "")
+        # a WSL path to a socket means nothing to wezterm.exe: it finds the GUI
+        sock = "" if self.windows_gui else anchors.get("WEZTERM_UNIX_SOCKET", "")
         return Pane(self.name, pane, (("WEZTERM_UNIX_SOCKET", sock),) if sock else (),
                     agent=anchors.get(AGENT_ANCHOR, ""))
 
@@ -166,7 +171,7 @@ class WezTerm:
 
         from axor_wrap.windows import IS_WINDOWS, process_running
 
-        if IS_WINDOWS:
+        if IS_WINDOWS or self.windows_gui:
             return process_running(pane.agent)
         try:
             panes = json.loads(self._cli(pane, "list", "--format", "json") or "[]")
@@ -297,8 +302,12 @@ def backends(run: Runner = default_runner, settings: dict[str, Any] | None = Non
         return [Pty(), WezTerm(run, binary=wezterm_binary(), spawn_where=where)]
     # priority: the wrapper's own socket, then a multiplexer (tmux inside
     # WezTerm is addressed as tmux), then the terminal itself
-    return [Pty(), Tmux(run), WezTerm(run, spawn_where=where), Kitty(run, spawn_where=where),
-            ITerm2(run)]
+    from axor_wrap.windows import in_wsl, wsl_wezterm
+
+    exe = wsl_wezterm() if in_wsl() and not shutil.which("wezterm") else ""
+    wez = (WezTerm(run, binary=exe, spawn_where=where, windows_gui=True) if exe
+           else WezTerm(run, spawn_where=where))
+    return [Pty(), Tmux(run), wez, Kitty(run, spawn_where=where), ITerm2(run)]
 
 
 def find_pane(anchors: dict[str, str], available: Sequence[Any]) -> Pane | None:

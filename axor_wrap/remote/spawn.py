@@ -97,7 +97,8 @@ def available(backends: Sequence[Any], conf: dict[str, Any] | None = None,
     """What the phone may offer: native backends that can open a pane now,
     and the openers found on this machine."""
     have = {p.backend for p in panes}
-    names = [b.name for b in backends if b.name != "pty" and b.available()
+    names = [b.name for b in backends if b.name != "pty" and getattr(b, "opens", True)
+             and b.available()
              and (_opens_alone(b) or b.name in have)]
     names += [n for n, o in openers(conf).items() if o.available()]
     return names
@@ -106,7 +107,7 @@ def available(backends: Sequence[Any], conf: dict[str, Any] | None = None,
 class Spawner:
     def __init__(self, backends: Sequence[Any], conf: dict[str, Any] | None = None,
                  opener_map: dict[str, Any] | None = None) -> None:
-        self.backends = [b for b in backends if b.name != "pty"]
+        self.backends = [b for b in backends if b.name != "pty" and getattr(b, "opens", True)]
         self.conf = settings() if conf is None else conf
         self.openers = openers(self.conf) if opener_map is None else opener_map
 
