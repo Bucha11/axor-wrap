@@ -148,15 +148,24 @@ _JOB_SET: dict[str, str | None] = {}
 
 
 @contextlib.contextmanager
-def job_environ(env: dict[str, str]):  # noqa: ANN201
+def job_environ(env: dict[str, str], *, clean: bool = False):  # noqa: ANN201
     """``env`` in this process's environment while a job runs: the eval
-    runners start its agents with the environment they find."""
-    _JOB_SET.update({k: os.environ.get(k) for k in env if k not in _JOB_SET})
+    runners start its agents with the environment they find. ``clean`` (a
+    team runner's job): nothing else of this process's environment but its
+    clean base (axor_wrap.issued.clean_base) — what the rest is comes back
+    after the job, and own_environ() keeps seeing it meanwhile."""
+    from axor_wrap.issued import base_var
+
+    drop = [k for k in os.environ if k not in env and not base_var(k)] if clean else []
+    touched = [*env, *drop]
+    _JOB_SET.update({k: os.environ.get(k) for k in touched if k not in _JOB_SET})
     os.environ.update(env)
+    for k in drop:
+        os.environ.pop(k, None)
     try:
         yield
     finally:
-        for k in env:
+        for k in touched:
             before = _JOB_SET.pop(k, None)
             if before is None:
                 os.environ.pop(k, None)
