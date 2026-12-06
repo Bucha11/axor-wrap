@@ -70,6 +70,11 @@ class HookEvent:
     # the backend Claude Code really talks to, when it is another provider's
     # (axor_wrap.remote.providers): "DeepSeek · deepseek-flash[1m]"
     backend: str = ""
+    # the provider its ANTHROPIC_BASE_URL is (Qwen Code: its OPENAI_BASE_URL;
+    # a preset's id, "anthropic", "custom") and that provider's region (cn / global / local, "" unknown):
+    # the team's policy may refuse it, and its prices are the plane's catalog's
+    provider: str = ""
+    region: str = ""
     # a team runner's job (AXOR_RUNNER, set by the worker): a repository's
     # own .axor/rules.json allows nothing there (axor_wrap.agents.rules)
     runner: bool = False
@@ -125,6 +130,7 @@ def parse_event(agent: str, raw: str | dict, env: dict | None = None) -> HookEve
         job=env.get("AXOR_JOB", ""),
         backend=backend(env, str(data.get("model") or "")) if agent == "claude-code" else
         openai_backend(env, str(data.get("model") or "")) if agent == "qwen-code" else "",
+        **dict(zip(("provider", "region"), _provider(env, agent) or ("", ""), strict=True)),
         runner=env.get("AXOR_RUNNER", "") not in ("", "0"),
         job_key=_job_key(env),
     )
@@ -162,6 +168,12 @@ def openai_backend(env: dict, model: str = "") -> str:
     name = name_of(base) or (urlsplit(base).hostname or "")
     model = model or str(env.get("OPENAI_MODEL") or "")
     return f"{name} · {model}"[:100] if model else name[:100]
+
+
+def _provider(env: dict, agent: str) -> tuple[str, str] | None:
+    from axor_wrap.remote.providers import of_env
+
+    return of_env(env, agent)
 
 
 def _job_key(env: dict) -> str:

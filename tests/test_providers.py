@@ -337,8 +337,9 @@ def test_a_job_under_a_provider_account_gets_its_key_issued(host_key: HostKey,
 def test_claude_codes_own_cost_is_not_shown_for_another_provider() -> None:
     report = {"agent": "claude-code", "arms": [{"arm": "none", "mean_cost_usd": 0.12, "tokens": 9}],
               "per_skill": [{"alone": {"cost_delta_usd": 0.01, "token_delta": 3.0}}]}
-    assert w.price_unknown(report, {}) is report
-    assert w.price_unknown(report, {"ANTHROPIC_BASE_URL": "https://api.anthropic.com"}) is report
+    for env in ({}, {"ANTHROPIC_BASE_URL": "https://api.anthropic.com"}):
+        same = w.price_unknown(report, env)
+        assert {k: v for k, v in same.items() if k != "pricing"} == report
     out = w.price_unknown(report, {"ANTHROPIC_BASE_URL": "https://api.deepseek.com/anthropic"})
     assert out["price"] == "unknown"
     assert out["arms"] == [{"arm": "none", "mean_cost_usd": None, "tokens": 9}]

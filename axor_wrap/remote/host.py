@@ -224,6 +224,10 @@ class Host:
                 "provider": providers.name_of(ins.get("base_url", "")) if agent == "claude-code"
                 else providers.name_of(ins.get("openai_base_url", "")) if agent == "qwen-code"
                 else "",
+                # its provider's id and region: the data-residency label
+                **(dict(zip(("provider_id", "region"), providers.of_base(
+                    ins.get("openai_base_url" if agent == "qwen-code" else "base_url", ""),
+                    str(agent)), strict=True)) if agent in ("claude-code", "qwen-code") else {}),
                 "model": self._model(sid, rec.get("transcript_path", ""), ins, agent)
                 if prof is not None else "",
                 "_notify": prof.get("notify") if prof else None,
@@ -600,6 +604,14 @@ class Host:
             prof = profiles.by_name(command.get("profile"), self._load_profiles())
             if prof is None:
                 raise ValueError(f"no profile named {command.get('profile')!r} on this machine")
+            account = {"agent": agent}
+        if agent in ("claude-code", "qwen-code"):
+            # the provider it would talk to, as the team's policy allows it
+            found = providers.of_env(prof.get("env") or {}, str(agent)) \
+                if not account.get("provider") else providers.of_account(account, str(agent))
+            why = providers.refusal(providers.PLANE.policy(), *found) if found else None
+            if why:
+                raise ValueError(f"{why} — pick another account")
         prompt = str(command.get("prompt") or "")
         if prompt.lstrip().startswith("-"):
             # it goes to the agent as an argument: no flags from the phone
