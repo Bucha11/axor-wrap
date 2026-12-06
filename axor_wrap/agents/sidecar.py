@@ -56,6 +56,8 @@ HOLD_SECONDS = float(os.environ.get("AXOR_HOLD_SECONDS", "20"))
 # not reported — a trial in the eval's throwaway copy is not one of the team's
 # sessions, and its commands are not what the team's memory learns from (QA-505)
 ENV_EVAL_TRIAL = "AXOR_EVAL_TRIAL"
+# set by `axor-wrap worker` for a team runner's job (axor_wrap.issued.ENV_RUNNER)
+ENV_RUNNER = "AXOR_RUNNER"
 
 
 # the axor_pair MCP server's tools as each agent CLI names them in a hook:
@@ -321,12 +323,17 @@ class _Session:
     parent: Any = None
     kind: str = ""                 # its type: "Explore", "general-purpose", …
     job: str = ""                  # the plane's job it runs for (AXOR_JOB), if any
+    runner: bool = False           # that job is a team runner's (AXOR_RUNNER)
+    # the job's own key to the plane, when the worker issued one: this
+    # session's link reports with it, not with the machine's key
+    job_key: str = field(default="", repr=False)
     # subagents this session launched and that have not shown up yet:
     # (type, what it was asked to do), for the subagent's title
     launched: list = field(default_factory=list)
     # calls a rule refused that the developer was asked to allow once:
-    # call_key → what the call does (its command, its path), said back when
-    # the allow arrives
+    # call_key → (canonical tool, rule, what the call does — its command, its
+    # path). An allow is taken only for a call asked here: what the plane
+    # hands over for any other is not this sidecar's ask
     asked: dict = field(default_factory=dict)
     # "allow once" taken from the developer and not used yet: call_key → payload
     allowances: dict = field(default_factory=dict)
@@ -353,6 +360,9 @@ class Sidecar:
         if enforce is None:
             enforce = os.environ.get(ENV_ENFORCE, "1") not in ("0", "off", "false")
         self.enforce = enforce
+        # started by a team runner's job (axor_wrap.worker sets AXOR_RUNNER):
+        # every session here is the team's, whatever its own hook says
+        self.runner = os.environ.get(ENV_RUNNER, "") not in ("", "0")
         if plane_url is None and os.environ.get(ENV_EVAL_TRIAL, "") not in ("", "0"):
             plane_url = ""
         if plane_url is None:
@@ -454,7 +464,9 @@ class Sidecar:
                            RunRecorder(node_id))
         session.taint = taint
         session.job = event.job
-        session.link = self._open_link(node_id)
+        session.runner = event.runner
+        session.job_key = event.job_key
+        session.link = self._open_link(node_id, event.job_key)
         if session.link is not None and self._link_factory is None:
             link, agent, dev = session.link, event.agent, self.developer
             repo, label, job = self.repo, self.repo_label, event.job
@@ -489,7 +501,9 @@ class Sidecar:
                            RunRecorder(node_id), parent=parent, kind=kind)
         session.taint = parent.taint
         session.job = parent.job
-        session.link = self._open_link(node_id)
+        session.runner = parent.runner
+        session.job_key = parent.job_key
+        session.link = self._open_link(node_id, parent.job_key)
         asked = next((d for t, d in parent.launched if t == kind), None)
         if asked is None and parent.launched:
             asked = parent.launched[0][1]
@@ -530,7 +544,11 @@ class Sidecar:
         engine._ledger = self.taint._ledger   # the same object: written by every session
         return engine
 
-    def _open_link(self, node_id: str) -> Any:
+    def _open_link(self, node_id: str, key: str = "") -> Any:
+        """A session's link to the plane: on ``key`` (a job's own, issued for
+        it by the worker) when given, else on the machine's — so a job's
+        sessions report with the key the plane revokes when the job ends, and
+        a sidecar that outlives the job holds no job's key for anything else."""
         if self._link_factory is not None:
             return self._link_factory(node_id)
         if not self.plane_url:
@@ -539,7 +557,8 @@ class Sidecar:
             from axor_wrap.plane.link import PlaneLink
 
             return PlaneLink(self.plane_url, node_id, operator_keys=self.operator_keys,
-                             require_signed=self.signed_posture)
+                             require_signed=self.signed_posture,
+                             **({"ingest_key": key} if key else {}))
         except Exception as exc:  # noqa: BLE001 - a plane outage must not stop the agent
             _log.warning("axor: no Control-Plane link for %s: %s", node_id, exc)
             return None
@@ -753,10 +772,18 @@ class Sidecar:
             return "- that allow was taken already — it lets one call through, once"
         if _expired(payload["expires_ts"]):
             return "- an allow for a refused call came too late — that call stays refused"
-        self._allows_seen.add(seen)
         key = payload["args_hash"]
+        asked = session.asked.get(key)
+        if asked is None or asked[0] != payload["tool"] \
+                or (payload.get("rule") and payload["rule"] != asked[1]):
+            # not a call this session was refused and asked about (or not the
+            # tool, the rule it was asked for): nobody here asked — whoever
+            # sent it does not get to pick a call to let through
+            return ("- an allow arrived for a call this session did not ask about — "
+                    "ignored: nothing was let through")
+        self._allows_seen.add(seen)
         session.allowances[key] = payload
-        what = session.asked.pop(key, "")
+        what = session.asked.pop(key)[2]
         return ("- from the developer: allowed once — repeat exactly the call that was "
                 f"refused{f' ({what[:300]})' if what else ''} now; it passes once")
 
@@ -805,7 +832,7 @@ class Sidecar:
         if key not in session.asked:
             detail = str(args.get("command") or args.get("path") or args.get("url")
                          or json.dumps(args, ensure_ascii=False, default=str))[:4000]
-            session.asked[key] = detail
+            session.asked[key] = (tool, rule_id, detail)
             try:
                 carried = session.taint.derive_carried(args)
                 sources = sorted(getattr(s, "value", str(s)) for s in carried.sources)
@@ -1067,7 +1094,9 @@ class Sidecar:
                 return self._deny(session, event, refusal, "capability")
         # what is refused whoever asked: a skill's curl | sh, a read of
         # ~/.aws/credentials, a force push (axor_wrap.agents.rules)
-        allowed = (rules.allowed_rules(self.root) - rules.refused_rules(self.root)
+        # a team runner's job: the repository's own allow is not read
+        runner = self.runner or session.runner or event.runner
+        allowed = (rules.allowed_rules(self.root, runner=runner) - rules.refused_rules(self.root)
                    if team is None else team[0])
         rule = rules.check_call(tool, args, self.root, allowed)
         excepted = (rules.excepted(rule, tool, args, self.root, rules.team_exceptions(policy))
@@ -1081,7 +1110,8 @@ class Sidecar:
             once = self._allowed_once(session, event, tool, args)
             if once is None:
                 said, asked = self._ask(session, tool, args, rule.id, rule.what,
-                                        rules.refusal(rule, team=team is not None))
+                                        rules.refusal(rule, team=team is not None,
+                                                      runner=runner))
                 return self._deny(session, event, said, "consequence", asked=asked)
             rule = None
         # not asked: what a skill's script does is read from its file, which can
@@ -1111,7 +1141,7 @@ class Sidecar:
             note = f"axor (observe only) would deny this call: {skill}"
             would: dict | None = {"gate": "capability", "reason": skill}
         elif rule is not None:
-            said = rules.refusal(rule, team=team is not None)
+            said = rules.refusal(rule, team=team is not None, runner=runner)
             note = f"axor (observe only) would deny this call: {said}"
             would = {"gate": "consequence", "rule": rule.id, "reason": said}
         elif not decision.allowed:
@@ -1339,12 +1369,12 @@ class Sidecar:
         (the team's memory is added by :meth:`_with_memory`)."""
         policy, _ = self._policy(session.link, force=True)
         self._team_sync(session.link, session.agent, policy, wait=True)
-        refused = self._plane_refuses()
+        refused = self._plane_refuses(session.job_key)
         if refused:
             return {"allow": True, "user_message": refused}
         return {"allow": True}
 
-    def _plane_refuses(self) -> str | None:
+    def _plane_refuses(self, key: str = "") -> str | None:
         """Whether the plane refuses this machine's key — the developer was
         taken off the workspace, or their key revoked. Asked once per session
         start, and said to the person: the agent is still governed here, but
@@ -1354,7 +1384,7 @@ class Sidecar:
         from axor_wrap import connection
 
         try:
-            connection.check(self.plane_url, connection.ingest_key(), timeout=3.0)
+            connection.check(self.plane_url, key or connection.ingest_key(), timeout=3.0)
         except connection.ConnectError as exc:
             if "refused this key" not in str(exc):
                 return None   # an outage is not news; a refused key is

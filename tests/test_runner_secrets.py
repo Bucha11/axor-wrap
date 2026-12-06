@@ -172,11 +172,11 @@ def test_the_heartbeat_says_the_key_to_seal_to(tmp_path: Path) -> None:
 
 def test_the_clean_base_keeps_what_runs_things_and_drops_the_rest() -> None:
     env = {"PATH": "/usr/bin", "HOME": "/home/r", "LANG": "C.UTF-8", "LC_ALL": "C", "HTTPS_PROXY": "p",
-           "AXOR_PLANE_URL": "https://plane", "SystemRoot": "C:\\Windows",
+           "AXOR_PLANE_URL": "https://plane", "SystemRoot": "C:\\Windows", "IS_SANDBOX": "1",
            "ANTHROPIC_API_KEY": "sk", "OPENAI_API_KEY": "sk", "AWS_SECRET_ACCESS_KEY": "x",
            "GITHUB_TOKEN": "ghp_x", "AXOR_ALLOW_RULES": "secrets", "AXOR_ENFORCE": "0", "NPM_TOKEN": "n"}
     assert set(issued.clean_base(env)) == {"PATH", "HOME", "LANG", "LC_ALL", "HTTPS_PROXY",
-                                           "AXOR_PLANE_URL", "SystemRoot"}
+                                           "AXOR_PLANE_URL", "SystemRoot", "IS_SANDBOX"}
 
 
 def test_the_sidecar_never_holds_an_issued_secret(monkeypatch: pytest.MonkeyPatch,

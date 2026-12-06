@@ -128,7 +128,8 @@ def _work(worker: Any, stop: threading.Event) -> None:  # noqa: ANN401
 
 def main() -> int:
     from axor_wrap import connection
-    from axor_wrap.remote.host import Host, machine_id
+    from axor_wrap.machine import machine_id
+    from axor_wrap.remote.host import Host
     from axor_wrap.worker import http_client
 
     url, key = connection.plane_url(), connection.ingest_key()
@@ -142,6 +143,12 @@ def main() -> int:
     host = Host(http, machine=machine, beat=worker.heartbeat)
     _say(f"machine {machine} on {url} · jobs: {', '.join(worker.kinds)} · repositories: "
          f"{', '.join(r['label'] for r in worker.repos()) or 'none yet'}")
+    if connection.is_runner(url, key):
+        from axor_wrap.issued import seal_fingerprint
+
+        fp = seal_fingerprint(worker.seal_key())
+        _say(f"team runner · seal key {fp or 'none (install axor-wrap[plane])'} — "
+             f"compare with Settings → runners before accepting a new key there")
     stop = threading.Event()
     threading.Thread(target=_work, args=(worker, stop), name="axor-jobs", daemon=True).start()
     # the console's "Pair a phone", for the browser on this machine only

@@ -596,17 +596,19 @@ class TreeExecutor(Invokable):
             watcher.cancel()
 
     def _record(self, node: NodeSpec, i: int, outcome: dict, stopped: bool) -> None:
-        from axor_wrap.agents.runners import STOPPED, UNAVAILABLE
+        from axor_wrap.agents.runners import EXITED, STOPPED, UNAVAILABLE
 
         if str(outcome.get("output", "")).startswith(STOPPED) or (
                 stopped and outcome.get("status") == "ok"):
             # its answer is not the work: it was stopped mid-way
             outcome = {"status": "stopped",
                        "reason": "stopped from the Control Plane"}
-        elif str(outcome.get("output", "")).startswith(UNAVAILABLE):
-            # no agent could work on it: nothing it says is an answer
-            outcome = {"status": "failed", "reason": str(outcome["output"])[
-                len(UNAVAILABLE):].strip(" —]")}
+        elif str(outcome.get("output", "")).startswith((UNAVAILABLE, EXITED)):
+            # no agent could work on it (or its agent never ran): nothing it
+            # says is an answer
+            said = str(outcome["output"])
+            marker = UNAVAILABLE if said.startswith(UNAVAILABLE) else EXITED
+            outcome = {"status": "failed", "reason": said[len(marker):].strip(" —]")}
         self.outputs.setdefault(node.name, []).append({"index": i, **outcome})
         if outcome.get("status") == "ok":
             self.store.add_answer(node.name, i, node.out, outcome["output"])

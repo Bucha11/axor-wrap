@@ -27,6 +27,7 @@ import time
 from collections.abc import Callable, Sequence
 from typing import Any
 
+from axor_wrap.machine import machine_id  # noqa: F401 - this machine's one id, kept
 from axor_wrap.remote import accounts as accounts_mod
 from axor_wrap.remote import devices as devices_mod
 from axor_wrap.remote import changes as changes_mod
@@ -58,11 +59,6 @@ GIT_KINDS = {"changes": "", "commit": "Commit", "pr": "Pull request",
              "git_identity": "Git identity", "branch": "New branch", "pull": "Pull"}
 
 Http = Callable[[str, str, dict | None], dict]
-
-
-def machine_id() -> str:
-    """This laptop — one id per host name, whatever folder it starts in."""
-    return "h-" + hashlib.sha256(host_name().encode()).hexdigest()[:16]
 
 
 def _say(text: str) -> None:

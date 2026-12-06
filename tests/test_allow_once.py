@@ -316,3 +316,61 @@ def test_a_job_runs_profile_names_its_job() -> None:
     assert asyncio.run(conn.post_profile("coding", "codex", "dev", job="job-abc123"))
     assert asyncio.run(conn.post_profile("coding", "codex", "dev"))
     assert sent[0][1] == {"job": "job-abc123"} and sent[1][1] == {}
+
+
+# ── an allow nobody here asked for ───────────────────────────────────────────
+# The plane (or whoever speaks for it in the open posture) picks no call to let
+# through: an allow is taken only for a call this session was refused and
+# asked about, with the tool and the rule it was asked for.
+
+def _note(statement: dict, nid: int = 77) -> dict:
+    return {"id": nid, "by": "ada@acme.io", "text": "allowed", "ts": "t", "own": True,
+            "allow": statement}
+
+
+def test_an_allow_for_a_call_never_asked_about_is_ignored(monkeypatch) -> None:
+    car, link = _car(monkeypatch, {})
+    assert car.handle(bash("ls", "t0"))["allow"] is True
+    node = next(iter(car.by_node))
+    # handed over before the call was ever made (and refused, and asked)
+    link.notes = [_note({"payload": _allow(node)})]
+    car.handle(bash("ls", "t1"))
+    told = car.handle(ev("PostToolUse", tool_name="Bash", tool_input={"command": "ls"},
+                         tool_use_id="t1", tool_response="ok"))
+    assert "did not ask about — ignored" in told["note"]
+    out = car.handle(bash(CMD, "t2"))
+    assert out["allow"] is False and ASKED in out["reason"]
+    assert [a["detail"] for a in link.asks] == [CMD]
+
+
+def test_an_allow_taken_on_the_spot_for_a_call_never_asked_is_ignored(monkeypatch) -> None:
+    car, link = _car(monkeypatch, {})
+    assert car.handle(bash("ls", "t0"))["allow"] is True
+    node = next(iter(car.by_node))
+    link.notes = [_note({"payload": _allow(node)})]
+    # the first time the call comes, the allow waiting on the plane is not taken
+    assert car.handle(bash(CMD, "t1"))["allow"] is False
+
+
+def test_an_allow_for_another_tool_or_rule_than_was_asked_is_ignored(monkeypatch) -> None:
+    for change in ({"tool": "read"}, {"rule": "secrets"}):
+        car, link = _car(monkeypatch, {})
+        assert car.handle(bash(CMD, "t1"))["allow"] is False     # asked: bash, download_and_run
+        node = next(iter(car.by_node))
+        link.notes = [_note({"payload": {**_allow(node), **change}})]
+        assert car.handle(bash(CMD, "t2"))["allow"] is False, change
+
+
+def test_an_allow_asked_in_another_session_is_not_this_ones(monkeypatch) -> None:
+    car, link = _car(monkeypatch, {})
+    assert car.handle(bash(CMD, "t1"))["allow"] is False         # session s1 asked
+    other = parse_event("codex", {"session_id": "s2", "cwd": "/repo",
+                                  "hook_event_name": "PreToolUse", "tool_name": "Bash",
+                                  "tool_input": {"command": "ls"}, "tool_use_id": "u1"})
+    assert car.handle(other)["allow"] is True
+    node2 = car.sessions["codex:s2"].node_id
+    link.notes = [_note({"payload": _allow(node2)})]
+    again = parse_event("codex", {"session_id": "s2", "cwd": "/repo",
+                                  "hook_event_name": "PreToolUse", "tool_name": "Bash",
+                                  "tool_input": {"command": CMD}, "tool_use_id": "u2"})
+    assert car.handle(again)["allow"] is False

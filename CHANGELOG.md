@@ -32,6 +32,63 @@
 - A skill eval run on another provider posts no dollar cost
   (`price: "unknown"`): Claude Code's cost is at Anthropic's prices.
 
+- **A team runner's job reports with a key of its own.** When the plane sends
+  `job_key` with a claimed job (a key bound to that job, revoked when it ends),
+  the job's agents, hooks and sessions get it as `AXOR_INGEST_KEY` in place of
+  the runner's key. It is listed in `AXOR_ISSUED`, so it is redacted from what
+  leaves and kept out of the workspace sidecar's environment. The worker keeps
+  the runner's key. An older plane that sends none runs the job as before, and
+  the worker prints a one-line warning.
+- **On a team runner, a repository cannot switch a rule off.** A runner's jobs
+  (`AXOR_RUNNER=1`) ignore `.axor/rules.json` "allow" and `AXOR_ALLOW_RULES`;
+  only the team's policy on the Control Plane can allow a rule there. "refuse"
+  still tightens. Laptops are unchanged.
+- **The `secrets` rule refuses more:** reads of `~/.axor/host` (the host key)
+  and `~/.axor/connection.json`; variables named `*_KEY` / `AXOR_*KEY`;
+  `/proc/*/environ` with the Read tool; `env`/`printenv` by path or behind a
+  wrapper; `sh -c`/`bash -c`/`eval`/`pwsh -Command`/`cmd /c` scripts;
+  here-strings and here-documents holding a secret variable; `git credential
+  fill`; one-liners that print the whole environment or a secret variable.
+  Running a command under `env FOO=1 …` and using a token in a request still
+  pass.
+
+- **A team runner shows its seal key's fingerprint** (`axor-wrap connect` and
+  the daemon's first lines), in the same form Settings → runners shows
+  (`3f2a 9c01 77be 0d4e a912`): the plane now pins a runner's key, and an
+  admin compares the two before accepting a new one.
+
+### Fixed
+
+- **A job whose agent never ran no longer ends "done".** An agent that exits
+  with an error and prints nothing else (e.g. Claude Code refusing to run as
+  root) now fails its node with its last error lines, and that text is no
+  longer taken as the node's answer. A tree job where no run of any node did
+  any work ends failed, naming the agent and what it said last; a tree where
+  some steps failed still ends failed, and its notes and result say which.
+- **A skill eval where no trial reached the agent is no longer posted** (it
+  would read as "the skill does not help"); the job fails naming the agent and
+  its error. Context health checks and skill dry runs name the agent and its
+  last lines too.
+- **A team runner and a person's laptop on one host are two machines.** The
+  machine id is kept in `~/.axor/host/machine.json` (or under
+  `$AXOR_HOST_DIR`). `axor-wrap connect` gives a new team runner an id that
+  includes its key's id, so two runners on one host, or a runner and a laptop,
+  no longer hit HTTP 409 "this machine id is registered to someone else".
+  Existing installs keep their ids. The daemon, host, `host pair`, phone
+  pairing and heartbeat all use this one id.
+- **A team runner that runs as root in a container runs its jobs again.** The clean
+  job environment dropped `IS_SANDBOX`, and Claude Code refuses to run as root
+  without it: every job ended at once with "cannot be used with root/sudo
+  privileges". It passes now (it is no secret).
+- **"Allow once" is taken only for a call this session asked about.** An allow
+  for a call the sidecar never refused and asked about, or for another tool or
+  rule than it asked for, is ignored and nothing is let through.
+- **A runner removed while a job runs stops the job.** When the plane refuses
+  the machine's key (401/403) on a job's progress, the worker ends the job's
+  processes (found by `AXOR_JOB`; Linux and macOS), drops what was issued to it
+  from the environment, and ends the job failed, saying so. Previously the
+  worker carried on silently.
+
 ## 0.5.14 — 2026-12-06
 
 ### Fixed

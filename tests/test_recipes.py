@@ -394,3 +394,14 @@ def test_an_unexpected_failure_reaches_the_console_without_its_exception_name(
     (done,) = plane.completed
     assert "KeyError" not in done["error"] and "Traceback" not in done["error"]
     assert done["error"].startswith("The job stopped on the laptop: 'nodes' — run it again")
+
+
+def test_an_agent_that_exited_saying_only_why_is_no_answer(tmp_path: Path, fake_clis) -> None:  # noqa: ANN001
+    """Claude Code refusing to start (as root) exits 1 with nothing on stdout:
+    the node's text says it never ran, with the agent's last lines."""
+    fake_clis("claude", "", 1, "starting\n--dangerously-skip-permissions cannot be used "
+              "with root/sudo privileges for security reasons\n")
+    said = _answer(_agent(tmp_path, "claude-code"))
+    assert said.startswith(f"{runners.EXITED} — claude-code exited 1: ")
+    assert said.endswith("starting · --dangerously-skip-permissions cannot be used with "
+                         "root/sudo privileges for security reasons]")

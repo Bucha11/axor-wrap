@@ -27,6 +27,22 @@ folder has, the issued secrets). Nothing else of whoever installed the runner
 reaches the job: not an ``ANTHROPIC_API_KEY`` in their shell, not their
 ``AXOR_ALLOW_RULES``, not a cloud key.
 
+The runner's own key to the plane is not the job's. A plane that issues one
+sends, with the claimed job, ``job_key``: an ingest-only key bound to that
+job, revoked when the job ends. The job's agents — and their hooks, and the
+one-shot sidecar a hook may start — get it as ``AXOR_INGEST_KEY`` (the hooks
+read the environment's key before ``~/.axor/connection.json``), named in
+``AXOR_ISSUED`` like any issued secret: redacted from what leaves, and kept
+from the workspace sidecar's environment (it outlives the job; the job's
+sessions there report on the key their hook events carry —
+axor_wrap.agents.events). The worker itself goes on with the runner's key. An
+older plane sends none: the job then runs as before, with the runner's key,
+and the worker says so. What a process of the same user can still read —
+``~/.axor/connection.json`` and ``~/.axor/host/key.json`` on disk, another
+process's environment under ``/proc`` — is a file permission cannot keep from
+it: the ``secrets`` rule refuses the agent's reads of them
+(axor_wrap.agents.rules), which is a guard on its calls, not a wall.
+
 What leaves the machine is redacted at value level (:func:`redact`): every
 value issued to the job — named in ``AXOR_ISSUED`` — wherever it appears in a
 job's progress, result or error, a hook's event and what the plane client
@@ -46,6 +62,10 @@ VERSION = "axor-runner-secret-v1"
 NAMES = ("GH_TOKEN",)
 # the names of the variables issued to this job: their values are redacted
 ENV_ISSUED = "AXOR_ISSUED"
+# the job's own key to the plane, when the plane issued one (``job_key``)
+ENV_KEY = "AXOR_INGEST_KEY"
+# set in a team runner's job: the hooks read no repository's own allow there
+ENV_RUNNER = "AXOR_RUNNER"
 REDACTED = "[redacted]"
 _PUB_LEN, _NONCE_LEN, _TAG_LEN = 65, 12, 16
 # a value shorter than this is not redacted by value (it would hit everything)
@@ -60,6 +80,10 @@ _BASE = frozenset({
     "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "ALL_PROXY", "http_proxy", "https_proxy",
     "no_proxy", "all_proxy", "SSL_CERT_FILE", "SSL_CERT_DIR", "REQUESTS_CA_BUNDLE",
     "NODE_EXTRA_CA_CERTS",
+    # a container's own say that it is one: Claude Code runs as root only with it
+    # (a runner in Docker usually is root) — no secret, and without it every job
+    # on such a runner fails at once
+    "IS_SANDBOX",
     # Windows
     "SYSTEMROOT", "SYSTEMDRIVE", "WINDIR", "COMSPEC", "PATHEXT", "USERPROFILE", "APPDATA",
     "LOCALAPPDATA", "PROGRAMDATA", "PROGRAMFILES", "PROGRAMFILES(X86)", "PROGRAMW6432",
@@ -71,6 +95,29 @@ _BASE = frozenset({
     "AXOR_PROJECTS_DIR", "AXOR_PTY_DIR", "AXOR_SUPERVISOR_PID", "AXOR_OPERATOR_KEYS",
     "AXOR_FAIL_CLOSED",
 })
+
+
+def seal_fingerprint(seal_key: str) -> str:
+    """The runner's seal key as people compare it — the same the plane's
+    Settings → runners shows: SHA-256 of the raw public point (65 bytes,
+    uncompressed), its first 10 bytes in hex, groups of four."""
+    if not seal_key:
+        return ""
+    import hashlib
+
+    raw = base64.urlsafe_b64decode(seal_key + "=" * (-len(seal_key) % 4))
+    digest = hashlib.sha256(raw).hexdigest()[:20]
+    return " ".join(digest[i:i + 4] for i in range(0, len(digest), 4))
+
+
+def own_seal_fingerprint() -> str:
+    """This machine's seal key fingerprint; "" when it holds none."""
+    try:
+        from axor_wrap.remote.devices import HostKey
+
+        return seal_fingerprint(HostKey().public_b64())
+    except (ImportError, RuntimeError, OSError, ValueError):
+        return ""
 
 
 class IssuedError(ValueError):

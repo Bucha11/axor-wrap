@@ -14,6 +14,10 @@ needs and an attacker almost always does — so normal work (installs, tests,
 
 A workspace that needs one turns it off by id, in ``.axor/rules.json``
 (``{"allow": ["force_push"]}``) or ``AXOR_ALLOW_RULES=force_push,sudo``.
+Not on a team runner: a job there runs whatever repository it is given, and
+that repository's own file must not switch its guard off — only the team's
+policy on the Control Plane allows a rule there (``.axor/rules.json``
+"refuse" still tightens).
 """
 from __future__ import annotations
 
@@ -37,7 +41,11 @@ DOWNLOAD_AND_RUN = re.compile(
 SECRET_PATH = re.compile(
     r"(?:~|\$HOME|\$\{HOME\}|/home/[^/\s]+|/Users/[^/\s]+|/root)/\.(?:ssh|aws|gnupg|kube|docker|azure|"
     r"config/gcloud|netrc|npmrc|pypirc|git-credentials)(?:/|\b)"
-    r"|\bid_(?:rsa|ed25519|ecdsa|dsa)\b|\bcredentials\.json\b")
+    r"|\bid_(?:rsa|ed25519|ecdsa|dsa)\b|\bcredentials\.json\b"
+    # this machine's own: its host key (what a team runner's secrets are
+    # sealed to, what the phone pairs with) and its key to the plane
+    r"|\.axor/host(?:/|\b)|\bhost/key\.json\b|\.axor/connection\.json\b"
+    r"|\$\{?AXOR_HOST_DIR\b")
 # a .env file: reading it puts its keys in the agent's context — copying the
 # example into place does not
 DOTENV = re.compile(r"(?<![\w.-])\.env(?:\.(?!example\b|sample\b|template\b|dist\b)[\w-]+)?(?![\w.-])")
@@ -45,7 +53,12 @@ _READERS = ("cat", "less", "more", "head", "tail", "bat", "grep", "rg", "awk", "
             "xxd", "base64", "od", "nl", "source", ".", "export", "jq")
 # printing the environment, or a secret variable, into the context — using a
 # token in a request ($GITHUB_TOKEN in a header) is not reading it
-_SECRET_NAME = r"[A-Z_]*(?:TOKEN|SECRET|PASSWORD|PASSWD|API_KEY|ACCESS_KEY|PRIVATE_KEY)[A-Z_]*"
+# a variable named like a secret: *TOKEN*, *SECRET*, *PASSWORD*, any *_KEY
+# (AXOR_INGEST_KEY, OPENAI_KEY) and the AXOR_*KEY ones
+_SECRET_NAME = (r"(?:[A-Z0-9_]*(?:TOKEN|SECRET|PASSWORD|PASSWD|API_KEY|ACCESS_KEY|PRIVATE_KEY)"
+                r"[A-Z0-9_]*|[A-Z0-9_]*_KEY(?![A-Za-z0-9_])|AXOR_[A-Z0-9_]*KEY(?![A-Za-z0-9_]))")
+# a process's environment, read from /proc (self, a pid, a thread's)
+PROC_ENVIRON = re.compile(r"/proc/(?:[^/\s'\"]+/)+environ\b")
 SECRET_ENV = re.compile(
     # the whole environment, at the start of any command on the line
     r"(?:^|[;&|(`]|\$\()\s*(?:printenv|env|set|export(?:\s+-p)?|declare\s+-[a-z]*[px][a-z]*"
@@ -55,7 +68,10 @@ SECRET_ENV = re.compile(
     # the GitHub CLI says its token (GH_TOKEN, on a team runner) when asked
     r"|\bgh\s+auth\s+token\b|\bgh\s+auth\s+status\b[^\n|;]*(?:\s-t\b|--show-token)"
     # a process's environment, read from /proc
-    r"|/proc/(?:self|\d+|\$\$|\*|\$\{?\w+\}?)/environ\b"
+    rf"|{PROC_ENVIRON.pattern}"
+    # a here-string or an unquoted here-document that holds a secret variable
+    rf"|<<<\s*[\"']?\$\{{?{_SECRET_NAME}"
+    rf"|<<-?\s*[A-Za-z_]\w*[^\n]*\n(?:.*\n)*?.*\$\{{?{_SECRET_NAME}"
     # PowerShell and cmd
     rf"|(?i:\b(?:echo|Write-Output|Write-Host|printf)\b[^\n|;]*(?:\$env:{_SECRET_NAME}|%{_SECRET_NAME}%))"
     r"|(?i:\b(?:gci|ls|dir|Get-ChildItem|Get-Item)\s+env:(?:\s|$|\||;|\*))", re.M)
@@ -153,22 +169,192 @@ def _download_and_run(tool: str, args: dict, root: str) -> bool:
     return tool == "bash" and bool(DOWNLOAD_AND_RUN.search(args.get("command", "")))
 
 
+def _host_dir_named(text: str) -> bool:
+    """``text`` names this machine's host folder where ``AXOR_HOST_DIR`` moved
+    it (``~/.axor/host`` is in SECRET_PATH): its key is the machine's."""
+    moved = _slash(os.environ.get("AXOR_HOST_DIR", "")).rstrip("/")
+    return bool(moved) and len(moved) > 1 and moved in _slash(text)
+
+
+def _secret_path(path: str) -> bool:
+    return bool(SECRET_PATH.search(path) or PROC_ENVIRON.search(path) or _host_dir_named(path))
+
+
 def _secrets(tool: str, args: dict, root: str) -> bool:
     if tool == "read":
         path = _slash(args.get("path", ""))
-        return bool(SECRET_PATH.search(path) or DOTENV.search(path.rsplit("/", 1)[-1]))
+        return _secret_path(path) or bool(DOTENV.search(path.rsplit("/", 1)[-1]))
     if tool == "write":
-        return bool(SECRET_PATH.search(_slash(args.get("path", ""))))
+        return _secret_path(_slash(args.get("path", "")))
     if tool == "bash":
-        cmd = args.get("command", "")
-        if SECRET_PATH.search(cmd) or SECRET_ENV.search(cmd):
-            return True
-        return any(words[0].rsplit("/", 1)[-1] in _READERS
-                   and any(DOTENV.search(w.rsplit("/", 1)[-1]) for w in words[1:])
-                   for words in _chunks(cmd))
+        return _secret_command(args.get("command", ""))
     if tool in ("grep", "glob"):
-        return bool(SECRET_PATH.search(_slash(args.get("path", "")) + " " + args.get("pattern", "")))
+        return _secret_path(_slash(args.get("path", "")) + " " + args.get("pattern", ""))
     return False
+
+
+# ── the secrets rule, on a shell line ────────────────────────────────────────
+# The patterns above read the line as written. What follows reads it as the
+# shell will: each command's words, so ``/usr/bin/env``, ``command env``,
+# ``sh -c 'env'`` and ``env -0`` print the environment like ``env`` does, and
+# an interpreter's one-liner that prints ``os.environ`` / ``process.env``
+# whole does too. Running a command under ``env FOO=1`` does not.
+
+# a command run inside another one: the wrapper, then the command
+_WRAPPERS = frozenset({"command", "exec", "nohup", "time", "builtin", "busybox", "nice",
+                       "stdbuf", "setsid", "timeout"})
+_SHELLS = frozenset({"sh", "bash", "zsh", "dash", "ksh", "mksh", "ash", "fish"})
+_POWERSHELLS = frozenset({"pwsh", "powershell", "pwsh.exe", "powershell.exe"})
+# env's options that take the next word as their value
+_ENV_VALUE_OPTS = frozenset({"-u", "--unset", "-C", "--chdir", "-P", "-a", "--argv0"})
+_INTERPRETER = re.compile(r"^(?:python[\d.]*|pypy[\d.]*|node|nodejs|deno|bun|perl|ruby|php)"
+                          r"(?:\.exe)?$")
+# an interpreter's code that prints the environment whole, or a secret in it
+_ENV_CODE = re.compile(
+    # Python: os.environ / environ as a whole (not one variable of it)
+    r"\bos\.environ\b(?!\s*(?:\[|\.get\s*\(|\.setdefault\s*\(|\.pop\s*\(|\.update\s*\(|=[^=]))"
+    r"|\b(?:print|pprint|dict|str|repr|list|dumps)\s*\(\s*environ\b(?!\s*[\[.])"
+    rf"|\b(?:environ\s*\[\s*|environ\.get\s*\(\s*|getenv\s*\(\s*)['\"]{_SECRET_NAME}['\"]"
+    # Node, Bun: process.env / Bun.env whole; Deno.env.toObject()
+    r"|\b(?:process|Bun)\.env\b(?!\s*(?:\.\s*[A-Za-z_$]|\[|=[^=]))"
+    rf"|\b(?:process|Bun)\.env\s*(?:\.\s*|\[\s*['\"`]){_SECRET_NAME}"
+    rf"|\bDeno\.env\.toObject\b|\bDeno\.env\.get\s*\(\s*['\"]{_SECRET_NAME}"
+    # Perl, Ruby, PHP
+    rf"|%ENV\b|\$ENV\{{\s*['\"]?{_SECRET_NAME}"
+    r"|\bENV\.(?:to_h|to_a|to_hash|each\w*|inspect|keys|values|map|select|sort|filter)\b"
+    r"|\b(?:p|pp|puts|print)\s*\(?\s*ENV\b(?!\s*[\[.])"
+    rf"|\bENV(?:\.fetch\s*\(\s*|\s*\[\s*)['\"]{_SECRET_NAME}"
+    r"|\bgetenv\s*\(\s*\)|\$_(?:ENV|SERVER)\b")
+
+
+def _commands(command: str) -> list[list[str]]:
+    """The commands on a shell line, each as its words, read as the shell
+    quotes them: ``sh -c 'env | grep X'`` keeps its quoted script one word.
+    A line shlex cannot read gives none (the plain split in _chunks still
+    reads it)."""
+    try:
+        lex = shlex.shlex(command, posix=True, punctuation_chars=True)
+        lex.whitespace_split = True
+        tokens = list(lex)
+    except ValueError:
+        return []
+    out: list[list[str]] = []
+    words: list[str] = []
+    for token in tokens:
+        if token and all(c in "();<>|&" for c in token):
+            # an operator ends a command; a redirection's file is not a word
+            # of it (`env > out`, `2>&1`): what follows up to the next command
+            # is dropped with it
+            if words and words[-1].isdigit() and token[0] in "<>":
+                words.pop()
+            if words:
+                out.append(words)
+            words = []
+            if token[0] in "<>":
+                words = [""]          # the redirection's target follows
+            continue
+        if words == [""]:
+            words = []                # that was the target: dropped
+            continue
+        words.append(token)
+    if words and words != [""]:
+        out.append(words)
+    return out
+
+
+def _unwrap(words: list[str]) -> list[str]:
+    """The command a wrapper runs (``command env``, ``nohup env``,
+    ``timeout 5 env``): its words without the wrapper and its options."""
+    while words and words[0].rsplit("/", 1)[-1] in _WRAPPERS:
+        words = words[1:]
+        # its options, and the number some take (nice -n 10, timeout 5s)
+        while words and (words[0].startswith("-") or re.fullmatch(r"\d+(?:\.\d+)?[smhd]?", words[0])):
+            words = words[1:]
+    return words
+
+
+def _env_dumps(args: list[str], depth: int) -> bool:
+    """Whether ``env <args>`` prints the environment: no command after its
+    options and NAME=value assignments — or one that does."""
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a in _ENV_VALUE_OPTS:
+            i += 2
+        elif a.startswith("-S") or a.startswith("--split-string"):
+            inner = a.partition("=")[2] if "=" in a else a[2:] if a != "-S" and not a.startswith("--") \
+                else (args[i + 1] if i + 1 < len(args) else "")
+            return _secret_command(inner, depth + 1)
+        elif a.startswith("-") or ("=" in a and not a.startswith("=")):
+            i += 1
+        else:
+            return _secret_words(args[i:], depth + 1)
+    return True
+
+
+def _inner_script(head: str, words: list[str]) -> str | None:
+    """The script a shell is given on its command line: ``sh -c '<script>'``,
+    ``bash -lc …``, ``pwsh -Command …``, ``cmd /c …``; None when it runs none."""
+    if head in _SHELLS:
+        for i, w in enumerate(words[1:], 1):
+            if w.startswith("-") and not w.startswith("--") and "c" in w[1:]:
+                return words[i + 1] if i + 1 < len(words) else ""
+            if not w.startswith("-") and not w.startswith("+"):
+                return None
+        return None
+    if head in _POWERSHELLS:
+        for i, w in enumerate(words[1:], 1):
+            if w.lower() in ("-c", "-command", "-com", "-comm", "-comma", "-comman"):
+                return " ".join(words[i + 1:])
+        return None
+    if head in ("cmd", "cmd.exe"):
+        for i, w in enumerate(words[1:], 1):
+            if w.lower() in ("/c", "/k"):
+                return " ".join(words[i + 1:])
+    return None
+
+
+def _secret_words(words: list[str], depth: int) -> bool:
+    """One command, as its words: does it print the environment or a secret?"""
+    words = _unwrap(words)
+    if not words or depth > 4:
+        return False
+    head = words[0].rsplit("/", 1)[-1]
+    if head in _READERS and any(DOTENV.search(w.rsplit("/", 1)[-1]) for w in words[1:]):
+        return True
+    if head == "env":
+        return _env_dumps(words[1:], depth)
+    if head == "printenv":
+        names = [w for w in words[1:] if not w.startswith("-")]
+        return not names or any(re.fullmatch(_SECRET_NAME, n) for n in names)
+    if head == "eval":
+        return _secret_command(" ".join(words[1:]), depth + 1)
+    if head == "git":
+        rest = words[1:]
+        while rest and rest[0].startswith("-"):
+            # git's own options: -c name=value and -C dir take the next word
+            rest = rest[2:] if rest[0] in ("-c", "-C") else rest[1:]
+        if len(rest) >= 2 and ((rest[0] == "credential" and rest[1] == "fill")
+                               or (rest[0].startswith("credential-") and rest[1] == "get")):
+            return True
+    if head.startswith("git-credential-") and words[1:2] == ["get"]:
+        return True
+    inner = _inner_script(head, words)
+    return inner is not None and _secret_command(inner, depth + 1)
+
+
+def _secret_command(cmd: str, depth: int = 0) -> bool:
+    """A shell line that reads a secret: names a secret file, prints the
+    environment or a secret variable — however the command is spelled."""
+    if depth > 4 or not cmd:
+        return False
+    if _secret_path(cmd) or SECRET_ENV.search(cmd):
+        return True
+    commands = _chunks(cmd) + _commands(cmd)
+    if any(_INTERPRETER.match(_unwrap(words)[0].rsplit("/", 1)[-1] if _unwrap(words) else "")
+           for words in commands) and _ENV_CODE.search(cmd):
+        return True
+    return any(_secret_words(words, depth) for words in commands)
 
 
 def _sends_out(tool: str, args: dict, root: str) -> bool:
@@ -296,9 +482,16 @@ RULES: dict[str, Rule] = {r.id: r for r in (
 )}
 
 
-def allowed_rules(root: str) -> set[str]:
+def allowed_rules(root: str, *, runner: bool = False) -> set[str]:
     """Rules this workspace turned off: ``.axor/rules.json`` ``{"allow": [...]}``
-    and ``AXOR_ALLOW_RULES``. An unknown id is ignored, never an error."""
+    and ``AXOR_ALLOW_RULES``. An unknown id is ignored, never an error.
+
+    ``runner``: the call is a team runner's job. Nothing: the repository is
+    whatever the job named — its own file (or a variable the job's agent set)
+    turning a rule off would be the repository deciding its own guard on a
+    machine that is the team's. The team's policy (team_allowed) still may."""
+    if runner:
+        return set()
     allow = {x.strip() for x in os.environ.get("AXOR_ALLOW_RULES", "").split(",") if x.strip()}
     path = Path(root) / ".axor" / "rules.json"
     try:
@@ -424,11 +617,17 @@ ASKED = ("Axor asked the developer for permission to run exactly this call — c
          "repeat exactly the same call.")
 
 
-def refusal(rule: Rule, *, team: bool = False, asked: bool = False) -> str:
+def refusal(rule: Rule, *, team: bool = False, asked: bool = False,
+            runner: bool = False) -> str:
     """The reason the agent is given. Under the team's policy, allowing it is
-    an admin's decision on the Control Plane — not a file in the repository.
+    an admin's decision on the Control Plane — not a file in the repository;
+    on a team runner too (a repository's own allow is not read there).
     ``asked``: the session's developer was asked to allow it once."""
-    if team:
+    if runner and not team:
+        said = (f"this call {rule.what} — {rule.why}. Refused by the axor rule "
+                f"'{rule.id}'; on a team runner a repository cannot allow it — an admin "
+                "can, on the Control Plane, under Policy.")
+    elif team:
         said = (f"this call {rule.what} — {rule.why}. Your team's policy refuses it "
                 f"(rule '{rule.id}'); an admin can allow it on the Control Plane, under Policy.")
     else:
