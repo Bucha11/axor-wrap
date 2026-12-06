@@ -128,7 +128,8 @@ def _work(worker: Any, stop: threading.Event) -> None:  # noqa: ANN401
 
 def main() -> int:
     from axor_wrap import connection
-    from axor_wrap.remote.host import Host, machine_id
+    from axor_wrap.machine import machine_id
+    from axor_wrap.remote.host import Host
     from axor_wrap.worker import http_client
 
     url, key = connection.plane_url(), connection.ingest_key()

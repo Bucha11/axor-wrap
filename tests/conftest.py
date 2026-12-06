@@ -14,6 +14,14 @@ def _isolated_connection(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Non
 
 
 @pytest.fixture(autouse=True)
+def _isolated_machine_id(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """No test reads or writes the real machine's kept id."""
+    from axor_wrap import machine
+
+    monkeypatch.setattr(machine, "path", lambda: tmp_path / ".axor" / "host" / "machine.json")
+
+
+@pytest.fixture(autouse=True)
 def _no_hold(monkeypatch: pytest.MonkeyPatch) -> None:
     """A paused call is refused at once in tests (test_session_controls waits)."""
     monkeypatch.setattr("axor_wrap.agents.sidecar.HOLD_SECONDS", 0.0)

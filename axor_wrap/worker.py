@@ -47,7 +47,6 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import hashlib
 import importlib
 import json
 import os
@@ -158,9 +157,11 @@ def http_client(url: str, key: str) -> Http:
 
 
 def machine_id(root: Path) -> str:
-    """This repository on this host — the same id every time it starts here."""
-    seed = f"{host_name()}:{root.resolve()}"
-    return "m-" + hashlib.sha256(seed.encode()).hexdigest()[:16]
+    """This repository on this machine — the same id every time it starts
+    here (axor_wrap.machine)."""
+    from axor_wrap.machine import repo_machine_id
+
+    return repo_machine_id(root)
 
 
 def _accounts() -> list[dict]:
@@ -272,7 +273,19 @@ def run_skill_eval(job: dict, root: Path, report_trial: Callable[[Any], None],
     finally:
         spec_file.unlink(missing_ok=True)
     on_start(len(spec.tasks) * spec.trials * len(spec.arms))
-    results = run_eval(spec, on_trial=report_trial)
+    trials: list[Any] = []
+
+    def each(trial: Any) -> None:  # noqa: ANN401 - axor_eval TrialResult
+        trials.append(trial)
+        report_trial(trial)
+
+    results = run_eval(spec, on_trial=each)
+    if trials and all(getattr(t, "error", "") for t in trials):
+        # not one run reached the agent: a report of them would read as "the
+        # skill does not help"
+        agent = AGENT_NAMES.get(job["spec"].get("agent"), job["spec"].get("agent") or "the agent")
+        raise RuntimeError(f"no run reached the agent, so none counts — {agent}: "
+                           f"{trials[0].error}")
     return post_to_plane(to_json(spec, results), plane_url, key)
 
 
@@ -317,7 +330,8 @@ def run_setup_health(job: dict, root: Path, on_run: Callable[[Any], None],
     report = to_json(run_check(spec, baseline=baseline, on_run=each, memory=memory))
     if runs and all(getattr(r, "error", "") for r in runs):
         # held because nothing ran: posted, it would be the next check's baseline
-        raise RuntimeError(f"no run reached the agent, so none counts: {runs[0].error}")
+        raise RuntimeError(f"no run reached the agent, so none counts — "
+                           f"{AGENT_NAMES[agent]}: {runs[0].error}")
     return post_to_plane(report, plane_url, key)
 
 
@@ -387,7 +401,12 @@ def run_tree_job(job: dict, root: Path, plane_url: str, key: str, *,
     The tree runs on a branch of its own, ``axor/tree-<id>``, in a git worktree
     under ``.axor/worktrees`` (axor_wrap.agents.worktrees): the folder's own
     checkout is never touched. ``on_result`` gets, however the run ended, what
-    is on that branch: ``{branch, base, head, stat, diff, attempts, notes}``."""
+    is on that branch: ``{branch, base, head, stat, diff, attempts, notes}``.
+
+    A tree in which no run of any step did any work (every agent exited at
+    once, or could not work) ends failed, with what its agents said last; one
+    in which some steps failed and others worked completes, and its notes say
+    which failed and why."""
     from axor_wrap.agents.tree import TreeSpecError, parse_tree, plan_check, run_tree
     from axor_wrap.agents.worktrees import GitError, TreeGit
 
@@ -416,21 +435,60 @@ def run_tree_job(job: dict, root: Path, plane_url: str, key: str, *,
     try:
         run = asyncio.run(run_tree(spec, str(git.workdir), plane_url=plane_url,
                                    tree_run=tree_run, ask=ask, on_note=on_note, git=git))
+        outcomes = run.report["nodes"]
+        stopped = any(o.get("status") == "stopped" for outs in outcomes.values() for o in outs)
+        line = "" if stopped else failed_steps(outcomes)
+        if line:
+            # in the job's result as well as its progress
+            git.notes.append(line)
+            on_note(line)
     finally:
         try:
             on_result(git.finish())
         except GitError as exc:
             on_note(f"what the tree changed could not be read from {git.branch} ({exc})")
-    outcomes = run.report["nodes"]
-    if any(o.get("status") == "stopped" for outs in outcomes.values() for o in outs):
+    if stopped:
         raise Cancelled
-    failed = {n: next((o.get("reason") for o in outs if o.get("status") != "ok"), "")
-              for n, outs in outcomes.items() if any(o.get("status") != "ok" for o in outs)}
-    if failed:
-        why = "; ".join(f"{n} ({r})" if r else n for n, r in failed.items())
-        raise Said(f"Not every step finished: {' '.join(why.split())[:400]} — open the tree to "
-                   "see what each step said, then run it again.")
+    every = [o for outs in outcomes.values() for o in outs]
+    if every and not any(o.get("status") == "ok" for o in every):
+        # no agent did any work: a tree that changed nothing is not done
+        raise Said(nothing_ran(outcomes))
+    if line:
+        # some steps worked, some did not: the job is not done either (as before)
+        raise Said(f"Not every step finished: {line.split(' — ', 1)[-1][:400]} — open the tree "
+                   "to see what each step said, then run it again.")
     return tree_run
+
+
+def _failures(outcomes: dict) -> dict[str, list[str]]:
+    """Each step with a run that did not finish, and why each did not."""
+    return {n: [" ".join(str(o.get("reason") or o.get("status") or "failed").split())
+                for o in outs if o.get("status") != "ok"]
+            for n, outs in outcomes.items() if any(o.get("status") != "ok" for o in outs)}
+
+
+def failed_steps(outcomes: dict) -> str:
+    """A tree's line for the steps that did not finish while others did ("" when
+    every one finished): which, and why."""
+    failed = _failures(outcomes)
+    if not failed or not any(o.get("status") == "ok" for outs in outcomes.values()
+                             for o in outs):
+        return ""
+    words = []
+    for name, why in failed.items():
+        runs = len(outcomes[name])
+        which = name if runs == 1 else f"{name} ({len(why)} of {runs} runs)"
+        words.append(f"{which}: {why[0][:200]}")
+    return "not every step finished — " + "; ".join(words)
+
+
+def nothing_ran(outcomes: dict) -> str:
+    """The error of a tree where no run of any step did any work: what its
+    agents said last."""
+    said = list(dict.fromkeys(r for why in _failures(outcomes).values() for r in why))
+    why = "; ".join(r[:300] for r in said[:3])
+    return (f"No step of the tree did any work — every agent run failed: {why} — fix that "
+            "on this machine, then run the tree again.")
 
 
 @contextlib.contextmanager
@@ -880,7 +938,11 @@ class Worker:
                                            on_start=on_start)
             end = "done"
             if result is not None and result.get("returncode"):
-                end, error = "failed", f"the agent exited {result['returncode']}"
+                agent = spec.get("agent") or "claude-code"
+                said = " · ".join(line.strip() for line in str(result.get("answer") or "")
+                                  .splitlines() if line.strip())[-300:]
+                end, error = "failed", (f"{AGENT_NAMES.get(agent, agent)} exited "
+                                        f"{result['returncode']}" + (f": {said}" if said else ""))
         except Cancelled:
             end, error = "cancelled", "cancelled from the Control Plane"
         except KeyboardInterrupt:

@@ -31,6 +31,23 @@
 
 ### Fixed
 
+- **A job whose agent never ran no longer ends "done".** An agent that exits
+  with an error and prints nothing else (e.g. Claude Code refusing to run as
+  root) now fails its node with its last error lines, and that text is no
+  longer taken as the node's answer. A tree job where no run of any node did
+  any work ends failed, naming the agent and what it said last; a tree where
+  some steps failed still ends failed, and its notes and result say which.
+- **A skill eval where no trial reached the agent is no longer posted** (it
+  would read as "the skill does not help"); the job fails naming the agent and
+  its error. Context health checks and skill dry runs name the agent and its
+  last lines too.
+- **A team runner and a person's laptop on one host are two machines.** The
+  machine id is kept in `~/.axor/host/machine.json` (or under
+  `$AXOR_HOST_DIR`). `axor-wrap connect` gives a new team runner an id that
+  includes its key's id, so two runners on one host, or a runner and a laptop,
+  no longer hit HTTP 409 "this machine id is registered to someone else".
+  Existing installs keep their ids. The daemon, host, `host pair`, phone
+  pairing and heartbeat all use this one id.
 - **A team runner that runs as root in a container runs its jobs again.** The clean
   job environment dropped `IS_SANDBOX`, and Claude Code refuses to run as root
   without it: every job ended at once with "cannot be used with root/sudo

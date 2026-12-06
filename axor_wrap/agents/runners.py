@@ -124,6 +124,9 @@ def parse_output(agent: str, stdout: str, last_message: str = "") -> tuple[str, 
 STOPPED = "[child stopped"
 # ...and when its agent (and its fallback, if it had one) could not work at all
 UNAVAILABLE = "[child unavailable"
+# ...and when its agent exited with an error and said nothing else: it never
+# ran (refused to start as root, a bad flag, a crash) — not an answer
+EXITED = "[child exited"
 
 # Why an agent could not work, read from what it said on the way out — never
 # from its answer: a task about rate limiting answers about rate limits.
@@ -177,6 +180,12 @@ def _error_text(agent: str, returncode: int, stdout: str, stderr: str) -> str:
         return ""
     said.append(stderr[-2000:])
     return "\n".join(s for s in said if s)
+
+
+def last_lines(text: str, lines: int = 3, limit: int = 400) -> str:
+    """The last few lines a CLI printed: what it said last about failing."""
+    kept = [line.strip() for line in text.splitlines() if line.strip()][-lines:]
+    return " · ".join(kept)[-limit:] or "it said nothing"
 
 
 def unavailable(agent: str, returncode: int, stdout: str, stderr: str) -> str | None:
@@ -268,9 +277,8 @@ class CliAgent(Invokable):
                 stdout, stderr = out.decode(errors="replace"), err.decode(errors="replace")
                 text, usage = parse_output(who, stdout, last)
                 why = unavailable(who, proc.returncode or 0, stdout, stderr)
-                if proc.returncode != 0 and not text:
-                    tail = stderr.strip()[-400:]
-                    text = f"[{label} exited {proc.returncode}: {tail}]"
+                if proc.returncode != 0 and not text.strip():
+                    text = f"{EXITED} — {label} exited {proc.returncode}: {last_lines(stderr)}]"
         except FileNotFoundError:
             text, usage, why = f"[{label}: the {who} CLI is not installed here]", {}, "missing"
         finally:
