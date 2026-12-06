@@ -856,6 +856,8 @@ def fallback_account_env(account_id: str) -> tuple[dict[str, str], str]:
     found = accounts.detect() + providers.PLANE.accounts()
     try:
         account = accounts.by_id(account_id, "claude-code", found)
+        # a provider the team's policy turned off: the tree does not start
+        providers.PLANE.refuse(account)
     except ValueError as exc:
         raise TreeSpecError(str(exc)) from None
     env = accounts.spawn_env(account)

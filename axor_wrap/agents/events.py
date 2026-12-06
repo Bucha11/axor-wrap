@@ -66,6 +66,11 @@ class HookEvent:
     # the backend Claude Code really talks to, when it is another provider's
     # (axor_wrap.remote.providers): "DeepSeek · deepseek-flash[1m]"
     backend: str = ""
+    # the provider its ANTHROPIC_BASE_URL is (a preset's id, "anthropic",
+    # "custom") and that provider's region (cn / global / local, "" unknown):
+    # the team's policy may refuse it, and its prices are the plane's catalog's
+    provider: str = ""
+    region: str = ""
     # a team runner's job (AXOR_RUNNER, set by the worker): a repository's
     # own .axor/rules.json allows nothing there (axor_wrap.agents.rules)
     runner: bool = False
@@ -120,6 +125,8 @@ def parse_event(agent: str, raw: str | dict, env: dict | None = None) -> HookEve
         subagent_type=str(data.get("agent_type") or "") if data.get("agent_id") else "",
         job=env.get("AXOR_JOB", ""),
         backend=backend(env, str(data.get("model") or "")) if agent == "claude-code" else "",
+        **(dict(zip(("provider", "region"), _provider(env), strict=True))
+           if agent == "claude-code" else {}),
         runner=env.get("AXOR_RUNNER", "") not in ("", "0"),
         job_key=_job_key(env),
     )
@@ -141,6 +148,12 @@ def backend(env: dict, model: str = "") -> str:
         return ""
     model = model or str(env.get("ANTHROPIC_MODEL") or "")
     return f"{name} · {model}"[:100] if model else name[:100]
+
+
+def _provider(env: dict) -> tuple[str, str]:
+    from axor_wrap.remote.providers import of_base
+
+    return of_base(str(env.get("ANTHROPIC_BASE_URL") or ""))
 
 
 def _job_key(env: dict) -> str:

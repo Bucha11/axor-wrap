@@ -225,7 +225,8 @@ class PlaneClient:
 
     async def post_profile(self, kind: str, agent: str = "", developer: str = "",
                            repo: str = "", repo_label: str = "", parent: str = "",
-                           job: str = "", backend: str = "") -> bool:
+                           job: str = "", backend: str = "", provider: str = "",
+                           region: str = "") -> bool:
         """Say what this node is — ``agent`` (production), ``coding`` (a coding
         agent session) or ``tree`` (a tree run) — once. The plane meters coding
         sessions by developer instead of counting them as governed nodes."""
@@ -242,6 +243,8 @@ class PlaneClient:
                           **({"job": job} if job else {}),
                           # another provider behind Claude Code: "DeepSeek · <model>"
                           **({"backend": backend} if backend else {}),
+                          # the provider it talks to and its region (data residency)
+                          **({"provider": provider, "region": region} if provider else {}),
                           # a production agent says whether it is a test bench, so
                           # the plane offers to break its tools only when it is
                           **({"test_bench": bool(self.session.test_bench)} if kind == "agent" else {})},
@@ -266,6 +269,22 @@ class PlaneClient:
                 response = await client.post(
                     f"{self._base}/v1/plane/{self.session.node_id}/title",
                     json={"title": title[:120]}, headers=self._auth())
+        except httpx.HTTPError:
+            return False
+        return response.status_code < 300
+
+    async def post_usage(self, session_id: str, provider: str, region: str,
+                         usage: dict) -> bool:
+        """What this coding session spent so far, per model, as its transcript
+        says (axor_wrap.remote.transcript.Usage), and the provider it talks
+        to: the plane prices it from its catalog. The last word wins."""
+        httpx = _httpx()
+        try:
+            async with httpx.AsyncClient(timeout=10.0) as client:
+                response = await client.post(
+                    f"{self._base}/v1/plane/{self.session.node_id}/usage",
+                    json={"session": session_id, "provider": provider, "region": region,
+                          "usage": usage}, headers=self._auth())
         except httpx.HTTPError:
             return False
         return response.status_code < 300
