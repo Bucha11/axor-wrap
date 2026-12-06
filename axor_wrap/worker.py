@@ -327,17 +327,19 @@ def run_setup_health(job: dict, root: Path, on_run: Callable[[Any], None],
     on the plane is the baseline, the team's memory is part of the setup, the
     report is posted to the plane; the check's id. ``on_start`` gets the number
     of runs with the full setup (finding a culprit adds more)."""
-    from axor_eval.setup_health import load_spec, run_check, to_json
-    from axor_eval.setup_health.__main__ import _baseline_from_plane, post_to_plane
-    from axor_eval.setup_health.probes import PROBES
-    from axor_eval.setup_health.setup import PlaneMemoryError, memory_from_plane
-
     agent, trials = job["spec"].get("agent", "claude-code"), job["spec"].get("trials")
     if agent not in EVAL_AGENTS:
         raise ValueError(f"agent is one of {', '.join(EVAL_AGENTS)}")
     if trials is not None and (not isinstance(trials, int) or isinstance(trials, bool)
                                or not 1 <= trials <= MAX_HEALTH_TRIALS):
         raise ValueError(f"trials is 1 to {MAX_HEALTH_TRIALS}")
+    # checked before axor-eval is needed: a spec it cannot run is refused alike
+    # with or without it installed
+    from axor_eval.setup_health import load_spec, run_check, to_json
+    from axor_eval.setup_health.__main__ import _baseline_from_plane, post_to_plane
+    from axor_eval.setup_health.probes import PROBES
+    from axor_eval.setup_health.setup import PlaneMemoryError, memory_from_plane
+
     # the spec file the CLI reads: this repository, the agent; read at once
     with tempfile.TemporaryDirectory(prefix="axor-health-") as tmp:
         spec_file = Path(tmp) / "setup-health.json"
