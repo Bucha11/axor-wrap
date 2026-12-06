@@ -70,7 +70,9 @@ def test_a_frame_moved_replayed_or_touched_does_not_open() -> None:
         (e2e.D2H, "h-other", "d-1", sealed),                    # another laptop
         (e2e.D2H, MACHINE, "d-2", sealed),                      # another device
         (e2e.D2H, MACHINE, "d-1", {**sealed, "n": 6}),          # another counter
-        (e2e.D2H, MACHINE, "d-1", {**sealed, "ct": sealed["ct"][:-2] + "AA"}),
+        # touched: its last characters changed (never to what they already were)
+        (e2e.D2H, MACHINE, "d-1", {**sealed, "ct": sealed["ct"][:-2]
+                                   + ("BB" if sealed["ct"].endswith("AA") else "AA")}),
     ]:
         with pytest.raises(e2e.E2EError):
             e2e.open_sealed(key, direction, machine, device, frame)
