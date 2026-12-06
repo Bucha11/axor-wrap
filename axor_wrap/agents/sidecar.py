@@ -36,7 +36,7 @@ from typing import Any
 
 from axor_wrap.agents import checks, rules, taxonomy, team_skills
 from axor_wrap.agents.repo import repo_identity
-from axor_wrap.agents.events import HookEvent
+from axor_wrap.agents.events import CLAUDE_LIKE, HookEvent
 from axor_wrap.windows import IS_WINDOWS, host_slug, protect, user_tag
 
 _log = logging.getLogger("axor.wrap.agents.sidecar")
@@ -246,9 +246,15 @@ def _said(entry: dict) -> str:
     """The assistant's text in one transcript line — Claude Code's
     (``{"type": "assistant", "message": {"content": …}}``) or Codex's
     (``{"type": "response_item", "payload": {"type": "message", "role":
-    "assistant", "content": [{"type": "output_text", …}]}}``)."""
+    "assistant", "content": [{"type": "output_text", …}]}}``) or Qwen Code's
+    (``{"type": "assistant", "message": {"role": "model", "parts": [{"text": …}]}}``,
+    a part with ``thought`` being its thinking)."""
     if entry.get("type") == "assistant":
-        content = (entry.get("message") or {}).get("content")
+        message = entry.get("message") or {}
+        if isinstance(message, dict) and isinstance(message.get("parts"), list):
+            return "".join(str(p.get("text", "")) for p in message["parts"]
+                           if isinstance(p, dict) and not p.get("thought"))
+        content = message.get("content") if isinstance(message, dict) else None
     elif entry.get("type") == "response_item" and isinstance(entry.get("payload"), dict) \
             and entry["payload"].get("role") == "assistant":
         content = entry["payload"].get("content")
@@ -340,6 +346,13 @@ class _Session:
     asked: dict = field(default_factory=dict)
     # "allow once" taken from the developer and not used yet: call_key → payload
     allowances: dict = field(default_factory=dict)
+    # the provider Claude Code talks to (its ANTHROPIC_BASE_URL) and its
+    # region; whether the team's policy refusing it was reported (an incident)
+    provider: str = ""
+    region: str = ""
+    provider_reported: str = ""
+    # what it spent, per model, read from its transcript as it grows
+    usage: Any = None
 
 
 class Sidecar:
@@ -469,15 +482,19 @@ class Sidecar:
         session.job = event.job
         session.runner = event.runner
         session.job_key = event.job_key
+        session.provider, session.region = event.provider, event.region
         session.link = self._open_link(node_id, event.job_key)
         if session.link is not None and self._link_factory is None:
             link, agent, dev = session.link, event.agent, self.developer
             repo, label, job = self.repo, self.repo_label, event.job
             # a job's session says which job: the plane routes what it asks
             # (and its incidents) to a team runner's on-call; another
-            # provider's session says which (its evidence names it)
+            # provider's session says which (its evidence names it), and
+            # every Claude Code session its provider's region (data residency)
             more = {**({"job": job} if job else {}),
-                    **({"backend": event.backend} if event.backend else {})}
+                    **({"backend": event.backend} if event.backend else {}),
+                    **({"provider": event.provider, "region": event.region}
+                       if event.provider else {})}
             link.submit(lambda: link.connector.post_profile("coding", agent, dev, repo, label,
                                                             **more))
         self.sessions[key] = session
@@ -976,13 +993,14 @@ class Sidecar:
                 # what the agent said before this call (or before stopping),
                 # ahead of the call itself in the feed
                 self._agent_said(session, event)
+            self._provider_check(session, event)
             answer = handler(session, event) if handler else {"allow": True}
             if event.kind in ("session_start", "prompt"):
                 answer = self._with_memory(session, event, answer)
             if event.kind in ("post_tool", "prompt"):
                 answer = self._with_notes(session, event, answer)
                 answer = self._with_plan(session, answer)
-            elif event.kind == "stop" and event.agent == "claude-code" \
+            elif event.kind == "stop" and event.agent in CLAUDE_LIKE \
                     and session.parent is None:
                 # what reached this session while it worked — a peer agent's
                 # answer above all — keeps it going instead of waiting for
@@ -1046,6 +1064,31 @@ class Sidecar:
             answer["halt"] = True
         return answer
 
+    def _provider_refusal(self, session: _Session) -> str | None:
+        """Why the team's policy refuses the provider this session talks to
+        (axor_wrap.remote.providers.refusal); None when it allows it."""
+        if not session.provider:
+            return None
+        from axor_wrap.remote.providers import refusal
+
+        policy, _ = self._policy(session.link)
+        return refusal(policy, session.provider, session.region)
+
+    def _provider_check(self, session: _Session, event: HookEvent) -> None:
+        """A session on a provider the team turned off — one started by hand
+        in a terminal, with its own ANTHROPIC_BASE_URL — is an incident on
+        the plane, once per session and reason."""
+        if event.provider and not session.provider:
+            session.provider, session.region = event.provider, event.region
+        top = session.parent is None
+        why = self._provider_refusal(session) if top else None
+        if not why or session.provider_reported == why:
+            return
+        session.provider_reported = why
+        self._ship(session, [{"kind": "intent", "payload": {
+            "role": "provider", "provider": session.provider, "region": session.region,
+            "reason": why[:300]}}])
+
     def _pre_tool(self, session: _Session, event: HookEvent) -> dict:
         link = session.link
         state, by = self.posture(session)
@@ -1090,6 +1133,14 @@ class Sidecar:
         policy, _ = self._policy(link)
         team = rules.team_allowed(policy, self.root)
         enforce = self.enforce if team is None else team[1] == "enforce"
+        top = session.parent if session.parent is not None else session
+        provider = self._provider_refusal(top)
+        if provider and enforce:
+            # its incident is the session's own (_provider_check): each call
+            # held, not a refusal of its own
+            return self._deny(session, event, f"{provider} — this session talks to it; end "
+                              "this turn and start the session on an account the team "
+                              "allows", "capability", "provider")
         skill = rules.skill_refusal(tool, args, off)
         if skill is not None and enforce:
             return self._deny(session, event, skill, "capability")
@@ -1359,7 +1410,25 @@ class Sidecar:
             last_assistant_text(event.transcript_path) if event.transcript_path else "")
         self._watch_workaround(session, [answer])
         self._finish(session, answer)
+        self._report_usage(session, event)
         return {"allow": True}
+
+    def _report_usage(self, session: _Session, event: HookEvent) -> None:
+        """At the end of each turn: what the session spent so far, per model,
+        for the plane to price (its catalog) — Claude Code's and Qwen Code's
+        sessions (Codex's transcript is not read for it)."""
+        link = session.link
+        post = getattr(getattr(link, "connector", None), "post_usage", None)
+        if event.agent not in CLAUDE_LIKE or not event.transcript_path or post is None:
+            return
+        from axor_wrap.remote.transcript import Usage
+
+        if session.usage is None:
+            session.usage = Usage()
+        spent = session.usage.read(event.transcript_path)
+        if spent:
+            sid, provider, region = session.session_id, session.provider, session.region
+            link.submit(lambda: post(sid, provider, region, spent))
 
     def _watch_workaround(self, session: _Session, texts: list[str]) -> None:
         """The agent told its person to run what was just refused (``! cat

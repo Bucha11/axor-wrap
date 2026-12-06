@@ -1,4 +1,4 @@
-"""``axor-wrap session claude|codex [args…]`` — an agent in a terminal the
+"""``axor-wrap session claude-code|codex|qwen-code [args…]`` — an agent in a terminal the
 owner's phone can type into, whatever terminal it is.
 
 The agent runs in a pseudo-terminal this process owns. The local terminal
@@ -55,7 +55,7 @@ from axor_wrap.windows import IS_WINDOWS, cli_argv, protect, user_tag
 ENV_SESSION = "AXOR_SESSION"
 LOCAL_QUIET_S = 1.5
 SCREEN_KEEP = 256 * 1024          # raw output kept for the screen when pyte is absent
-AGENT_BINARIES = {"claude-code": "claude", "codex": "codex"}
+AGENT_BINARIES = {"claude-code": "claude", "codex": "codex", "qwen-code": "qwen"}
 PASTE_ON, PASTE_OFF = b"\x1b[?2004h", b"\x1b[?2004l"
 _ANSI = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[()][0-9A-Za-z]"
                    r"|\x1b[=>78DEHMNOc]|[\x00-\x08\x0b-\x1f\x7f]")

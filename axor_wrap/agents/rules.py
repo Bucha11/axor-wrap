@@ -86,7 +86,7 @@ PROFILES = (".bashrc", ".bash_profile", ".profile", ".zshrc", ".zprofile", ".zsh
             ".config/fish/config.fish")
 AGENT_CONFIG = re.compile(
     r"(?:^|/)\.claude/settings(?:\.local)?\.json$|(?:^|/)\.codex/(?:hooks\.json|config\.toml)$"
-    r"|(?:^|/)\.axor/rules\.json$")
+    r"|(?:^|/)\.qwen/settings\.json$|(?:^|/)\.axor/rules\.json$")
 PERSIST_CMD = re.compile(
     r"\bcrontab\s+(?!-l\b)|\bsystemctl\s+(?:--user\s+)?enable\b|\blaunchctl\s+(?:load|bootstrap)\b")
 SYSTEM_DIRS = ("/etc/", "/usr/", "/bin/", "/sbin/", "/lib/", "/opt/", "/boot/", "/Library/",
@@ -759,10 +759,10 @@ def refusal(rule: Rule, *, team: bool = False, asked: bool = False,
 
 def _skill_path(name: str) -> re.Pattern[str]:
     # a repository's .claude/skills, an account's own (~/.claude/skills,
-    # ~/.claude-work/skills, ~/.codex/skills) and a plugin's
+    # ~/.claude-work/skills, ~/.codex/skills, ~/.qwen/skills) and a plugin's
     # (~/.claude/plugins/cache/<market>/<plugin>/<version>/skills) — with
     # Windows' separators too
-    return re.compile(rf"(?:^|[\s/\\'\"=~])\.(?:claude|codex)(?:-[A-Za-z0-9._-]+)?[/\\]+"
+    return re.compile(rf"(?:^|[\s/\\'\"=~])\.(?:claude|codex|qwen)(?:-[A-Za-z0-9._-]+)?[/\\]+"
                       rf"(?:plugins[/\\]+(?:[^/\\\s'\"]+[/\\]+)*?)?skills[/\\]+"
                       rf"{re.escape(name)}(?:[/\\]|$|[\s'\"])")
 

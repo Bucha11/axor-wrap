@@ -74,9 +74,9 @@ def _path(agent: str, session_id: str) -> Path:
 
 
 # Claude Code's tools that put a question to the person: a question with
-# choices, a plan to approve
-_ASKING_TOOLS = ("AskUserQuestion", "ExitPlanMode")
-# Claude Code's Notification hook, by `notification_type`: a dialog that waits
+# choices, a plan to approve — and Qwen Code's, by their names there
+_ASKING_TOOLS = ("AskUserQuestion", "ExitPlanMode", "ask_user_question", "exit_plan_mode")
+# Claude Code's (and Qwen Code's) Notification hook, by `notification_type`: a dialog that waits
 # for an answer, or the idle reminder after a turn ended. Any other type
 # (auth_success, elicitation_complete, …) leaves the status as it is.
 _NOTICE_STATUS = {
