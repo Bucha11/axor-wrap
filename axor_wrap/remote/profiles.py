@@ -67,6 +67,13 @@ def inputs(env: dict[str, str]) -> dict[str, str]:
             out[name] = _fp(env[var])
     if env.get("ANTHROPIC_BASE_URL"):
         out["base_url"] = env["ANTHROPIC_BASE_URL"].rstrip("/")
+        # a provider's endpoint (axor_wrap.remote.providers) is named as its preset
+        from axor_wrap.remote.providers import id_of
+
+        if id_of(out["base_url"]):
+            out["provider"] = id_of(out["base_url"])
+    if env.get("ANTHROPIC_MODEL"):
+        out["model"] = env["ANTHROPIC_MODEL"][:128]
     for var, provider in (("CLAUDE_CODE_USE_BEDROCK", "bedrock"),
                           ("CLAUDE_CODE_USE_VERTEX", "vertex")):
         if env.get(var, "") not in ("", "0", "false"):

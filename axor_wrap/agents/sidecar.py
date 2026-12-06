@@ -471,9 +471,12 @@ class Sidecar:
             link, agent, dev = session.link, event.agent, self.developer
             repo, label, job = self.repo, self.repo_label, event.job
             # a job's session says which job: the plane routes what it asks
-            # (and its incidents) to a team runner's on-call
+            # (and its incidents) to a team runner's on-call; another
+            # provider's session says which (its evidence names it)
+            more = {**({"job": job} if job else {}),
+                    **({"backend": event.backend} if event.backend else {})}
             link.submit(lambda: link.connector.post_profile("coding", agent, dev, repo, label,
-                                                            **({"job": job} if job else {})))
+                                                            **more))
         self.sessions[key] = session
         self.by_node[node_id] = session
         return session

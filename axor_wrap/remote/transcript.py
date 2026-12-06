@@ -202,6 +202,32 @@ def topic(path: str, agent: str) -> str:
     return _cut(" ".join(text.split()), TOPIC_LEN)
 
 
+def model(path: str) -> str:
+    """The model a Claude Code session last talked to, as its transcript
+    says it (an assistant line's ``message.model``): with another provider
+    behind Claude Code, the provider's own id. "" when none is there."""
+    try:
+        with open(path, "rb") as f:
+            size = os.fstat(f.fileno()).st_size
+            f.seek(max(0, size - TOPIC_READ))
+            tail = f.read(TOPIC_READ)
+    except OSError:
+        return ""
+    for raw in reversed(tail.split(b"\n")):
+        if b'"model"' not in raw:
+            continue
+        try:
+            line = json.loads(raw)
+        except ValueError:
+            continue
+        message = line.get("message") if isinstance(line, dict) else None
+        got = message.get("model") if isinstance(message, dict) else None
+        if line.get("type") == "assistant" and isinstance(got, str) and got \
+                and got != "<synthetic>":
+            return got[:128]
+    return ""
+
+
 def cursor_at(path: str, offset: int) -> str:
     """The cursor for ``offset`` in the file as it is now."""
     try:

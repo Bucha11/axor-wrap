@@ -219,11 +219,16 @@ class CliAgent(Invokable):
         fallback: str = "",
         fallback_model: str = "",
         on_fallback: Callable[[str, str, str], None] | None = None,
+        fallback_env: dict | None = None,
+        fallback_label: str = "",
     ) -> None:
         self.context_store = context_store
         # the agent that runs the node when its own could not work at all, and
         # (node_id, what happened, who runs it instead) once it did
         self.fallback, self.fallback_model = fallback, fallback_model
+        # a fallback on another account (a provider's: "DeepSeek · deepseek-pro"):
+        # what its run starts with on top of the node's, and its name
+        self.fallback_env, self.fallback_label = fallback_env, fallback_label
         self.on_fallback = on_fallback
         # (node_id, task) when a run of this node starts — how a tree learns
         # which plane node each of its runs is, while they run; it answers
@@ -311,17 +316,19 @@ class CliAgent(Invokable):
         if why is not None:
             said = f"{self.agent} {UNAVAILABLE_WORDS[why]}"
             if self.fallback:
-                fell = f"{self.fallback}/{self.fallback_model}" if self.fallback_model \
-                    else self.fallback
+                fell = self.fallback_label or (
+                    f"{self.fallback}/{self.fallback_model}" if self.fallback_model
+                    else self.fallback)
                 if self.on_fallback is not None:
                     try:
                         self.on_fallback(envelope.node_id, said, fell)
                     except Exception:  # noqa: BLE001 - a view, never the run
                         pass
-                text, usage, again = await self._run(envelope.task, env, self.fallback,
-                                                     self.fallback_model, cwd)
+                text, usage, again = await self._run(
+                    envelope.task, {**env, **(self.fallback_env or {})}, self.fallback,
+                    self.fallback_model, cwd)
                 if again is not None:
-                    text = (f"{UNAVAILABLE} — {said}, and {self.fallback} "
+                    text = (f"{UNAVAILABLE} — {said}, and {self.fallback_label or self.fallback} "
                             f"{UNAVAILABLE_WORDS[again]}]")
             else:
                 text = f"{UNAVAILABLE} — {said}]"
