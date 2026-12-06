@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### Added
+
+- **A host exception for sends_out.** The team's policy can let a line through `sends_out` by host (`{"rule": "sends_out", "host": "stand.acme.dev"}`, `*.preview.acme.dev`, an IP): every place the line sends to — curl's and wget's URLs and proxies, scp's and rsync's `host:` — must be that host. A line whose places cannot be told (netcat, a variable or a substitution in place of an address, a config or input file of URLs, sftp, PowerShell) and a line that uploads a secret file (`-d @.env`, `-T id_rsa`) get no host exception.
+- **An outside-text ask names the hosts its session read pages from** (`hosts`), so the plane can offer to trust the one site the text came from.
+
 ### Changed
 
 - **A team runner's job reports with a key of its own.** When the plane sends
@@ -30,6 +35,8 @@
   admin compares the two before accepting a new one.
 
 ### Fixed
+
+- **An exception for one rule no longer lets a call past the rules after it.** Excepted from one rule, the call is checked against the rest: an exception for sending to the team's stand does not let the same line start a cron job.
 
 - **A job whose agent never ran no longer ends "done".** An agent that exits
   with an error and prints nothing else (e.g. Claude Code refusing to run as
