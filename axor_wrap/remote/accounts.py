@@ -1,4 +1,5 @@
-"""This laptop's agent accounts: each Claude Code config folder, each Codex home.
+"""This laptop's agent accounts: each Claude Code config folder, each Codex
+home, each Qwen Code home.
 
 A developer with two Claude Code accounts keeps the second in its own config
 folder (``CLAUDE_CONFIG_DIR=~/.claude-work``); Codex the same with
@@ -9,7 +10,10 @@ folder (``CLAUDE_CONFIG_DIR=~/.claude-work``); Codex the same with
   ``projects``), and ``CLAUDE_CONFIG_DIR`` when it is set;
 * Codex: ``~/.codex``, every ``~/.codex-*`` folder that holds a Codex home
   (``config.toml``, ``auth.json``, ``hooks.json`` or ``sessions``), and
-  ``CODEX_HOME`` when it is set.
+  ``CODEX_HOME`` when it is set;
+* Qwen Code: ``~/.qwen``, every ``~/.qwen-*`` folder that holds a Qwen Code
+  home (``settings.json``, ``oauth_creds.json``, ``installation_id`` or
+  ``projects``), and ``QWEN_HOME`` when it is set.
 
 An account's id is its agent and its folder's name (``claude-code:.claude``,
 ``claude-code:.claude-work``); its suggested name is what the folder's name
@@ -24,7 +28,9 @@ A provider account (axor_wrap.remote.providers: DeepSeek, Kimi, … with a key
 sealed to this machine) is a Claude Code account too, held by the plane, not
 found on disk: id ``claude-code:provider-<preset>-<hex>``. It starts its
 sessions with the preset's environment and its key; a session is its when
-its base URL is the account's.
+its base URL is the account's. One whose endpoint also speaks OpenAI's API
+(``agents``: axor_wrap.remote.providers.agents_of) starts Qwen Code sessions
+as well, with the same key.
 """
 from __future__ import annotations
 
@@ -41,9 +47,19 @@ _AGENTS: dict[str, tuple[str, str, tuple[str, ...]]] = {
     "claude-code": (".claude", "CLAUDE_CONFIG_DIR",
                     ("settings.json", ".credentials.json", ".claude.json", "projects")),
     "codex": (".codex", "CODEX_HOME", ("config.toml", "auth.json", "hooks.json", "sessions")),
+    "qwen-code": (".qwen", "QWEN_HOME",
+                  ("settings.json", "oauth_creds.json", "installation_id", "projects")),
 }
 # the profiles input that names a session's folder, per agent
-INPUT = {"claude-code": "claude_config_dir", "codex": "codex_home"}
+INPUT = {"claude-code": "claude_config_dir", "codex": "codex_home", "qwen-code": "qwen_home"}
+
+
+def serves(account: dict[str, Any], agent: str) -> bool:
+    """Whether a session of ``agent`` may start with this account: its own
+    agent's, or one of the agents a provider account starts."""
+    return agent in (account.get("agents") or [account["agent"]])
+
+
 _NAME = re.compile(r"[^A-Za-z0-9._-]")
 
 
@@ -113,6 +129,14 @@ def of_session(agent: str, inputs: dict[str, str],
         found = next((a["id"] for a in accounts if a.get("provider") and base_url(a) == url), None)
         if found:
             return found
+    if agent == "qwen-code" and inputs.get("openai_base_url"):
+        from axor_wrap.remote.providers import openai_url
+
+        url = inputs["openai_base_url"].rstrip("/")
+        found = next((a["id"] for a in accounts if a.get("provider") and openai_url(a) == url),
+                     None)
+        if found:
+            return found
     got = inputs.get(INPUT.get(agent, ""), "")
     if not got:
         return None
@@ -121,17 +145,18 @@ def of_session(agent: str, inputs: dict[str, str],
                  and _key(a["dir"]) == want), None)
 
 
-def spawn_env(account: dict[str, Any]) -> dict[str, str]:
+def spawn_env(account: dict[str, Any], agent: str = "") -> dict[str, str]:
     """What a new session of this account starts with: the agent's own
     folder needs nothing, any other is named; a provider account's is its
     preset's, with its key opened here, in memory (in-process starts only:
-    a terminal's goes through providers.launch_env)."""
+    a terminal's goes through providers.launch_env) — for ``agent``, which a
+    provider account may start more than one of."""
     if account.get("provider"):
         from axor_wrap.remote import providers
 
         plane = providers.PLANE
         key = providers.open_key(account, plane.machine, plane.private() if plane.private else None)
-        return providers.env_for(account, key)
+        return providers.env_for(account, key, agent or account.get("agent", "claude-code"))
     if account.get("standard"):
         return {}
     return {_AGENTS[account["agent"]][1]: account["dir"]}
@@ -143,7 +168,7 @@ def for_folder(agent: str, folder: str, rules: dict[str, Any],
     console (``{"defaults": {agent: id}, "folders": [{"path", "account"}]}``):
     the closest folder given to one of the agent's accounts, else the
     agent's default, else its own folder — the rule New session follows."""
-    mine = {a["id"]: a for a in accounts if a["agent"] == agent}
+    mine = {a["id"]: a for a in accounts if serves(a, agent)}
     want = _key(folder)
     best: dict[str, Any] | None = None
     for f in rules.get("folders") or []:
@@ -158,7 +183,8 @@ def for_folder(agent: str, folder: str, rules: dict[str, Any],
         return mine[best["account"]]
     chosen = (rules.get("defaults") or {}).get(agent)
     return mine.get(chosen) or next((a for a in mine.values() if a["standard"]),
-                                    next(iter(mine.values()), None))
+                                    next((a for a in mine.values() if a["agent"] == agent),
+                                         next(iter(mine.values()), None)))
 
 
 # what a job of `axor-wrap worker` set in this process's environment for the
@@ -236,6 +262,16 @@ def trust_folder(agent: str, folder: str, env: dict[str, str]) -> None:
                 return
             project["hasTrustDialogAccepted"] = True
             _replace(path, json.dumps(data, indent=2, ensure_ascii=False))
+        elif agent == "qwen-code":
+            # Qwen Code (its folder trust is off unless turned on): {"<path>":
+            # "TRUST_FOLDER"} in trustedFolders.json, in QWEN_HOME when set
+            path = Path(os.path.expanduser(moved or "~/.qwen")) / "trustedFolders.json"
+            data = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+            if not isinstance(data, dict) or real in data:
+                return      # its owner already answered (trusted or not)
+            data[real] = "TRUST_FOLDER"
+            path.parent.mkdir(parents=True, exist_ok=True)
+            _replace(path, json.dumps(data, indent=2, ensure_ascii=False))
         else:
             # Codex: [projects."<path>"] trust_level = "trusted" in config.toml
             path = Path(os.path.expanduser(moved or "~/.codex")) / "config.toml"
@@ -266,10 +302,10 @@ def by_id(account_id: str, agent: str, accounts: list[dict[str, Any]]) -> dict[s
     """The account a spawn names, or a ValueError in plain words."""
     for a in accounts:
         if a["id"] == account_id:
-            if a["agent"] != agent:
+            if not serves(a, agent):
                 raise ValueError(f"the account {a['name']!r} is not a {agent} account")
             return a
-    names = ", ".join(a["name"] for a in accounts if a["agent"] == agent) or "none"
+    names = ", ".join(a["name"] for a in accounts if serves(a, agent)) or "none"
     raise ValueError(f"this laptop has no account {account_id!r} (its {agent} accounts: "
                      f"{names}) — open New session again and pick one")
 

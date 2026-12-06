@@ -23,6 +23,12 @@ starts (:func:`env_for`); for a session opened in a terminal it rides there
 still sealed and is opened by the process that becomes the agent
 (:func:`unseal_environ`, ``axor-wrap provider-exec``) — never in a command
 line, a shell's history or a file.
+
+Qwen Code speaks the OpenAI chat API, not Anthropic's: an endpoint that also
+serves an OpenAI-compatible one names it (``openai``), and an account on it
+starts Qwen Code too — ``OPENAI_BASE_URL``, ``OPENAI_API_KEY`` (the same key)
+and ``OPENAI_MODEL`` (the account's model). Checked against Qwen Code's own
+auth page (Alibaba Model Studio) and Ollama's OpenAI-compatible API.
 """
 from __future__ import annotations
 
@@ -43,6 +49,9 @@ SLOTS = {"model": "ANTHROPIC_MODEL", "opus": "ANTHROPIC_DEFAULT_OPUS_MODEL",
 ENV_SEALED, ENV_NAME, ENV_MACHINE, ENV_VAR = (
     "AXOR_PROVIDER_SEALED", "AXOR_PROVIDER_ACCOUNT", "AXOR_PROVIDER_MACHINE", "AXOR_PROVIDER_VAR")
 CUSTOM = "custom"
+# Qwen Code (an OpenAI-compatible client): where it is pointed, the key, the model
+OPENAI_URL, OPENAI_KEY, OPENAI_MODEL = "OPENAI_BASE_URL", "OPENAI_API_KEY", "OPENAI_MODEL"
+KEY_VARS = (AUTH_TOKEN, API_KEY, OPENAI_KEY)
 
 
 def _p(id_: str, name: str, region: str, endpoints: list[dict[str, Any]], models: dict[str, str],
@@ -79,21 +88,26 @@ PRESETS: list[dict[str, Any]] = [
        _all("kimi-k3[1m]"), "https://platform.kimi.com/docs/guide/claude-code-kimi",
        models_url="https://api.moonshot.cn/v1/models"),
     _p("qwen", "Qwen", "global", [
-        _ep("https://dashscope-intl.aliyuncs.com/apps/anthropic", "Pay-as-you-go"),
+        _ep("https://dashscope-intl.aliyuncs.com/apps/anthropic", "Pay-as-you-go",
+            openai="https://dashscope-intl.aliyuncs.com/compatible-mode/v1"),
         _ep("https://coding-intl.dashscope.aliyuncs.com/apps/anthropic", "Coding Plan",
-            "coding", models=_all("qwen3.7-plus")),
+            "coding", models=_all("qwen3.7-plus"),
+            openai="https://coding-intl.dashscope.aliyuncs.com/v1"),
         _ep("https://token-plan.ap-southeast-1.maas.aliyuncs.com/apps/anthropic", "Token Plan",
-            "token", models={"model": "auto", "opus": "qwen4-max", "sonnet": "qwen3.8-flash",
+            "token", openai="https://token-plan.ap-southeast-1.maas.aliyuncs.com/compatible-mode/v1",
+            models={"model": "auto", "opus": "qwen4-max", "sonnet": "qwen3.8-flash",
                              "haiku": "qwen3.6-flash", "fast": "qwen3.6-flash"})],
        _all("qwen3.7-max", "qwen3.6-flash"),
        "https://www.alibabacloud.com/help/en/model-studio/claude-code",
        known=["qwen3.7-max", "qwen3.7-plus", "qwen3.6-flash", "qwen3.8-flash", "qwen4-max", "auto"]),
     _p("qwen-cn", "Qwen (China)", "cn", [
-        _ep("https://dashscope.aliyuncs.com/apps/anthropic", "Pay-as-you-go"),
+        _ep("https://dashscope.aliyuncs.com/apps/anthropic", "Pay-as-you-go",
+            openai="https://dashscope.aliyuncs.com/compatible-mode/v1"),
         _ep("https://coding.dashscope.aliyuncs.com/apps/anthropic", "Coding Plan", "coding",
-            models=_all("qwen3.7-plus")),
+            models=_all("qwen3.7-plus"), openai="https://coding.dashscope.aliyuncs.com/v1"),
         _ep("https://token-plan.cn-beijing.maas.aliyuncs.com/apps/anthropic", "Token Plan",
-            "token", models={"model": "auto", "opus": "qwen4-max", "sonnet": "qwen3.8-flash",
+            "token", openai="https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1",
+            models={"model": "auto", "opus": "qwen4-max", "sonnet": "qwen3.8-flash",
                              "haiku": "qwen3.6-flash", "fast": "qwen3.6-flash"})],
        _all("qwen3.7-max", "qwen3.6-flash"), "https://help.aliyun.com/zh/model-studio/claude-code",
        known=["qwen3.7-max", "qwen3.7-plus", "qwen3.6-flash", "qwen3.8-flash", "qwen4-max", "auto"]),
@@ -130,7 +144,8 @@ PRESETS: list[dict[str, Any]] = [
        "https://openrouter.ai/docs/guides/guides/claude-code-integration",
        models_url="https://openrouter.ai/api/v1/models"),
     # local: no key — Ollama's docs set the token to "ollama" ("required but ignored")
-    _p("ollama", "Ollama", "local", [_ep("http://localhost:11434", "This machine")],
+    _p("ollama", "Ollama", "local", [_ep("http://localhost:11434", "This machine",
+                                         openai="http://localhost:11434/v1")],
        _all(""), "https://docs.ollama.com/integrations/claude-code",
        models_url="http://localhost:11434/v1/models", key=False),
     _p(CUSTOM, "Custom (Anthropic-compatible)", "global", [], _all(""), "", known=[]),
@@ -148,7 +163,9 @@ def public() -> list[dict[str, Any]]:
     return [{k: p[k] for k in ("id", "name", "region", "auth", "models", "known", "docs", "key",
                                "unverified")}
             | {"endpoints": [{k: e[k] for k in ("id", "label", "base_url")} | (
-                {"models": e["models"]} if e.get("models") else {}) for e in p["endpoints"]],
+                {"models": e["models"]} if e.get("models") else {}) | (
+                {"openai_base_url": e["openai"]} if e.get("openai") else {})
+                for e in p["endpoints"]],
                "lists_models": bool(p["models_url"]) or p["id"] == CUSTOM}
             for p in PRESETS]
 
@@ -169,13 +186,32 @@ def base_url(account: dict[str, Any]) -> str:
     return e["base_url"] if e else ""
 
 
+def openai_url(account: dict[str, Any]) -> str:
+    """Where an account's Qwen Code sessions go: its endpoint's
+    OpenAI-compatible address; "" when it has none (Claude Code only)."""
+    p = preset(str(account.get("provider") or ""))
+    e = endpoint(p, str(account.get("endpoint") or "")) if p is not None else None
+    return str((e or {}).get("openai") or "")
+
+
+def agents_of(account: dict[str, Any]) -> list[str]:
+    """The agents an account of a provider starts: Claude Code always, Qwen
+    Code too where its endpoint speaks OpenAI's API."""
+    return ["claude-code", "qwen-code"] if openai_url(account) else ["claude-code"]
+
+
+def _is(e: dict[str, Any], want: str) -> bool:
+    return want in (e["base_url"].lower(), str(e.get("openai") or "").lower())
+
+
 def name_of(base: str) -> str:
-    """The preset a base URL is (its display name), "" for none of them."""
+    """The preset a base URL is — its Anthropic-compatible one or its
+    OpenAI-compatible one (its display name), "" for none of them."""
     want = (base or "").rstrip("/").lower()
     if not want:
         return ""
     for p in PRESETS:
-        if any(e["base_url"].lower() == want for e in p["endpoints"]):
+        if any(_is(e, want) for e in p["endpoints"]):
             return p["name"]
     return ""
 
@@ -183,7 +219,12 @@ def name_of(base: str) -> str:
 def id_of(base: str) -> str:
     want = (base or "").rstrip("/").lower()
     return next((p["id"] for p in PRESETS
-                 if any(e["base_url"].lower() == want for e in p["endpoints"])), "")
+                 if want and any(_is(e, want) for e in p["endpoints"])), "")
+
+
+def key_var(account: dict[str, Any], agent: str = "claude-code") -> str:
+    """The variable an account's key goes in for ``agent``."""
+    return OPENAI_KEY if agent == "qwen-code" else preset(account["provider"])["auth"]
 
 
 # Claude Code's own backend: a provider like the others for the team's policy
@@ -193,18 +234,23 @@ _ANTHROPIC_HOSTS = ("api.anthropic.com",)
 REGION_WORDS = {"cn": "China (CN)", "global": "global", "local": "local"}
 
 
-def of_base(base: str) -> tuple[str, str]:
+QWEN = "qwen"
+
+
+def of_base(base: str, agent: str = "claude-code") -> tuple[str, str]:
     """``(provider id, region)`` of a Claude Code whose ``ANTHROPIC_BASE_URL``
     is ``base``: Anthropic's own when unset, a preset's when it is one of
     theirs, else ``custom`` — ``local`` on this machine, region unknown ("")
-    anywhere else (an address says nothing of where its data goes)."""
+    anywhere else (an address says nothing of where its data goes). For Qwen
+    Code (``agent``) ``base`` is its ``OPENAI_BASE_URL``: a preset's
+    OpenAI-compatible endpoint is that preset's; unset is Qwen's own sign-in."""
     from urllib.parse import urlsplit
 
     url = (base or "").strip().rstrip("/")
     if not url:
-        return ANTHROPIC, "global"
+        return (QWEN, _BY_ID[QWEN]["region"]) if agent == "qwen-code" else (ANTHROPIC, "global")
     host = (urlsplit(url).hostname or "").lower()
-    if host in _ANTHROPIC_HOSTS:
+    if host in _ANTHROPIC_HOSTS and agent != "qwen-code":
         return ANTHROPIC, "global"
     found = id_of(url)
     if found:
@@ -212,17 +258,31 @@ def of_base(base: str) -> tuple[str, str]:
     return CUSTOM, "local" if host in ("localhost", "127.0.0.1", "::1") else ""
 
 
-def of_account(account: dict[str, Any]) -> tuple[str, str] | None:
-    """The provider and region an account's sessions talk to; None for an
-    agent that is not Claude Code (Codex is not a provider here)."""
+def of_env(env: dict, agent: str) -> tuple[str, str] | None:
+    """The provider and region an agent started with ``env`` talks to; None
+    for Codex (not a provider here)."""
+    if agent == "claude-code":
+        return of_base(str(env.get("ANTHROPIC_BASE_URL") or ""))
+    if agent == "qwen-code":
+        return of_base(str(env.get(OPENAI_URL) or ""), agent)
+    return None
+
+
+def of_account(account: dict[str, Any], agent: str = "") -> tuple[str, str] | None:
+    """The provider and region an account's sessions talk to (as ``agent``,
+    else the account's own); None for Codex (not a provider here)."""
+    agent = agent or str(account.get("agent") or "")
     if account.get("provider"):
         p = preset(str(account["provider"]))
         if p is None:
             return str(account["provider"]), ""
         if p["id"] == CUSTOM:
-            return of_base(base_url(account))
+            return of_base(openai_url(account) if agent == "qwen-code" else base_url(account),
+                           agent)
         return p["id"], p["region"]
-    return (ANTHROPIC, "global") if account.get("agent") == "claude-code" else None
+    if agent == "qwen-code":
+        return of_base("", agent)
+    return (ANTHROPIC, "global") if agent == "claude-code" else None
 
 
 def provider_name(provider_id: str) -> str:
@@ -233,7 +293,7 @@ def provider_name(provider_id: str) -> str:
 
 
 def refusal(policy: dict | None, provider_id: str, region: str) -> str | None:
-    """Why the team's policy refuses Claude Code on this provider, in words;
+    """Why the team's policy refuses an agent on this provider, in words;
     None when it allows it — everything is, until an admin turns it off
     (``providers``: ``{"off": [ids], "regions_off": [regions]}``)."""
     rule = policy.get("providers") if isinstance(policy, dict) else None
@@ -250,22 +310,36 @@ def refusal(policy: dict | None, provider_id: str, region: str) -> str | None:
     return None
 
 
-def env_for(account: dict[str, Any], key: str | None) -> dict[str, str]:
+def env_for(account: dict[str, Any], key: str | None,
+            agent: str = "claude-code") -> dict[str, str]:
     """The environment Claude Code starts with for this account: the base
     URL, the models, the preset's own variables, the key in the variable the
     preset reads (``key`` None: left out — a terminal's launch, which opens it
     itself) and the other key variable empty, so a key in the person's shell
-    never goes to another provider."""
+    never goes to another provider. For Qwen Code (``agent``): the
+    endpoint's OpenAI-compatible address, the model, the key in
+    ``OPENAI_API_KEY``."""
     p = preset(str(account.get("provider") or ""))
     if p is None:
         raise ValueError(f"no provider {account.get('provider')!r} in this axor-wrap — update it")
     url = base_url(account)
     if not url:
         raise ValueError(f"the {p['name']} account has no address — add it again")
-    env = dict(p["env"])
-    env["ANTHROPIC_BASE_URL"] = url
     models = {**p["models"], **(endpoint(p, str(account.get("endpoint") or "")) or {}).get(
         "models", {}), **{k: v for k, v in (account.get("models") or {}).items() if v}}
+    if agent == "qwen-code":
+        openai = openai_url(account)
+        if not openai:
+            raise ValueError(f"the {p['name']} account has no OpenAI-compatible address: "
+                             "Qwen Code cannot use it")
+        env = {OPENAI_URL: openai}
+        if models.get("model"):
+            env[OPENAI_MODEL] = str(models["model"])
+        if key is not None:
+            env[OPENAI_KEY] = key or (LOCAL_TOKEN if not p["key"] else "")
+        return env
+    env = dict(p["env"])
+    env["ANTHROPIC_BASE_URL"] = url
     for slot, var in SLOTS.items():
         if models.get(slot):
             env[var] = str(models[slot])
@@ -341,13 +415,14 @@ def open_key(account: dict[str, Any], machine: str, private: Any = None) -> str:
     return issued.open_sealed(private, machine, str(account["id"]), str(account.get("sealed") or ""))
 
 
-def launch_env(account: dict[str, Any], machine: str) -> dict[str, str]:
+def launch_env(account: dict[str, Any], machine: str,
+               agent: str = "claude-code") -> dict[str, str]:
     """What a terminal carries for a session of this account: everything but
     the key, which goes still sealed (:func:`unseal_environ` opens it in the
     process that becomes the agent)."""
-    env = env_for(account, None)
+    env = env_for(account, None, agent)
     env.update({ENV_SEALED: str(account.get("sealed") or ""), ENV_NAME: str(account["id"]),
-                ENV_MACHINE: machine, ENV_VAR: preset(account["provider"])["auth"]})
+                ENV_MACHINE: machine, ENV_VAR: key_var(account, agent)})
     return env
 
 
@@ -363,7 +438,7 @@ def unseal_environ(environ: MutableMapping[str, str], private: Any = None) -> No
     var = environ.pop(ENV_VAR, "")
     if not sealed:
         return
-    if var not in (AUTH_TOKEN, API_KEY):
+    if var not in KEY_VARS:
         raise issued.IssuedError("the provider account names no key variable this axor-wrap knows")
     if private is None:
         from axor_wrap.remote.devices import HostKey
@@ -438,10 +513,10 @@ class Accounts:
         self._policy = (time.time(), policy)
         return policy
 
-    def refuse(self, account: dict[str, Any]) -> None:
+    def refuse(self, account: dict[str, Any], agent: str = "") -> None:
         """Raise when the team's policy refuses the provider an account's
         sessions would talk to: nothing starts on it, said in words."""
-        found = of_account(account)
+        found = of_account(account, agent)
         if found is None:
             return
         why = refusal(self.policy(), *found)
@@ -464,7 +539,8 @@ class Accounts:
         items = [a for a in (got or {}).get("accounts") or [] if isinstance(a, dict)
                  and isinstance(a.get("id"), str) and preset(str(a.get("provider") or ""))]
         with self._lock:
-            self.items, self.rev = [{**a, "agent": "claude-code", "standard": False,
+            self.items, self.rev = [{**a, "agent": "claude-code", "agents": agents_of(a),
+                                     "standard": False,
                                      "name": str(a.get("name") or label(a))} for a in items], rev
         for a in items:
             if a.get("state") == "listing" and (a["id"], str(a.get("sealed"))) not in self._asked:

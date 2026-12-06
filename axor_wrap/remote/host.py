@@ -52,7 +52,7 @@ CHAT_BYTES = 300_000
 # the plane keeps who is paired in memory: say it again now and then, so a
 # plane that restarted learns it without waiting for the set to change
 DEVICES_EVERY_S = 300.0
-AGENT_BINARIES = {"claude-code": "claude", "codex": "codex"}
+AGENT_BINARIES = {"claude-code": "claude", "codex": "codex", "qwen-code": "qwen"}
 # a session's git from the phone (remote/changes.py): each act as its chat line
 # names it; `changes` only reads
 GIT_KINDS = {"changes": "", "commit": "Commit", "pr": "Pull request",
@@ -222,11 +222,13 @@ class Host:
                 # the backend it really talks to: a provider's name (its base
                 # URL is a preset's), and the model its transcript says
                 "provider": providers.name_of(ins.get("base_url", "")) if agent == "claude-code"
+                else providers.name_of(ins.get("openai_base_url", "")) if agent == "qwen-code"
                 else "",
                 # its provider's id and region: the data-residency label
-                **(dict(zip(("provider_id", "region"), providers.of_base(ins.get("base_url", "")),
-                            strict=True)) if agent == "claude-code" else {}),
-                "model": self._model(sid, rec.get("transcript_path", ""), ins)
+                **(dict(zip(("provider_id", "region"), providers.of_base(
+                    ins.get("openai_base_url" if agent == "qwen-code" else "base_url", ""),
+                    str(agent)), strict=True)) if agent in ("claude-code", "qwen-code") else {}),
+                "model": self._model(sid, rec.get("transcript_path", ""), ins, agent)
                 if prof is not None else "",
                 "_notify": prof.get("notify") if prof else None,
                 "status": rec.get("status") or "unknown",
@@ -254,14 +256,16 @@ class Host:
             self._accounts = (now, self._load_accounts())
         return self._accounts[1] + providers.PLANE.accounts()
 
-    def _model(self, sid: str, transcript: str, ins: dict[str, str]) -> str:
+    def _model(self, sid: str, transcript: str, ins: dict[str, str],
+               agent: str = "claude-code") -> str:
         """The model a session talks to: the last its transcript names
         (``message.model``), else the one its environment asked for."""
         now = self._clock()
         seen = self._models.get(sid)
         if seen is not None and now - seen[0] <= TOPIC_TTL_S:
             return seen[1]
-        found = (transcript_mod.model(transcript) if transcript else "") or ins.get("model", "")
+        found = (transcript_mod.model(transcript) if transcript else "") or ins.get(
+            "openai_model" if agent == "qwen-code" else "model", "")
         self._models[sid] = (now, found)
         return found
 
@@ -594,17 +598,17 @@ class Host:
             account = accounts_mod.by_id(str(command["account"]), str(agent), self.accounts())
             # a provider's key rides to the terminal still sealed: opened by
             # the process that becomes the agent, never in a command line
-            prof = {"env": providers.launch_env(account, self.machine) if account.get("provider")
-                    else accounts_mod.spawn_env(account)}
+            prof = {"env": providers.launch_env(account, self.machine, str(agent))
+                    if account.get("provider") else accounts_mod.spawn_env(account, str(agent))}
         else:
             prof = profiles.by_name(command.get("profile"), self._load_profiles())
             if prof is None:
                 raise ValueError(f"no profile named {command.get('profile')!r} on this machine")
             account = {"agent": agent}
-        if agent == "claude-code":
+        if agent in ("claude-code", "qwen-code"):
             # the provider it would talk to, as the team's policy allows it
-            found = providers.of_base((prof.get("env") or {}).get("ANTHROPIC_BASE_URL", "")) \
-                if not account.get("provider") else providers.of_account(account)
+            found = providers.of_env(prof.get("env") or {}, str(agent)) \
+                if not account.get("provider") else providers.of_account(account, str(agent))
             why = providers.refusal(providers.PLANE.policy(), *found) if found else None
             if why:
                 raise ValueError(f"{why} — pick another account")
@@ -613,6 +617,13 @@ class Host:
             # it goes to the agent as an argument: no flags from the phone
             raise ValueError("a prompt may not start with '-' (it would be read as a flag)")
         argv = [binary] + ([prompt] if prompt else [])
+        if agent == "qwen-code" and prompt:
+            # Qwen Code runs a bare prompt once and exits; -i keeps it open
+            argv = [binary, "-i", prompt]
+        if agent == "qwen-code" and providers.OPENAI_URL in prof["env"]:
+            # a provider account: its OpenAI-compatible endpoint, whatever
+            # sign-in the person's own Qwen Code settings chose
+            argv[1:1] = ["--auth-type", "openai"]
         with self._lock:
             recent, panes = list(self.recent), list(self.panes.values())
         asked = command.get("terminal") if isinstance(command.get("terminal"), str) else None

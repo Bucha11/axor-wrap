@@ -3,9 +3,12 @@
 Claude Code: ``.claude/settings.json`` in the project (``--user``:
 ``~/.claude/settings.json``). Codex: ``.codex/hooks.json`` (``--user``:
 ``~/.codex/hooks.json``) — Codex runs a project or changed hook only after it is
-reviewed and trusted with ``/hooks``. A second account's folder (a
-``CLAUDE_CONFIG_DIR``, a ``CODEX_HOME``; axor_wrap.remote.accounts) gets the same
-hooks in its own ``settings.json`` / ``hooks.json``.
+reviewed and trusted with ``/hooks``. Qwen Code: ``.qwen/settings.json``
+(``--user``: ``~/.qwen/settings.json``) — Qwen Code runs a project's hooks only
+after its owner approves them at its next start; the user's own run as they
+are. A second account's folder (a ``CLAUDE_CONFIG_DIR``, a ``CODEX_HOME``, a
+``QWEN_HOME``; axor_wrap.remote.accounts) gets the same hooks in its own
+``settings.json`` / ``hooks.json``.
 
 Idempotent: an existing axor hook is replaced, every other hook is kept.
 """
@@ -19,7 +22,9 @@ from pathlib import Path
 
 from axor_wrap.windows import IS_WINDOWS, command_word
 
-AGENTS = ("claude-code", "codex")
+AGENTS = ("claude-code", "codex", "qwen-code")
+# the command each agent CLI is started by
+BINARIES = {"claude-code": "claude", "codex": "codex", "qwen-code": "qwen"}
 EVENTS = ("PreToolUse", "PostToolUse", "UserPromptSubmit", "Stop", "SessionEnd")
 # events that filter on a tool name take a matcher
 _TOOL_EVENTS = ("PreToolUse", "PostToolUse", "PostToolUseFailure")
@@ -34,10 +39,10 @@ def events_for(agent: str) -> tuple[str, ...]:
     first prompt; elsewhere the first tool call does it. SubagentStart / Stop
     draw a subagent (Claude Code's Agent tool) as a branch of its session.
     Notification tells the owner's phone a session is asking for a permission
-    (axor_wrap.remote)."""
+    (axor_wrap.remote). Qwen Code has every one of these, by the same names."""
     return EVENTS + ("PostToolUseFailure", "SessionStart", "SubagentStart", "SubagentStop",
                      "Notification") \
-        if agent == "claude-code" else EVENTS
+        if agent in ("claude-code", "qwen-code") else EVENTS
 _MARK = "axor_wrap.cli hook"
 
 
@@ -53,14 +58,16 @@ def hook_command(agent: str) -> str:
 
 def config_path(agent: str, project: Path, user: bool, config_dir: Path | None = None) -> Path:
     """``config_dir``: another account's folder (a CLAUDE_CONFIG_DIR, a
-    CODEX_HOME — axor_wrap.remote.accounts), user-wide like ``--user``."""
+    CODEX_HOME, a QWEN_HOME — axor_wrap.remote.accounts), user-wide like ``--user``."""
     home = Path.home()
     if config_dir is not None and agent in AGENTS:
-        return config_dir / ("settings.json" if agent == "claude-code" else "hooks.json")
+        return config_dir / ("hooks.json" if agent == "codex" else "settings.json")
     if agent == "claude-code":
         return (home if user else project) / ".claude" / "settings.json"
     if agent == "codex":
         return (home if user else project) / ".codex" / "hooks.json"
+    if agent == "qwen-code":
+        return (home if user else project) / ".qwen" / "settings.json"
     raise ValueError(f"unknown agent {agent!r}")
 
 
@@ -115,7 +122,7 @@ def has_hooks(agent: str, project: Path, *, user: bool = False,
 
 
 def agent_on_path(agent: str) -> bool:
-    return shutil.which("claude" if agent == "claude-code" else "codex") is not None
+    return shutil.which(BINARIES[agent]) is not None
 
 
 # ── axor_pair: the MCP server agents of a pair write to each other through ────
@@ -134,12 +141,16 @@ def mcp_config_path(agent: str, project: Path, user: bool,
     home = Path.home()
     if config_dir is not None and agent in AGENTS:
         # with CLAUDE_CONFIG_DIR set, Claude Code keeps .claude.json in it
-        return config_dir / (".claude.json" if agent == "claude-code" else "config.toml")
+        return config_dir / {"claude-code": ".claude.json", "codex": "config.toml"}.get(
+            agent, "settings.json")
     if agent == "claude-code":
         # user scope lives in ~/.claude.json; a project's servers in .mcp.json
         return home / ".claude.json" if user else project / ".mcp.json"
     if agent == "codex":
         return (home if user else project) / ".codex" / "config.toml"
+    if agent == "qwen-code":
+        # Qwen Code: mcpServers in the same settings.json as its hooks
+        return (home if user else project) / ".qwen" / "settings.json"
     raise ValueError(f"unknown agent {agent!r}")
 
 
@@ -160,10 +171,11 @@ def install_mcp(agent: str, project: Path, *, user: bool = False,
     path = mcp_config_path(agent, project, user, config_dir)
     command, args = mcp_command()
     path.parent.mkdir(parents=True, exist_ok=True)
-    if agent == "claude-code":
+    if agent in ("claude-code", "qwen-code"):
         data = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
         data.setdefault("mcpServers", {})[MCP_NAME] = {
-            "type": "stdio", "command": command, "args": args}
+            "type": "stdio", "command": command, "args": args} if agent == "claude-code" \
+            else {"command": command, "args": args}
         path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
         return path
     text = _strip_toml_block(path.read_text(encoding="utf-8")) if path.exists() else ""
@@ -181,7 +193,7 @@ def uninstall_mcp(agent: str, project: Path, *, user: bool = False) -> Path | No
     path = mcp_config_path(agent, project, user)
     if not path.exists():
         return None
-    if agent == "claude-code":
+    if agent in ("claude-code", "qwen-code"):
         data = json.loads(path.read_text(encoding="utf-8"))
         servers = data.get("mcpServers") or {}
         if MCP_NAME not in servers:
