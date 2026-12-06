@@ -31,6 +31,10 @@
 
 ### Fixed
 
+- **A team runner that runs as root in a container runs its jobs again.** The clean
+  job environment dropped `IS_SANDBOX`, and Claude Code refuses to run as root
+  without it: every job ended at once with "cannot be used with root/sudo
+  privileges". It passes now (it is no secret).
 - **"Allow once" is taken only for a call this session asked about.** An allow
   for a call the sidecar never refused and asked about, or for another tool or
   rule than it asked for, is ignored and nothing is let through.
