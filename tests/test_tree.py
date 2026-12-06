@@ -385,3 +385,23 @@ async def test_a_node_whose_agent_is_out_of_quota_runs_on_its_fallback(
     assert notes == ["read: codex was out of quota → read by claude-code"] * 5
     runs = snapshots[-1]["nodes"]["read"]["runs"]
     assert [r.get("fallback") for r in runs] == ["codex was out of quota → read by claude-code"] * 5
+
+
+async def test_a_tree_whose_agents_never_ran_has_no_answer_from_them(workspace) -> None:
+    """Every node's agent exited 1 at once, saying only why on stderr (Claude
+    Code refusing to run as root): no run is an answer, each failed with
+    what its agent said last — never an item headed "[claude-code exited 1 …]"."""
+    refuse = [sys.executable, "-c",
+              "import sys; sys.stderr.write('Error: --dangerously-skip-permissions cannot be "
+              "used with root/sudo privileges for security reasons\\n'); sys.exit(1)"]
+    tree = spec()
+    for node in tree.nodes:
+        node.command = refuse
+    run = await run_tree(tree, workspace)
+    every = [o for outs in run.report["nodes"].values() for o in outs]
+    assert every and not [o for o in every if o["status"] == "ok"]
+    assert [o["status"] for o in run.report["nodes"]["plan"]] == ["failed"]
+    reason = run.report["nodes"]["plan"][0]["reason"]
+    assert reason.startswith("claude-code/claude-fable-5-2 exited 1: ")
+    assert "cannot be used with root/sudo privileges" in reason
+    assert not run.store.items

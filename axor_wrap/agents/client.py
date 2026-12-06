@@ -61,7 +61,10 @@ def _start_sidecar(root: str, path: str) -> None:
     # with the workspace as cwd, where the package is usually not importable
     package_parent = str(Path(__file__).resolve().parents[2])
     # it outlives the job that started it: never with a secret issued to one
+    # (the job's own key to the plane among them), nor the job's mark — it is
+    # not the job's, and stopping the job's processes must not stop it
     env = issued.without(dict(os.environ))
+    env.pop("AXOR_JOB", None)
     env["PYTHONPATH"] = os.pathsep.join(
         p for p in (package_parent, env.get("PYTHONPATH", "")) if p)
     with open(log, "ab") as out:

@@ -253,19 +253,56 @@ def test_a_tree_job_the_worker_would_not_run_fails_said_so(tmp_path: Path, nodes
     assert done["state"] == "failed" and why in done["error"]
 
 
-def test_a_tree_failing_a_node_ends_the_job_failed(tmp_path: Path,
-                                                    monkeypatch: pytest.MonkeyPatch) -> None:
+ONE_FAMILY = {"task": "t", "nodes": {"plan": {"agent": "claude-code", "out": "plan"},
+                                     "impl": {"agent": "claude-code"}}}
+ROOT = ("claude-code exited 1: Error: --dangerously-skip-permissions cannot be used with "
+        "root/sudo privileges for security reasons")
+
+
+def test_a_tree_some_of_whose_steps_failed_ends_failed_saying_which(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     from axor_wrap.agents import tree
 
     async def run_tree(spec, workspace, **_):  # noqa: ANN001, ANN202
         return tree.TreeRun("t", {"nodes": {"plan": [{"status": "ok"}],
-                                            "impl": [{"status": "error"}]}}, [])
+                                            "impl": [{"status": "failed", "reason": ROOT}]}}, [])
 
     monkeypatch.setattr(tree, "run_tree", run_tree)
-    one_family = {"task": "t", "nodes": {"plan": {"agent": "claude-code", "out": "plan"},
-                                         "impl": {"agent": "claude-code"}}}
-    with pytest.raises(w.Said, match="impl"):
-        w.run_tree_job({"spec": one_family}, tmp_path, "https://plane.test", "k")
+    notes: list[str] = []
+    results: list[dict] = []
+    with pytest.raises(w.Said, match="Not every step finished: impl: "):
+        w.run_tree_job({"spec": ONE_FAMILY}, tmp_path, "https://plane.test", "k",
+                       on_note=notes.append, on_result=results.append)
+    # what the tree did is still kept, and the note says which step failed
+    line = f"not every step finished — impl: {ROOT}"
+    assert notes == [line] and line in results[0]["notes"]
+
+
+def test_a_tree_where_no_agent_did_any_work_ends_failed_with_what_it_said(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Every node's Claude Code exited 1 at once (as root): the job is not
+    done — its error names the agent and what it said last."""
+    from axor_wrap.agents import tree
+
+    async def run_tree(spec, workspace, **_):  # noqa: ANN001, ANN202
+        return tree.TreeRun("t", {"nodes": {
+            "plan": [{"status": "failed", "reason": ROOT}],
+            "impl": [{"status": "denied", "reason": "carrier gate: untrusted"}]}}, [])
+
+    monkeypatch.setattr(tree, "run_tree", run_tree)
+    monkeypatch.setattr(tree, "_fetch_entitlements", lambda url, key: {"agent_families": None})
+    notes: list[str] = []
+    results: list[dict] = []
+    with pytest.raises(w.Said, match="No step of the tree did any work") as said:
+        w.run_tree_job({"spec": ONE_FAMILY}, tmp_path, "https://plane.test", "k",
+                       on_note=notes.append, on_result=results.append)
+    assert ROOT in str(said.value) and not notes and results
+    plane = FakePlane([{**TREE_JOB, "spec": ONE_FAMILY}])
+    worker = _worker(plane, None, tmp_path)
+    worker.loop(once=True)
+    (done,) = plane.completed
+    assert done["state"] == "failed" and "claude-code exited 1" in done["error"]
+    assert "root/sudo privileges" in done["error"]
 
 
 def test_a_job_of_a_kind_it_does_not_run_is_left_queued(tmp_path: Path) -> None:
@@ -592,7 +629,7 @@ def test_a_skill_try_job_runs_the_dry_run_and_posts_what_it_did(
     ok, failed = plane.completed
     assert ok["state"] == "done" and ok["result"]["node_id"] == "skill-try.x"
     assert ok["result"]["answer"] == "did it" and "summary" in ok["result"]["check"]
-    assert failed["state"] == "failed" and failed["error"] == "the agent exited 1"
+    assert failed["state"] == "failed" and failed["error"] == "Claude Code exited 1: did it"
     assert failed["result"]["returncode"] == 1
 
 
@@ -665,6 +702,36 @@ def test_a_check_where_no_run_reached_the_agent_is_not_posted(
     monkeypatch.setattr(cli, "post_to_plane", lambda *a: pytest.fail("posted"))
     with pytest.raises(RuntimeError, match="no run reached the agent.*Not logged in"):
         w.run_setup_health(HEALTH_JOB, tmp_path, lambda r: None, "https://plane.test", "k")
+
+
+def test_a_skill_eval_where_no_run_reached_the_agent_is_not_posted(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Every trial's agent exited at once: posted, the report would say the
+    skill does not help. The job fails, naming the agent and what it said."""
+    pytest.importorskip("axor_eval.skills")
+    from types import SimpleNamespace
+
+    from axor_eval.skills import __main__ as cli
+    from axor_eval.skills import report, runner, spec
+
+    monkeypatch.setattr(spec, "load_spec", lambda path: SimpleNamespace(
+        tasks=["t"], trials=2, arms=["with", "without"]))
+    error = "agent exited 1: --dangerously-skip-permissions cannot be used with root/sudo"
+
+    def run_eval(spec, *, on_trial):  # noqa: ANN001, ANN202
+        trials = [SimpleNamespace(solved=False, task="t", arm=a, error=error)
+                  for a in ("with", "without")]
+        for t in trials:
+            on_trial(t)
+        return trials
+
+    monkeypatch.setattr(runner, "run_eval", run_eval)
+    monkeypatch.setattr(report, "to_json", lambda spec, results: {})
+    monkeypatch.setattr(cli, "post_to_plane", lambda *a: pytest.fail("posted"))
+    seen: list = []
+    with pytest.raises(RuntimeError, match="no run reached the agent.*Claude Code: agent exited 1"):
+        w.run_skill_eval(JOB, tmp_path, seen.append, "https://plane.test", "k")
+    assert len(seen) == 2
 
 
 # ── whose account a job's agents run under ───────────────────────────────────
