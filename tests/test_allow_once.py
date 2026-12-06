@@ -247,7 +247,9 @@ def test_a_command_built_from_a_web_page_is_asked_and_allowed_once(monkeypatch, 
     assert link.asks == [{"tool": "bash", "args_hash": call_key("bash", {"command": FROM_PAGE}),
                           "detail": FROM_PAGE, "rule": "outside_text",
                           "rule_what": "is built from text that came from outside",
-                          "sources": ["web"]}]
+                          "sources": ["web"],
+                          # the one site its session read: the plane may offer to trust it
+                          "hosts": ["docs.example"]}]
     # the refused call is shipped marked as asked: the plane's ask push
     # replaces its "a call was refused" one
     refused = [ln for ln in link.shipped if ln.get("verdict") == "deny"]

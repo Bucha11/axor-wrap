@@ -359,6 +359,16 @@ class _Handler(BaseHTTPRequestHandler):
         self._send(404, {"error": "not found"})
 
     def do_POST(self) -> None:  # noqa: N802
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            length = -1
+        # the body is read before any answer, a refusal too: closing with it
+        # unread makes Windows reset the connection, and the caller never
+        # reads the refusal
+        raw = self.rfile.read(length) if 0 <= length <= MAX_BODY else b""
+        if not 0 <= length <= MAX_BODY:
+            self.close_connection = True
         if self._refuse():
             return
         if self.headers.get("Content-Type", "").split(";")[0].strip().lower() \
@@ -366,15 +376,11 @@ class _Handler(BaseHTTPRequestHandler):
             # JSON only: a form post from another page would skip the preflight
             self._send(415, {"error": "JSON only"})
             return
-        try:
-            length = int(self.headers.get("Content-Length") or 0)
-        except ValueError:
-            length = -1
         if not 0 <= length <= MAX_BODY:
             self._send(413, {"error": "too big"})
             return
         try:
-            body = json.loads(self.rfile.read(length) or b"{}")
+            body = json.loads(raw or b"{}")
         except ValueError:
             body = None
         if not isinstance(body, dict):

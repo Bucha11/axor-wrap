@@ -313,6 +313,9 @@ class _Session:
     # check), and the untrusted sources its results came from
     executed: list = field(default_factory=list)
     sources: set = field(default_factory=set)
+    # the hosts of the pages it read (web_fetch, not a trusted source): what an
+    # outside-text refusal names, so the plane can suggest trusting one
+    read_hosts: set = field(default_factory=set)
     last_seen: float = field(default_factory=time.time)
     notes_asked: float = 0.0       # when the plane was last asked for pair notes
     transcript_pos: int = -1       # where the agent's transcript was last read
@@ -857,6 +860,8 @@ class Sidecar:
                 sources = []
             ask = {"tool": tool, "args_hash": key, "detail": detail, "rule": rule_id,
                    "rule_what": what[:255], "sources": sources,
+                   **({"hosts": sorted(session.read_hosts)[:5]}
+                      if rule_id == "outside_text" and session.read_hosts else {}),
                    # a job's call: the plane asks the runner's on-call
                    **({"job": session.job} if session.job else {})}
             post = getattr(link.connector, "post_ask", None)
@@ -1150,11 +1155,19 @@ class Sidecar:
         allowed = (rules.allowed_rules(self.root, runner=runner) - rules.refused_rules(self.root)
                    if team is None else team[0])
         rule = rules.check_call(tool, args, self.root, allowed)
-        excepted = (rules.excepted(rule, tool, args, self.root, rules.team_exceptions(policy))
-                    if rule is not None and team is not None else None)
-        if excepted is not None:
-            # the admin let exactly this through, for the team
-            rule = None
+        # the admin let exactly this through one rule, for the team — the
+        # call is then checked against the rest (an exception for sending to
+        # the team's stand does not let the same line read a secret)
+        excepted = None
+        exceptions = rules.team_exceptions(policy) if team is not None else []
+        while rule is not None and exceptions:
+            hit = rules.excepted(rule, tool, args, self.root, exceptions)
+            if hit is None:
+                break
+            excepted, allowed = hit, set(allowed) | {rule.id}
+            rule = rules.check_call(tool, args, self.root, allowed)
+        if rule is not None:
+            excepted = None
         once = None
         if rule is not None and enforce:
             # the developer allowed exactly this call once, from their phone
@@ -1229,7 +1242,7 @@ class Sidecar:
                                                 "rule": once.get("rule", "")}}
         elif excepted is not None:
             record.allowed_by = {"exception": {k: excepted[k] for k in
-                                               ("rule", "path", "command") if excepted.get(k)}}
+                                               ("rule", "path", "command", "host") if excepted.get(k)}}
         elif trusted:
             record.allowed_by = {"trusted_source": trusted}
         session.pending[event.tool_use_id or f"{event.tool}:{len(session.pending)}"] = (
@@ -1322,6 +1335,15 @@ class Sidecar:
             session.executed.append((tool, args))
             if tool == "web_fetch" and len(self.fetched) < 10_000:
                 self.fetched.add(str(args.get("url", "")))
+            if tool == "web_fetch" and len(session.read_hosts) < 50:
+                from urllib.parse import urlsplit
+
+                try:
+                    host = (urlsplit(str(args.get("url", ""))).hostname or "").lower()
+                except ValueError:
+                    host = ""
+                if host:
+                    session.read_hosts.add(host)
             if tool in taxonomy.UNTRUSTED_SOURCES:
                 session.sources.add("mcp" if tool == "mcp_tool" else "web")
         if tool == "bash":
