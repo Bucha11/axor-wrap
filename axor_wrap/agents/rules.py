@@ -549,10 +549,116 @@ def _norm(command: str) -> str:
     return " ".join(command.split())
 
 
+# per tool: the options that take a value (not where it sends), the options
+# whose value is another place it talks to, and those that read places from
+# somewhere this line does not show — anything else read as a place it sends to
+_TAKES = {
+    "curl": frozenset((
+        "-d", "--data", "--data-binary", "--data-raw", "--data-urlencode", "--data-ascii",
+        "--json", "-F", "--form", "--form-string", "-H", "--header", "-X", "--request",
+        "-o", "--output", "-T", "--upload-file", "-u", "--user", "-A", "--user-agent",
+        "-e", "--referer", "-b", "--cookie", "-c", "--cookie-jar", "--connect-timeout",
+        "-m", "--max-time", "-w", "--write-out", "--cacert", "--cert", "--key", "-E",
+        "--retry", "--retry-delay", "--oauth2-bearer", "--limit-rate", "-r", "--range",
+        "-t", "--telnet-option", "-z", "--time-cond", "--max-filesize", "-Y", "-y")),
+    "wget": frozenset((
+        "-O", "--output-document", "-o", "--output-file", "-a", "--append-output",
+        "--post-file", "--post-data", "--body-file", "--body-data", "--method",
+        "--header", "-U", "--user-agent", "-t", "--tries", "-T", "--timeout",
+        "--user", "--password", "-P", "--directory-prefix", "-w", "--wait",
+        "-l", "--level", "--limit-rate", "--referer")),
+}
+_WHERE = {"curl": frozenset(("-x", "--proxy", "--preproxy", "--resolve", "--connect-to")),
+          "wget": frozenset()}
+_UNKNOWABLE = {"curl": frozenset(("-K", "--config", "-:", "--next")),
+               "wget": frozenset(("-i", "--input-file", "-e", "--execute", "-r",
+                                  "--recursive", "-m", "--mirror", "-B", "--base"))}
+_URL_HOST = re.compile(r"^[a-z][a-z0-9+.-]*://(?:[^/@\s]*@)?([^/:?#\s]+)", re.I)
+_COPY_HOST = re.compile(r"^(?:[\w.-]+@)?([\w-]+(?:\.[\w-]+)+):")
+
+
+def _url_host(word: str) -> str | None:
+    """The host a URL (or curl's bare host/path) names, or None."""
+    m = _URL_HOST.match(word)
+    if m:
+        return m.group(1).lower()
+    m = re.match(r"^([\w-]+(?:\.[\w-]+)+)(?::\d+)?(?:/|$)", word)
+    return m.group(1).lower() if m else None
+
+
+def send_hosts(command: str) -> set[str] | None:
+    """Every host a shell line that sends out talks to — None when that cannot
+    be told for sure (netcat, a variable or a substitution in place of a
+    place, a config or input file of URLs): then no host exception applies."""
+    if NET_PIPE.search(command) or "$" in command or "`" in command:
+        return None
+    hosts: set[str] = set()
+    for words in _chunks(command):
+        words = _unwrap(words)
+        head = (words[0].rsplit("/", 1)[-1] if words else "").lower()
+        if head in ("curl", "wget"):
+            rest = iter(words[1:])
+            for w in rest:
+                name = w.split("=", 1)[0] if w.startswith("--") else w
+                if name in _UNKNOWABLE[head]:
+                    return None
+                if name in _WHERE[head]:
+                    target = w.split("=", 1)[1] if "=" in w and w.startswith("--") \
+                        else next(rest, "")
+                    host = _url_host(target) or _url_host(f"http://{target}")
+                    if host is None:
+                        return None
+                    hosts.add(host)
+                elif name in _TAKES[head]:
+                    if not (w.startswith("--") and "=" in w):
+                        next(rest, None)
+                elif w.startswith("-"):
+                    continue
+                else:
+                    host = _url_host(w)
+                    if host is None:
+                        return None           # a place curl reads that is not a host
+                    hosts.add(host)
+        elif head in ("scp", "rsync"):
+            hosts |= {m.group(1).lower() for w in words[1:] if (m := _COPY_HOST.match(w))}
+        elif head == "sftp":
+            return None                       # its places are in a batch or a prompt
+        elif re.search(rf"^{_FETCH}", head, re.I):
+            return None                       # PowerShell's: not read here
+    return hosts or None
+
+
+_SENT_FILE = frozenset(("-T", "--upload-file", "--post-file", "--body-file"))
+
+
+def _sends_a_secret(command: str) -> bool:
+    """A line that uploads a secret file (``-d @.env``, ``-T id_rsa``): no
+    host is trusted with that — the secrets rule reads such a file by name."""
+    for words in _chunks(command):
+        files = [w.split("@", 1)[1] for w in words if "@" in w and not w.startswith(("http", "-"))
+                 and (w.startswith("@") or "=@" in w)]
+        files += [b for a, b in zip(words, words[1:]) if a in _SENT_FILE]
+        files += [w.split("=", 1)[1] for w in words if "=" in w and w.split("=", 1)[0] in _SENT_FILE]
+        files += [w for w in words[1:] if not w.startswith("-") and ":" not in w] \
+            if words and words[0].rsplit("/", 1)[-1] in ("scp", "rsync") else []
+        if any(_secret_path(_slash(f)) or DOTENV.search(_slash(f).rsplit("/", 1)[-1])
+               for f in files if f):
+            return True
+    return False
+
+
+def host_matches(host: str, entry: str) -> bool:
+    entry = entry.strip().lower()
+    if entry.startswith("*."):
+        return host == entry[2:] or host.endswith(entry[1:])
+    return host == entry
+
+
 def excepted(rule: Rule, tool: str, args: dict, root: str, exceptions: list[dict]) -> dict | None:
     """The team's exception that lets this one call through ``rule``, if any.
     A path matches relative to the repository (or as written); a command
-    matches whole, spaces folded — a glob, never a substring."""
+    matches whole, spaces folded — a glob, never a substring; a host (sends
+    out only) matches when every place the line sends to is that host."""
     from fnmatch import fnmatchcase
 
     path = str(args.get("path") or "")
@@ -570,6 +676,13 @@ def excepted(rule: Rule, tool: str, args: dict, root: str, exceptions: list[dict
             return e
         if e.get("command") and command and fnmatchcase(command, _norm(str(e["command"]))):
             return e
+    hosts_ = [e for e in exceptions if e.get("rule") == rule.id == "sends_out" and e.get("host")]
+    if hosts_ and command and not _sends_a_secret(command):
+        sent_to = send_hosts(command)
+        if sent_to:
+            for e in hosts_:
+                if all(host_matches(h, str(e["host"])) for h in sent_to):
+                    return e
     return None
 
 

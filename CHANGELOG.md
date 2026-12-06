@@ -4,6 +4,8 @@
 
 ### Added
 
+- **A host exception for sends_out.** The team's policy can let a line through `sends_out` by host (`{"rule": "sends_out", "host": "stand.acme.dev"}`, `*.preview.acme.dev`, an IP): every place the line sends to — curl's and wget's URLs and proxies, scp's and rsync's `host:` — must be that host. A line whose places cannot be told (netcat, a variable or a substitution in place of an address, a config or input file of URLs, sftp, PowerShell) and a line that uploads a secret file (`-d @.env`, `-T id_rsa`) get no host exception.
+- **An outside-text ask names the hosts its session read pages from** (`hosts`), so the plane can offer to trust the one site the text came from.
 - **Provider accounts: Claude Code on DeepSeek, Kimi, Qwen, GLM, MiniMax,
   MiMo, StepFun, OpenRouter, Ollama or a custom Anthropic-compatible URL.**
   `axor_wrap.remote.providers` is the one table of presets (id, name, region,
@@ -58,6 +60,10 @@
   admin compares the two before accepting a new one.
 
 ### Fixed
+
+- **The laptop's local pairing server answers a refused POST on Windows.** It read the body only after deciding, so a refusal (wrong page, wrong host, not JSON) closed the connection with the body unread and Windows reset it before the caller read the answer. The body (up to its 4 KB cap) is read first now.
+
+- **An exception for one rule no longer lets a call past the rules after it.** Excepted from one rule, the call is checked against the rest: an exception for sending to the team's stand does not let the same line start a cron job.
 
 - **A job whose agent never ran no longer ends "done".** An agent that exits
   with an error and prints nothing else (e.g. Claude Code refusing to run as
