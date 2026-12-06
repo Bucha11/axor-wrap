@@ -30,7 +30,7 @@ from typing import Any
 from axor_wrap.remote import accounts as accounts_mod
 from axor_wrap.remote import devices as devices_mod
 from axor_wrap.remote import changes as changes_mod
-from axor_wrap.remote import e2e, profiles, prompts, registry, spawn, terminal
+from axor_wrap.remote import e2e, profiles, prompts, providers, registry, spawn, terminal
 from axor_wrap.remote import transcript as transcript_mod
 from axor_wrap.remote.transcript import Reader
 from axor_wrap.windows import host_name, machine_traits
@@ -104,6 +104,7 @@ class Host:
         self.inbox_after = 0
         self._alive: dict[terminal.Pane, tuple[float, bool]] = {}
         self._topics: dict[str, tuple[float, str]] = {}     # session id -> (when, topic)
+        self._models: dict[str, tuple[float, str]] = {}     # session id -> (when, model)
         self.spawner = spawner or spawn.Spawner(self.backends)
         # (pane, anchors) of the sessions here, most recently used first
         self.recent: list[tuple[terminal.Pane | None, dict[str, str]]] = []
@@ -138,6 +139,8 @@ class Host:
         self._sleep: Callable[[float], None] = time.sleep
         self._local_minutes: Callable[[], int] = lambda: (
             time.localtime().tm_hour * 60 + time.localtime().tm_min)
+        # provider accounts (DeepSeek, Kimi, …): the plane holds them sealed to this machine
+        providers.PLANE.configure(http, self.machine, self.host_key.private)
 
     # ── the plane ────────────────────────────────────────────────────────────
     def running(self) -> int:
@@ -148,11 +151,17 @@ class Host:
         if self._beat is not None:
             self._beat(sessions=self.running())   # the daemon: the worker's, naming its jobs
             return
-        self.http("POST", "/v1/machines/heartbeat", {
+        try:
+            seal_key = self.host_key.public_b64()
+        except (ImportError, RuntimeError, OSError, ValueError):
+            seal_key = ""
+        answer = self.http("POST", "/v1/machines/heartbeat", {
             "machine_id": self.machine, "host": host_name()[:120], "repo": "",
             "sessions": self.running(),
             "agents": [a for a, b in AGENT_BINARIES.items() if _which(b)],
-            "accounts": accounts_mod.report(), **machine_traits()})
+            "accounts": accounts_mod.report(), "seal_key": seal_key,
+            "providers": providers.public(), **machine_traits()})
+        providers.PLANE.on_heartbeat(answer)
 
     def post(self, frames: list[dict[str, Any]]) -> None:
         """In requests of at most MAX_FRAMES frames and BATCH_BYTES bytes."""
@@ -214,6 +223,12 @@ class Host:
                 "profile": prof["name"] if prof else None,
                 "profile_color": prof["color"] if prof else None,
                 "account": accounts_mod.of_session(agent, ins, accounts),
+                # the backend it really talks to: a provider's name (its base
+                # URL is a preset's), and the model its transcript says
+                "provider": providers.name_of(ins.get("base_url", "")) if agent == "claude-code"
+                else "",
+                "model": self._model(sid, rec.get("transcript_path", ""), ins)
+                if prof is not None else "",
                 "_notify": prof.get("notify") if prof else None,
                 "status": rec.get("status") or "unknown",
                 "last_tool": rec.get("last_tool", ""),
@@ -238,7 +253,18 @@ class Host:
         now = self._clock()
         if self._accounts is None or now - self._accounts[0] > ACCOUNTS_S:
             self._accounts = (now, self._load_accounts())
-        return self._accounts[1]
+        return self._accounts[1] + providers.PLANE.accounts()
+
+    def _model(self, sid: str, transcript: str, ins: dict[str, str]) -> str:
+        """The model a session talks to: the last its transcript names
+        (``message.model``), else the one its environment asked for."""
+        now = self._clock()
+        seen = self._models.get(sid)
+        if seen is not None and now - seen[0] <= TOPIC_TTL_S:
+            return seen[1]
+        found = (transcript_mod.model(transcript) if transcript else "") or ins.get("model", "")
+        self._models[sid] = (now, found)
+        return found
 
     def _topic(self, sid: str, agent: str, pane: terminal.Pane | None, transcript: str) -> str:
         """What tells a session from another in the same folder: its pane's
@@ -567,7 +593,10 @@ class Host:
             # the account chosen in New session: its own folder, by id
             self._accounts = None           # one made a moment ago counts
             account = accounts_mod.by_id(str(command["account"]), str(agent), self.accounts())
-            prof = {"env": accounts_mod.spawn_env(account)}
+            # a provider's key rides to the terminal still sealed: opened by
+            # the process that becomes the agent, never in a command line
+            prof = {"env": providers.launch_env(account, self.machine) if account.get("provider")
+                    else accounts_mod.spawn_env(account)}
         else:
             prof = profiles.by_name(command.get("profile"), self._load_profiles())
             if prof is None:

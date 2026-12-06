@@ -57,6 +57,7 @@ def main(argv: list[str] | None = None) -> int:
         "service": _cmd_service,
         "host": _cmd_host,
         "session": _cmd_session,
+        "provider-exec": _cmd_provider_exec,
     }[args.command]
     return handler(args)
 
@@ -122,6 +123,10 @@ def _build_parser() -> argparse.ArgumentParser:
     p_session.add_argument("agent", choices=["claude-code", "codex"])
     p_session.add_argument("args", nargs=argparse.REMAINDER,
                            help="passed to the agent unchanged")
+    p_pexec = sub.add_parser("provider-exec", help="(internal) open a provider account's sealed "
+                                                   "key, then become the agent")
+    p_pexec.add_argument("agent", choices=["claude-code", "codex"])
+    p_pexec.add_argument("args", nargs=argparse.REMAINDER, help="passed to the agent unchanged")
 
     # coding-agent CLIs (axor_wrap.agents)
     p_hook = sub.add_parser("hook", help="hook command run by a coding-agent CLI (reads stdin)")
@@ -434,6 +439,13 @@ def _print_skill_report(report: dict) -> None:
         print(f"     {f['axor']}")
     if not report["findings"]:
         print("nothing here asks the agent to run, fetch, send or change anything")
+
+
+def _cmd_provider_exec(args: argparse.Namespace) -> int:
+    from axor_wrap.remote import session
+
+    rest = args.args[1:] if args.args[:1] == ["--"] else args.args
+    return session.provider_exec(args.agent, rest)
 
 
 def _cmd_session(args: argparse.Namespace) -> int:

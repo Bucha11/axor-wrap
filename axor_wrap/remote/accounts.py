@@ -19,6 +19,12 @@ skills in its skills folder — never a path, a key or an email. A session belon
 (``claude_config_dir`` / ``codex_home``, axor_wrap.remote.profiles.inputs); a
 new session from the phone names an account by id and starts with that
 account's folder (none for the agent's own: no override).
+
+A provider account (axor_wrap.remote.providers: DeepSeek, Kimi, … with a key
+sealed to this machine) is a Claude Code account too, held by the plane, not
+found on disk: id ``claude-code:provider-<preset>-<hex>``. It starts its
+sessions with the preset's environment and its key; a session is its when
+its base URL is the account's.
 """
 from __future__ import annotations
 
@@ -100,17 +106,32 @@ def of_session(agent: str, inputs: dict[str, str],
                accounts: list[dict[str, Any]]) -> str | None:
     """The id of the account a session ran under: the one whose folder its
     hooks saw; None when that folder is none of this machine's accounts."""
+    if agent == "claude-code" and inputs.get("base_url"):
+        from axor_wrap.remote.providers import base_url
+
+        url = inputs["base_url"].rstrip("/")
+        found = next((a["id"] for a in accounts if a.get("provider") and base_url(a) == url), None)
+        if found:
+            return found
     got = inputs.get(INPUT.get(agent, ""), "")
     if not got:
         return None
     want = _key(got)
-    return next((a["id"] for a in accounts
-                 if a["agent"] == agent and _key(a["dir"]) == want), None)
+    return next((a["id"] for a in accounts if a["agent"] == agent and not a.get("provider")
+                 and _key(a["dir"]) == want), None)
 
 
 def spawn_env(account: dict[str, Any]) -> dict[str, str]:
     """What a new session of this account starts with: the agent's own
-    folder needs nothing, any other is named."""
+    folder needs nothing, any other is named; a provider account's is its
+    preset's, with its key opened here, in memory (in-process starts only:
+    a terminal's goes through providers.launch_env)."""
+    if account.get("provider"):
+        from axor_wrap.remote import providers
+
+        plane = providers.PLANE
+        key = providers.open_key(account, plane.machine, plane.private() if plane.private else None)
+        return providers.env_for(account, key)
     if account.get("standard"):
         return {}
     return {_AGENTS[account["agent"]][1]: account["dir"]}

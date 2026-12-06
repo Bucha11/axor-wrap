@@ -396,7 +396,36 @@ def _plainly(argv: list[str]) -> int:
     os.execv(argv[0], argv)
 
 
+def _unseal() -> bool:
+    """Open a provider key that came sealed (axor_wrap.remote.providers) into
+    this process's environment, which the agent inherits; False, said, when
+    it does not open."""
+    from axor_wrap import issued
+    from axor_wrap.remote.providers import unseal_environ
+
+    try:
+        unseal_environ(os.environ)
+    except (issued.IssuedError, RuntimeError, OSError, ImportError) as exc:
+        print(f"axor-wrap: the provider account's key did not open here: {exc}", file=sys.stderr)
+        return False
+    return True
+
+
+def provider_exec(agent: str, args: Sequence[str]) -> int:
+    """``axor-wrap provider-exec``: open the key, then become the agent."""
+    binary_name = AGENT_BINARIES.get(agent, agent)
+    binary = real_binary(binary_name)
+    if binary is None:
+        print(f"axor-wrap provider-exec: {binary_name} is not on PATH", file=sys.stderr)
+        return 127
+    if not _unseal():
+        return 1
+    return _plainly(cli_argv([binary, *args]))
+
+
 def main(agent: str, args: Sequence[str]) -> int:
+    if not _unseal():
+        return 1
     binary_name = AGENT_BINARIES.get(agent, agent)
     binary = real_binary(binary_name)
     if binary is None:

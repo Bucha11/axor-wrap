@@ -26,6 +26,7 @@ from pathlib import Path
 from typing import Any
 
 from axor_wrap.remote import terminal
+from axor_wrap.remote.providers import ENV_SEALED
 from axor_wrap.remote.term_spawners import (
     Alacritty,
     CustomCommand,
@@ -81,6 +82,12 @@ def openers(conf: dict[str, Any] | None = None) -> dict[str, Any]:
 def wrapped(agent: str, argv: Sequence[str]) -> list[str]:
     """The agent inside the PTY wrapper, run by this very interpreter."""
     return [sys.executable, "-m", "axor_wrap.cli", "session", agent, "--", *argv[1:]]
+
+
+def launched(agent: str, argv: Sequence[str]) -> list[str]:
+    """The agent through ``axor-wrap provider-exec``: it opens a provider
+    key carried sealed in its environment, then becomes the agent."""
+    return [sys.executable, "-m", "axor_wrap.cli", "provider-exec", agent, "--", *argv[1:]]
 
 
 def _opens_alone(backend: Any) -> bool:  # noqa: ANN401
@@ -147,6 +154,10 @@ class Spawner:
     def spawn(self, name: str, agent: str, cwd: str, argv: Sequence[str], env: dict[str, str],
               panes: Sequence[terminal.Pane]) -> None:
         native = self._native(name)
+        if native is not None and env.get(ENV_SEALED):
+            # a provider's key, sealed: the agent starts through the launcher
+            # that opens it in its own process (the opener's wrapper does so too)
+            argv = launched(agent, argv)
         if native is not None:
             via = next((p for p in panes if p.backend == name), None)
             if name == "kitty" and via is None:

@@ -1,5 +1,37 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- **Provider accounts: Claude Code on DeepSeek, Kimi, Qwen, GLM, MiniMax,
+  MiMo, StepFun, OpenRouter, Ollama or a custom Anthropic-compatible URL.**
+  `axor_wrap.remote.providers` is the one table of presets (id, name, region,
+  base URL per plan, the auth variable, default model per slot, docs link,
+  `unverified` where the vendor's page could not be checked); the heartbeat
+  reports it (`providers`) so the console offers exactly what this axor-wrap
+  can start. An account added in the console arrives with its key sealed to
+  the host key (`axor-runner-secret-v1`, as a runner's secrets); the daemon
+  fetches the provider's `/v1/models` with the key in memory and reports the
+  ids (or the preset's list when the provider has none), never the key.
+- **A session, a tree node's fallback (`fallback_account`) and a runner job
+  start Claude Code on that account**: `ANTHROPIC_BASE_URL`, the preset's
+  auth variable, `ANTHROPIC_MODEL` / `ANTHROPIC_DEFAULT_{OPUS,SONNET,HAIKU}_MODEL`
+  / `ANTHROPIC_SMALL_FAST_MODEL`, the other auth variable unset. A terminal
+  session gets the key still sealed (`AXOR_PROVIDER_SEALED`) and a hidden
+  `axor-wrap provider-exec` opens it in memory right before `claude` starts,
+  so it is in no argv, shell history or file. The key's variable is named in
+  `AXOR_ISSUED`, so hooks, traces and profiles redact it.
+- **What a session really talks to**: the session list shows the provider
+  (from the base URL) and the model (the transcript's `message.model`); a
+  coding profile carries `backend` ("Kimi · kimi-k2.7-code"); node
+  fingerprints name the preset.
+
+### Changed
+
+- A skill eval run on another provider posts no dollar cost
+  (`price: "unknown"`): Claude Code's cost is at Anthropic's prices.
+
 ## 0.5.14 — 2026-12-06
 
 ### Fixed
