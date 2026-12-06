@@ -320,3 +320,80 @@ class Reader:
             events.extend(claude_events(line) if self.agent == "claude-code"
                           else codex_events(line, at))
         return events
+
+
+USAGE_READ = 4 * 1024 * 1024     # a read of the usage takes at most this much at once
+_USAGE_KEYS = 24
+
+
+def _token_fields(usage: Any) -> dict[str, int]:  # noqa: ANN401 - transcript JSON
+    """A message's ``usage`` as flat token counts — its own names, one level
+    of nesting kept as ``outer.inner`` (``cache_creation.ephemeral_1h_input_tokens``,
+    ``prompt_tokens_details.cached_tokens``): the plane's catalog tells one
+    provider's fields from another's, in one place."""
+    out: dict[str, int] = {}
+    if not isinstance(usage, dict):
+        return out
+    for k, v in usage.items():
+        if isinstance(v, dict):
+            for k2, v2 in v.items():
+                if "tokens" in str(k2) and isinstance(v2, int) and not isinstance(v2, bool):
+                    out[f"{k}.{k2}"[:80]] = max(0, v2)
+        elif "tokens" in str(k) and isinstance(v, int) and not isinstance(v, bool):
+            out[str(k)[:80]] = max(0, v)
+    return dict(list(out.items())[:_USAGE_KEYS])
+
+
+class Usage:
+    """What a Claude Code session spent, per model, read from its transcript
+    as it grows: each assistant message's ``usage`` once (a message is
+    written a line per content block, each carrying it — the last one
+    counts). ``read`` goes on from where it stopped."""
+
+    def __init__(self) -> None:
+        self.path = ""
+        self.pos = 0
+        self.messages: dict[str, tuple[str, dict[str, int]]] = {}
+
+    def read(self, path: str) -> dict[str, dict[str, int]]:
+        """``{model: {field: tokens}}`` for the whole session so far."""
+        if path != self.path:
+            self.path, self.pos, self.messages = path, 0, {}
+        try:
+            with open(path, "rb") as f:
+                size = os.fstat(f.fileno()).st_size
+                if size < self.pos:              # rewritten: read it again
+                    self.pos, self.messages = 0, {}
+                f.seek(self.pos)
+                chunk = f.read(USAGE_READ)
+        except OSError:
+            return self.totals()
+        end = chunk.rfind(b"\n")
+        if end < 0:
+            return self.totals()
+        for raw in chunk[:end].split(b"\n"):
+            if b'"usage"' not in raw:
+                continue
+            try:
+                line = json.loads(raw)
+            except ValueError:
+                continue
+            message = line.get("message") if isinstance(line, dict) else None
+            if line.get("type") != "assistant" or not isinstance(message, dict):
+                continue
+            model = message.get("model")
+            fields = _token_fields(message.get("usage"))
+            if not isinstance(model, str) or not model or model == "<synthetic>" or not fields:
+                continue
+            key = str(message.get("id") or line.get("requestId") or line.get("uuid") or "")
+            self.messages[key or f"@{self.pos}:{len(self.messages)}"] = (model[:128], fields)
+        self.pos += end + 1
+        return self.totals()
+
+    def totals(self) -> dict[str, dict[str, int]]:
+        out: dict[str, dict[str, int]] = {}
+        for model, fields in self.messages.values():
+            into = out.setdefault(model, {})
+            for k, v in fields.items():
+                into[k] = into.get(k, 0) + v
+        return out

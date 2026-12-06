@@ -4,6 +4,28 @@
 
 ### Added
 
+- **Provider policy (a team's `providers` rule).** The coding policy may
+  carry `providers: {off, regions_off}` (everything allowed until an admin
+  turns something off). It narrows, so it is taken unsigned; a signed policy's
+  list is added to it, never replaced. A remote session, a runner job and a
+  tree node's `fallback_account` on a provider turned off do not start: the
+  refusal says why ("DeepSeek is a China (CN) provider, and those are turned
+  off by your team's policy — pick another account"). A session started by
+  hand whose `ANTHROPIC_BASE_URL` is such a provider becomes an incident
+  (intent role `provider`, once per reason); in enforce mode its tool calls
+  are denied with that reason.
+- **Data residency.** `providers.of_base` names a session's provider and
+  region from its `ANTHROPIC_BASE_URL` (unset or api.anthropic.com is
+  Anthropic, global; a preset's own region; localhost is local). Sessions'
+  frames carry `provider_id` and `region`; the sidecar's profile carries
+  `provider` and `region`.
+- **Usage for cost.** `transcript.Usage` reads a session's per-model token
+  usage from its transcript (deduplicated by message id; `<synthetic>`
+  skipped); at each Stop the sidecar posts it to the plane
+  (`POST /v1/plane/{node}/usage`), which prices it with its model catalog.
+  A runner job's report carries `pricing: {provider, model}` so the plane
+  prices a skill eval the same way.
+
 - **Provider accounts: Claude Code on DeepSeek, Kimi, Qwen, GLM, MiniMax,
   MiMo, StepFun, OpenRouter, Ollama or a custom Anthropic-compatible URL.**
   `axor_wrap.remote.providers` is the one table of presets (id, name, region,
@@ -29,6 +51,7 @@
 
 ### Changed
 
+- DeepSeek's region is `cn`: its privacy policy says data is stored in the PRC.
 - A skill eval run on another provider posts no dollar cost
   (`price: "unknown"`): Claude Code's cost is at Anthropic's prices.
 
