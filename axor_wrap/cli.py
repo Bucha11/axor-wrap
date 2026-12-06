@@ -26,16 +26,17 @@ from axor_wrap.roles import EffectGuess, infer_effect
 
 EXIT_OK = 0
 EXIT_EMPTY = 2
+AGENT_CHOICES = ("claude-code", "codex", "qwen-code")
 
 
 def main(argv: list[str] | None = None) -> int:
     if argv is None:
         from axor_wrap.windows import IS_WINDOWS
 
-        # Windows: this launcher copied to ~/.axor/bin as claude.exe / codex.exe
-        # is the shim (axor_wrap.remote.shim) — its arguments are the agent's
+        # Windows: this launcher copied to ~/.axor/bin as claude.exe / codex.exe /
+        # qwen.exe is the shim (axor_wrap.remote.shim) — its arguments are the agent's
         name = Path(sys.argv[0]).name.lower().removesuffix(".exe") if sys.argv else ""
-        if IS_WINDOWS and name in ("claude", "codex"):
+        if IS_WINDOWS and name in ("claude", "codex", "qwen"):
             from axor_wrap.remote import shim
 
             return shim.run(name, sys.argv[1:])
@@ -118,27 +119,27 @@ def _build_parser() -> argparse.ArgumentParser:
     p_host.add_argument("--url", default=None,
                         help="pair: the plane's address as the phone reaches it "
                              "(default: the one this machine reports to)")
-    p_session = sub.add_parser("session", help="run Claude Code / Codex so your phone can type "
+    p_session = sub.add_parser("session", help="run Claude Code / Codex / Qwen Code so your phone can type "
                                                "into it, in any terminal (axor-wrap host)")
-    p_session.add_argument("agent", choices=["claude-code", "codex"])
+    p_session.add_argument("agent", choices=list(AGENT_CHOICES))
     p_session.add_argument("args", nargs=argparse.REMAINDER,
                            help="passed to the agent unchanged")
     p_pexec = sub.add_parser("provider-exec", help="(internal) open a provider account's sealed "
                                                    "key, then become the agent")
-    p_pexec.add_argument("agent", choices=["claude-code", "codex"])
+    p_pexec.add_argument("agent", choices=list(AGENT_CHOICES))
     p_pexec.add_argument("args", nargs=argparse.REMAINDER, help="passed to the agent unchanged")
 
     # coding-agent CLIs (axor_wrap.agents)
     p_hook = sub.add_parser("hook", help="hook command run by a coding-agent CLI (reads stdin)")
-    p_hook.add_argument("agent", choices=["claude-code", "codex"])
-    p_agents = sub.add_parser("agents", help="govern Claude Code / Codex through their hooks")
+    p_hook.add_argument("agent", choices=list(AGENT_CHOICES))
+    p_agents = sub.add_parser("agents", help="govern Claude Code / Codex / Qwen Code through their hooks")
     p_agents.add_argument("action", choices=["install", "uninstall"])
-    p_agents.add_argument("agent", choices=["claude-code", "codex"])
+    p_agents.add_argument("agent", choices=list(AGENT_CHOICES))
     p_agents.add_argument("--project", type=Path, default=Path.cwd())
     p_agents.add_argument("--user", action="store_true",
                           help="the user-wide config instead of this project's")
     p_agents.add_argument("--shim", action="store_true",
-                          help="also put a `claude`/`codex` first on PATH that starts the "
+                          help="also put a `claude`/`codex`/`qwen` first on PATH that starts the "
                                "agent inside `axor-wrap session`, so your phone can type "
                                "into it in any terminal (axor-wrap host)")
     p_tree = sub.add_parser("tree", help="run a tree of coding agents (axor.tree.yaml)")
@@ -150,7 +151,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_skill.add_argument("action", choices=["check", "try", "share"])
     p_skill.add_argument("path", type=Path, help="the skill folder (SKILL.md and its files)")
     p_skill.add_argument("--json", action="store_true", help="the report as JSON")
-    p_skill.add_argument("--agent", choices=["claude-code", "codex"], default="claude-code")
+    p_skill.add_argument("--agent", choices=list(AGENT_CHOICES), default="claude-code")
     p_skill.add_argument("--task", default="", help="what to ask the agent (default: use the skill)")
     p_skill.add_argument("--model", default="")
     p_skill.add_argument("--repo", type=Path, default=Path.cwd(),
@@ -206,6 +207,9 @@ def _cmd_agents(args: argparse.Namespace) -> int:
               "committed: commit .claude/settings.json and .mcp.json, or install with --user.")
     if args.agent == "codex":
         print("Codex runs new hooks only after you review and trust them: run /hooks in codex.")
+    if args.agent == "qwen-code" and not args.user:
+        print("Qwen Code runs a project's hooks and MCP servers only after you approve them "
+              "when it next starts there (or install with --user).")
     if not agent_on_path(args.agent):
         print(f"note: {args.agent} is not on PATH here")
     if args.shim:
@@ -395,7 +399,7 @@ def _install_hooks() -> None:
             print("Codex runs new hooks only after you review and trust them: run /hooks in codex.")
     _install_windows_shims(found)
     if not found:
-        print("neither claude nor codex is on PATH: install one, then run this again")
+        print("none of claude, codex, qwen is on PATH: install one, then run this again")
 
 
 def _install_windows_shims(agents: list[str]) -> None:

@@ -4,6 +4,32 @@
 
 ### Added
 
+- **Qwen Code as a third agent (`qwen-code`, the `qwen` CLI).** Its hooks are
+  Claude Code's (same events and answers): `agents install qwen-code` writes
+  them, and `axor_pair`, into `.qwen/settings.json` (`--user`:
+  `~/.qwen/settings.json`; another account's `QWEN_HOME`); `connect` does it
+  for every agent on PATH. Its tools (`run_shell_command`, `read_file`,
+  `write_file`, `edit`, `grep_search`, `list_directory`, `web_fetch`,
+  `web_search`, `agent`, `todo_write`) are judged by the same rules — a
+  secrets read is refused in every approval mode, YOLO included (checked live
+  against Qwen Code 0.29.4 and a fake OpenAI-compatible server). The phone
+  gets its sessions (registry, Notification `permission_prompt`), its chat
+  (the Gemini-style transcript), its permission and `ask_user_question`
+  dialogs as buttons, New session (`qwen -i <prompt>`), its accounts
+  (`~/.qwen`, `~/.qwen-*`, `QWEN_HOME`; trust in `trustedFolders.json`), the
+  model and provider it talks to. A tree node, a fallback and `skill try` run
+  `qwen -p --output-format json --approval-mode yolo` with the hooks (and the
+  tree's context server) in a settings file of the run's own
+  (`QWEN_CODE_SYSTEM_DEFAULTS_PATH`, an administrator's file kept);
+  a read-only node runs with `--exclude-tools write_file,edit,notebook_edit`.
+- **A provider account whose endpoint speaks OpenAI's API starts Qwen Code
+  too** (Qwen and Qwen (China) — pay-as-you-go, Coding Plan, Token Plan — and
+  Ollama): presets name `openai_base_url` per endpoint, an account lists the
+  `agents` it starts, and Qwen Code gets `OPENAI_BASE_URL`, the key in
+  `OPENAI_API_KEY` (sealed until the agent's own process opens it, as for
+  Claude Code) and `OPENAI_MODEL`, with `--auth-type openai`. A job that also
+  runs Codex keeps Qwen Code on its own sign-in (the key would be Codex's too).
+
 - **Provider accounts: Claude Code on DeepSeek, Kimi, Qwen, GLM, MiniMax,
   MiMo, StepFun, OpenRouter, Ollama or a custom Anthropic-compatible URL.**
   `axor_wrap.remote.providers` is the one table of presets (id, name, region,

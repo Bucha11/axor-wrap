@@ -142,7 +142,25 @@ Both CLIs run a command before and after every tool call. Point it at axor:
 axor-wrap connect https://cp.example --key ak_…   # with a Control Plane: once per machine
 axor-wrap agents install claude-code     # without one: writes .claude/settings.json hooks
 axor-wrap agents install codex           # writes .codex/hooks.json; trust it with /hooks
+axor-wrap agents install qwen-code --user  # writes ~/.qwen/settings.json (Qwen Code)
 ```
+
+**Qwen Code** (`qwen`, `npm i -g @qwen-code/qwen-code`) copied Claude Code's
+hooks — the same events, the same JSON in and out — so it is governed the
+same way: its `PreToolUse` hook is checked by the same rules (`read_file`,
+`run_shell_command`, `write_file`, … are mapped onto them) and a refusal holds
+in every approval mode, YOLO included. Its sessions show on the phone (chat
+from `~/.qwen/projects/<folder>/chats/<session>.jsonl`, its permission and
+question dialogs as buttons) and New session starts it (`qwen -i <prompt>`). A
+tree node runs `qwen -p … --output-format json --approval-mode yolo` with the
+hooks in a settings file of its own (`QWEN_CODE_SYSTEM_DEFAULTS_PATH`; Qwen
+Code has no `--settings`). Accounts: `~/.qwen`, `~/.qwen-*`, `QWEN_HOME`, and a
+provider account whose endpoint speaks OpenAI's API (Qwen / Model Studio,
+Ollama) — `OPENAI_BASE_URL`, `OPENAI_API_KEY`, `OPENAI_MODEL`,
+`--auth-type openai`. Not covered: a project's own `.qwen/settings.json` hooks
+run only after Qwen Code asks you to approve them (install with `--user`, as
+`connect` does); skill evals and context health checks (axor-eval) do not run
+Qwen Code yet; a tree node's fallback *account* is a Claude Code one.
 
 `connect` checks the address and the key against the plane and saves them in
 `~/.axor/connection.json` (this user only). Every axor command on the machine

@@ -36,7 +36,7 @@ from typing import Any
 
 from axor_wrap.agents import checks, rules, taxonomy, team_skills
 from axor_wrap.agents.repo import repo_identity
-from axor_wrap.agents.events import HookEvent
+from axor_wrap.agents.events import CLAUDE_LIKE, HookEvent
 from axor_wrap.windows import IS_WINDOWS, host_slug, protect, user_tag
 
 _log = logging.getLogger("axor.wrap.agents.sidecar")
@@ -246,9 +246,15 @@ def _said(entry: dict) -> str:
     """The assistant's text in one transcript line — Claude Code's
     (``{"type": "assistant", "message": {"content": …}}``) or Codex's
     (``{"type": "response_item", "payload": {"type": "message", "role":
-    "assistant", "content": [{"type": "output_text", …}]}}``)."""
+    "assistant", "content": [{"type": "output_text", …}]}}``) or Qwen Code's
+    (``{"type": "assistant", "message": {"role": "model", "parts": [{"text": …}]}}``,
+    a part with ``thought`` being its thinking)."""
     if entry.get("type") == "assistant":
-        content = (entry.get("message") or {}).get("content")
+        message = entry.get("message") or {}
+        if isinstance(message, dict) and isinstance(message.get("parts"), list):
+            return "".join(str(p.get("text", "")) for p in message["parts"]
+                           if isinstance(p, dict) and not p.get("thought"))
+        content = message.get("content") if isinstance(message, dict) else None
     elif entry.get("type") == "response_item" and isinstance(entry.get("payload"), dict) \
             and entry["payload"].get("role") == "assistant":
         content = entry["payload"].get("content")
@@ -977,7 +983,7 @@ class Sidecar:
             if event.kind in ("post_tool", "prompt"):
                 answer = self._with_notes(session, event, answer)
                 answer = self._with_plan(session, answer)
-            elif event.kind == "stop" and event.agent == "claude-code" \
+            elif event.kind == "stop" and event.agent in CLAUDE_LIKE \
                     and session.parent is None:
                 # what reached this session while it worked — a peer agent's
                 # answer above all — keeps it going instead of waiting for

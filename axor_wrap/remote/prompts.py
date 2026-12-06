@@ -1,6 +1,6 @@
 """What a session waits on — a permission, a question, a plan — as buttons.
 
-Claude Code and Codex ask their person in a numbered menu on the terminal
+Claude Code, Codex and Qwen Code ask their person in a numbered menu on the terminal
 ("❯ 1. Yes / 2. Yes, and don't ask again … / 3. No, and tell Claude what to do
 differently"). The phone used to see it only in the cut screen and answer
 with the keys 1/2/3; here the menu is read off the pane's screen into a
@@ -20,7 +20,8 @@ import json
 import re
 from typing import Any
 
-# "❯ 1. Yes" (Claude Code), "› 1. Yes, proceed (y)" (Codex), "  2. dayjs"
+# "❯ 1. Yes" (Claude Code), "› 1. Yes, proceed (y)" (Codex), "› 1. Yes, allow once"
+# (Qwen Code), "  2. dayjs"
 _OPTION = re.compile(r"^(?P<lead>\s*)(?P<cur>[❯›>▶]\s*)?(?P<n>[1-9])[.)]\s+(?P<rest>\S.*?)\s*$")
 _CHECK = re.compile(r"^(?:\[(?P<box>[ xX✓✔])\]|(?P<glyph>[☐☒☑◯◉]))\s*")
 _SHORTCUT = re.compile(r"\s*\((?P<key>[a-z]|esc)\)$")
@@ -28,8 +29,11 @@ _RULE = re.compile(r"^[\s─━═\-╌┄]{8,}$")
 _BORDER = "│┃║╭╮╰╯─━═ "
 # an option that leads to typing: what to do instead, an answer of one's own
 _TEXT = re.compile(r"tell (?:Claude|Codex) what to do differently|^Type something|"
-                   r"^No, keep planning|^Other\b", re.I)
-_ASKING = ("AskUserQuestion", "ExitPlanMode")
+                   r"^No, keep planning|^No, suggest changes|^Other\b", re.I)
+# the tools that put a question or a plan to the person: Claude Code's, Qwen Code's
+_ASK_TOOLS = ("AskUserQuestion", "ask_user_question")
+_PLAN_TOOLS = ("ExitPlanMode", "exit_plan_mode")
+_ASKING = _ASK_TOOLS + _PLAN_TOOLS
 MAX_DETAIL = 8000
 MAX_TITLE = 300
 
@@ -217,8 +221,8 @@ def build(session: str, agent: str, screen: str, calls: list[dict[str, Any]] | N
     pid = prompt_id(session, menu)
     options = menu["options"]
     title, detail, tool = menu["title"], menu["detail"], ""
-    ask = next((c for c in calls if c.get("tool") == "AskUserQuestion"), None)
-    plan = next((c for c in calls if c.get("tool") == "ExitPlanMode"), None)
+    ask = next((c for c in calls if c.get("tool") in _ASK_TOOLS), None)
+    plan = next((c for c in calls if c.get("tool") in _PLAN_TOOLS), None)
     flat = _norm(screen)
     question = None
     if ask is not None:

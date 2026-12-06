@@ -1,6 +1,7 @@
 """The hook protocol of each agent CLI, read in and answered back.
 
-Claude Code and Codex speak nearly the same protocol: one JSON object on stdin
+Claude Code, Codex and Qwen Code speak nearly the same protocol (Qwen Code
+copied Claude Code's hooks, event names and answers included): one JSON object on stdin
 (``session_id``, ``cwd``, ``hook_event_name``, ``tool_name``, ``tool_input``,
 ``tool_response`` …), and a PreToolUse hook denies with
 ``{"hookSpecificOutput": {"hookEventName": "PreToolUse",
@@ -14,7 +15,10 @@ import json
 from dataclasses import dataclass, field
 from typing import Any
 
-AGENTS = ("claude-code", "codex")
+AGENTS = ("claude-code", "codex", "qwen-code")
+# the agents that take Claude Code's richer answers: a Stop hook's block (go on
+# with this), a systemMessage shown to the person, continue: false
+CLAUDE_LIKE = ("claude-code", "qwen-code")
 
 # hook_event_name → the sidecar's event kind
 _KINDS = {
@@ -119,7 +123,8 @@ def parse_event(agent: str, raw: str | dict, env: dict | None = None) -> HookEve
         subagent_id=str(data.get("agent_id") or ""),
         subagent_type=str(data.get("agent_type") or "") if data.get("agent_id") else "",
         job=env.get("AXOR_JOB", ""),
-        backend=backend(env, str(data.get("model") or "")) if agent == "claude-code" else "",
+        backend=backend(env, str(data.get("model") or "")) if agent == "claude-code" else
+        openai_backend(env, str(data.get("model") or "")) if agent == "qwen-code" else "",
         runner=env.get("AXOR_RUNNER", "") not in ("", "0"),
         job_key=_job_key(env),
     )
@@ -143,6 +148,22 @@ def backend(env: dict, model: str = "") -> str:
     return f"{name} · {model}"[:100] if model else name[:100]
 
 
+def openai_backend(env: dict, model: str = "") -> str:
+    """"<provider> · <model>" for a Qwen Code pointed at a provider's
+    OpenAI-compatible endpoint by ``OPENAI_BASE_URL`` (a preset's name, else
+    the URL's host); "" when it names none (Qwen's own sign-in)."""
+    from urllib.parse import urlsplit
+
+    from axor_wrap.remote.providers import name_of
+
+    base = str(env.get("OPENAI_BASE_URL") or "").strip()
+    if not base:
+        return ""
+    name = name_of(base) or (urlsplit(base).hostname or "")
+    model = model or str(env.get("OPENAI_MODEL") or "")
+    return f"{name} · {model}"[:100] if model else name[:100]
+
+
 def _job_key(env: dict) -> str:
     """The key the worker issued to this job, if it did: AXOR_INGEST_KEY in
     a job's environment that names it among what was issued (AXOR_ISSUED).
@@ -157,9 +178,9 @@ def render_decision(event: HookEvent, decision: dict) -> tuple[str, int]:
     """(stdout, exit code) answering the agent. Only a PreToolUse can be
     denied; every other event is answered with silence and exit 0 — the hook
     observes, it never breaks the agent."""
-    if event.kind == "stop" and decision.get("continue_with") and event.agent == "claude-code":
+    if event.kind == "stop" and decision.get("continue_with") and event.agent in CLAUDE_LIKE:
         # something reached the session while it worked (a peer agent's
-        # answer): Claude Code goes on with it instead of stopping
+        # answer): Claude Code (Qwen Code alike) goes on with it instead of stopping
         out_stop: dict = {"decision": "block", "reason": decision["continue_with"]}
         if decision.get("user_message"):
             out_stop["systemMessage"] = decision["user_message"]
@@ -167,7 +188,7 @@ def render_decision(event: HookEvent, decision: dict) -> tuple[str, int]:
     if event.kind != "pre_tool" or decision.get("allow", True):
         note = decision.get("note")
         tell = decision.get("user_message")
-        if tell and event.agent == "claude-code":
+        if tell and event.agent in CLAUDE_LIKE:
             # said to the PERSON, not the model: Claude Code shows a hook's
             # systemMessage in its own UI (a warning line), and nothing else
             # here changes — the agent goes on, governed locally
@@ -195,8 +216,8 @@ def render_decision(event: HookEvent, decision: dict) -> tuple[str, int]:
         "permissionDecision": "deny",
         "permissionDecisionReason": decision.get("reason") or "denied by axor",
     }}
-    if decision.get("halt") and event.agent == "claude-code":
-        # stopped from the Control Plane: Claude Code ends the turn here
+    if decision.get("halt") and event.agent in CLAUDE_LIKE:
+        # stopped from the Control Plane: Claude Code (Qwen Code alike) ends the turn here
         out["continue"] = False
         out["stopReason"] = decision.get("reason") or "stopped by axor"
     return json.dumps(out), 0

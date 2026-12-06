@@ -3,9 +3,10 @@
 The governor reasons over generic tool names (``bash``, ``read``, ``write``,
 ``web_fetch``) and declared roles (an untrusted source, an egress sink, an
 instruction-following sink). Claude Code says ``Read(file_path=…)`` and
-``WebFetch(url=…)``; Codex says ``Bash(command=…)`` and ``apply_patch``. This
-module maps both onto one vocabulary, so the two agents are judged by the same
-rules — and a value one of them fetched is recognised when the other one
+``WebFetch(url=…)``; Codex says ``Bash(command=…)`` and ``apply_patch``; Qwen
+Code says ``run_shell_command(command=…)`` and ``read_file(file_path=…)``. This
+module maps them onto one vocabulary, so the agents are judged by the same
+rules — and a value one of them fetched is recognised when another one
 carries it.
 """
 from __future__ import annotations
@@ -42,7 +43,8 @@ def canonical(agent: str, tool: str, args: dict) -> tuple[str, dict]:
         return CONTEXT_SERVER, dict(args)
     if low.startswith("mcp__"):
         return "mcp_tool", dict(args)
-    if low in ("bash", "shell", "exec_command", "local_shell", "unified_exec"):
+    if low in ("bash", "shell", "exec_command", "local_shell", "unified_exec",
+               "run_shell_command"):
         cmd = args.get("command") or args.get("cmd") or ""
         if isinstance(cmd, list):
             cmd = " ".join(str(c) for c in cmd)
@@ -51,27 +53,27 @@ def canonical(agent: str, tool: str, args: dict) -> tuple[str, dict]:
         patch = str(args.get("command") or args.get("input") or args.get("patch") or "")
         files = _PATCH_FILE.findall(patch)
         return "write", {"path": files[0] if files else "", "content": patch}
-    if low in ("write", "edit", "multiedit", "notebookedit"):
+    if low in ("write", "edit", "multiedit", "notebookedit", "write_file", "notebook_edit"):
         content = args.get("content") or args.get("new_string") or args.get("new_source") or ""
         if not content and isinstance(args.get("edits"), list):
             content = "\n".join(str(e.get("new_string", "")) for e in args["edits"]
                                 if isinstance(e, dict))
         return "write", {"path": _path(args), "content": str(content)}
-    if low == "read":
+    if low in ("read", "read_file"):
         return "read", {"path": _path(args)}
-    if low in ("glob", "grep", "ls"):
+    if low in ("glob", "grep", "ls", "grep_search", "list_directory"):
         out = {"pattern": str(args.get("pattern") or "")}
         if args.get("path"):
             out["path"] = str(args["path"])
         return ("glob" if low == "glob" else "grep"), out
-    if low == "webfetch":
+    if low in ("webfetch", "web_fetch"):
         return "web_fetch", {"url": str(args.get("url") or "")}
-    if low == "websearch":
+    if low in ("websearch", "web_search"):
         return "web_search", {"query": str(args.get("query") or "")}
     if low in ("task", "agent", "spawn_agent"):
         prompt = args.get("prompt") or args.get("message") or args.get("task") or ""
         return "delegate", {"prompt": str(prompt)}
-    if low in ("todowrite", "update_plan"):
+    if low in ("todowrite", "update_plan", "todo_write"):
         return "todo", {}
     return low, dict(args)
 

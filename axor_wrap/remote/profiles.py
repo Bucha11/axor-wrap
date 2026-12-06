@@ -43,6 +43,7 @@ _ORDER = {
     "claude-code": ("anthropic_key_fp", "anthropic_token_fp", "provider", "base_url",
                     "claude_config_dir", "account_email"),
     "codex": ("openai_key_fp", "codex_home", "account_email"),
+    "qwen-code": ("openai_key_fp", "openai_provider", "openai_base_url", "qwen_home"),
 }
 
 
@@ -62,6 +63,7 @@ def inputs(env: dict[str, str]) -> dict[str, str]:
     out: dict[str, str] = {"home": home}
     out["claude_config_dir"] = _norm(env.get("CLAUDE_CONFIG_DIR") or "~/.claude", home)
     out["codex_home"] = _norm(env.get("CODEX_HOME") or "~/.codex", home)
+    out["qwen_home"] = _norm(env.get("QWEN_HOME") or "~/.qwen", home)
     for name, var in _KEY_ENV.items():
         if env.get(var):
             out[name] = _fp(env[var])
@@ -74,6 +76,15 @@ def inputs(env: dict[str, str]) -> dict[str, str]:
             out["provider"] = id_of(out["base_url"])
     if env.get("ANTHROPIC_MODEL"):
         out["model"] = env["ANTHROPIC_MODEL"][:128]
+    if env.get("OPENAI_BASE_URL"):
+        # Qwen Code on a provider's OpenAI-compatible endpoint (a preset's, or any)
+        out["openai_base_url"] = env["OPENAI_BASE_URL"].rstrip("/")
+        from axor_wrap.remote.providers import id_of
+
+        if id_of(out["openai_base_url"]):
+            out["openai_provider"] = id_of(out["openai_base_url"])
+    if env.get("OPENAI_MODEL"):
+        out["openai_model"] = env["OPENAI_MODEL"][:128]
     for var, provider in (("CLAUDE_CODE_USE_BEDROCK", "bedrock"),
                           ("CLAUDE_CODE_USE_VERTEX", "vertex")):
         if env.get(var, "") not in ("", "0", "false"):
@@ -185,6 +196,8 @@ def spawn_env(profile: dict[str, Any]) -> dict[str, str]:
         out["CLAUDE_CONFIG_DIR"] = os.path.expanduser(match["claude_config_dir"])
     if isinstance(match.get("codex_home"), str):
         out["CODEX_HOME"] = os.path.expanduser(match["codex_home"])
+    if isinstance(match.get("qwen_home"), str):
+        out["QWEN_HOME"] = os.path.expanduser(match["qwen_home"])
     return out
 
 
