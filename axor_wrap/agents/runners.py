@@ -1,7 +1,7 @@
 """Running a coding-agent CLI as one node of a tree.
 
 :class:`CliAgent` is an axor-core executor (``Invokable``) that runs the agent
-non-interactively — ``claude -p`` / ``codex exec`` — in the workspace, with the
+non-interactively — ``claude -p`` / ``codex exec`` / ``qwen -p`` — in the workspace, with the
 node's identity in its environment. The agent's tool calls happen inside its
 own process and are governed there, by its hooks and the workspace sidecar;
 afterwards the executor reports to the kernel what the node ran and what it read
@@ -9,8 +9,8 @@ afterwards the executor reports to the kernel what the node ran and what it read
 are checked and how its answer carries the taint of what it fetched.
 
 A read-only node is started read-only where the CLI allows it
-(``codex --sandbox read-only``, ``claude --disallowedTools Write,Edit,…``), and the
-sidecar refuses anything that is not a read on top of that (``AXOR_ACCESS=read``).
+(``codex --sandbox read-only``, ``claude --disallowedTools Write,Edit,…``,
+``qwen --exclude-tools write_file,edit,…``), and the sidecar refuses anything that is not a read on top of that (``AXOR_ACCESS=read``).
 
 A node may name a fallback agent. When its own agent could not work at all —
 out of quota, rate-limited, not logged in, not installed — the same prompt runs
@@ -34,6 +34,14 @@ from axor_wrap.agents.install import events_for, hook_command
 from axor_wrap.windows import cli_argv
 
 _READ_ONLY_CLAUDE_TOOLS = "Write,Edit,MultiEdit,NotebookEdit"
+_READ_ONLY_QWEN_TOOLS = "write_file,edit,notebook_edit"
+# Qwen Code reads a "system defaults" settings file named by this variable: its
+# hooks run beside the user's and the project's, need no approval and load in
+# every mode — how a node gets the axor hooks (Qwen Code has no --settings)
+QWEN_DEFAULTS_ENV = "QWEN_CODE_SYSTEM_DEFAULTS_PATH"
+_QWEN_DEFAULTS = {"linux": "/etc/qwen-code/system-defaults.json",
+                  "darwin": "/Library/Application Support/QwenCode/system-defaults.json",
+                  "win32": "C:\\ProgramData\\qwen-code\\system-defaults.json"}
 
 
 def _claude_hooks() -> str:
@@ -47,6 +55,35 @@ def _claude_hooks() -> str:
             entry = {"matcher": "*", **entry}
         hooks[event] = [entry]
     return json.dumps({"hooks": hooks})
+
+
+def qwen_settings(env: dict, context_store: str = "") -> dict:
+    """The system-defaults settings a Qwen Code node starts with: the
+    machine's own (an administrator's, if there is one, kept whole), the axor
+    hooks on top, and the tree's context server when the node has one."""
+    import sys
+
+    own = env.get(QWEN_DEFAULTS_ENV) or _QWEN_DEFAULTS.get(sys.platform, "")
+    try:
+        with open(own, encoding="utf-8") as fh:
+            data = json.load(fh)
+    except (OSError, ValueError):
+        data = {}
+    if not isinstance(data, dict):
+        data = {}
+    hooks = data.get("hooks") if isinstance(data.get("hooks"), dict) else {}
+    command = hook_command("qwen-code")
+    for event in events_for("qwen-code"):
+        entry: dict = {"hooks": [{"type": "command", "command": command, "timeout": 30}]}
+        if event in ("PreToolUse", "PostToolUse", "PostToolUseFailure"):
+            entry = {"matcher": "*", **entry}
+        hooks[event] = [*(hooks.get(event) or []), entry]
+    data["hooks"] = hooks
+    if context_store:
+        command, args = _context_server(context_store)
+        servers = data.get("mcpServers") if isinstance(data.get("mcpServers"), dict) else {}
+        data["mcpServers"] = {**servers, "axor_context": {"command": command, "args": args}}
+    return data
 
 
 def _context_server(store: str) -> tuple[str, list[str]]:
@@ -86,12 +123,31 @@ def default_argv(agent: str, model: str, prompt: str, *, read_only: bool,
             argv += ["-c", f"mcp_servers.axor_context.command={json.dumps(command)}",
                      "-c", f"mcp_servers.axor_context.args={json.dumps(args)}"]
         return argv + [prompt]
+    if agent == "qwen-code":
+        # yolo: Qwen Code's own prompts are off (PreToolUse hooks still deny
+        # in it), and only a yolo run loads hooks no one approved; the hooks
+        # come in the settings file the run is started with (qwen_settings)
+        argv = ["qwen", "-p", prompt, "--output-format", "json", "--approval-mode", "yolo"]
+        if model:
+            argv += ["--model", model]
+        if read_only:
+            argv += ["--exclude-tools", _READ_ONLY_QWEN_TOOLS]
+        return argv
     raise ValueError(f"no default command for agent {agent!r}; give the node a command")
 
 
 def parse_output(agent: str, stdout: str, last_message: str = "") -> tuple[str, dict]:
     """(final answer, usage) from the CLI's output."""
     usage: dict = {}
+    if agent == "qwen-code":
+        # one JSON array of messages; the last, {"type": "result", …}, has the answer
+        result = _qwen_result(stdout)
+        if result is None:
+            return stdout.strip(), usage
+        u = result.get("usage") or {}
+        usage = {"input_tokens": int(u.get("input_tokens", 0) or 0),
+                 "output_tokens": int(u.get("output_tokens", 0) or 0)}
+        return str(result.get("result", "")), usage
     if agent == "claude-code":
         try:
             data = json.loads(stdout)
@@ -118,6 +174,17 @@ def parse_output(agent: str, stdout: str, last_message: str = "") -> tuple[str, 
                 "agent_message", "assistant_message") and item.get("text"):
             text = str(item["text"])
     return text, usage
+
+
+def _qwen_result(stdout: str) -> dict | None:
+    """The ``result`` message of ``qwen -p --output-format json``, if any."""
+    try:
+        data = json.loads(stdout)
+    except ValueError:
+        return None
+    items = data if isinstance(data, list) else [data]
+    return next((m for m in reversed(items) if isinstance(m, dict)
+                 and m.get("type") == "result"), None)
 
 
 # a node's answer when it was stopped: the tree reads it as stopped, not done
@@ -151,7 +218,16 @@ def _error_text(agent: str, returncode: int, stdout: str, stderr: str) -> str:
     when the run failed. "" when it did not."""
     said: list[str] = []
     failed = returncode != 0
-    if agent == "claude-code":
+    if agent == "qwen-code":
+        result = _qwen_result(stdout)
+        if result is not None and result.get("is_error"):
+            failed = True
+            err = result.get("error")
+            said.append(str(result.get("result") or (err.get("message", "") if isinstance(
+                err, dict) else err or "")))
+        elif result is None and failed:
+            said.append(stdout[-2000:])
+    elif agent == "claude-code":
         try:
             data = json.loads(stdout)
         except ValueError:
@@ -196,6 +272,14 @@ def unavailable(agent: str, returncode: int, stdout: str, stderr: str) -> str | 
     if not text:
         return None
     return next((kind for kind, pattern in _UNAVAILABLE if pattern.search(text)), None)
+
+
+def write_qwen_settings(env: dict, context_store: str = "") -> str:
+    """:func:`qwen_settings` in a file of its own (the caller removes it)."""
+    fd, path = tempfile.mkstemp(prefix="axor-qwen-", suffix=".json")
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        json.dump(qwen_settings(env, context_store), fh)
+    return path
 
 
 class CliAgent(Invokable):
@@ -263,10 +347,19 @@ class CliAgent(Invokable):
         label = f"{who}/{model}" if model else who if agent else self.label
         fd, last_file = tempfile.mkstemp(prefix="axor-last-", suffix=".txt")
         os.close(fd)
+        argv = self._argv(prompt, last_file, agent, model)
+        settings = ""
+        if who == "qwen-code" and not (self.command and not agent):
+            settings = write_qwen_settings(env, self.context_store)
+            env = {**env, QWEN_DEFAULTS_ENV: settings}
+            if env.get("OPENAI_BASE_URL"):
+                # a provider account's endpoint, whatever sign-in the person's
+                # own Qwen Code settings chose
+                argv[1:1] = ["--auth-type", "openai"]
         why: str | None = None
         try:
             proc = await asyncio.create_subprocess_exec(
-                *cli_argv(self._argv(prompt, last_file, agent, model)),
+                *cli_argv(argv),
                 cwd=cwd or self.workspace,
                 env=env, stdin=asyncio.subprocess.DEVNULL,
                 stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
@@ -288,6 +381,8 @@ class CliAgent(Invokable):
             text, usage, why = f"[{label}: the {who} CLI is not installed here]", {}, "missing"
         finally:
             os.unlink(last_file)
+            if settings:
+                os.unlink(settings)
         return text, usage, why
 
     async def stream(self, envelope: Any) -> AsyncIterator[ExecutorEvent]:

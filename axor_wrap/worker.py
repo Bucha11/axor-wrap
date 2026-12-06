@@ -71,8 +71,10 @@ KEEPALIVE_S = 60.0
 # how often a tree waiting for its owner's go asks the plane
 ASK_POLL_S = 3.0
 _TIMEOUT_S = 30.0
-AGENT_BINARIES = {"claude-code": "claude", "codex": "codex"}
-AGENT_NAMES = {"claude-code": "Claude Code", "codex": "Codex"}
+AGENT_BINARIES = {"claude-code": "claude", "codex": "codex", "qwen-code": "qwen"}
+AGENT_NAMES = {"claude-code": "Claude Code", "codex": "Codex", "qwen-code": "Qwen Code"}
+# the agents axor-eval runs (skill evals, context health): not Qwen Code yet
+EVAL_AGENTS = ("claude-code", "codex")
 _INSTALL_HINT = "pip install 'axor-wrap[eval]'"
 KINDS = ("skill_eval", "tree_run", "setup_health", "skill_check", "skill_try", "skill_share")
 # the kinds that run through axor-eval, and the module each needs
@@ -294,10 +296,16 @@ def price_unknown(report: Any, environ: dict[str, str] | None = None) -> Any:  #
     Anthropic's prices — with every cost taken out when the agent talked to
     another provider (``ANTHROPIC_BASE_URL`` set, not Anthropic's): its
     price is not known here, and a guessed number is never shown. The
-    report then says ``"price": "unknown"``."""
+    report then says ``"price": "unknown"``, and which provider and model ran
+    (``pricing``): the plane prices its tokens from its catalog when it can."""
+    from axor_wrap.remote.providers import ANTHROPIC, of_base
+
     env = os.environ if environ is None else environ
-    base = env.get("ANTHROPIC_BASE_URL", "").rstrip("/").lower()
-    if not base or base == "https://api.anthropic.com":
+    provider, _region = of_base(env.get("ANTHROPIC_BASE_URL", ""))
+    if isinstance(report, dict):
+        model = env.get("ANTHROPIC_MODEL", "") or str(report.get("model") or "")
+        report = {**report, "pricing": {"provider": provider, "model": model[:128]}}
+    if provider == ANTHROPIC:
         return report
 
     def scrub(x: Any) -> Any:  # noqa: ANN401
@@ -319,17 +327,19 @@ def run_setup_health(job: dict, root: Path, on_run: Callable[[Any], None],
     on the plane is the baseline, the team's memory is part of the setup, the
     report is posted to the plane; the check's id. ``on_start`` gets the number
     of runs with the full setup (finding a culprit adds more)."""
+    agent, trials = job["spec"].get("agent", "claude-code"), job["spec"].get("trials")
+    if agent not in EVAL_AGENTS:
+        raise ValueError(f"agent is one of {', '.join(EVAL_AGENTS)}")
+    if trials is not None and (not isinstance(trials, int) or isinstance(trials, bool)
+                               or not 1 <= trials <= MAX_HEALTH_TRIALS):
+        raise ValueError(f"trials is 1 to {MAX_HEALTH_TRIALS}")
+    # checked before axor-eval is needed: a spec it cannot run is refused alike
+    # with or without it installed
     from axor_eval.setup_health import load_spec, run_check, to_json
     from axor_eval.setup_health.__main__ import _baseline_from_plane, post_to_plane
     from axor_eval.setup_health.probes import PROBES
     from axor_eval.setup_health.setup import PlaneMemoryError, memory_from_plane
 
-    agent, trials = job["spec"].get("agent", "claude-code"), job["spec"].get("trials")
-    if agent not in AGENT_BINARIES:
-        raise ValueError(f"agent is one of {', '.join(AGENT_BINARIES)}")
-    if trials is not None and (not isinstance(trials, int) or isinstance(trials, bool)
-                               or not 1 <= trials <= MAX_HEALTH_TRIALS):
-        raise ValueError(f"trials is 1 to {MAX_HEALTH_TRIALS}")
     # the spec file the CLI reads: this repository, the agent; read at once
     with tempfile.TemporaryDirectory(prefix="axor-health-") as tmp:
         spec_file = Path(tmp) / "setup-health.json"
@@ -434,8 +444,8 @@ def run_tree_job(job: dict, root: Path, plane_url: str, key: str, *,
 
     spec = parse_tree(job["spec"])
     if any(n.command for n in spec.nodes):
-        # the plane never queues one; a tree from the UI is Claude Code or Codex
-        raise TreeSpecError("a queued tree runs Claude Code or Codex, never a command")
+        # the plane never queues one; a tree from the UI is Claude Code, Codex or Qwen Code
+        raise TreeSpecError("a queued tree runs Claude Code, Codex or Qwen Code, never a command")
     if spec.check and not job.get("created_by"):
         # the check is the owner's own command: only a job its owner queued runs it
         raise TreeSpecError("a tree's check runs only in a job its owner queued")
@@ -542,19 +552,34 @@ def job_env(job: dict, folder: Path) -> dict[str, str]:
     from axor_wrap.remote.registry import ENV_JOB
 
     from axor_wrap import issued
-    from axor_wrap.remote.providers import PLANE, preset
+    from axor_wrap.remote.providers import PLANE, key_var
 
     rules = job.get("account_rules") if isinstance(job.get("account_rules"), dict) else {}
     env = {ENV_JOB: str(job["job_id"])}
     # a provider account (DeepSeek, Kimi, …) counts: its key is opened here,
     # in memory, and named as issued — redacted from all the job sends
     found = accounts.detect() + PLANE.accounts()
+    starts = agents_of(str(job.get("kind") or ""), job.get("spec") or {})
+    nodes = (job.get("spec") or {}).get("nodes")
+    uses = set(starts) | {n.get("fallback") for n in (nodes or {}).values()
+                          if isinstance(n, dict)} if isinstance(nodes, dict) else set(starts)
+    named: set[str] = set()
     for agent in AGENT_BINARIES:
         account = accounts.for_folder(agent, str(folder), rules, found)
-        if account is not None:
-            env.update(accounts.spawn_env(account))
-            if account.get("provider"):
-                env[issued.ENV_ISSUED] = preset(account["provider"])["auth"]
+        if account is None:
+            continue
+        if agent == "qwen-code" and account.get("provider") and "codex" in starts:
+            # its OPENAI_API_KEY would be Codex's too: Qwen Code keeps its own sign-in
+            continue
+        if agent != "qwen-code" or agent in uses:
+            # a provider the team's policy turned off: the job does not start
+            # (Qwen Code's only when the job runs it: it is no one's default)
+            PLANE.refuse(account, agent)
+        env.update(accounts.spawn_env(account, agent))
+        if account.get("provider"):
+            named.add(key_var(account, agent))
+    if named:
+        env[issued.ENV_ISSUED] = ",".join(sorted(named))
     return env
 
 
@@ -1036,7 +1061,7 @@ def main(root: Path) -> int:
     if missing:
         _say(f"note: {' and '.join(missing)} need axor-eval ({_INSTALL_HINT})")
     if not agents_here():
-        _say("warning: neither `claude` nor `codex` is on PATH: a job here would fail")
+        _say("warning: none of `claude`, `codex`, `qwen` is on PATH: a job here would fail")
     try:
         worker.loop()
     except KeyboardInterrupt:

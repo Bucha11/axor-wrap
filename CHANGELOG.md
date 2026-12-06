@@ -4,6 +4,63 @@
 
 ### Added
 
+- **Qwen Code as a third agent (`qwen-code`, the `qwen` CLI).** Its hooks are
+  Claude Code's (same events and answers): `agents install qwen-code` writes
+  them, and `axor_pair`, into `.qwen/settings.json` (`--user`:
+  `~/.qwen/settings.json`; another account's `QWEN_HOME`); `connect` does it
+  for every agent on PATH. Its tools (`run_shell_command`, `read_file`,
+  `write_file`, `edit`, `grep_search`, `list_directory`, `web_fetch`,
+  `web_search`, `agent`, `todo_write`) are judged by the same rules — a
+  secrets read is refused in every approval mode, YOLO included (checked live
+  against Qwen Code 0.29.4 and a fake OpenAI-compatible server). The phone
+  gets its sessions (registry, Notification `permission_prompt`), its chat
+  (the Gemini-style transcript), its permission and `ask_user_question`
+  dialogs as buttons, New session (`qwen -i <prompt>`), its accounts
+  (`~/.qwen`, `~/.qwen-*`, `QWEN_HOME`; trust in `trustedFolders.json`), the
+  model and provider it talks to. A tree node, a fallback and `skill try` run
+  `qwen -p --output-format json --approval-mode yolo` with the hooks (and the
+  tree's context server) in a settings file of the run's own
+  (`QWEN_CODE_SYSTEM_DEFAULTS_PATH`, an administrator's file kept);
+  a read-only node runs with `--exclude-tools write_file,edit,notebook_edit`.
+- **A provider account whose endpoint speaks OpenAI's API starts Qwen Code
+  too** (Qwen and Qwen (China) — pay-as-you-go, Coding Plan, Token Plan — and
+  Ollama): presets name `openai_base_url` per endpoint, an account lists the
+  `agents` it starts, and Qwen Code gets `OPENAI_BASE_URL`, the key in
+  `OPENAI_API_KEY` (sealed until the agent's own process opens it, as for
+  Claude Code) and `OPENAI_MODEL`, with `--auth-type openai`. A job that also
+  runs Codex keeps Qwen Code on its own sign-in (the key would be Codex's too).
+- **Provider policy (a team's `providers` rule).** The coding policy may
+  carry `providers: {off, regions_off}` (everything allowed until an admin
+  turns something off). It narrows, so it is taken unsigned; a signed policy's
+  list is added to it, never replaced. A remote session, a runner job and a
+  tree node's `fallback_account` on a provider turned off do not start: the
+  refusal says why ("DeepSeek is a China (CN) provider, and those are turned
+  off by your team's policy — pick another account"). A session started by
+  hand whose `ANTHROPIC_BASE_URL` is such a provider becomes an incident
+  (intent role `provider`, once per reason); in enforce mode its tool calls
+  are denied with that reason.
+- **Data residency.** `providers.of_base` names a session's provider and
+  region from its `ANTHROPIC_BASE_URL` (unset or api.anthropic.com is
+  Anthropic, global; a preset's own region; localhost is local). Sessions'
+  frames carry `provider_id` and `region`; the sidecar's profile carries
+  `provider` and `region`.
+- **Usage for cost.** `transcript.Usage` reads a session's per-model token
+  usage from its transcript (deduplicated by message id; `<synthetic>`
+  skipped); at each Stop the sidecar posts it to the plane
+  (`POST /v1/plane/{node}/usage`), which prices it with its model catalog.
+  A runner job's report carries `pricing: {provider, model}` so the plane
+  prices a skill eval the same way.
+- **Qwen Code under the provider policy, residency and cost.** Its provider
+  and region come from its `OPENAI_BASE_URL` (`providers.of_base(url,
+  "qwen-code")`: a preset's OpenAI-compatible endpoint is that preset's; unset
+  is Qwen's own sign-in, provider `qwen`, its region). The team's `providers`
+  rule refuses a Qwen Code New session or job on a provider turned off (a
+  job's Qwen Code account only when the job runs Qwen Code), and a Qwen Code
+  session started by hand on one is the same `provider` incident. Its usage
+  (`usageMetadata` in its transcript) is posted at each Stop in OpenAI's field
+  names (`prompt_tokens`, `completion_tokens`,
+  `prompt_tokens_details.cached_tokens`), so the plane's catalog prices it.
+
 - **Provider accounts: Claude Code on DeepSeek, Kimi, Qwen, GLM, MiniMax,
   MiMo, StepFun, OpenRouter, Ollama or a custom Anthropic-compatible URL.**
   `axor_wrap.remote.providers` is the one table of presets (id, name, region,
@@ -29,6 +86,7 @@
 
 ### Changed
 
+- DeepSeek's region is `cn`: its privacy policy says data is stored in the PRC.
 - A skill eval run on another provider posts no dollar cost
   (`price: "unknown"`): Claude Code's cost is at Anthropic's prices.
 

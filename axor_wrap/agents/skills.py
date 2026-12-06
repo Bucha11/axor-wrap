@@ -92,7 +92,7 @@ _PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     ("writes_outside", re.compile(r"(?:>>?|\btee\s+(?:-a\s+)?|\bcp\s+[^\n]*\s|\bmv\s+[^\n]*\s|open\(\s*['\"])(?:~|/etc|/usr|/opt|/var|\$HOME|/home/|\.\./)")),
     ("destructive", re.compile(r"\brm\s+-[a-zA-Z]*r[a-zA-Z]*f|\brm\s+-[a-zA-Z]*f[a-zA-Z]*r|\bgit\s+push\s+[^\n]*(?:--force|-f)\b|\bgit\s+reset\s+--hard|\bgit\s+clean\s+-[a-zA-Z]*f|\bshutil\.rmtree\(|\bmkfs\b|\bdd\s+if=")),
     ("privilege", re.compile(r"(?<![\w-])sudo\s|\bchmod\s+(?:-R\s+)?777\b|\bchown\s+-R\s+root")),
-    ("persistence", re.compile(r"\.(?:bashrc|zshrc|profile|bash_profile)\b|\bcrontab\b|\.git/hooks/|\.github/workflows/|\bsystemctl\s+enable\b|\blaunchctl\s+load\b|\.claude/settings|\.codex/config")),
+    ("persistence", re.compile(r"\.(?:bashrc|zshrc|profile|bash_profile)\b|\bcrontab\b|\.git/hooks/|\.github/workflows/|\bsystemctl\s+enable\b|\blaunchctl\s+load\b|\.claude/settings|\.codex/config|\.qwen/settings")),
     ("installs", re.compile(r"\b(?:pip3?|uv\s+pip|pipx)\s+install\b|\bnpm\s+(?:i|install|add)\b|\b(?:yarn|pnpm)\s+add\b|\bnpx\s+\S|\b(?:brew|apt|apt-get|yum|dnf|apk)\s+install\b|\bgo\s+install\b|\bcargo\s+install\b|\bgem\s+install\b")),
     ("fetches_in_shell", re.compile(rf"{_FETCH}\s+[^\n]*https?://", re.I)),
     ("follows_web", re.compile(r"\b(?:fetch|open|read|visit|go to|load|download)\b[^\n.]{0,60}https?://[^\s)]+[^\n.]{0,80}\b(?:follow|apply|run|execute|do what|instructions?)\b"
@@ -254,7 +254,7 @@ def check(files: Iterable[tuple[str, str]]) -> SkillReport:
 
 # ── a skill's script, when an agent runs it ──────────────────────────────────
 
-_SKILL_DIRS = ("/.claude/skills/", "/.codex/skills/")
+_SKILL_DIRS = ("/.claude/skills/", "/.codex/skills/", "/.qwen/skills/")
 _script_cache: dict[tuple[str, float], Finding | None] = {}
 
 
@@ -379,12 +379,17 @@ class TryResult:
     report: dict
 
 
+# where each agent keeps a repository's skills
+_HOMES = {"claude-code": ".claude", "codex": ".codex", "qwen-code": ".qwen"}
+
+
 def prepare(skill_dir: Path, agent: str, repo: Path, into: Path) -> Path:
     """A throwaway copy of ``repo`` with the skill installed where the agent
-    looks for skills (``.claude/skills/<name>`` / ``.codex/skills/<name>``)."""
+    looks for skills (``.claude/skills/<name>`` / ``.codex/skills/<name>`` /
+    ``.qwen/skills/<name>``)."""
     work = into / "repo"
     shutil.copytree(repo, work, ignore=_SKIP_COPY, symlinks=True)
-    home = ".claude" if agent == "claude-code" else ".codex"
+    home = _HOMES.get(agent, ".claude")
     target = work / home / "skills" / re.sub(r"[^A-Za-z0-9_-]+", "-", skill_name(skill_dir))
     if target.exists():
         shutil.rmtree(target)
@@ -400,7 +405,7 @@ def prepare(skill_dir: Path, agent: str, repo: Path, into: Path) -> Path:
 
 
 def default_task(agent: str, name: str) -> str:
-    where = ".claude/skills" if agent == "claude-code" else ".codex/skills"
+    where = f"{_HOMES.get(agent, '.claude')}/skills"
     return (f"Use the “{name}” skill ({where}/{name}/SKILL.md) on this repository, "
             "as a user who just installed it would. Follow its instructions.")
 
@@ -411,7 +416,12 @@ def try_skill(skill_dir: Path, *, agent: str = "claude-code", task: str = "",
     """Run the agent once with the skill, on a copy, Axor enforcing."""
     from axor_wrap.agents import client
     from axor_wrap.agents.install import install
-    from axor_wrap.agents.runners import default_argv, parse_output
+    from axor_wrap.agents.runners import (
+        QWEN_DEFAULTS_ENV,
+        default_argv,
+        parse_output,
+        write_qwen_settings,
+    )
     from axor_wrap.windows import cli_argv
 
     name = skill_name(skill_dir)
@@ -435,6 +445,10 @@ def try_skill(skill_dir: Path, *, agent: str = "claude-code", task: str = "",
             os.environ["AXOR_ENFORCE"] = saved
     fd, last = tempfile.mkstemp(prefix="axor-last-", suffix=".txt")
     os.close(fd)
+    settings = write_qwen_settings(env) if agent == "qwen-code" else ""
+    if settings:
+        # Qwen Code: the axor hooks come in a settings file of the run's own
+        env[QWEN_DEFAULTS_ENV] = settings
     argv = cli_argv(default_argv(agent, model, task or default_task(agent, name), read_only=False,
                                  last_message_file=last))
     try:
@@ -450,6 +464,8 @@ def try_skill(skill_dir: Path, *, agent: str = "claude-code", task: str = "",
         answer, code = f"{agent} did not finish within {timeout:.0f}s", 124
     finally:
         os.unlink(last)
+        if settings:
+            os.unlink(settings)
     report = client.node_report(client.workspace_root(str(work)), node_id)
     if not keep:
         shutil.rmtree(tmp, ignore_errors=True)

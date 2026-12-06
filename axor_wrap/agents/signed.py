@@ -91,17 +91,31 @@ def trusted_policy(keys: dict[str, str], policy: dict | None,
     if not isinstance(policy, dict):
         return policy, min_seq, False
     out: dict = {k: policy[k] for k in ("skills_off", "brake") if k in policy}
+    # providers turned off narrow: taken as the plane says; one turned back on
+    # widens, so what the signed policy turned off stays off until it is signed
+    if isinstance(policy.get("providers"), dict):
+        out["providers"] = policy["providers"]
     doc = verify(keys, policy.get("signed"))
     if doc is not None and doc.get("kind") == "coding_policy" \
             and isinstance(doc.get("seq"), int) and doc["seq"] >= min_seq:
         if isinstance(doc.get("rules"), dict):
             out["rules"] = doc["rules"]
         out["skills_team"] = [s for s in doc.get("skills_team") or [] if isinstance(s, dict)]
+        if isinstance(doc.get("providers"), dict):
+            out["providers"] = _both_off(out.get("providers"), doc["providers"])
         return out, doc["seq"], True
     # nothing signed (or older than what was seen): no rule relaxed, no
     # team skill installed — and any installed one removed
     out["skills_team"] = []
     return out, min_seq, False
+
+
+def _both_off(a: Any, b: dict) -> dict:  # noqa: ANN401
+    """What either turned off stays off."""
+    a = a if isinstance(a, dict) else {}
+    return {k: sorted({*(x for x in a.get(k) or [] if isinstance(x, str)),
+                       *(x for x in b.get(k) or [] if isinstance(x, str))})
+            for k in ("off", "regions_off")}
 
 
 def signed_note(keys: dict[str, str], note: dict, node_id: str) -> bool:
