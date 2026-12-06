@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- **Resume a session from the phone (`resume`).** A sealed command, like `spawn`, with the session's id: the laptop opens a new pane (the terminal the session ran in when it can open one, else as New session picks) in the session's folder, with its account (a provider account's key sealed and opened by `provider-exec`, as New session does; else its profile's environment and the config folder its hooks saw) and runs the agent's own resume — `claude --resume <id>`, `codex resume <id>`, `qwen --resume <id>`. All three keep the session id and append to the same transcript, so the phone's row comes back live with its chat: the record is no longer ended and names the new pane at once, before the agent's first hook. Refused while the agent still runs in its pane (or still works in a terminal Axor cannot type into), for a profile not recognized here, on a provider the team's policy turned off, and a second time while the first is opening. It takes the right to start sessions (`control` + `allow_spawn`).
+- **An ended session's record is kept for a day**, off the list after ten minutes as before, so it can be resumed.
+
 ## 0.5.16 — 2026-12-07
 
 ### Added

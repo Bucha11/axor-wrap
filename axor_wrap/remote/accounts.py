@@ -162,6 +162,17 @@ def spawn_env(account: dict[str, Any], agent: str = "") -> dict[str, str]:
     return {_AGENTS[account["agent"]][1]: account["dir"]}
 
 
+def folder_env(agent: str, inputs: dict[str, str]) -> dict[str, str]:
+    """The variable that moves ``agent``'s folder to the one a session's
+    hooks saw (``inputs``: axor_wrap.remote.profiles.inputs); {} for the
+    agent's own folder."""
+    base, var, _ = _AGENTS[agent]
+    got, home = inputs.get(INPUT[agent], ""), inputs.get("home", "")
+    if not got or not home or _key(got) == _key(os.path.join(home, base)):
+        return {}
+    return {var: got}
+
+
 def for_folder(agent: str, folder: str, rules: dict[str, Any],
                accounts: list[dict[str, Any]]) -> dict[str, Any] | None:
     """The account work in ``folder`` runs under, as its owner set it in the

@@ -21,6 +21,7 @@ import hashlib
 import json
 from urllib.parse import quote
 import os
+import re
 import sys
 import threading
 import time
@@ -55,6 +56,10 @@ DEVICES_EVERY_S = 300.0
 AGENT_BINARIES = {"claude-code": "claude", "codex": "codex", "qwen-code": "qwen"}
 # a session's git from the phone (remote/changes.py): each act as its chat line
 # names it; `changes` only reads
+# an agent's session id, as it goes on a resume's command line
+_SESSION_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
+# how long a resumed session waits for its pane before it may be resumed again
+RESUME_WAIT_S = 60.0
 GIT_KINDS = {"changes": "", "commit": "Commit", "pr": "Pull request",
              "git_identity": "Git identity", "branch": "New branch", "pull": "Pull"}
 
@@ -130,6 +135,8 @@ class Host:
         self._statuses: dict[str, str] | None = None
         # sessions with a commit or a pull request under way (one at a time each)
         self._git_busy: set[str] = set()
+        # sessions resumed a moment ago (id -> when): one tap opens one pane
+        self._resuming: dict[str, float] = {}
         # what each session's pane asks its person now (prompts.build), as sent
         self.prompts: dict[str, dict[str, Any]] = {}
         self._sleep: Callable[[float], None] = time.sleep
@@ -541,6 +548,9 @@ class Host:
         if kind == "spawn":
             self._spawn(command)
             return
+        if kind == "resume":
+            self._resume(command)
+            return
         sid = str(command.get("session") or "")
         with self._lock:
             pane = self.panes.get(sid)
@@ -594,24 +604,12 @@ class Host:
             raise ValueError(f"unknown agent {agent!r}")
         if command.get("account") not in (None, ""):
             # the account chosen in New session: its own folder, by id
-            self._accounts = None           # one made a moment ago counts
-            account = accounts_mod.by_id(str(command["account"]), str(agent), self.accounts())
-            # a provider's key rides to the terminal still sealed: opened by
-            # the process that becomes the agent, never in a command line
-            prof = {"env": providers.launch_env(account, self.machine, str(agent))
-                    if account.get("provider") else accounts_mod.spawn_env(account, str(agent))}
+            env = self._account_env(str(command["account"]), str(agent))
         else:
             prof = profiles.by_name(command.get("profile"), self._load_profiles())
             if prof is None:
                 raise ValueError(f"no profile named {command.get('profile')!r} on this machine")
-            account = {"agent": agent}
-        if agent in ("claude-code", "qwen-code"):
-            # the provider it would talk to, as the team's policy allows it
-            found = providers.of_env(prof.get("env") or {}, str(agent)) \
-                if not account.get("provider") else providers.of_account(account, str(agent))
-            why = providers.refusal(providers.PLANE.policy(), *found) if found else None
-            if why:
-                raise ValueError(f"{why} — pick another account")
+            env = self._profile_env(prof, str(agent))
         prompt = str(command.get("prompt") or "")
         if prompt.lstrip().startswith("-"):
             # it goes to the agent as an argument: no flags from the phone
@@ -620,12 +618,8 @@ class Host:
         if agent == "qwen-code" and prompt:
             # Qwen Code runs a bare prompt once and exits; -i keeps it open
             argv = [binary, "-i", prompt]
-        if agent == "qwen-code" and providers.OPENAI_URL in prof["env"]:
-            # a provider account: its OpenAI-compatible endpoint, whatever
-            # sign-in the person's own Qwen Code settings chose
-            argv[1:1] = ["--auth-type", "openai"]
         with self._lock:
-            recent, panes = list(self.recent), list(self.panes.values())
+            recent = list(self.recent)
         asked = command.get("terminal") if isinstance(command.get("terminal"), str) else None
         name = self.spawner.choose(asked, recent)
         if command.get("new_folder") not in (None, ""):
@@ -641,19 +635,113 @@ class Host:
             cwd = os.path.expanduser(str(command.get("cwd") or ""))
             if not self._isdir(cwd):
                 raise ValueError(f"no such folder on this machine: {cwd}")
+        self._open(name, str(agent), cwd, argv, env)
+
+    def _account_env(self, account_id: str, agent: str) -> dict[str, str]:
+        """A new agent's environment as the machine's account ``account_id``
+        has it, when the team's policy allows its provider."""
+        self._accounts = None           # one made a moment ago counts
+        account = accounts_mod.by_id(account_id, agent, self.accounts())
+        # a provider's key rides to the terminal still sealed: opened by
+        # the process that becomes the agent, never in a command line
+        env = providers.launch_env(account, self.machine, agent) \
+            if account.get("provider") else accounts_mod.spawn_env(account, agent)
+        if agent in ("claude-code", "qwen-code"):
+            found = providers.of_account(account, agent) if account.get("provider") \
+                else providers.of_env(env, agent)
+            self._allowed(found)
+        return env
+
+    def _profile_env(self, prof: dict[str, Any], agent: str) -> dict[str, str]:
+        """A new agent's environment as a profile has it, when the team's
+        policy allows the provider it talks to."""
+        env = dict(prof.get("env") or {})
+        if agent in ("claude-code", "qwen-code"):
+            self._allowed(providers.of_env(env, agent))
+        return env
+
+    @staticmethod
+    def _allowed(found: tuple[str, str] | None) -> None:
+        """The provider it would talk to, as the team's policy allows it."""
+        why = providers.refusal(providers.PLANE.policy(), *found) if found else None
+        if why:
+            raise ValueError(f"{why} — pick another account")
+
+    def _open(self, name: str, agent: str, cwd: str, argv: list[str],
+              env: dict[str, str]) -> terminal.Pane | None:
+        """Start ``argv`` in a new pane of terminal ``name``, in ``cwd``."""
         if accounts_mod.is_home_or_root(cwd):
             raise ValueError(f"{cwd} is not a project folder: pick a project folder — "
                              "Claude Code asks again for the home folder every time")
+        if agent == "qwen-code" and providers.OPENAI_URL in env:
+            # a provider account: its OpenAI-compatible endpoint, whatever
+            # sign-in the person's own Qwen Code settings chose
+            argv = [argv[0], "--auth-type", "openai", *argv[1:]]
         from axor_wrap.agents.sidecar import ENV_EVAL_TRIAL
 
-        env = dict(prof["env"])
+        env = dict(env)
         # the folder picked on the phone is its owner's "Yes, I trust this folder"
-        accounts_mod.trust_folder(str(agent), cwd, env)
+        accounts_mod.trust_folder(agent, cwd, env)
         if os.environ.get(ENV_EVAL_TRIAL):
             # a skill eval runs in this process (axor-wrap daemon): a session
             # opened meanwhile is real work, and reports to the plane
             env[ENV_EVAL_TRIAL] = "0"
-        self.spawner.spawn(name, str(agent), cwd, argv, env, panes)
+        with self._lock:
+            panes = list(self.panes.values())
+        return self.spawner.spawn(name, agent, cwd, argv, env, panes)
+
+    def _resume(self, command: dict[str, Any]) -> None:
+        """Continue a session that ended, or that runs nowhere Axor can type,
+        in a new pane: its agent's own resume (same session id, same
+        transcript), in its folder, with its account. Never while its agent
+        still runs in its pane: two agents would write one history."""
+        sid = str(command.get("session") or "")
+        rec = registry.load(sid, now=self._clock())
+        if rec is None:
+            raise ValueError("this machine no longer has that session — start a new one "
+                             "with New session")
+        agent, session_id = str(rec.get("agent") or ""), str(rec.get("session_id") or "")
+        binary = AGENT_BINARIES.get(agent)
+        if binary is None or not _SESSION_ID.fullmatch(session_id):
+            raise ValueError("this session cannot be resumed from here")
+        with self._lock:
+            pane = self.panes.get(sid)
+            busy = self._clock() - self._resuming.get(sid, -RESUME_WAIT_S) < RESUME_WAIT_S
+        if pane is not None and self._agent_runs(self._backend(pane), pane):
+            raise ValueError(f"it still runs in its {pane.backend} pane on this machine — "
+                             "type into it from its screen")
+        if rec.get("status") in ("working", "asks", "permission") and pane is None:
+            raise ValueError("it still runs in a terminal on this machine that Axor cannot "
+                             "type into — close it there first, then resume")
+        if busy:
+            raise ValueError("it is being resumed already — its pane opens in a moment")
+        ins = rec.get("profile_inputs") or {}
+        prof = profiles.resolve(agent, ins, self._load_profiles())
+        if prof is None:
+            raise ValueError("its profile is not recognized on this machine, so it is not "
+                             "resumed from here")
+        self._accounts = None
+        account_id = accounts_mod.of_session(agent, ins, self.accounts())
+        # its account (a provider's key opened as New session does), else its
+        # profile's environment, in the folder its hooks saw
+        env = self._account_env(account_id, agent) if account_id \
+            else {**accounts_mod.folder_env(agent, ins), **self._profile_env(prof, agent)}
+        cwd = str(rec.get("cwd") or "")
+        if not cwd or not self._isdir(cwd):
+            raise ValueError(f"its folder is gone from this machine: {cwd or 'none'}")
+        argv = [binary, "resume", session_id] if agent == "codex" \
+            else [binary, "--resume", session_id]
+        anchors = rec.get("terminal") or {}
+        # the terminal it ran in, when that can open a pane again; else as New session picks
+        old = next((p for b in self.backends if b.name != "kitty"
+                    for p in [b.detect(anchors)] if p is not None), None)
+        with self._lock:
+            recent = [(old, anchors), *self.recent]
+        name = self.spawner.choose(None, recent)
+        opened = self._open(name, agent, cwd, argv, env)
+        with self._lock:
+            self._resuming[sid] = self._clock()
+        registry.reopen(agent, session_id, terminal.anchors_of(opened) if opened else None)
 
     def poll_inbox(self) -> list[dict[str, Any]]:
         got = self.http("GET", f"/v1/remote/hosts/{self.machine}/inbox"
