@@ -61,6 +61,8 @@
 
 ### Fixed
 
+- **The laptop's local pairing server answers a refused POST on Windows.** It read the body only after deciding, so a refusal (wrong page, wrong host, not JSON) closed the connection with the body unread and Windows reset it before the caller read the answer. The body (up to its 4 KB cap) is read first now.
+
 - **An exception for one rule no longer lets a call past the rules after it.** Excepted from one rule, the call is checked against the rest: an exception for sending to the team's stand does not let the same line start a cron job.
 
 - **A job whose agent never ran no longer ends "done".** An agent that exits
