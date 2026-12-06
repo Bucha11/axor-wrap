@@ -67,7 +67,8 @@ def _ep(base_url: str, label: str = "", id_: str = "default", **more: Any) -> di
 # Checked against each vendor's own Claude Code page on 2026-12-06 (the docs
 # link of each); `unverified` marks what could not be read there.
 PRESETS: list[dict[str, Any]] = [
-    _p("deepseek", "DeepSeek", "global", [_ep("https://api.deepseek.com/anthropic")],
+    # its one endpoint keeps data in the PRC (DeepSeek's privacy policy): a CN provider
+    _p("deepseek", "DeepSeek", "cn", [_ep("https://api.deepseek.com/anthropic")],
        _all("deepseek-flash[1m]", "deepseek-flash"),
        "https://api-docs.deepseek.com/quick_start/agent_integrations/claude_code/",
        models_url="https://api.deepseek.com/models"),
@@ -183,6 +184,70 @@ def id_of(base: str) -> str:
     want = (base or "").rstrip("/").lower()
     return next((p["id"] for p in PRESETS
                  if any(e["base_url"].lower() == want for e in p["endpoints"])), "")
+
+
+# Claude Code's own backend: a provider like the others for the team's policy
+# (it may be turned off too) and for prices (the plane's catalog)
+ANTHROPIC = "anthropic"
+_ANTHROPIC_HOSTS = ("api.anthropic.com",)
+REGION_WORDS = {"cn": "China (CN)", "global": "global", "local": "local"}
+
+
+def of_base(base: str) -> tuple[str, str]:
+    """``(provider id, region)`` of a Claude Code whose ``ANTHROPIC_BASE_URL``
+    is ``base``: Anthropic's own when unset, a preset's when it is one of
+    theirs, else ``custom`` — ``local`` on this machine, region unknown ("")
+    anywhere else (an address says nothing of where its data goes)."""
+    from urllib.parse import urlsplit
+
+    url = (base or "").strip().rstrip("/")
+    if not url:
+        return ANTHROPIC, "global"
+    host = (urlsplit(url).hostname or "").lower()
+    if host in _ANTHROPIC_HOSTS:
+        return ANTHROPIC, "global"
+    found = id_of(url)
+    if found:
+        return found, _BY_ID[found]["region"]
+    return CUSTOM, "local" if host in ("localhost", "127.0.0.1", "::1") else ""
+
+
+def of_account(account: dict[str, Any]) -> tuple[str, str] | None:
+    """The provider and region an account's sessions talk to; None for an
+    agent that is not Claude Code (Codex is not a provider here)."""
+    if account.get("provider"):
+        p = preset(str(account["provider"]))
+        if p is None:
+            return str(account["provider"]), ""
+        if p["id"] == CUSTOM:
+            return of_base(base_url(account))
+        return p["id"], p["region"]
+    return (ANTHROPIC, "global") if account.get("agent") == "claude-code" else None
+
+
+def provider_name(provider_id: str) -> str:
+    if provider_id == ANTHROPIC:
+        return "Anthropic"
+    p = preset(provider_id)
+    return p["name"] if p else provider_id
+
+
+def refusal(policy: dict | None, provider_id: str, region: str) -> str | None:
+    """Why the team's policy refuses Claude Code on this provider, in words;
+    None when it allows it — everything is, until an admin turns it off
+    (``providers``: ``{"off": [ids], "regions_off": [regions]}``)."""
+    rule = policy.get("providers") if isinstance(policy, dict) else None
+    if not isinstance(rule, dict) or not provider_id:
+        return None
+    off = {str(x) for x in rule.get("off") or [] if isinstance(x, str)}
+    regions = {str(x) for x in rule.get("regions_off") or [] if isinstance(x, str)}
+    name = provider_name(provider_id)
+    if provider_id in off:
+        return f"{name} is turned off by your team's policy"
+    if region and region in regions:
+        return (f"{name} is a {REGION_WORDS.get(region, region)} provider, and those are "
+                "turned off by your team's policy")
+    return None
 
 
 def env_for(account: dict[str, Any], key: str | None) -> dict[str, str]:
@@ -318,6 +383,13 @@ def unseal_environ(environ: MutableMapping[str, str], private: Any = None) -> No
 
 # ── the accounts the plane holds for this machine ───────────────────────────
 
+POLICY_TTL = 30.0
+
+
+class ProviderRefused(ValueError):
+    """The team's policy turned this provider off."""
+
+
 class Accounts:
     """This machine's provider accounts, as the plane holds them (sealed),
     fetched again when the heartbeat's answer says they changed
@@ -333,11 +405,48 @@ class Accounts:
         self.items: list[dict[str, Any]] = []
         self.get: Get = _get
         self._asked: set[tuple[str, str]] = set()
+        # the team's coding policy (its `providers` rule), asked of the plane
+        # at most every POLICY_TTL seconds; an outage keeps the last answer
+        self._policy: tuple[float, dict | None] = (0.0, None)
+        self._policy_seq = 0
 
     def configure(self, http: Callable[[str, str, dict | None], dict], machine: str,
                   private: Callable[[], Any]) -> None:
         with self._lock:
             self.http, self.machine, self.private = http, machine, private
+
+    def policy(self) -> dict | None:
+        """The team's coding policy as this machine takes it: with operator
+        keys, a provider turned back on only from a signed policy
+        (axor_wrap.agents.signed.trusted_policy)."""
+        import time
+
+        fetched, policy = self._policy
+        if self.http is None or time.time() - fetched < POLICY_TTL:
+            return policy
+        try:
+            answer = self.http("GET", "/v1/coding/policy", None)
+        except Exception:  # noqa: BLE001 - an outage keeps the last answer
+            answer = None
+        if isinstance(answer, dict):
+            from axor_wrap.agents.signed import operator_keys, trusted_policy
+
+            keys = operator_keys()
+            policy = answer
+            if keys:
+                policy, self._policy_seq, _ = trusted_policy(keys, answer, self._policy_seq)
+        self._policy = (time.time(), policy)
+        return policy
+
+    def refuse(self, account: dict[str, Any]) -> None:
+        """Raise when the team's policy refuses the provider an account's
+        sessions would talk to: nothing starts on it, said in words."""
+        found = of_account(account)
+        if found is None:
+            return
+        why = refusal(self.policy(), *found)
+        if why:
+            raise ProviderRefused(f"{why} — pick another account")
 
     def accounts(self) -> list[dict[str, Any]]:
         """As agent accounts (axor_wrap.remote.accounts): ready ones only."""

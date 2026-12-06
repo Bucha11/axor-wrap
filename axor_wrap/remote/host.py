@@ -223,6 +223,9 @@ class Host:
                 # URL is a preset's), and the model its transcript says
                 "provider": providers.name_of(ins.get("base_url", "")) if agent == "claude-code"
                 else "",
+                # its provider's id and region: the data-residency label
+                **(dict(zip(("provider_id", "region"), providers.of_base(ins.get("base_url", "")),
+                            strict=True)) if agent == "claude-code" else {}),
                 "model": self._model(sid, rec.get("transcript_path", ""), ins)
                 if prof is not None else "",
                 "_notify": prof.get("notify") if prof else None,
@@ -597,6 +600,14 @@ class Host:
             prof = profiles.by_name(command.get("profile"), self._load_profiles())
             if prof is None:
                 raise ValueError(f"no profile named {command.get('profile')!r} on this machine")
+            account = {"agent": agent}
+        if agent == "claude-code":
+            # the provider it would talk to, as the team's policy allows it
+            found = providers.of_base((prof.get("env") or {}).get("ANTHROPIC_BASE_URL", "")) \
+                if not account.get("provider") else providers.of_account(account)
+            why = providers.refusal(providers.PLANE.policy(), *found) if found else None
+            if why:
+                raise ValueError(f"{why} — pick another account")
         prompt = str(command.get("prompt") or "")
         if prompt.lstrip().startswith("-"):
             # it goes to the agent as an argument: no flags from the phone

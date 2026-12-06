@@ -294,10 +294,16 @@ def price_unknown(report: Any, environ: dict[str, str] | None = None) -> Any:  #
     Anthropic's prices — with every cost taken out when the agent talked to
     another provider (``ANTHROPIC_BASE_URL`` set, not Anthropic's): its
     price is not known here, and a guessed number is never shown. The
-    report then says ``"price": "unknown"``."""
+    report then says ``"price": "unknown"``, and which provider and model ran
+    (``pricing``): the plane prices its tokens from its catalog when it can."""
+    from axor_wrap.remote.providers import ANTHROPIC, of_base
+
     env = os.environ if environ is None else environ
-    base = env.get("ANTHROPIC_BASE_URL", "").rstrip("/").lower()
-    if not base or base == "https://api.anthropic.com":
+    provider, _region = of_base(env.get("ANTHROPIC_BASE_URL", ""))
+    if isinstance(report, dict):
+        model = env.get("ANTHROPIC_MODEL", "") or str(report.get("model") or "")
+        report = {**report, "pricing": {"provider": provider, "model": model[:128]}}
+    if provider == ANTHROPIC:
         return report
 
     def scrub(x: Any) -> Any:  # noqa: ANN401
@@ -552,6 +558,8 @@ def job_env(job: dict, folder: Path) -> dict[str, str]:
     for agent in AGENT_BINARIES:
         account = accounts.for_folder(agent, str(folder), rules, found)
         if account is not None:
+            # a provider the team's policy turned off: the job does not start
+            PLANE.refuse(account)
             env.update(accounts.spawn_env(account))
             if account.get("provider"):
                 env[issued.ENV_ISSUED] = preset(account["provider"])["auth"]
