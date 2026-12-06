@@ -63,6 +63,9 @@ class HookEvent:
     # the plane's job this agent runs for (AXOR_JOB, set by `axor-wrap worker`):
     # on a team runner its asks go to the runner's on-call, not a developer
     job: str = ""
+    # the backend Claude Code really talks to, when it is another provider's
+    # (axor_wrap.remote.providers): "DeepSeek · deepseek-flash[1m]"
+    backend: str = ""
     # a team runner's job (AXOR_RUNNER, set by the worker): a repository's
     # own .axor/rules.json allows nothing there (axor_wrap.agents.rules)
     runner: bool = False
@@ -116,9 +119,28 @@ def parse_event(agent: str, raw: str | dict, env: dict | None = None) -> HookEve
         subagent_id=str(data.get("agent_id") or ""),
         subagent_type=str(data.get("agent_type") or "") if data.get("agent_id") else "",
         job=env.get("AXOR_JOB", ""),
+        backend=backend(env, str(data.get("model") or "")) if agent == "claude-code" else "",
         runner=env.get("AXOR_RUNNER", "") not in ("", "0"),
         job_key=_job_key(env),
     )
+
+
+def backend(env: dict, model: str = "") -> str:
+    """"<provider> · <model>" for a Claude Code pointed at another provider
+    by ``ANTHROPIC_BASE_URL`` (a preset's name, else the URL's host); "" for
+    Anthropic's own."""
+    from urllib.parse import urlsplit
+
+    from axor_wrap.remote.providers import name_of
+
+    base = str(env.get("ANTHROPIC_BASE_URL") or "").strip()
+    if not base:
+        return ""
+    name = name_of(base) or (urlsplit(base).hostname or "")
+    if not name or name == "api.anthropic.com":
+        return ""
+    model = model or str(env.get("ANTHROPIC_MODEL") or "")
+    return f"{name} · {model}"[:100] if model else name[:100]
 
 
 def _job_key(env: dict) -> str:

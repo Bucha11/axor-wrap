@@ -354,12 +354,13 @@ class PlaneConnector:
 
     async def post_profile(self, kind: str, agent: str = "", developer: str = "",
                            repo: str = "", repo_label: str = "", parent: str = "",
-                           job: str = "") -> bool:
+                           job: str = "", backend: str = "") -> bool:
         """What this node is (axor_wrap.plane.client.PlaneClient.post_profile)."""
         if self._client is None:
             self.connect()
         assert self._client is not None
-        more = {**({"parent": parent} if parent else {}), **({"job": job} if job else {})}
+        more = {**({"parent": parent} if parent else {}), **({"job": job} if job else {}),
+                **({"backend": backend} if backend else {})}
         return await self._client.post_profile(kind, agent, developer, repo, repo_label, **more)
 
     async def post_title(self, title: str) -> bool:

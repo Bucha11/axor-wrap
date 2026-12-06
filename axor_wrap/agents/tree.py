@@ -70,6 +70,9 @@ class NodeSpec:
     context_tokens: int = 8000     # how much of its ancestors' output is pushed
     fallback: str = ""             # the other agent, when this one cannot work at all
     fallback_model: str = ""
+    # ...or Claude Code on another account of this machine — a provider's
+    # (DeepSeek, Kimi, …: axor_wrap.remote.providers): "Claude → Kimi"
+    fallback_account: str = ""
 
     @property
     def side_by_side(self) -> bool:
@@ -148,8 +151,10 @@ def parse_tree(data: dict) -> TreeSpec:
             shard=str(raw.get("shard", "")), timeout=float(raw.get("timeout", 1800)),
             command=list(raw["command"]) if raw.get("command") else None,
             context_tokens=int(raw.get("context_tokens", 8000)),
-            fallback=str(raw.get("fallback") or ""),
+            fallback=str(raw.get("fallback") or ("claude-code" if raw.get("fallback_account")
+                                                  else "")),
             fallback_model=str(raw.get("fallback_model") or ""),
+            fallback_account=str(raw.get("fallback_account") or ""),
         )
         _check(node, [n.name for n in nodes], nodes)
         nodes.append(node)
@@ -188,9 +193,13 @@ def _check(node: NodeSpec, earlier: list[str], nodes: list[NodeSpec]) -> None:
         raise TreeSpecError(f"node {node.name!r}: count must be 1..{MAX_COUNT}")
     if node.access not in ("read", "write"):
         raise TreeSpecError(f"node {node.name!r}: access is read or write")
-    if node.fallback and (node.fallback not in AGENTS or node.fallback == node.agent):
+    if node.fallback_account and node.fallback != "claude-code":
+        raise TreeSpecError(f"node {node.name!r}: a fallback account is a Claude Code account")
+    if node.fallback and (node.fallback not in AGENTS
+                          or (node.fallback == node.agent and not node.fallback_account)):
         raise TreeSpecError(f"node {node.name!r}: a fallback is the other agent "
-                            f"({', '.join(a for a in AGENTS if a != node.agent)})")
+                            f"({', '.join(a for a in AGENTS if a != node.agent)}) or another "
+                            "Claude Code account")
     if node.fallback_model and not node.fallback:
         raise TreeSpecError(f"node {node.name!r}: fallback_model needs a fallback")
     if node.out not in OUTS:
@@ -836,18 +845,42 @@ def _fetch_entitlements(plane_url: str, ingest_key: str | None) -> dict:
         return json.loads(resp.read().decode())
 
 
+def fallback_account_env(account_id: str) -> tuple[dict[str, str], str]:
+    """A fallback account's environment (its key opened in memory, named as
+    issued so all the run sends is redacted) and its name in words."""
+    import os
+
+    from axor_wrap import issued
+    from axor_wrap.remote import accounts, providers
+
+    found = accounts.detect() + providers.PLANE.accounts()
+    try:
+        account = accounts.by_id(account_id, "claude-code", found)
+    except ValueError as exc:
+        raise TreeSpecError(str(exc)) from None
+    env = accounts.spawn_env(account)
+    if account.get("provider"):
+        named = [n for n in os.environ.get(issued.ENV_ISSUED, "").split(",") if n]
+        env[issued.ENV_ISSUED] = ",".join(
+            sorted({*named, providers.preset(account["provider"])["auth"]}))
+    return env, providers.label(account) if account.get("provider") else account["name"]
+
+
 async def run_tree(spec: TreeSpec, workspace: str, *, report: Any = None,
                    start_sidecar: bool = True, plane: Any = None,
                    plane_url: str | None = None, env: dict | None = None,
                    tree_run: str | None = None, ask: Any = None,
-                   on_note: Any = None, git: Any = None) -> TreeRun:
+                   on_note: Any = None, git: Any = None,
+                   account_env: Any = None) -> TreeRun:
     """Run ``spec`` in ``workspace``. ``report(node_id) -> dict`` is how the
     executors learn what each node did (default: ask the workspace sidecar).
     With ``plane_url`` the tree run is a Control-Plane node of its own, named
     for the run (``tree_run``, or a fresh id), and its spawns draw the tree there.
     ``ask`` is how the tree waits after ``spec.pause_after`` (none: it does not);
     ``on_note(line)`` hears what the run as a whole should say, such as a node
-    run on its fallback. With ``git`` (a worktrees.TreeGit) the tree works in
+    run on its fallback. ``account_env(id) -> (env, name)`` is how a node's
+    fallback account starts (default: this machine's accounts,
+    axor_wrap.remote.accounts). With ``git`` (a worktrees.TreeGit) the tree works in
     its worktree, a side-by-side node's runs each in one of their own, and the
     node that keeps one of them has its choice merged."""
     from axor_core import ChildRole, GovernedSession, presets
@@ -894,6 +927,12 @@ async def run_tree(spec: TreeSpec, workspace: str, *, report: Any = None,
     write_policy = dataclasses.replace(
         root_policy, name="tree:write",
         tool_policy=dataclasses.replace(root_policy.tool_policy, allow_spawn=False))
+    if account_env is None:
+        account_env = fallback_account_env
+    # each fallback account's environment, opened once, before anything runs:
+    # an account this machine does not have stops the tree now, in words
+    fell = {n.fallback_account: account_env(n.fallback_account)
+            for n in spec.nodes if n.fallback_account}
     roles = [
         ChildRole(
             node.name,
@@ -901,7 +940,11 @@ async def run_tree(spec: TreeSpec, workspace: str, *, report: Any = None,
                               role=node.name, read_only=node.access == "read",
                               command=node.command, timeout=node.timeout, report=report,
                               env=env, fallback=node.fallback,
-                              fallback_model=node.fallback_model),
+                              fallback_model=node.fallback_model,
+                              fallback_env=fell[node.fallback_account][0]
+                              if node.fallback_account else None,
+                              fallback_label=fell[node.fallback_account][1]
+                              if node.fallback_account else ""),
             label=f"{node.agent}/{node.model}" if node.model else node.agent,
             policy=read_policy if node.access == "read" else write_policy,
             output="findings" if node.out == "findings" else "text",

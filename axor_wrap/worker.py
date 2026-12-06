@@ -286,7 +286,29 @@ def run_skill_eval(job: dict, root: Path, report_trial: Callable[[Any], None],
         agent = AGENT_NAMES.get(job["spec"].get("agent"), job["spec"].get("agent") or "the agent")
         raise RuntimeError(f"no run reached the agent, so none counts — {agent}: "
                            f"{trials[0].error}")
-    return post_to_plane(to_json(spec, results), plane_url, key)
+    return post_to_plane(price_unknown(to_json(spec, results)), plane_url, key)
+
+
+def price_unknown(report: Any, environ: dict[str, str] | None = None) -> Any:  # noqa: ANN401 - JSON
+    """A report whose costs are Claude Code's own (``total_cost_usd``) —
+    Anthropic's prices — with every cost taken out when the agent talked to
+    another provider (``ANTHROPIC_BASE_URL`` set, not Anthropic's): its
+    price is not known here, and a guessed number is never shown. The
+    report then says ``"price": "unknown"``."""
+    env = os.environ if environ is None else environ
+    base = env.get("ANTHROPIC_BASE_URL", "").rstrip("/").lower()
+    if not base or base == "https://api.anthropic.com":
+        return report
+
+    def scrub(x: Any) -> Any:  # noqa: ANN401
+        if isinstance(x, dict):
+            return {k: None if "cost" in k and isinstance(v, int | float) else scrub(v)
+                    for k, v in x.items()}
+        if isinstance(x, list):
+            return [scrub(v) for v in x]
+        return x
+
+    return {**scrub(report), "price": "unknown"} if isinstance(report, dict) else report
 
 
 def run_setup_health(job: dict, root: Path, on_run: Callable[[Any], None],
@@ -519,13 +541,20 @@ def job_env(job: dict, folder: Path) -> dict[str, str]:
     from axor_wrap.remote import accounts
     from axor_wrap.remote.registry import ENV_JOB
 
+    from axor_wrap import issued
+    from axor_wrap.remote.providers import PLANE, preset
+
     rules = job.get("account_rules") if isinstance(job.get("account_rules"), dict) else {}
     env = {ENV_JOB: str(job["job_id"])}
-    found = accounts.detect()
+    # a provider account (DeepSeek, Kimi, …) counts: its key is opened here,
+    # in memory, and named as issued — redacted from all the job sends
+    found = accounts.detect() + PLANE.accounts()
     for agent in AGENT_BINARIES:
         account = accounts.for_folder(agent, str(folder), rules, found)
         if account is not None:
             env.update(accounts.spawn_env(account))
+            if account.get("provider"):
+                env[issued.ENV_ISSUED] = preset(account["provider"])["auth"]
     return env
 
 
@@ -633,6 +662,9 @@ class Worker:
         self._passed: set[str] = set()
         # the key a team runner's secrets are sealed to (axor_wrap.issued)
         self._host_key = host_key
+        from axor_wrap.remote import providers
+
+        providers.PLANE.configure(http, self.machine, lambda: self.host_key().private())
         # how a job is stopped when the plane refuses this machine's key
         self.stop_processes = stop_processes
 
@@ -667,11 +699,16 @@ class Worker:
         """``sessions``: the host's working sessions, when the daemon beats for
         it (a lone worker leaves the plane's last count)."""
         extra = {} if sessions is None else {"sessions": sessions}
-        self.http("POST", "/v1/machines/heartbeat", {
+        from axor_wrap.remote import providers
+
+        answer = self.http("POST", "/v1/machines/heartbeat", {
             "machine_id": self.machine, "host": host_name(), **extra,
             "repo": self._label(self.root.resolve()) if self.root else "",
             "agents": agents_here(), "jobs": self.kinds, "repos": self.repos(),
-            "accounts": _accounts(), "seal_key": self.seal_key(), **machine_traits()})
+            "accounts": _accounts(), "seal_key": self.seal_key(),
+            "providers": providers.public(), **machine_traits()})
+        # provider accounts held for this machine: fetched again when they changed
+        providers.PLANE.on_heartbeat(answer)
 
     def repo_for(self, spec: dict) -> Path:
         """Where a job runs: a new folder it asks for, made here; the
@@ -914,11 +951,15 @@ class Worker:
                 secrets = {**secrets, issued.ENV_KEY: job_key}
             if secrets:
                 env.update(secrets)
-                env[issued.ENV_ISSUED] = ",".join(sorted(secrets))
+            names = sorted({*secrets, *filter(None, env.get(issued.ENV_ISSUED, "").split(","))})
+            if names:
+                env[issued.ENV_ISSUED] = ",".join(names)
+                issued_values[:] = sorted({*issued_values, *issued.values(env)},
+                                          key=len, reverse=True)
             if runner:
                 env[issued.ENV_RUNNER] = "1"
             with lock:
-                state["issued_names"] = [*secrets, issued.ENV_ISSUED] if secrets else []
+                state["issued_names"] = [*names, issued.ENV_ISSUED] if names else []
             del secrets
             if state.get("revoked"):
                 raise Cancelled

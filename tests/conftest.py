@@ -111,3 +111,12 @@ def _tests_folders_are_not_temporary(tmp_path: Path, monkeypatch: pytest.MonkeyP
     from axor_wrap import daemon
 
     monkeypatch.setattr(daemon, "_temp_root", lambda: str(tmp_path / "system-temp"))
+
+
+@pytest.fixture(autouse=True)
+def _no_provider_accounts(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The provider accounts the plane holds for this machine are a process's:
+    each test starts with none (axor_wrap.remote.providers.PLANE)."""
+    from axor_wrap.remote import providers
+
+    monkeypatch.setattr(providers, "PLANE", providers.Accounts())
