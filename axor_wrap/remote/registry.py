@@ -243,11 +243,11 @@ def _write(path: Path, rec: dict[str, Any]) -> bool:
     return True
 
 
-def load_all(*, max_age: float = 24 * 3600, ended_keep: float = 600,
+def load_all(*, max_age: float = 24 * 3600,
              now: float | None = None) -> list[dict[str, Any]]:
-    """The sessions worth showing: not ended long ago, not silent for a day.
-    Records silent for a day are removed, so the directory does not grow
-    forever; one ended long ago is kept until then, unlisted, to be resumed."""
+    """The sessions of the last day, ended ones too (the phone lists those
+    apart, to resume). Records silent for a day are removed, so the
+    directory does not grow forever."""
     ts = time.time() if now is None else now
     out = []
     folder = sessions_dir()
@@ -262,8 +262,6 @@ def load_all(*, max_age: float = 24 * 3600, ended_keep: float = 600,
         if age > max_age:
             with contextlib.suppress(OSError):
                 path.unlink()
-            continue
-        if rec.get("status") == "ended" and age > ended_keep:
             continue
         out.append(rec)
     return sorted(out, key=lambda r: -float(r.get("updated") or 0))

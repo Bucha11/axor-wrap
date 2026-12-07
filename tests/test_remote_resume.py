@@ -152,18 +152,30 @@ def test_an_ended_session_resumes_in_a_new_pane_in_its_folder_with_its_account()
     assert len(run.spawned()) == 1
 
 
-def test_a_session_ended_long_ago_is_off_the_list_but_resumed_for_a_day() -> None:
+def test_a_session_ended_long_ago_stays_listed_for_a_day_without_its_chat(
+        tmp_path: Path) -> None:
+    """The phone lists it under "Ended — last 24 h" and resumes it from there;
+    its chat no longer changes, so no tick sends it (a phone asks for it)."""
+    transcript = tmp_path / "t.jsonl"
+    transcript.write_bytes(b'{"type": "user", "uuid": "u1", "message": '
+                           b'{"role": "user", "content": "hi"}}\n')
     ended = time.time() - 700
-    _hook("UserPromptSubmit", ENV, now=ended - 1)
-    _hook("SessionEnd", ENV, now=ended)
-    assert registry.load_all() == []
-    assert registry.load("claude-code:s1")["status"] == "ended"
+    for kind, at in (("UserPromptSubmit", ended - 1), ("SessionEnd", ended)):
+        registry.record(parse_event("claude-code", {
+            "hook_event_name": kind, "session_id": "s1", "cwd": "/home/ada/api",
+            "transcript_path": str(transcript)}), ENV, now=at)
+    assert [r["status"] for r in registry.load_all()] == ["ended"]
     assert registry.load("claude-code:s1", now=ended + 24 * 3600 + 1) is None
     assert registry.load("claude-code:nope") is None
     assert registry.load("nonsense") is None
     plane, spawner = _Plane(), _Spawner()
     host = _host(plane, spawner=spawner)
-    assert host.snapshot() == []
+    frames = host.tick()
+    (listed,) = next(f for f in frames if f["type"] == "sessions")["sessions"]
+    assert (listed["id"], listed["status"]) == ("claude-code:s1", "ended")
+    assert not [f for f in frames if f["type"] == "chat"]
+    history = host._history("claude-code:s1")  # noqa: SLF001 - what a phone that opens it gets
+    assert [e["text"] for e in history[0]["events"]] == ["hi"]
     assert _resume(host, plane)["ok"]
     assert [argv for _, _, argv, _ in spawner.spawned] == [["claude", "--resume", "s1"]]
     gone = _resume(host, plane, session="claude-code:other", seq=2)

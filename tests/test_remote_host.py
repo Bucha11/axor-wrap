@@ -72,7 +72,9 @@ def test_status_follows_the_session() -> None:
     assert (rec["status"], rec["last_tool"]) == ("done", "")
     registry.record(_event("SessionEnd"), ENV, now=7.0)
     assert registry.load_all(now=8.0)[0]["status"] == "ended"
-    assert registry.load_all(now=7.0 + 601) == []        # ended long ago: gone
+    # ended long ago: still listed for a day (to resume), then gone
+    assert registry.load_all(now=7.0 + 601)[0]["status"] == "ended"
+    assert registry.load_all(now=7.0 + 24 * 3600 + 1) == []
 
 
 # real Notification payloads: Claude Code sends `notification_type` and `message`

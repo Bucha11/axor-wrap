@@ -58,6 +58,9 @@ AGENT_BINARIES = {"claude-code": "claude", "codex": "codex", "qwen-code": "qwen"
 # names it; `changes` only reads
 # an agent's session id, as it goes on a resume's command line
 _SESSION_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
+# how long an ended session's chat still goes out with each tick (the phone
+# keeps it in the main list as long; after that, under "Ended — last 24 h")
+ENDED_LIVE_S = 600.0
 # how long a resumed session waits for its pane before it may be resumed again
 RESUME_WAIT_S = 60.0
 GIT_KINDS = {"changes": "", "commit": "Commit", "pr": "Pull request",
@@ -248,6 +251,10 @@ class Host:
                 "started": _iso(float(rec.get("started") or 0)),
                 "updated": _iso(float(rec.get("updated") or 0)),
                 "_transcript": rec.get("transcript_path", ""),
+                # ended a while ago: its chat no longer changes, so none goes out
+                # with each tick (a phone that opens it asks for its history)
+                "_quiet": rec.get("status") == "ended"
+                and self._clock() - float(rec.get("updated") or 0) > ENDED_LIVE_S,
                 "_calls": rec.get("calls") or [],
                 "_asked": rec.get("asked_tool", ""),
             })
@@ -349,7 +356,7 @@ class Host:
         live = set()
         for s in sessions:
             live.add(s["id"])
-            if s["profile"] is None or not s["_transcript"]:
+            if s["profile"] is None or not s["_transcript"] or s["_quiet"]:
                 continue        # an unnamed account's content goes nowhere
             reader = self.readers.get(s["id"])
             first = reader is None or reader.path != s["_transcript"]
