@@ -64,6 +64,9 @@ _SESSION_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
 ENDED_LIVE_S = 600.0
 # how long a resumed session waits for its pane before it may be resumed again
 RESUME_WAIT_S = 60.0
+# how often an ended Claude Code session whose transcript was never written is
+# looked for in its folder's other files (past.claude_holder)
+HOLDER_S = 60.0
 GIT_KINDS = {"changes": "", "commit": "Commit", "pr": "Pull request",
              "git_identity": "Git identity", "branch": "New branch", "pull": "Pull"}
 
@@ -141,6 +144,8 @@ class Host:
         self._git_busy: set[str] = set()
         # sessions resumed a moment ago (id -> when): one tap opens one pane
         self._resuming: dict[str, float] = {}
+        # sessions whose run was looked for in another file (id -> when)
+        self._holders: dict[str, float] = {}
         # what each session's pane asks its person now (prompts.build), as sent
         self.prompts: dict[str, dict[str, Any]] = {}
         self._sleep: Callable[[float], None] = time.sleep
@@ -209,8 +214,12 @@ class Host:
         panes: dict[str, terminal.Pane] = {}
         envs: dict[str, dict[str, str]] = {}
         recent: list[tuple[terminal.Pane | None, dict[str, str]]] = []
-        for rec in self._load_sessions():
+        recs = [self._holder(rec) for rec in self._load_sessions()]
+        known = {rec.get("id") for rec in recs}
+        for rec in recs:
             agent = rec.get("agent") or "claude-code"
+            if rec.get("resume_id") and registry.record_id(agent, rec["resume_id"]) in known:
+                continue        # its conversation has its own row: one row for one conversation
             ins = rec.get("profile_inputs") or {}
             prof = profiles.resolve(agent, ins, configured)
             anchors = rec.get("terminal") or {}
@@ -231,7 +240,9 @@ class Host:
             if prof is not None:
                 envs[sid] = prof["env"]
             out.append({
-                "id": sid, "agent": agent, "session_id": rec.get("session_id", ""),
+                "id": sid, "agent": agent,
+                # the id its agent resumes it by: the conversation it went on in
+                "session_id": rec.get("resume_id") or rec.get("session_id", ""),
                 "cwd": rec.get("cwd", ""),
                 "title": os.path.basename((rec.get("cwd") or "").rstrip("/")) or sid,
                 # no folder for New session: a spawn there is refused (_spawn)
@@ -273,6 +284,27 @@ class Host:
             self.panes, self.spawn_env, self.recent = panes, envs, recent
             self.sessions = {s["id"]: s for s in out}
         return out
+
+    def _holder(self, rec: dict[str, Any]) -> dict[str, Any]:
+        """An ended Claude Code session whose transcript was never written
+        (``/resume`` inside it went on in another conversation): the file that
+        holds its run, looked for every HOLDER_S until found, then kept in its
+        record (``transcript_path``, and ``resume_id``, that file's own id)."""
+        path = str(rec.get("transcript_path") or "")
+        if rec.get("agent") != "claude-code" or rec.get("status") != "ended" or not path \
+                or rec.get("resume_id"):
+            return rec
+        now, rid = self._clock(), str(rec.get("id") or "")
+        if now - self._holders.get(rid, -HOLDER_S) < HOLDER_S:
+            return rec
+        self._holders[rid] = now
+        sid = str(rec.get("session_id") or "")
+        # its lines are written after it started (a clock's second of slack)
+        found = past.claude_holder(path, sid, float(rec.get("started") or 0) - 1)
+        if found is None:
+            return rec
+        registry.moved("claude-code", sid, str(found), found.stem)
+        return {**rec, "transcript_path": str(found), "resume_id": found.stem}
 
     def accounts(self) -> list[dict[str, Any]]:
         """This machine's accounts, looked for again every ACCOUNTS_S."""
@@ -729,6 +761,14 @@ class Host:
             raise ValueError("this machine no longer has that session — start a new one "
                              "with New session")
         agent, session_id = str(rec.get("agent") or ""), str(rec.get("session_id") or "")
+        moved = str(rec.get("resume_id") or "")
+        if moved:
+            # it went on in another conversation (_holder): that one resumes,
+            # from its own record when Axor has one
+            if registry.load(registry.record_id(agent, moved), now=self._clock()) is not None:
+                self._resume({"session": registry.record_id(agent, moved)})
+                return
+            session_id = moved
         binary = AGENT_BINARIES.get(agent)
         if binary is None or not _SESSION_ID.fullmatch(session_id):
             raise ValueError("this session cannot be resumed from here")
@@ -743,6 +783,11 @@ class Host:
                              "type into — close it there first, then resume")
         if busy:
             raise ValueError("it is being resumed already — its pane opens in a moment")
+        if moved and session_id in past.claude_running(
+                Path(str(rec.get("transcript_path") or "")).parents[2]):
+            # <config>/projects/<folder>/<id>.jsonl: its agent's running-session files
+            raise ValueError("it still runs in a terminal on this machine — close it there "
+                             "first, then resume")
         ins = rec.get("profile_inputs") or {}
         prof = profiles.resolve(agent, ins, self._load_profiles())
         if prof is None:
@@ -769,7 +814,14 @@ class Host:
         opened = self._open(name, agent, cwd, argv, env)
         with self._lock:
             self._resuming[sid] = self._clock()
-        registry.reopen(agent, session_id, terminal.anchors_of(opened) if opened else None)
+        anchors = terminal.anchors_of(opened) if opened else None
+        if moved:
+            # the conversation's own record from now on: this one's row gives way to it
+            registry.adopt(agent, session_id, cwd=cwd, transcript_path=str(
+                rec.get("transcript_path") or ""), anchors=anchors, inputs=ins,
+                now=self._clock())
+        else:
+            registry.reopen(agent, session_id, anchors)
 
     def _found_where(self, command: dict[str, Any]) -> tuple[str, str, Path, dict[str, str],
                                                              dict[str, str]]:
@@ -805,15 +857,17 @@ class Host:
         running = past.claude_running(base) if agent == "claude-code" else set()
         with self._lock:
             known = dict(self.sessions)
+        # a row by the id its agent resumes it by: a session that went on in
+        # another conversation (_holder) is that conversation's row
+        rows = {(r["agent"], r["session_id"]): r for r in known.values()}
         out = []
         for s in past.sessions(agent, folder, base):
-            rid = registry.record_id(agent, s["session_id"])
-            row = known.get(rid)
+            row = rows.get((agent, s["session_id"]))
             live = row is not None and row.get("status") != "ended" and (
                 row.get("controllable") or row.get("status") in ("working", "asks", "permission"))
             out.append({**{k: v for k, v in s.items() if not k.startswith("_")},
                         "running": bool(live) or s["session_id"] in running,
-                        "session": rid if row is not None else None})
+                        "session": row["id"] if row is not None else None})
         return {"sessions": out}
 
     def _resume_found(self, command: dict[str, Any]) -> None:

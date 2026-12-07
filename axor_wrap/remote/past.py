@@ -214,6 +214,52 @@ def claude_running(base: Path) -> set[str]:
     return out
 
 
+# how much of a file's tail is searched for a run's id, read a chunk at a time
+HOLDER_READ = 16 * 1024 * 1024
+HOLDER_CHUNK = 1024 * 1024
+
+
+def claude_holder(transcript: str, session_id: str, since: float) -> Path | None:
+    """The file that holds a Claude Code run whose own transcript was never
+    written: ``/resume`` inside a running session ends its id (SessionEnd,
+    reason "resume") and goes on in the picked conversation's file, whose
+    lines keep their own ``sessionId`` while the run's carry its id as
+    ``session_id``. The newest ``.jsonl`` beside ``transcript``, changed
+    since ``since``, that names ``session_id`` either way; None when the
+    transcript is there, or no file names it. A conversation forked from
+    that one later copies those lines too, so the newest is taken."""
+    path = Path(transcript)
+    if not transcript or not _ID.fullmatch(session_id) or path.exists():
+        return None
+    needles = (f'"session_id":"{session_id}"'.encode(), f'"sessionId":"{session_id}"'.encode())
+    for mtime, other in _files(path.parent, "*.jsonl"):
+        if mtime < since:
+            break               # newest first: none older was written in the run
+        if _ID.fullmatch(other.stem) and _names(other, needles):
+            return other
+    return None
+
+
+def _names(path: Path, needles: tuple[bytes, ...]) -> bool:
+    """Whether the file's last HOLDER_READ bytes hold one of ``needles``,
+    searched from its end a chunk at a time (a run's lines are near it)."""
+    keep = max(map(len, needles))
+    try:
+        with open(path, "rb") as f:
+            end = os.fstat(f.fileno()).st_size
+            stop, after = max(0, end - HOLDER_READ), b""
+            while end > stop:
+                start = max(stop, end - HOLDER_CHUNK)
+                f.seek(start)
+                chunk = f.read(end - start) + after
+                if any(n in chunk for n in needles):
+                    return True
+                end, after = start, chunk[:keep]
+    except OSError:
+        return False
+    return False
+
+
 def pid_runs(pid: int) -> bool:
     if pid <= 0:
         return False

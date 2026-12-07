@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- **A Claude Code session that `/resume`d another conversation is that conversation on the phone.** `/resume` inside a running Claude Code session (2.1.337, checked against the CLI) ends the id it started with (SessionEnd, reason `resume`) and goes on in the picked conversation's file; that first id's transcript is never written if nothing was asked under it, and `claude --resume` refuses it ("No conversation found"). Its row was an ended session with no messages whose Resume failed. Now the host finds the file that holds its run — the newest `.jsonl` in the same project folder, changed since it started, naming its id as `session_id` or `sessionId` (only the last 16 MB of each file searched, from its end; looked for once a minute until found, then kept in its record): its chat is that whole conversation, its row carries the conversation's id, and Resume runs `claude --resume <that id>` with the same refusals (and not while that conversation runs anywhere, by Claude Code's own running-session file). While the conversation has a row of its own, the first id shows none: one row for one conversation. "Continue in this folder" names that row for the conversation, never a second one.
+
 ## 0.5.20 — 2026-12-07
 
 ### Added
