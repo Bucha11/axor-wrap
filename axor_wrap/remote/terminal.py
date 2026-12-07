@@ -133,6 +133,13 @@ def default_runner(argv: Sequence[str], env: dict[str, str] | None = None) -> st
     from axor_wrap.windows import CREATE_NO_WINDOW, IS_WINDOWS
 
     full = {**own_environ(), **(env or {})}
+    if IS_WINDOWS and not full.get("WEZTERM_UNIX_SOCKET") \
+            and argv[0].replace("\\", "/").rsplit("/", 1)[-1].lower().startswith("wezterm"):
+        from axor_wrap.windows import wezterm_socket
+
+        sock = wezterm_socket()           # outside a pane, wezterm.exe cannot find it itself
+        if sock:
+            full["WEZTERM_UNIX_SOCKET"] = sock
     # Windows: what the CLI prints is UTF-8 whatever the console's code page,
     # and a host with no console of its own opens no window for it
     extra: dict[str, Any] = {"encoding": "utf-8", "errors": "replace",
