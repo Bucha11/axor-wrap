@@ -205,6 +205,26 @@ def test_no_answer_falls_back_and_cleans_up(tmp_path: Path) -> None:
     assert not wsl_bridge.Client(find=lambda: None).up()
 
 
+
+def test_an_answer_windows_still_holds_is_read_again(bridge, monkeypatch: pytest.MonkeyPatch) -> None:  # noqa: ANN001
+    """Windows refuses to open a file while it is being renamed in (a sharing
+    violation): the answer is not there yet, not a dead bridge."""
+    _, client, _ = bridge
+    real = Path.read_bytes
+    refused: list[str] = []
+
+    def read_bytes(self: Path) -> bytes:
+        if self.suffix == ".res" and not refused:
+            refused.append(self.name)
+            raise PermissionError(13, "Permission denied", str(self))
+        return real(self)
+
+    monkeypatch.setattr(Path, "read_bytes", read_bytes)
+    deadline = time.monotonic() + 5
+    while not refused and time.monotonic() < deadline:
+        assert json.loads(client.call("list")) == json.loads(PANES)
+    assert refused
+
 # ── the WSL WezTerm backend ─────────────────────────────────────────────────
 
 def _wsl(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> list[list[str]]:

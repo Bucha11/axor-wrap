@@ -363,6 +363,8 @@ class Client:
                 raw = res.read_bytes()
             except FileNotFoundError:
                 raw = None
+            except PermissionError:
+                raw = None                # Windows: the answer is being renamed in; read it next time
             except OSError as exc:
                 raise Unanswered(f"the bridge folder: {exc}") from exc
             if raw is not None:
