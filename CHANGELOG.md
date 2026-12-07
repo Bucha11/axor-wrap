@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- **The WSL bridge on Windows no longer gives up on an answer still being written.** Windows refuses to open a file while it is being renamed in; the WSL side now reads it again instead of taking the Windows daemon as down.
+
 ## 0.5.18 — 2026-12-07
 
 ### Added
