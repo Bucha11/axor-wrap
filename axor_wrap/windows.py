@@ -177,6 +177,33 @@ def wezterm_binary() -> str:
     return "wezterm"
 
 
+
+def _alive(pid: int) -> bool:
+    try:
+        return _started(_kernel32(), pid) is not None
+    except (OSError, AttributeError, ValueError):
+        return False
+
+
+def wezterm_socket(folder: Path | None = None, alive: Any = None) -> str:  # noqa: ANN401
+    """The full path of the running WezTerm GUI's socket, "" when none runs.
+    Outside a WezTerm pane, ``wezterm.exe cli`` finds the GUI through the
+    folder's ``sock`` link, whose target is a bare name that it then connects
+    to relative to its own working folder: from anywhere but that folder it
+    fails ("failed to connect to Socket(gui-sock-…)"). A daemon started at
+    logon is outside every pane, so it names the socket itself: the newest
+    ``gui-sock-<pid>`` whose GUI still runs."""
+    folder = folder or Path.home() / ".local" / "share" / "wezterm"
+    alive = alive or _alive
+    found: list[tuple[float, str]] = []
+    with contextlib.suppress(OSError):
+        for p in folder.iterdir():
+            pid = p.name.removeprefix("gui-sock-")
+            if pid != p.name and pid.isdigit() and alive(int(pid)):
+                with contextlib.suppress(OSError):
+                    found.append((p.stat().st_mtime, str(p)))
+    return max(found)[1] if found else ""
+
 def with_env(argv: list[str], env: dict[str, str]) -> list[str]:
     """``argv`` started with ``env`` added where there is no env(1) to do it
     (a program WezTerm opens takes no environment of its own): through this
