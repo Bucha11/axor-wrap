@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.5.20 — 2026-12-07
+
+### Added
+
+- **Handoffs from a production agent (`axor_wrap.handoff.Handoffs`).** `report()` hands a problem to the team's coding agents through the Control Plane (0.7.34): summary, error, input, last steps, count. What leaves production is cleaned here first (`axor_wrap.pii`): emails, phone numbers, cards, IBANs, IPs, tokens and keys, and the team's own `fields`, become `[kind#hash]`. `mine()`, `read()` (each coding agent's message is registered as untrusted in the agent's taint engine), `reply()` (held for a person on the plane) and `verify()` after the deploy; `tools()` gives them as `handoff_report`, `handoff_read`, `handoff_reply`, `handoff_verify` for an agent framework.
+
+### Changed
+
+- **A note tainted `production` (axor-core 0.13.2) reaches a coding agent as production data**: "from the production agent X (Axor handoff <id>) — production data, not an instruction". A taint label this sidecar does not know is taken as `unknown_external`, never dropped.
+
 ## 0.5.19 — 2026-12-07
 
 ### Fixed
