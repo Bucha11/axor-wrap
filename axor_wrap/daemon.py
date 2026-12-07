@@ -155,6 +155,11 @@ def main() -> int:
     from axor_wrap.remote import local
 
     api = local.start(http, machine, url)
+    if IS_WINDOWS:
+        # this user's WSL daemon drives the Windows WezTerm through this one
+        from axor_wrap.remote import wsl_bridge
+
+        wsl_bridge.start(stop)
     try:
         host.run(stop)
     except KeyboardInterrupt:

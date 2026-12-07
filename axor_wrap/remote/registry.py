@@ -179,6 +179,9 @@ def _anchors(env: dict[str, str]) -> dict[str, str]:
         proc = agent_process()
         if proc:
             out[AGENT_ANCHOR] = proc
+    if out and in_wsl() and env.get("WSL_DISTRO_NAME"):
+        # the distro a new tab opens in (windows.wsl_distro): the service has no name for it
+        out["WSL_DISTRO_NAME"] = env["WSL_DISTRO_NAME"]
     return out
 
 

@@ -114,12 +114,15 @@ def available(backends: Sequence[Any], conf: dict[str, Any] | None = None,
 class Spawner:
     def __init__(self, backends: Sequence[Any], conf: dict[str, Any] | None = None,
                  opener_map: dict[str, Any] | None = None) -> None:
-        self.backends = [b for b in backends if b.name != "pty" and getattr(b, "opens", True)]
+        # asked whether it opens a pane each time: WSL's WezTerm does only while
+        # the Windows daemon answers
+        self.backends = [b for b in backends if b.name != "pty"]
         self.conf = settings() if conf is None else conf
         self.openers = openers(self.conf) if opener_map is None else opener_map
 
     def _native(self, name: str) -> Any | None:  # noqa: ANN401
-        return next((b for b in self.backends if b.name == name and b.available()), None)
+        return next((b for b in self.backends if b.name == name and b.available()
+                     and getattr(b, "opens", True)), None)
 
     def choose(self, asked: str | None, recent: Sequence[tuple[terminal.Pane | None,
                                                                dict[str, str]]]) -> str:
@@ -140,7 +143,7 @@ class Spawner:
             if opener and opener in self.openers and self.openers[opener].available():
                 return opener
         for b in self.backends:
-            if b.available() and _opens_alone(b):
+            if b.available() and getattr(b, "opens", True) and _opens_alone(b):
                 return b.name
         for name in OPENER_ORDER:
             if name in self.openers and self.openers[name].available():

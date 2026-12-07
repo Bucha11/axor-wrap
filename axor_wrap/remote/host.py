@@ -215,6 +215,15 @@ class Host:
             prof = profiles.resolve(agent, ins, configured)
             anchors = rec.get("terminal") or {}
             pane = self._live_pane(anchors) if rec.get("status") != "ended" else None
+            if pane is None and rec.get("status") in ("working", "asks", "permission") \
+                    and _agent_gone(anchors):
+                # its agent died with no SessionEnd hook (`wsl --shutdown`, a
+                # killed terminal): ended, so it can be resumed
+                registry.end(agent, str(rec.get("session_id") or ""), now=self._clock())
+                rec = {**rec, "status": "ended", "updated": self._clock()}
+            # read only for want of a channel (WSL interop broken): said why
+            why = self._unreachable(anchors) if pane is None and rec.get("status") != "ended" \
+                else ""
             sid = rec["id"]
             recent.append((pane, anchors))
             if pane is not None:
@@ -246,6 +255,7 @@ class Host:
                 "last_tool": rec.get("last_tool", ""),
                 "terminal": pane.backend if pane else "",
                 "controllable": pane is not None and prof is not None,
+                **({"unreachable": why} if why else {}),
                 # content: an unrecognised profile's session passes none
                 "topic": self._topic(sid, agent, pane, rec.get("transcript_path", ""))
                 if prof is not None else "",
@@ -319,6 +329,12 @@ class Host:
             if seen[1]:
                 return pane
         return None
+
+    def _unreachable(self, anchors: dict[str, str]) -> str:
+        """Why the pane ``anchors`` name cannot be reached, when its backend
+        knows (terminal.INTEROP); "" otherwise."""
+        return next((b.unreachable for b in self.backends
+                     if getattr(b, "unreachable", "") and b.detect(anchors) is not None), "")
 
     def terminals(self) -> list[str]:
         """What a new session can open in, for the phone to offer (every 30 s)."""
@@ -1084,6 +1100,14 @@ class Host:
                 _say(f"inbox: {exc}")
                 stop.wait(backoff)
                 backoff = min(backoff * 2, 30.0)
+
+
+def _agent_gone(anchors: dict[str, str]) -> bool:
+    """The agent's own process the hook named (Windows, WSL) no longer runs."""
+    from axor_wrap.windows import process_running
+
+    tag = anchors.get(terminal.AGENT_ANCHOR, "")
+    return bool(tag) and not process_running(tag)
 
 
 def _fit(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
