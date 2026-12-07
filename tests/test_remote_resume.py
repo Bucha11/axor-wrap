@@ -11,6 +11,7 @@ runs in its pane: two agents would write one history.
 from __future__ import annotations
 
 import json
+import os
 import time
 from pathlib import Path
 
@@ -141,7 +142,9 @@ def test_an_ended_session_resumes_in_a_new_pane_in_its_folder_with_its_account()
     assert _resume(host, plane)["ok"]
     (argv,) = run.spawned()
     assert argv == ["wezterm", "cli", "spawn", "--cwd", "/home/ada/api", "--", "env",
-                    "CLAUDE_CONFIG_DIR=/home/ada/.claude-work", "claude", "--resume", "s1"]
+                    # a recorded folder is a path of the machine's own: \ on Windows
+                    f"CLAUDE_CONFIG_DIR={os.path.normpath('/home/ada/.claude-work')}",
+                    "claude", "--resume", "s1"]
     # the same row, live again: found in its new pane before the agent's first hook
     (s,) = host.snapshot()
     assert (s["id"], s["status"], s["controllable"]) == ("claude-code:s1", "done", True)
@@ -302,7 +305,8 @@ def test_resuming_takes_the_right_to_start_sessions() -> None:
 def test_a_hand_started_sessions_own_folder_goes_with_it() -> None:
     work = profiles.inputs({"HOME": "/home/ada", "CLAUDE_CONFIG_DIR": "/home/ada/.claude-x"})
     own = profiles.inputs({"HOME": "/home/ada"})
-    assert accounts.folder_env("claude-code", work) == {"CLAUDE_CONFIG_DIR": "/home/ada/.claude-x"}
+    assert accounts.folder_env("claude-code", work) == {
+        "CLAUDE_CONFIG_DIR": os.path.normpath("/home/ada/.claude-x")}
     assert accounts.folder_env("claude-code", own) == {}
     assert accounts.folder_env("codex", work) == {}
 
