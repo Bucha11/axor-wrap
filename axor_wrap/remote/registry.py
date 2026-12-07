@@ -232,6 +232,23 @@ def reopen(agent: str, session_id: str, anchors: dict[str, str] | None = None, *
     _write(path, rec)
 
 
+def adopt(agent: str, session_id: str, *, cwd: str, transcript_path: str,
+          anchors: dict[str, str] | None, inputs: dict[str, str],
+          now: float | None = None) -> None:
+    """A session Axor has no record of (found in the agent's own history),
+    resumed in a new pane from the phone: its record made now, so its row
+    shows at once and its first hook finds it."""
+    path = _path(agent, session_id)
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    ts = time.time() if now is None else now
+    _write(path, {
+        "id": record_id(agent, session_id), "agent": agent, "session_id": session_id,
+        "cwd": cwd, "transcript_path": transcript_path, "status": "done", "last_tool": "",
+        "calls": [], "asked_tool": "", "terminal": anchors or {}, "profile_inputs": inputs,
+        "started": ts, "updated": ts,
+    })
+
+
 def _write(path: Path, rec: dict[str, Any]) -> bool:
     fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".rec-")
     try:

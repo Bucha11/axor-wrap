@@ -113,7 +113,7 @@ class Device:
             return True
         if command in ("text", "keys", "answer", "commit", "pr", "git_identity", "branch", "pull"):
             return self.rights == "control"
-        if command in ("spawn", "resume"):     # both start an agent here
+        if command in ("spawn", "resume", "folder_sessions"):  # start an agent here
             return self.rights == "control" and self.allow_spawn
         return False
 
