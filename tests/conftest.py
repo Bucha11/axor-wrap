@@ -120,3 +120,10 @@ def _no_provider_accounts(monkeypatch: pytest.MonkeyPatch) -> None:
     from axor_wrap.remote import providers
 
     monkeypatch.setattr(providers, "PLANE", providers.Accounts())
+
+
+@pytest.fixture(autouse=True)
+def _no_windows_profiles(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """In WSL no test finds the real Windows daemon's bridge folder
+    (/mnt/c/Users/<user>/.axor/wsl-bridge): only a test's own."""
+    monkeypatch.setattr("axor_wrap.remote.wsl_bridge.USERS_ROOT", tmp_path / "windows-users")

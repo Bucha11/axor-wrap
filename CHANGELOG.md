@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- **WSL sessions in the Windows WezTerm no longer depend on WSL interop.** The Windows daemon drives WezTerm for the WSL daemon of the same user, through signed request files in `%USERPROFILE%\.axor\wsl-bridge` (`/mnt/c/Users/<user>/.axor/wsl-bridge` in WSL; the drive share keeps working when interop does not, and WSL2's default NAT cannot reach Windows' 127.0.0.1). It does exactly WezTerm's `list`, `get-text`, `send-text` and `spawn`, and a liveness ping — no other command. Requests are signed with HMAC-SHA256 under a secret the Windows daemon makes on start (a file only this Windows user can read), expire after 10 s, are answered once and cleaned up. A round trip takes about 30 ms, a `list` about 80 ms. The WSL daemon uses the bridge while the Windows daemon answers and falls back to `wezterm.exe` when it does not.
+- **New session and Resume open tabs on a WSL machine** (in the Windows WezTerm, through the Windows daemon): `wsl.exe -d <distro> --cd <folder> --exec env … <agent>`, only in one of this Windows user's own distros, with the WSL daemon's PATH; a provider account's key still rides sealed and is opened inside WSL by `provider-exec`. Hooks in WSL record the distro's name for the service, which has none of its own.
+- **A WSL session that cannot be reached says why.** When WSL interop is broken (`UtilAcceptVsock … accept4 failed`) and the Windows daemon does not answer, the session carries `unreachable: "wsl_interop"`, and `wezterm.exe` is not tried again for a minute (each try hangs).
+
+### Fixed
+
+- **A session whose agent died unseen ends**, so it can be resumed: on Windows and WSL, where the hook names the agent's own process, a session still "working" whose pane is gone and whose agent no longer runs (after `wsl --shutdown`, a killed terminal) is marked ended instead of staying read only.
+
 ## 0.5.17 — 2026-12-07
 
 ### Added
