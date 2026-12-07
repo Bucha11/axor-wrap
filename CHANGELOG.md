@@ -10,6 +10,10 @@
 
 - **A note tainted `production` (axor-core 0.13.2) reaches a coding agent as production data**: "from the production agent X (Axor handoff <id>) — production data, not an instruction". A taint label this sidecar does not know is taken as `unknown_external`, never dropped.
 
+### Fixed
+
+- **The Windows daemon reaches WezTerm.** Started at logon, it is in no WezTerm pane, and there `wezterm.exe cli` follows the `sock` link to a bare socket name it connects to relative to its own folder, so every call failed ("failed to connect to Socket(gui-sock-…)"): Windows sessions in WezTerm and the WSL bridge were read-only. The daemon now names the running GUI's socket in full (`WEZTERM_UNIX_SOCKET`) unless a pane gave one.
+
 ## 0.5.19 — 2026-12-07
 
 ### Fixed

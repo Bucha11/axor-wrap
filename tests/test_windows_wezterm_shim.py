@@ -74,6 +74,41 @@ def test_wezterm_cli_output_is_read_as_utf8_with_no_window(monkeypatch: pytest.M
     assert "encoding" not in seen and "creationflags" not in seen   # elsewhere as before
 
 
+
+def test_outside_a_pane_wezterm_is_told_its_gui_socket(tmp_path: Path,
+                                                       monkeypatch: pytest.MonkeyPatch) -> None:
+    """A daemon started at logon is in no WezTerm pane: wezterm.exe then
+    follows the ``sock`` link to a bare name and connects to it relative to
+    its own folder, which fails. The running GUI's socket is named in full."""
+    folder = tmp_path / ".local" / "share" / "wezterm"
+    folder.mkdir(parents=True)
+    for name in ("sock", "gui-sock-111", "gui-sock-222", "gui-sock-x", "log"):
+        (folder / name).write_bytes(b"")
+    os.utime(folder / "gui-sock-111", (2_000_000_000, 2_000_000_000))   # newest, but its GUI is gone
+    assert windows.wezterm_socket(folder, alive=lambda pid: pid == 222) == str(folder / "gui-sock-222")
+    assert windows.wezterm_socket(folder, alive=lambda pid: False) == ""
+    assert windows.wezterm_socket(tmp_path / "none", alive=lambda pid: True) == ""
+
+    seen: dict = {}
+
+    def run(argv: list[str], **kw: object) -> subprocess.CompletedProcess:
+        seen.update(kw)
+        return subprocess.CompletedProcess(argv, 0, "ok", "")
+
+    monkeypatch.setattr(windows, "IS_WINDOWS", True)
+    monkeypatch.setattr(terminal.subprocess, "run", run)
+    monkeypatch.setattr(windows, "wezterm_socket", lambda: str(folder / "gui-sock-222"))
+    monkeypatch.delenv("WEZTERM_UNIX_SOCKET", raising=False)
+    terminal.default_runner([WEZ, "cli", "list"])
+    assert seen["env"]["WEZTERM_UNIX_SOCKET"] == str(folder / "gui-sock-222")
+    terminal.default_runner([WEZ, "cli", "list"], {"WEZTERM_UNIX_SOCKET": "C:/pane/own"})
+    assert seen["env"]["WEZTERM_UNIX_SOCKET"] == "C:/pane/own"      # a pane's own socket wins
+    terminal.default_runner(["tmux", "list-panes"])
+    assert "WEZTERM_UNIX_SOCKET" not in seen["env"]                 # only for wezterm
+    monkeypatch.setattr(windows, "IS_WINDOWS", False)
+    terminal.default_runner(["wezterm", "cli", "list"])
+    assert "WEZTERM_UNIX_SOCKET" not in seen["env"]                 # elsewhere it finds its own
+
 def test_a_windows_pane_is_the_agent_while_the_hooks_process_runs(
         monkeypatch: pytest.MonkeyPatch) -> None:
     """No tty there to ask ps about: the process the hook named is asked
