@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- **A folder's earlier sessions, from the agent's own history (`folder_sessions`).** A sealed request, like `history`, with `{agent, folder, account}`: the laptop answers (sealed for that device alone) the folder's sessions of that agent and account, newest first, up to 30 — any age, ones Axor never saw too — each with its agent session id, title, last activity, number of prompts (`turns`; `turns_more` when only a big file's head and tail were read), model and whether it runs now (`running`; `session` names its row when Axor lists it). Read from the agent's own files, in the account's folder (`CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `QWEN_HOME`; a provider account's are the agent's own): Claude Code's `projects/<folder>/*.jsonl` (the folder's path with every character but letters and digits made `-`, cut at 200 with a hash; each line's `cwd` must be the folder), titled as its own `--resume` picker titles them (a rename, else its AI title, else a summary, else the first prompt), running when its `sessions/<pid>.json` names a live process; Codex's `sessions/**/rollout-*.jsonl` whose `session_meta` is the folder's and was started in its terminal UI or an editor (not `codex exec`), titled by its `/rename` (`session_index.jsonl`) or first prompt; Qwen Code's `projects/<folder>/chats/*.jsonl`, titled by its `.title.json` or first prompt. Only a file's head and tail are read (200 sessions list in well under 300 ms) and only titles go out — never what was said. Refused for an account whose profile is not recognized here and on a provider the team's policy turned off. It takes the right to start sessions (`control` + `allow_spawn`).
+- **`resume` of a session Axor has no record of.** Named by `{agent, session_id, folder, account}` (one of `folder_sessions`' answers): the laptop runs the agent's own resume in a new pane in that folder with the account's environment, as New session does, and makes the session's record at once, so its row shows, live in its pane, with its chat. A session Axor does know resumes from its record, as before. The same refusals: while it runs (in its pane, or, for Claude Code, anywhere its own running-session file says), in the home folder, on a provider the team turned off, a second time within a minute, and for an id that is none of the folder's sessions.
+
 ## 0.5.17 — 2026-12-07
 
 ### Added

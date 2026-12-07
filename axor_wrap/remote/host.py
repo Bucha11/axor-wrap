@@ -26,13 +26,14 @@ import sys
 import threading
 import time
 from collections.abc import Callable, Sequence
+from pathlib import Path
 from typing import Any
 
 from axor_wrap.machine import machine_id  # noqa: F401 - this machine's one id, kept
 from axor_wrap.remote import accounts as accounts_mod
 from axor_wrap.remote import devices as devices_mod
 from axor_wrap.remote import changes as changes_mod
-from axor_wrap.remote import e2e, profiles, prompts, providers, registry, spawn, terminal
+from axor_wrap.remote import e2e, past, profiles, prompts, providers, registry, spawn, terminal
 from axor_wrap.remote import transcript as transcript_mod
 from axor_wrap.remote.transcript import Reader
 from axor_wrap.windows import host_name, machine_traits
@@ -701,7 +702,11 @@ class Host:
         """Continue a session that ended, or that runs nowhere Axor can type,
         in a new pane: its agent's own resume (same session id, same
         transcript), in its folder, with its account. Never while its agent
-        still runs in its pane: two agents would write one history."""
+        still runs in its pane: two agents would write one history. One
+        Axor has no record of is named by agent, id, folder and account."""
+        if command.get("session") in (None, ""):
+            self._resume_found(command)
+            return
         sid = str(command.get("session") or "")
         rec = registry.load(sid, now=self._clock())
         if rec is None:
@@ -749,6 +754,87 @@ class Host:
         with self._lock:
             self._resuming[sid] = self._clock()
         registry.reopen(agent, session_id, terminal.anchors_of(opened) if opened else None)
+
+    def _found_where(self, command: dict[str, Any]) -> tuple[str, str, Path, dict[str, str],
+                                                             dict[str, str]]:
+        """A folder's history as New session names it (agent, folder,
+        account): the agent, the folder, where the agent keeps its history,
+        the environment its sessions start with and what the hooks will see
+        of it. Refused as New session is: an account the team's policy
+        turned off, a profile not recognized here."""
+        agent = str(command.get("agent") or "")
+        if agent not in AGENT_BINARIES:
+            raise ValueError(f"unknown agent {agent!r}")
+        folder = os.path.expanduser(str(command.get("folder") or ""))
+        if not folder or not self._isdir(folder):
+            raise ValueError(f"no such folder on this machine: {folder or 'none'}")
+        if command.get("account") not in (None, ""):
+            self._accounts = None
+            account = accounts_mod.by_id(str(command["account"]), agent, self.accounts())
+            env = self._account_env(account["id"], agent)
+        else:
+            account, env = None, self._profile_env({}, agent)
+        ins = profiles.inputs({**accounts_mod.own_environ(), **env})
+        if profiles.resolve(agent, ins, self._load_profiles()) is None:
+            raise ValueError("this account's profile is not recognized on this machine, so its "
+                             "sessions are not listed or resumed from here")
+        return agent, folder, past.base_of(agent, account), env, ins
+
+    def _folder_sessions(self, command: dict[str, Any]) -> dict[str, Any]:
+        """The folder's earlier sessions of the agent, from its own history
+        (any age, ones Axor never saw too), newest first: titles, never what
+        was said. One running now is said so (``running``), and ``session``
+        names its row when Axor lists it, to open it instead."""
+        agent, folder, base, _, _ = self._found_where(command)
+        running = past.claude_running(base) if agent == "claude-code" else set()
+        with self._lock:
+            known = dict(self.sessions)
+        out = []
+        for s in past.sessions(agent, folder, base):
+            rid = registry.record_id(agent, s["session_id"])
+            row = known.get(rid)
+            live = row is not None and row.get("status") != "ended" and (
+                row.get("controllable") or row.get("status") in ("working", "asks", "permission"))
+            out.append({**{k: v for k, v in s.items() if not k.startswith("_")},
+                        "running": bool(live) or s["session_id"] in running,
+                        "session": rid if row is not None else None})
+        return {"sessions": out}
+
+    def _resume_found(self, command: dict[str, Any]) -> None:
+        """Resume one of a folder's earlier sessions (``folder_sessions``):
+        Axor's own record when it has one; else the record is made as its
+        pane opens, so its row shows and turns live like any other."""
+        agent = str(command.get("agent") or "")
+        session_id = str(command.get("session_id") or "")
+        if agent not in AGENT_BINARIES or not _SESSION_ID.fullmatch(session_id):
+            raise ValueError("this session cannot be resumed from here")
+        rid = registry.record_id(agent, session_id)
+        if registry.load(rid, now=self._clock()) is not None:
+            self._resume({"session": rid})
+            return
+        agent, folder, base, env, ins = self._found_where(command)
+        found = past.find(agent, folder, base, session_id)
+        if found is None:
+            raise ValueError("this folder has no such session of that account on this machine")
+        if agent == "claude-code" and session_id in past.claude_running(base):
+            raise ValueError("it still runs in a terminal on this machine — close it there "
+                             "first, then resume")
+        with self._lock:
+            busy = self._clock() - self._resuming.get(rid, -RESUME_WAIT_S) < RESUME_WAIT_S
+        if busy:
+            raise ValueError("it is being resumed already — its pane opens in a moment")
+        binary = AGENT_BINARIES[agent]
+        argv = [binary, "resume", session_id] if agent == "codex" \
+            else [binary, "--resume", session_id]
+        asked = command.get("terminal") if isinstance(command.get("terminal"), str) else None
+        with self._lock:
+            recent = list(self.recent)
+        opened = self._open(self.spawner.choose(asked, recent), agent, folder, argv, env)
+        with self._lock:
+            self._resuming[rid] = self._clock()
+        registry.adopt(agent, session_id, cwd=folder, transcript_path=found["_path"],
+                       anchors=terminal.anchors_of(opened) if opened else None, inputs=ins,
+                       now=self._clock())
 
     def poll_inbox(self) -> list[dict[str, Any]]:
         got = self.http("GET", f"/v1/remote/hosts/{self.machine}/inbox"
@@ -811,6 +897,13 @@ class Host:
                       for f in self._history(str(command.get("session") or ""),
                                              command.get("after"))]
             frames.append({"type": "result", "ref": seq, **echo, "ok": True, "error": None})
+        elif kind == "folder_sessions":
+            try:
+                found = {"ok": True, "error": None, **self._folder_sessions(command)}
+            except ValueError as exc:
+                found = {"ok": False, "error": str(exc)[:500], "sessions": []}
+            frames = [{"type": "folder_sessions", **echo, "agent": command.get("agent"),
+                       "folder": command.get("folder"), **found}]
         elif kind in GIT_KINDS:
             # git and gh can take a while (a push): never on this thread, which
             # types into the sessions; the answer goes out when they are done
