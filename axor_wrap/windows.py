@@ -328,6 +328,22 @@ def wsl_wezterm() -> str:
     return ""
 
 
+def wsl_distro() -> str:
+    """WSL: this distro's name, for ``wsl.exe -d``. A service started by
+    systemd has no WSL_DISTRO_NAME: the newest session a hook recorded here
+    names it; "" (the user's default distro) when none does."""
+    name = os.environ.get("WSL_DISTRO_NAME", "")
+    if name:
+        return name
+    from axor_wrap.remote import registry
+
+    for rec in registry.load_all():
+        name = str((rec.get("terminal") or {}).get("WSL_DISTRO_NAME") or "")
+        if name:
+            return name
+    return ""
+
+
 def process_running(tag: str) -> str:
     """The image name of the process ``agent_process`` named, while that very
     process (not a later one given its pid) runs; "" otherwise."""

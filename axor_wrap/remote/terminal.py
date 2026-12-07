@@ -43,6 +43,36 @@ class TerminalError(RuntimeError):
     """The terminal refused or is not reachable."""
 
 
+# a session's `unreachable`: WSL cannot run Windows programs (wezterm.exe)
+# and the Windows daemon does not answer for it — `wsl --shutdown` mends it
+INTEROP = "wsl_interop"
+INTEROP_RETRY_S = 60.0
+# what a Windows program run from WSL says (or does) when interop is broken
+_INTEROP_SIGNS = ("UtilAcceptVsock", "WSL ERROR", "timed out", "Exec format error")
+
+
+def interop_broken(error: str) -> bool:
+    return any(sign in error for sign in _INTEROP_SIGNS)
+
+
+def _unanswered() -> type[Exception]:
+    from axor_wrap.remote.wsl_bridge import Unanswered
+
+    return Unanswered
+
+
+def _bridge_op(args: Sequence[str]) -> tuple[str, dict[str, Any]]:
+    """``wezterm cli`` arguments (as WezTerm builds them) as a bridge op."""
+    if args[0] == "list":
+        return "list", {}
+    pane = args[args.index("--pane-id") + 1]
+    if args[0] == "get-text":
+        return "get-text", {"pane": pane}
+    if args[0] == "send-text":
+        return "send-text", {"pane": pane, "text": args[-1], "paste": "--no-paste" not in args}
+    raise TerminalError(f"wezterm cli {args[0]} is not done for WSL")
+
+
 def is_shell(command: str) -> bool:
     """``-zsh``, ``/bin/bash``, ``fish``: a shell, not an agent."""
     return command.strip().rsplit("/", 1)[-1].lstrip("-") in SHELLS
@@ -128,16 +158,31 @@ class WezTerm:
     name = "wezterm"
 
     def __init__(self, run: Runner = default_runner, binary: str = "wezterm",
-                 spawn_where: str = "tab", windows_gui: bool = False) -> None:
+                 spawn_where: str = "tab", windows_gui: bool = False,
+                 bridge: Any = None) -> None:  # noqa: ANN401 - a wsl_bridge.Client
         self._run = run
         self._bin = binary
         self._where = spawn_where
-        # WSL driving the Windows WezTerm (wezterm.exe): its panes are typed
-        # into and read, but a new one would open on Windows, not here
+        # WSL driving the Windows WezTerm: through the Windows daemon
+        # (axor_wrap.remote.wsl_bridge) while it answers, else wezterm.exe
+        # itself — WSL interop, which can break until `wsl --shutdown`
         self.windows_gui = windows_gui
-        self.opens = not windows_gui
+        self.bridge = bridge
+        # why its panes cannot be reached now ("" when they can, or when it is
+        # not for want of a channel): INTEROP
+        self.unreachable = ""
+        self._exe_down_until = 0.0
+
+    @property
+    def opens(self) -> bool:
+        """A new pane from WSL opens on Windows: only the Windows daemon can
+        start it in this distro, and only while it answers."""
+        return not self.windows_gui or (self.bridge is not None and self.bridge.up())
 
     def available(self) -> bool:
+        if self.windows_gui:
+            # the Windows daemon may come up after this one
+            return True
         return shutil.which(self._bin) is not None
 
     def detect(self, anchors: dict[str, str]) -> Pane | None:
@@ -150,7 +195,31 @@ class WezTerm:
                     agent=anchors.get(AGENT_ANCHOR, ""))
 
     def _cli(self, pane: Pane | None, *args: str) -> str:
-        return self._run([self._bin, "cli", *args], dict(pane.env) if pane else None)
+        if not self.windows_gui:
+            return self._run([self._bin, "cli", *args], dict(pane.env) if pane else None)
+        if self.bridge is not None and self.bridge.up():
+            op, kw = _bridge_op(args)
+            try:
+                out = self.bridge.call(op, **kw)
+            except _unanswered():
+                pass        # the Windows daemon went quiet: wezterm.exe itself
+            else:
+                self.unreachable = ""
+                return out
+        import time
+
+        if time.monotonic() < self._exe_down_until:
+            raise TerminalError(f"{INTEROP}: WSL cannot start Windows programs now")
+        try:
+            out = self._run([self._bin, "cli", *args], None)
+        except TerminalError as exc:
+            if interop_broken(str(exc)):
+                # every .exe hangs the same way: not tried again for a while
+                self.unreachable = INTEROP
+                self._exe_down_until = time.monotonic() + INTEROP_RETRY_S
+            raise
+        self.unreachable = ""
+        return out
 
     def send_text(self, pane: Pane, text: str) -> None:
         # without --no-paste the text goes in as a bracketed paste: a
@@ -201,8 +270,22 @@ class WezTerm:
 
     def spawn(self, cwd: str, argv: Sequence[str], env: dict[str, str],
               via: Pane | None = None) -> Pane:
-        from axor_wrap.windows import IS_WINDOWS, cli_argv, with_env
+        from axor_wrap.windows import IS_WINDOWS, cli_argv, with_env, wsl_distro
 
+        if self.windows_gui:
+            # WSL: a tab of the Windows WezTerm, opened by the Windows daemon
+            # in this distro (wsl.exe there), with this daemon's PATH
+            if self.bridge is None or not self.bridge.up():
+                raise TerminalError("a new tab for WSL is opened by axor-wrap on Windows, "
+                                    "and it does not answer — is its daemon running?")
+            import os
+
+            out = self.bridge.spawn(wsl_distro(), cwd, list(argv),
+                                    {"PATH": os.environ.get("PATH", ""), **env},
+                                    window=self._where == "window").strip()
+            if not out.isdigit():
+                raise TerminalError(f"the Windows daemon answered {out[:80]!r}, not a pane id")
+            return Pane(self.name, out)
         # `wezterm cli spawn` takes no environment of its own: the program is
         # started through env(1) so a profile's CLAUDE_CONFIG_DIR reaches it
         # (Windows: through Python, and npm's claude.cmd as its node script)
@@ -322,9 +405,14 @@ def backends(run: Runner = default_runner, settings: dict[str, Any] | None = Non
     # WezTerm is addressed as tmux), then the terminal itself
     from axor_wrap.windows import in_wsl, wsl_wezterm
 
-    exe = wsl_wezterm() if in_wsl() and not shutil.which("wezterm") else ""
-    wez = (WezTerm(run, binary=exe, spawn_where=where, windows_gui=True) if exe
-           else WezTerm(run, spawn_where=where))
+    if in_wsl() and not shutil.which("wezterm"):
+        # the Windows WezTerm: through the Windows daemon, else wezterm.exe
+        from axor_wrap.remote.wsl_bridge import Client
+
+        wez = WezTerm(run, binary=wsl_wezterm() or "wezterm.exe", spawn_where=where,
+                      windows_gui=True, bridge=Client())
+    else:
+        wez = WezTerm(run, spawn_where=where)
     return [Pty(), Tmux(run), wez, Kitty(run, spawn_where=where), ITerm2(run)]
 
 
