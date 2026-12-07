@@ -152,7 +152,8 @@ class Spawner:
             '({"spawn": {"terminal": "…"}}) or see `axor-wrap host doctor`')
 
     def spawn(self, name: str, agent: str, cwd: str, argv: Sequence[str], env: dict[str, str],
-              panes: Sequence[terminal.Pane]) -> None:
+              panes: Sequence[terminal.Pane]) -> terminal.Pane | None:
+        """The pane it opened in (a native backend's); None for an opener's window."""
         native = self._native(name)
         if native is not None and env.get(ENV_SEALED):
             # a provider's key, sealed: the agent starts through the launcher
@@ -163,6 +164,6 @@ class Spawner:
             if name == "kitty" and via is None:
                 raise terminal.TerminalError("kitty opens a tab only next to an open kitty "
                                              "window with remote control on")
-            native.spawn(cwd, list(argv), env, via=via)
-            return
+            return native.spawn(cwd, list(argv), env, via=via)
         self.openers[name].open(cwd, wrapped(agent, argv), env)
+        return None

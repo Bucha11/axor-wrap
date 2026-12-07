@@ -80,6 +80,24 @@ class Backend(Protocol):
               via: Pane | None = None) -> Pane: ...
 
 
+def anchors_of(pane: Pane) -> dict[str, str]:
+    """What a hook in ``pane`` would report of it (the anchors each backend's
+    ``detect`` reads), so a pane just opened is found before its agent's first
+    hook. ``{}`` for a backend whose pane is not named that way."""
+    env = dict(pane.env)
+    if pane.backend == "wezterm":
+        sock = env.get("WEZTERM_UNIX_SOCKET", "")
+        return {"WEZTERM_PANE": pane.ref, **({"WEZTERM_UNIX_SOCKET": sock} if sock else {})}
+    if pane.backend == "tmux":
+        sock = env.get("TMUX_SOCKET", "")
+        return {"TMUX_PANE": pane.ref, **({"TMUX": f"{sock},0,0"} if sock else {})}
+    if pane.backend == "kitty":
+        return {"KITTY_WINDOW_ID": pane.ref, "KITTY_LISTEN_ON": env.get("KITTY_LISTEN_ON", "")}
+    if pane.backend == "iterm2":
+        return {"ITERM_SESSION_ID": f"w0t0p0:{pane.ref}"}
+    return {}
+
+
 def default_runner(argv: Sequence[str], env: dict[str, str] | None = None) -> str:
     from axor_wrap.remote.accounts import own_environ
     from axor_wrap.windows import CREATE_NO_WINDOW, IS_WINDOWS

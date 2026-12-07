@@ -194,6 +194,41 @@ def end(agent: str, session_id: str, *, now: float | None = None) -> None:
     _write(path, rec)
 
 
+def load(rid: str, *, max_age: float = 24 * 3600, now: float | None = None
+         ) -> dict[str, Any] | None:
+    """One session's record by its id (``agent:session_id``), ended or not:
+    an ended session is resumed from it for a day."""
+    agent, _, session_id = rid.partition(":")
+    if not agent or not session_id:
+        return None
+    try:
+        rec = json.loads(_path(agent, session_id).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    ts = time.time() if now is None else now
+    if not isinstance(rec, dict) or rec.get("id") != rid \
+            or ts - float(rec.get("updated") or 0) > max_age:
+        return None
+    return rec
+
+
+def reopen(agent: str, session_id: str, anchors: dict[str, str] | None = None, *,
+           now: float | None = None) -> None:
+    """A session resumed in a new pane: no longer ended, and found in that
+    pane (``anchors``) before its agent's first hook says so itself."""
+    path = _path(agent, session_id)
+    try:
+        rec = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return
+    if rec.get("status") == "ended":
+        rec["status"] = "done"
+    rec.update(last_tool="", asked_tool="", updated=time.time() if now is None else now)
+    if anchors:
+        rec["terminal"] = anchors
+    _write(path, rec)
+
+
 def _write(path: Path, rec: dict[str, Any]) -> bool:
     fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".rec-")
     try:
@@ -208,10 +243,11 @@ def _write(path: Path, rec: dict[str, Any]) -> bool:
     return True
 
 
-def load_all(*, max_age: float = 24 * 3600, ended_keep: float = 600,
+def load_all(*, max_age: float = 24 * 3600,
              now: float | None = None) -> list[dict[str, Any]]:
-    """The sessions worth showing: not ended long ago, not silent for a day.
-    Records past that are removed, so the directory does not grow forever."""
+    """The sessions of the last day, ended ones too (the phone lists those
+    apart, to resume). Records silent for a day are removed, so the
+    directory does not grow forever."""
     ts = time.time() if now is None else now
     out = []
     folder = sessions_dir()
@@ -223,7 +259,7 @@ def load_all(*, max_age: float = 24 * 3600, ended_keep: float = 600,
         except (OSError, ValueError):
             continue
         age = ts - float(rec.get("updated") or 0)
-        if age > max_age or (rec.get("status") == "ended" and age > ended_keep):
+        if age > max_age:
             with contextlib.suppress(OSError):
                 path.unlink()
             continue
