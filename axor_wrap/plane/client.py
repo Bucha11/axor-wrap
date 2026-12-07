@@ -457,6 +457,27 @@ class PlaneClient:
             return {"error": str(detail or f"the plane answered {response.status_code}")}
         return body if isinstance(body, dict) else {"error": "an answer the plane never gives"}
 
+    async def handoff_call(self, method: str, path: str, body: dict | None = None) -> dict:
+        """One call to the plane's handoffs (axor_wrap.handoff) on this node's
+        key: the plane's answer, or ``{"error": ...}``."""
+        httpx = _httpx()
+        try:
+            async with httpx.AsyncClient(timeout=10.0) as client:
+                response = await client.request(
+                    method, f"{self._base}/v1/handoffs{path}", json=body, headers=self._auth())
+        except httpx.HTTPError as exc:
+            return {"error": f"the plane cannot be reached: {exc}"}
+        try:
+            answer = response.json()
+        except ValueError:
+            answer = {}
+        if response.status_code >= 300:
+            detail = answer.get("detail") if isinstance(answer, dict) else None
+            if isinstance(detail, dict):
+                detail = detail.get("detail")
+            return {"error": str(detail or f"the plane answered {response.status_code}")}
+        return answer if isinstance(answer, dict) else {"error": "an answer the plane never gives"}
+
     async def get_agent_thread(self, peer: str) -> list[dict] | None:
         """The latest messages either way between this session and a peer."""
         httpx = _httpx()
