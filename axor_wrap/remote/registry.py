@@ -232,6 +232,19 @@ def reopen(agent: str, session_id: str, anchors: dict[str, str] | None = None, *
     _write(path, rec)
 
 
+def moved(agent: str, session_id: str, transcript_path: str, resume_id: str) -> None:
+    """A run that went on in another conversation's file (``past.claude_holder``):
+    its chat is read there, and it resumes by that conversation's id
+    (``resume_id``). Kept in its record, so the file is looked for once."""
+    path = _path(agent, session_id)
+    try:
+        rec = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return
+    rec.update(transcript_path=transcript_path, resume_id=resume_id)
+    _write(path, rec)
+
+
 def adopt(agent: str, session_id: str, *, cwd: str, transcript_path: str,
           anchors: dict[str, str] | None, inputs: dict[str, str],
           now: float | None = None) -> None:
