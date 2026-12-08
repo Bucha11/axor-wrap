@@ -65,7 +65,7 @@ def test_wezterm_cli_output_is_read_as_utf8_with_no_window(monkeypatch: pytest.M
     monkeypatch.setattr(windows, "IS_WINDOWS", True)
     monkeypatch.setattr(terminal.subprocess, "run", run)
     assert terminal.default_runner([WEZ, "cli", "get-text"]) == "ok"
-    assert seen["argv"] == [WEZ, "cli", "get-text"]                 # no cmd.exe, no shell
+    assert seen["argv"] == [WEZ, "cli", "--no-auto-start", "get-text"]   # no cmd.exe, no shell
     assert (seen["encoding"], seen["errors"]) == ("utf-8", "replace")
     assert seen["creationflags"] & windows.CREATE_NO_WINDOW
     monkeypatch.setattr(windows, "IS_WINDOWS", False)
@@ -73,6 +73,27 @@ def test_wezterm_cli_output_is_read_as_utf8_with_no_window(monkeypatch: pytest.M
     terminal.default_runner(["wezterm", "cli", "get-text"])
     assert "encoding" not in seen and "creationflags" not in seen   # elsewhere as before
 
+
+
+def test_wezterm_cli_never_starts_a_mux_server_of_its_own(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A pane's socket from before WezTerm was restarted names no server:
+    `wezterm cli` would start one, which holds the call's pipes open (on
+    Windows the call then never returns, and the host stops answering)."""
+    seen: list = []
+
+    def run(argv: list[str], **kw: object) -> subprocess.CompletedProcess:
+        seen.append(argv)
+        return subprocess.CompletedProcess(argv, 0, "ok", "")
+
+    monkeypatch.setattr(terminal.subprocess, "run", run)
+    for windows_host in (True, False):
+        monkeypatch.setattr(windows, "IS_WINDOWS", windows_host)
+        terminal.default_runner([WEZ, "cli", "list", "--format", "json"], {"WEZTERM_UNIX_SOCKET": "C:/gone"})
+        terminal.default_runner(["wezterm", "cli", "--no-auto-start", "list"])
+        terminal.default_runner(["tmux", "list-panes"])
+    assert seen[:3] == [[WEZ, "cli", "--no-auto-start", "list", "--format", "json"],
+                        ["wezterm", "cli", "--no-auto-start", "list"], ["tmux", "list-panes"]]
+    assert seen[3:] == seen[:3]
 
 
 def test_outside_a_pane_wezterm_is_told_its_gui_socket(tmp_path: Path,

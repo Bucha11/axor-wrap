@@ -133,8 +133,14 @@ def default_runner(argv: Sequence[str], env: dict[str, str] | None = None) -> st
     from axor_wrap.windows import CREATE_NO_WINDOW, IS_WINDOWS
 
     full = {**own_environ(), **(env or {})}
-    if IS_WINDOWS and not full.get("WEZTERM_UNIX_SOCKET") \
-            and argv[0].replace("\\", "/").rsplit("/", 1)[-1].lower().startswith("wezterm"):
+    wezterm = argv[0].replace("\\", "/").rsplit("/", 1)[-1].lower().startswith("wezterm")
+    if wezterm and list(argv[1:2]) == ["cli"] and "--no-auto-start" not in argv:
+        # a socket whose WezTerm is gone (it was restarted) makes `wezterm cli`
+        # start a mux server of its own, which keeps our pipes open: the call
+        # then never returns, the timeout neither (Windows), and the host stops
+        # answering. Without the server, it fails at once
+        argv = [argv[0], "cli", "--no-auto-start", *argv[2:]]
+    if IS_WINDOWS and not full.get("WEZTERM_UNIX_SOCKET") and wezterm:
         from axor_wrap.windows import wezterm_socket
 
         sock = wezterm_socket()           # outside a pane, wezterm.exe cannot find it itself
