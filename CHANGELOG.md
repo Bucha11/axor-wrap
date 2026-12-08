@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.5.23 — 2026-12-08
+
+### Added
+
+- **Check your own logs before a production agent hands anything over: `python -m axor_wrap.pii logs/*.jsonl [--fields a,b]`.** Local, sends nothing. Each line (a JSON value when it parses, else text) is redacted as a handoff would be; it says what would be taken out, by kind, and what is still there that may be personal — two capitalized words in a row ("Ann Smith", "Иван Петров") that are not error words, long digit runs, an @ — with how many lines have any. A field that holds them goes in `--fields` (and on the plane, Handoffs → fields that never leave production).
+
+### Changed
+
+- **More is taken out of a handoff (`axor_wrap.pii`, in step with the plane's).** The value of a field named for personal data goes whole, whatever it looks like: names (`first_name`, `full_name`, `surname`, `patronymic`, `cardholder`, …), addresses and postcodes, phone, email, date of birth, passport, SSN, national and tax ids, IBAN, account and card numbers, CVV, passwords and tokens (`DEFAULT_FIELDS`; snake_case, camelCase, kebab-case and spaces alike), in a JSON value and in JSON or `key=value` inside a string — which stays valid JSON. A plain `name`, `customer`, `username`, `client` or `recipient` goes when its value reads as a person's name, so a tool's name stays. US SSNs and Russian SNILS go by their pattern. A value already taken out is not taken again.
+
 ## 0.5.22 — 2026-12-08
 
 ### Added
