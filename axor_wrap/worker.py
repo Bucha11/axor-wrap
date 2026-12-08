@@ -76,7 +76,8 @@ AGENT_NAMES = {"claude-code": "Claude Code", "codex": "Codex", "qwen-code": "Qwe
 # the agents axor-eval runs (skill evals, context health): not Qwen Code yet
 EVAL_AGENTS = ("claude-code", "codex")
 _INSTALL_HINT = "pip install 'axor-wrap[eval]'"
-KINDS = ("skill_eval", "tree_run", "setup_health", "skill_check", "skill_try", "skill_share")
+KINDS = ("skill_eval", "tree_run", "setup_health", "skill_check", "skill_try", "skill_share",
+         "recipe_draft")
 # the kinds that run through axor-eval, and the module each needs
 _EVAL_KINDS = {"skill_eval": "axor_eval.skills", "setup_health": "axor_eval.setup_health"}
 # every kind that needs a module this install may not have
@@ -122,10 +123,11 @@ def in_words(exc: BaseException) -> str:
     """A job's failure as the console shows it: one plain sentence — what
     happened and what to do — never an exception's name or a traceback."""
     from axor_wrap.agents.tree import TreeSpecError
+    from axor_wrap.agents.recipe_draft import DraftError
     from axor_wrap.folders import FolderError
 
     text = " ".join(str(exc).split())[:600]
-    if isinstance(exc, NotHere | Said | FolderError):
+    if isinstance(exc, NotHere | Said | FolderError | DraftError):
         return text[:1].upper() + text[1:]
     if isinstance(exc, TreeSpecError):
         return f"The tree could not start: {text} — change it and run it again."
@@ -184,7 +186,7 @@ def agents_of(kind: str, spec: dict) -> list[str]:
         nodes = spec.get("nodes") if isinstance(spec.get("nodes"), dict) else {}
         return sorted({n.get("agent") for n in nodes.values()
                        if isinstance(n, dict) and n.get("agent") in AGENT_BINARIES})
-    if kind in ("skill_eval", "setup_health", "skill_try"):
+    if kind in ("skill_eval", "setup_health", "skill_try", "recipe_draft"):
         agent = spec.get("agent") or "claude-code"
         return [agent] if agent in AGENT_BINARIES else []
     return []
@@ -393,6 +395,18 @@ def run_skill_job(job: dict, root: Path, plane_url: str, key: str) -> dict:
     result = try_skill(folder, agent=agent, repo=root)
     return {"node_id": result.node_id, "returncode": result.returncode,
             "answer": result.answer, "report": result.report, "check": report}
+
+
+def run_recipe_draft(job: dict) -> dict:
+    """A recipe drafted from its owner's words (axor_wrap.agents.recipe_draft):
+    {name, about, nodes, agent}, for the console's node editor."""
+    from axor_wrap.agents.recipe_draft import draft_recipe
+
+    spec = job.get("spec") or {}
+    agent = spec.get("agent") or "claude-code"
+    if agent not in AGENT_BINARIES:
+        raise ValueError(f"agent is one of {', '.join(AGENT_BINARIES)}")
+    return draft_recipe(str(spec.get("text") or ""), agent=agent)
 
 
 def drop_paid_fallbacks(spec: Any, plane_url: str, key: str) -> str:  # noqa: ANN401 - TreeSpec
@@ -665,6 +679,7 @@ class Worker:
                  run_tree: Callable[..., str] = run_tree_job,
                  run_health: Callable[..., str] = run_setup_health,
                  run_skill: Callable[..., dict] = run_skill_job,
+                 run_draft: Callable[..., dict] = run_recipe_draft,
                  kinds: list[str] | None = None,
                  machine: str | None = None,
                  repos: Callable[[], list[Path]] | None = None,
@@ -680,6 +695,7 @@ class Worker:
         self.run_tree = run_tree
         self.run_health = run_health
         self.run_skill = run_skill
+        self.run_draft = run_draft
         self.kinds = kinds_here() if kinds is None else kinds
         self._repos = repos or (lambda: [root.resolve()] if root else [])
         self._labels: dict[str, str] = {}
@@ -946,7 +962,8 @@ class Worker:
 
         end, eval_id, error, result = "failed", None, "", None
         try:
-            root = self.repo_for(spec)
+            # a recipe draft needs no folder: its agent runs in an empty one
+            root = Path.cwd() if kind == "recipe_draft" else self.repo_for(spec)
             need_agents(kind, spec)
             try:
                 secrets = issued.open_all(self.host_key().private(), self.machine, sealed) \
@@ -998,6 +1015,8 @@ class Worker:
                                                   self.key, on_start=on_start)
                 elif kind in SKILL_KINDS:
                     result = self.run_skill(job, root, self.plane_url, self.key)
+                elif kind == "recipe_draft":
+                    result = self.run_draft(job)
                 else:
                     with _trial_env():
                         eval_id = self.run(job, root, on_trial, self.plane_url, self.key,
