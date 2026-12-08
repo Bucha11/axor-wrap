@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.5.24 — 2026-12-08
+
+### Fixed
+
+- **The phone's Changes panel always gets an answer.** It waits 30 s; the laptop could leave it with "the machine did not answer" in two ways. Anything breaking while the changes were read that was not git's own refusal (a file vanishing mid-read, an error writing the answer) was only printed to the daemon's log, and the phone heard nothing; it now gets the failure, in a sentence ("changes failed on the laptop: …"), and so does a commit, a branch, a pull or a PR. And each git call could take up to 60 s, so a folder where git is slow (a big working tree, a cold disk) outlasted the phone; reading the changes now answers within 20 s — "git is slow in this folder … see them on the laptop" — before the phone gives up.
+- **Untracked files past what one answer shows are counted, not read into it.** Every untracked file was read whole (up to 20 MB each, up to 1000 of them) even once the answer's 300 KB of diffs was full; past it a file is only counted (up to 2 MB) and marked not shown.
+
+## 0.5.23 — 2026-12-08
+
+### Added
+
+- **Check your own logs before a production agent hands anything over: `python -m axor_wrap.pii logs/*.jsonl [--fields a,b]`.** Local, sends nothing. Each line (a JSON value when it parses, else text) is redacted as a handoff would be; it says what would be taken out, by kind, and what is still there that may be personal — two capitalized words in a row ("Ann Smith", "Иван Петров") that are not error words, long digit runs, an @ — with how many lines have any. A field that holds them goes in `--fields` (and on the plane, Handoffs → fields that never leave production).
+
+### Changed
+
+- **More is taken out of a handoff (`axor_wrap.pii`, in step with the plane's).** The value of a field named for personal data goes whole, whatever it looks like: names (`first_name`, `full_name`, `surname`, `patronymic`, `cardholder`, …), addresses and postcodes, phone, email, date of birth, passport, SSN, national and tax ids, IBAN, account and card numbers, CVV, passwords and tokens (`DEFAULT_FIELDS`; snake_case, camelCase, kebab-case and spaces alike), in a JSON value and in JSON or `key=value` inside a string — which stays valid JSON. A plain `name`, `customer`, `username`, `client` or `recipient` goes when its value reads as a person's name, so a tool's name stays. US SSNs and Russian SNILS go by their pattern. A value already taken out is not taken again.
+
 ## 0.5.22 — 2026-12-08
 
 ### Added
