@@ -24,7 +24,10 @@ account its owner's settings give that folder (sent with the job), and carry
 the job's mark, so none of them shows in Sessions.
 
 A tree may ask its owner after one node ("ask me after the plan",
-``pause_after``): it waits, paused, until the console says continue or stop.
+``pause_after``): it waits, paused, until the console says continue — with
+what to change in the plan, if anything — or stop. A step that asks its person
+a question (agents.context_mcp, ``ask``) waits the same way, and runs again
+with their answer.
 A failure reaches the console as one plain sentence — what happened, what to
 do — never an exception's name.
 
@@ -435,13 +438,13 @@ def drop_paid_fallbacks(spec: Any, plane_url: str, key: str) -> str:  # noqa: AN
 
 def run_tree_job(job: dict, root: Path, plane_url: str, key: str, *,
                  on_start: Callable[[str, int], None] = lambda _id, _total: None,
-                 ask: Any = None,  # noqa: ANN401 - async (dict) -> "continue" | "stop"
+                 ask: Any = None,  # noqa: ANN401 - async (dict) -> ("continue" | "stop", words)
                  on_note: Callable[[str], None] = lambda _line: None,
                  on_result: Callable[[dict], None] = lambda _result: None) -> str:
     """Run one tree job here, as `axor-wrap tree run` would — the same plan
     check first; the tree run's id. ``on_start`` gets that id and the number of
     agent runs before the first node starts; ``ask`` is how it waits for its
-    owner after ``pause_after``; ``on_note`` hears a line for the run (a node
+    owner after ``pause_after`` and on a step's question; ``on_note`` hears a line for the run (a node
     taken over by its fallback).
 
     The tree runs on a branch of its own, ``axor/tree-<id>``, in a git worktree
@@ -874,7 +877,7 @@ class Worker:
             with lock:
                 progress = {"done": state["done"], "total": state["total"],
                             "solved": state["solved"]}
-                for k in ("tree_run", "waiting", "plan", "notes"):
+                for k in ("tree_run", "waiting", "wait", "plan", "question", "notes"):
                     if state.get(k):
                         progress[k] = state[k]
             if current:
@@ -940,25 +943,34 @@ class Worker:
             _say(f"  {line}")
             send()
 
-        async def ask(what: dict) -> str:
-            """The tree waits after ``what["node"]``: the console shows its plan
-            with continue and stop, and the answer comes back on progress."""
+        async def ask(what: dict) -> tuple[str, str]:
+            """The tree waits on ``what["node"]``: after its plan (the console
+            shows the plan, with continue and stop and what to change in it) or
+            on its question to its person (with their answer). The answer comes
+            back on progress, for this wait alone (``wait``)."""
+            question = what.get("question", "")
             with lock:
-                state["waiting"], state["plan"] = what.get("node") or "plan", what.get("plan", "")
-            _say(f"  waiting for you after {state['waiting']} — continue or stop it from the console")
+                state["waiting"], state["wait"] = what.get("node") or "plan", uuid.uuid4().hex[:12]
+                if question:
+                    state["question"] = question
+                else:
+                    state["plan"] = what.get("plan", "")
+            _say(f"  {state['waiting']} asks you: {' '.join(question.split())[:200]} — answer it "
+                 "from the console" if question else
+                 f"  waiting for you after {state['waiting']} — continue or stop it from the console")
             try:
                 while True:
                     answer = await asyncio.to_thread(send)
                     if answer.get("cancel_requested") or state.get("revoked"):
-                        return "stop"
+                        return "stop", ""
                     if answer.get("continue_requested"):
                         _say("  continuing")
-                        return "continue"
+                        return "continue", str(answer.get("answer") or "")
                     await asyncio.sleep(ASK_POLL_S)
             finally:
                 with lock:
-                    state.pop("waiting", None)
-                    state.pop("plan", None)
+                    for k in ("waiting", "wait", "plan", "question"):
+                        state.pop(k, None)
 
         end, eval_id, error, result = "failed", None, "", None
         try:

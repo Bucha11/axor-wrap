@@ -29,7 +29,13 @@ def tool(name, args, response, tid):
 
 
 hook("UserPromptSubmit", prompt=prompt)
-if role == "plan":
+if os.environ.get("FAKE_ASK") == role and "Their answer:" not in prompt:
+    # the step cannot go on without its person: it asks (as the context
+    # server's ask tool would leave it) and ends its turn
+    with open(os.environ["AXOR_ASK_FILE"], "w", encoding="utf-8") as fh:
+        fh.write("Which store should the limiter use: Redis or memory?")
+    answer = "I asked the person which store to use."
+elif role == "plan":
     answer = json.dumps({"steps": ["add a limiter", "wire it into login"],
                          "questions": [f"q{i}" for i in range(5)]})
 elif role == "read":
@@ -41,9 +47,14 @@ elif role == "read":
         {"claim": "login has no limiter", "file": "src/auth.py", "line": 3},
         {"claim": "sessions never expire", "file": "src/ghost.py", "line": 9}]})
 else:
-    answer = json.dumps({"saw_verified": "[verified] src/auth.py:3" in prompt,
-                         "saw_unverified": "UNVERIFIED" in prompt and "src/ghost.py" in prompt,
-                         "saw_plan": "1. add a limiter" in prompt})
+    said = {"saw_verified": "[verified] src/auth.py:3" in prompt,
+            "saw_unverified": "UNVERIFIED" in prompt and "src/ghost.py" in prompt,
+            "saw_plan": "1. add a limiter" in prompt}
+    if "Their answer:" in prompt:
+        said["answer"] = prompt.split("Their answer:\n", 1)[1].split("\n", 1)[0]
+    if "asked for this change" in prompt:
+        said["change"] = prompt.split("follow it:\n", 1)[1].split("\n", 1)[0]
+    answer = json.dumps(said)
 hook("Stop", last_assistant_message=answer)
 if agent == "claude-code":
     print(json.dumps({"type": "result", "result": answer,

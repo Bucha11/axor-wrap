@@ -6,12 +6,19 @@ is how it pulls the rest. Two tools:
 * ``search(query, limit)`` — items whose text, file or node match, one line each
 * ``get(ref)`` — one item in full
 
+…and, given a file to leave it in (the runner's, per run), a third:
+
+* ``ask(question)`` — a question to the person who started the tree. A node
+  runs headless: nobody can answer it mid-run. The question is left in the
+  file, the agent is told to end its turn, and the tree waits for the
+  person's answer, which starts a new run of the step (agents.tree).
+
 Every answer carries ``provenance``: whether the item (or any result) is
 untrusted. The sidecar reads that from the tool's response and marks the pull
 as an untrusted read in the puller's session — so untrusted context reaches a
 node only by an act its governor sees. Excised items are refused.
 
-Run by the agent CLI: ``python -m axor_wrap.agents.context_mcp <store.json>``.
+Run by the agent CLI: ``python -m axor_wrap.agents.context_mcp <store.json> [<ask file>]``.
 """
 from __future__ import annotations
 
@@ -35,6 +42,17 @@ TOOLS = [
      "inputSchema": {"type": "object", "properties": {"ref": {"type": "string"}},
                      "required": ["ref"]}},
 ]
+ASK_TOOL = {
+    "name": "ask",
+    "description": "Ask the person who started this tree a question you cannot go on "
+                   "without (a choice only they can make, something missing from the task). "
+                   "Nobody can answer while you run: after calling this, end your turn at "
+                   "once. The tree waits for their answer and runs this step again with it.",
+    "inputSchema": {"type": "object", "properties": {"question": {"type": "string"}},
+                    "required": ["question"]}}
+ASKED = ("Your question is with the person. End your turn now, saying only that you wait "
+         "for their answer: this step runs again with it.")
+MAX_QUESTION = 2000
 
 
 def _search(store: ContextStore, query: str, limit: int) -> dict:
@@ -70,7 +88,7 @@ def _get(store: ContextStore, ref: str) -> dict:
             "provenance": {"untrusted": item.untrusted, "sources": item.sources}}
 
 
-def handle(store_path: str, request: dict) -> dict | None:
+def handle(store_path: str, request: dict, ask_file: str = "") -> dict | None:
     method = request.get("method")
     rid = request.get("id")
     if method == "initialize":
@@ -78,10 +96,21 @@ def handle(store_path: str, request: dict) -> dict | None:
                        "capabilities": {"tools": {}},
                        "serverInfo": {"name": "axor_context", "version": "1"}}
     elif method == "tools/list":
-        result = {"tools": TOOLS}
+        result = {"tools": [*TOOLS, ASK_TOOL] if ask_file else TOOLS}
     elif method == "tools/call":
         params = request.get("params") or {}
         args = params.get("arguments") or {}
+        if params.get("name") == "ask" and ask_file:
+            question = str(args.get("question") or "").strip()[:MAX_QUESTION]
+            if question:
+                with open(ask_file, "w", encoding="utf-8") as fh:
+                    fh.write(question)
+            # its own provenance, like every answer here: nothing outside in it
+            body = {**({"asked": ASKED} if question else {"error": "ask needs a question"}),
+                    "provenance": {"untrusted": False, "sources": []}}
+            return {"jsonrpc": "2.0", "id": rid, "result": {
+                "content": [{"type": "text", "text": json.dumps(body)}],
+                "isError": "error" in body}}
         store = ContextStore.load(store_path)   # re-read: the tree moves on
         if params.get("name") == "search":
             body = _search(store, str(args.get("query", "")), int(args.get("limit", 10)))
@@ -103,14 +132,15 @@ def handle(store_path: str, request: dict) -> dict | None:
 def main(argv: list[str] | None = None) -> int:
     argv = sys.argv[1:] if argv is None else argv
     if not argv:
-        print("usage: python -m axor_wrap.agents.context_mcp <store.json>", file=sys.stderr)
+        print("usage: python -m axor_wrap.agents.context_mcp <store.json> [<ask file>]",
+              file=sys.stderr)
         return 2
     for line in sys.stdin:
         line = line.strip()
         if not line:
             continue
         try:
-            reply = handle(argv[0], json.loads(line))
+            reply = handle(argv[0], json.loads(line), argv[1] if len(argv) > 1 else "")
         except Exception as exc:  # noqa: BLE001 - answer, never die mid-session
             reply = {"jsonrpc": "2.0", "id": None,
                      "error": {"code": -32603, "message": str(exc)}}

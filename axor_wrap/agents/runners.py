@@ -34,6 +34,9 @@ from axor_wrap.agents.install import events_for, hook_command
 from axor_wrap.windows import cli_argv
 
 _READ_ONLY_CLAUDE_TOOLS = "Write,Edit,MultiEdit,NotebookEdit"
+# Claude Code's own question to its person: nobody is there to answer it in a
+# headless run — a node asks through the tree's ``axor_context`` ask tool
+_ASK_CLAUDE_TOOL = "AskUserQuestion"
 _READ_ONLY_QWEN_TOOLS = "write_file,edit,notebook_edit"
 # Qwen Code reads a "system defaults" settings file named by this variable: its
 # hooks run beside the user's and the project's, need no approval and load in
@@ -57,7 +60,7 @@ def _claude_hooks() -> str:
     return json.dumps({"hooks": hooks})
 
 
-def qwen_settings(env: dict, context_store: str = "") -> dict:
+def qwen_settings(env: dict, context_store: str = "", ask_file: str = "") -> dict:
     """The system-defaults settings a Qwen Code node starts with: the
     machine's own (an administrator's, if there is one, kept whole), the axor
     hooks on top, and the tree's context server when the node has one."""
@@ -80,22 +83,25 @@ def qwen_settings(env: dict, context_store: str = "") -> dict:
         hooks[event] = [*(hooks.get(event) or []), entry]
     data["hooks"] = hooks
     if context_store:
-        command, args = _context_server(context_store)
+        command, args = _context_server(context_store, ask_file)
         servers = data.get("mcpServers") if isinstance(data.get("mcpServers"), dict) else {}
         data["mcpServers"] = {**servers, "axor_context": {"command": command, "args": args}}
     return data
 
 
-def _context_server(store: str) -> tuple[str, list[str]]:
+def _context_server(store: str, ask_file: str = "") -> tuple[str, list[str]]:
+    """The context server's command line; with ``ask_file`` it also offers
+    ``ask``, which writes the node's question to the person there."""
     import sys
 
-    return sys.executable, ["-m", "axor_wrap.agents.context_mcp", store]
+    return sys.executable, ["-m", "axor_wrap.agents.context_mcp", store,
+                            *([ask_file] if ask_file else [])]
 
 
 def default_argv(agent: str, model: str, prompt: str, *, read_only: bool,
                  last_message_file: str = "",
                  permission_mode: str = "bypassPermissions",
-                 context_store: str = "") -> list[str]:
+                 context_store: str = "", ask_file: str = "") -> list[str]:
     """The non-interactive command line for an agent. Approval prompts cannot
     be answered in a tree, so the CLI's own prompts are off; the axor hooks are
     the gate (Claude Code runs PreToolUse hooks in every permission mode)."""
@@ -104,10 +110,12 @@ def default_argv(agent: str, model: str, prompt: str, *, read_only: bool,
                 "--settings", _claude_hooks(), "--permission-mode", permission_mode]
         if model:
             argv += ["--model", model]
-        if read_only:
-            argv += ["--disallowedTools", _READ_ONLY_CLAUDE_TOOLS]
+        disallowed = [*([_READ_ONLY_CLAUDE_TOOLS] if read_only else []),
+                      *([_ASK_CLAUDE_TOOL] if context_store and ask_file else [])]
+        if disallowed:
+            argv += ["--disallowedTools", ",".join(disallowed)]
         if context_store:
-            command, args = _context_server(context_store)
+            command, args = _context_server(context_store, ask_file)
             argv += ["--mcp-config", json.dumps({"mcpServers": {
                 "axor_context": {"command": command, "args": args}}})]
         return argv
@@ -119,7 +127,7 @@ def default_argv(agent: str, model: str, prompt: str, *, read_only: bool,
         if last_message_file:
             argv += ["--output-last-message", last_message_file]
         if context_store:
-            command, args = _context_server(context_store)
+            command, args = _context_server(context_store, ask_file)
             argv += ["-c", f"mcp_servers.axor_context.command={json.dumps(command)}",
                      "-c", f"mcp_servers.axor_context.args={json.dumps(args)}"]
         return argv + [prompt]
@@ -194,6 +202,10 @@ UNAVAILABLE = "[child unavailable"
 # ...and when its agent exited with an error and said nothing else: it never
 # ran (refused to start as root, a bad flag, a crash) — not an answer
 EXITED = "[child exited"
+# ...and when it asked its person a question (the context server's ask tool)
+# and ended its turn: the question follows the marker's line
+ASKED = "[child asks"
+MAX_QUESTION = 2000
 
 # Why an agent could not work, read from what it said on the way out — never
 # from its answer: a task about rate limiting answers about rate limits.
@@ -274,11 +286,11 @@ def unavailable(agent: str, returncode: int, stdout: str, stderr: str) -> str | 
     return next((kind for kind, pattern in _UNAVAILABLE if pattern.search(text)), None)
 
 
-def write_qwen_settings(env: dict, context_store: str = "") -> str:
+def write_qwen_settings(env: dict, context_store: str = "", ask_file: str = "") -> str:
     """:func:`qwen_settings` in a file of its own (the caller removes it)."""
     fd, path = tempfile.mkstemp(prefix="axor-qwen-", suffix=".json")
     with os.fdopen(fd, "w", encoding="utf-8") as fh:
-        json.dump(qwen_settings(env, context_store), fh)
+        json.dump(qwen_settings(env, context_store, ask_file), fh)
     return path
 
 
@@ -330,33 +342,40 @@ class CliAgent(Invokable):
         return f"{self.agent}/{self.model}" if self.model else self.agent
 
     def _argv(self, prompt: str, last_message_file: str, agent: str = "",
-              model: str | None = None) -> list[str]:
+              model: str | None = None, ask_file: str = "") -> list[str]:
         if self.command and not agent:
             return [part.replace("{prompt}", prompt).replace("{model}", self.model)
                     for part in self.command]
         return default_argv(agent or self.agent, self.model if model is None else model,
                             prompt, read_only=self.read_only,
                             last_message_file=last_message_file,
-                            context_store=self.context_store)
+                            context_store=self.context_store, ask_file=ask_file)
 
     async def _run(self, prompt: str, env: dict, agent: str = "",
                    model: str | None = None,
-                   cwd: str = "") -> tuple[str, dict, str | None]:
-        """One run of the CLI: (answer, usage, why it could not work or None)."""
+                   cwd: str = "") -> tuple[str, dict, str | None, str]:
+        """One run of the CLI: (answer, usage, why it could not work or None,
+        the question it asked its person through the ask tool, or "")."""
         who = agent or self.agent
         label = f"{who}/{model}" if model else who if agent else self.label
         fd, last_file = tempfile.mkstemp(prefix="axor-last-", suffix=".txt")
         os.close(fd)
-        argv = self._argv(prompt, last_file, agent, model)
+        # where the context server's ask tool leaves the node's question (a
+        # command node writes it there itself: AXOR_ASK_FILE)
+        fd, ask_file = tempfile.mkstemp(prefix="axor-ask-", suffix=".txt")
+        os.close(fd)
+        env = {**env, "AXOR_ASK_FILE": ask_file}
+        argv = self._argv(prompt, last_file, agent, model, ask_file)
         settings = ""
         if who == "qwen-code" and not (self.command and not agent):
-            settings = write_qwen_settings(env, self.context_store)
+            settings = write_qwen_settings(env, self.context_store, ask_file)
             env = {**env, QWEN_DEFAULTS_ENV: settings}
             if env.get("OPENAI_BASE_URL"):
                 # a provider account's endpoint, whatever sign-in the person's
                 # own Qwen Code settings chose
                 argv[1:1] = ["--auth-type", "openai"]
         why: str | None = None
+        asked = ""
         try:
             proc = await asyncio.create_subprocess_exec(
                 *cli_argv(argv),
@@ -381,9 +400,12 @@ class CliAgent(Invokable):
             text, usage, why = f"[{label}: the {who} CLI is not installed here]", {}, "missing"
         finally:
             os.unlink(last_file)
+            with open(ask_file, encoding="utf-8", errors="replace") as fh:
+                asked = fh.read().strip()[:MAX_QUESTION]
+            os.unlink(ask_file)
             if settings:
                 os.unlink(settings)
-        return text, usage, why
+        return text, usage, why, asked
 
     async def stream(self, envelope: Any) -> AsyncIterator[ExecutorEvent]:
         lineage = getattr(envelope, "lineage", None)
@@ -407,7 +429,7 @@ class CliAgent(Invokable):
                 cwd = self.on_start(envelope.node_id, envelope.task) or cwd
             except Exception:  # noqa: BLE001 - a view, never the run
                 pass
-        text, usage, why = await self._run(envelope.task, env, cwd=cwd)
+        text, usage, why, asked = await self._run(envelope.task, env, cwd=cwd)
         if why is not None:
             said = f"{self.agent} {UNAVAILABLE_WORDS[why]}"
             if self.fallback:
@@ -419,14 +441,19 @@ class CliAgent(Invokable):
                         self.on_fallback(envelope.node_id, said, fell)
                     except Exception:  # noqa: BLE001 - a view, never the run
                         pass
-                text, usage, again = await self._run(
+                text, usage, again, asked = await self._run(
                     envelope.task, {**env, **(self.fallback_env or {})}, self.fallback,
                     self.fallback_model, cwd)
                 if again is not None:
                     text = (f"{UNAVAILABLE} — {said}, and {self.fallback_label or self.fallback} "
                             f"{UNAVAILABLE_WORDS[again]}]")
+                    asked = ""
             else:
-                text = f"{UNAVAILABLE} — {said}]"
+                text, asked = f"{UNAVAILABLE} — {said}]", ""
+        if asked:
+            # it asked its person and ended its turn: the question is its
+            # outcome, whatever it said last (the tree waits for the answer)
+            text = f"{ASKED} — {self.label}]\n{asked}"
         if any("stopped from the Control Plane" in str(r[1] if len(r) > 1 else r)
                for r in self._report(envelope.node_id).get("refused", [])):
             # its answer is not the work asked for: the node was stopped

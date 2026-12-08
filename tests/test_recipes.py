@@ -325,7 +325,7 @@ def test_a_tree_waits_after_the_plan_for_the_owners_word(tmp_path: Path, answer:
     def run_tree(job, root, url, key, *, on_start, ask, **_):  # noqa: ANN001, ANN202
         assert parse_tree(job["spec"]).pause_after == "plan"
         on_start("tree-abc12345", 7)
-        heard.append(asyncio.run(ask({"node": "plan", "plan": "1. add a limiter"})))
+        heard.append(asyncio.run(ask({"node": "plan", "plan": "1. add a limiter"}))[0])
         if heard[-1] == "stop":
             raise w.Cancelled
         return "tree-abc12345"

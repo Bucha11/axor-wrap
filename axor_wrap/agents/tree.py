@@ -48,6 +48,8 @@ from axor_wrap.agents.events import AGENTS
 
 OUTS = ("text", "plan", "findings")
 MAX_COUNT = 8
+# how many times one run of a step may ask its person before it is given up
+MAX_ASKS = 3
 
 
 class TreeSpecError(ValueError):
@@ -251,14 +253,20 @@ _FINDINGS_ASK = (
     'one JSON object: {"findings": [{"claim": "…", "file": "path", "line": 0}]}. '
     "Only claim what you saw in a file you opened, and name that file — a finding "
     "naming a file you did not open is marked unverified.")
+_ASK = (
+    "If you cannot do this step without an answer from the person who started this "
+    "tree, call the axor_context tool ask(question) once and end your turn: the tree "
+    "waits for their answer and runs this step again with it.")
 
 
 def node_prompt(spec: TreeSpec, node: NodeSpec, index: int, store: Any,
-                failures: dict | None = None) -> tuple[str, dict]:
+                failures: dict | None = None,
+                told: dict | None = None) -> tuple[str, dict]:
     """(prompt, flow) for one run of ``node``: its task, the context its
     ancestors left — ranked for its part, within its budget, untrusted withheld
     — and what it must answer with. ``flow`` says what was pushed, pointed to
-    and withheld, and the answers the pushed items were cut from."""
+    and withheld, and the answers the pushed items were cut from. ``told``:
+    what the person said to change in a plan they read (by the plan's node)."""
     ancestors = spec.ancestors(node.name)
     mine: list[str] = []
     if node.shard:
@@ -276,6 +284,11 @@ def node_prompt(spec: TreeSpec, node: NodeSpec, index: int, store: Any,
     attempts = [i for i in pushed if i.kind == "attempt"]
     for item in plans:
         parts.append(f"Plan ({item.ref}):\n{item.text}")
+    for name in ancestors:
+        change = (told or {}).get(name)
+        if change:
+            parts.append(f"The person who started this tree read {name}'s plan and asked "
+                         f"for this change — where it differs from the plan, follow it:\n{change}")
     if attempts:
         parts.append("Attempts — each ran in a git worktree of its own; its changes are "
                      "on its branch:\n" + "\n\n".join(i.text for i in attempts))
@@ -307,7 +320,17 @@ def node_prompt(spec: TreeSpec, node: NodeSpec, index: int, store: Any,
         parts.append(_PLAN_ASK)
     elif node.out == "findings":
         parts.append(_FINDINGS_ASK)
+    parts.append(_ASK)
     return "\n\n".join(parts), flow
+
+
+def with_answer(prompt: str, question: str, answer: str) -> str:
+    """A step's prompt again, for the run after one that asked its person."""
+    return (f"{prompt}\n\nAn earlier run of this step asked the person who started this "
+            f"tree:\n{question}\n\nTheir answer:\n"
+            f"{answer or '(none: they said go on — decide yourself)'}\n\n"
+            "Go on with the step with that answer; what the earlier run changed is "
+            "already in the workspace.")
 
 
 # ── the root: issues the spawns ───────────────────────────────────────────────
@@ -345,8 +368,16 @@ class TreeExecutor(Invokable):
         self._sent = 0
         self._latest: dict | None = None
         self._send_lock: Any = None
-        # "ask me after the plan": async (what to show) -> "continue" | "stop"
+        # "ask me after the plan", and a step's question to its person:
+        # async (what to show) -> "continue" | "stop" | ("continue", their words)
         self.ask: Any = None
+        # what the person said to change in a plan they read, by its node
+        self.told: dict[str, str] = {}
+        # (node, index) -> the prompt and flow its run was issued with: a run
+        # that asked its person runs again on them, with the answer
+        self._issued: dict[tuple[str, int], tuple[str, dict]] = {}
+        # the person stopped the tree while a step waited for their answer
+        self._halted = False
         # a line for the run as a whole ("codex was out of quota → …")
         self.on_note: Any = None
         self.notes: list[str] = []
@@ -365,7 +396,10 @@ class TreeExecutor(Invokable):
         if not queue:
             return None
         name, i = queue.pop(0)
-        self.runs[name][i] = {"index": i, "node_id": node_id, "status": "running"}
+        # a run again after its question keeps the earlier runs' questions and answers
+        rounds = (self.runs[name].get(i) or {}).get("rounds")
+        self.runs[name][i] = {"index": i, "node_id": node_id, "status": "running",
+                              **({"rounds": rounds} if rounds else {})}
         try:
             self.publish()
         except Exception:  # noqa: BLE001 - a view, never where the run works
@@ -406,12 +440,16 @@ class TreeExecutor(Invokable):
         nodes = {}
         for n in self.spec.nodes:
             # copies: a snapshot already handed to the plane must not change
-            runs = {i: dict(r) for i, r in self.runs.get(n.name, {}).items()}
+            runs = {i: {**r, **({"rounds": [dict(x) for x in r["rounds"]]}
+                                if r.get("rounds") else {})}
+                    for i, r in self.runs.get(n.name, {}).items()}
             for out in self.outputs.get(n.name, []):
                 entry = runs.setdefault(out["index"], {"index": out["index"]})
                 entry["status"] = out.get("status", "ok")
                 if out.get("reason"):
                     entry["reason"] = str(out["reason"])[:300]
+                if out.get("question"):
+                    entry["question"] = out["question"]
                 if n.out == "findings" and out.get("status") == "ok":
                     try:
                         checked = json.loads(out["output"])
@@ -421,7 +459,8 @@ class TreeExecutor(Invokable):
                         pass
             nodes[n.name] = {"agent": n.agent, "model": n.model, "count": n.count,
                              "access": n.access, "out": n.out, "after": n.after,
-                             "runs": [runs[i] for i in sorted(runs)]}
+                             "runs": [runs[i] for i in sorted(runs)],
+                             **({"told": self.told[n.name]} if n.name in self.told else {})}
         items = [{"ref": i.ref, "node": i.node, "kind": i.kind,
                   "headline": i.headline()[:300], "file": i.file, "line": i.line,
                   "verified": i.verified, "untrusted": i.untrusted, "excised": i.excised}
@@ -525,27 +564,82 @@ class TreeExecutor(Invokable):
                     self.publish()
             await asyncio.sleep(self.poll)
 
-    async def _wait_for_go(self, name: str) -> bool:
-        """"Ask me after the plan": the tree waits, paused, until its owner says
-        continue (True) or stop (False) — from the console or the tree's own
-        stop."""
+    async def _wait(self, what: dict) -> tuple[bool, str]:
+        """The tree waits, paused, until its owner says continue (True, with
+        what they wrote, "" if nothing) or stop (False) — from the console or
+        the tree's own stop."""
         import asyncio
 
         self.status = "paused"
         self.publish()
-        plan = "\n\n".join(i.text for i in self.store.items.values()
-                            if i.node == name and i.kind in ("plan", "text"))
-        ask = asyncio.ensure_future(self.ask({"node": name, "plan": plan[:4000]}))
+        ask = asyncio.ensure_future(self.ask(what))
         while not ask.done():
             if self._posture() == "stopped":
                 ask.cancel()
-                return False
+                return False, ""
             await asyncio.wait({ask}, timeout=self.poll)
-        go = ask.result() == "continue"
-        if go:
+        said = ask.result()
+        go, text = (said, "") if isinstance(said, str) else said
+        if go == "continue":
             self.status = "running"
             self.publish()
+        return go == "continue", str(text or "").strip()
+
+    async def _wait_for_go(self, name: str) -> bool:
+        """"Ask me after the plan": the plan shown, the tree waits for its
+        owner. What they wrote to change in it goes to every step after."""
+        plan = "\n\n".join(i.text for i in self.store.items.values()
+                            if i.node == name and i.kind in ("plan", "text"))
+        go, change = await self._wait({"node": name, "plan": plan[:4000]})
+        if go and change:
+            self.told[name] = change
+            self.publish()
         return go
+
+    async def _answer_questions(self, k: int, stage: list[NodeSpec],
+                                envelope: Any) -> AsyncIterator[ExecutorEvent]:  # noqa: ANN401
+        """A run of this stage asked its person: the tree waits for their
+        answer, and the run goes again with it — up to MAX_ASKS times. Stop
+        halts the tree (``_halted``)."""
+        for round_ in range(MAX_ASKS):
+            if self.ask is None or self._posture() == "stopped":
+                return
+            waiting = [(node, o) for node in stage for o in self.outputs.get(node.name, [])
+                       if o.get("status") == "needs_you"]
+            if not waiting:
+                return
+            asked: list[tuple[NodeSpec, int]] = []
+            children: list[dict] = []
+            for node, out in waiting:
+                i = out["index"]
+                go, answer = await self._wait({"node": node.name, "run": i,
+                                               "question": out["question"]})
+                if not go:
+                    for _, o in waiting:
+                        if o.get("status") == "needs_you":
+                            o.update(status="stopped",
+                                     reason="stopped while it waited for your answer")
+                    self._halted = True
+                    return
+                run = self.runs[node.name].setdefault(i, {"index": i})
+                run.setdefault("rounds", []).append({"node_id": run.get("node_id", ""),
+                                                     "question": out["question"],
+                                                     "answer": answer})
+                self.outputs[node.name].remove(out)
+                prompt, flow = self._issued[(node.name, i)]
+                asked.append((node, i))
+                self._ask(node, i, with_answer(prompt, out["question"], answer), flow, children)
+            self.publish()
+            tid = f"answer-{k}-{round_}"
+            async for event in self._spawn(tid, children, envelope):
+                yield event
+            stopped = self._posture() == "stopped"
+            for (node, i), outcome in zip(asked, self._outcomes(tid, len(children))):
+                self._record(node, i, outcome, stopped)
+        for node in stage:
+            for o in self.outputs.get(node.name, []):
+                if o.get("status") == "needs_you":
+                    o["reason"] = f"asked {MAX_ASKS} times — {o['reason']}"
 
     def _stop_rest(self, stages: list) -> None:
         """Stopped: what was not run is said so, not left looking pending."""
@@ -569,6 +663,7 @@ class TreeExecutor(Invokable):
             "tokens": flow["tokens"],
         }
         self._asked.setdefault(prompt, []).append((node.name, i))
+        self._issued[(node.name, i)] = (prompt, flow)
         children.append({
             "task": prompt,
             "role": node.name,
@@ -596,7 +691,7 @@ class TreeExecutor(Invokable):
             watcher.cancel()
 
     def _record(self, node: NodeSpec, i: int, outcome: dict, stopped: bool) -> None:
-        from axor_wrap.agents.runners import EXITED, STOPPED, UNAVAILABLE
+        from axor_wrap.agents.runners import ASKED, EXITED, STOPPED, UNAVAILABLE
 
         if str(outcome.get("output", "")).startswith(STOPPED) or (
                 stopped and outcome.get("status") == "ok"):
@@ -609,6 +704,12 @@ class TreeExecutor(Invokable):
             said = str(outcome["output"])
             marker = UNAVAILABLE if said.startswith(UNAVAILABLE) else EXITED
             outcome = {"status": "failed", "reason": said[len(marker):].strip(" —]")}
+        elif str(outcome.get("output", "")).startswith(ASKED):
+            # it asked its person and ended its turn: not an answer — the
+            # tree waits for theirs (_answer_questions)
+            question = str(outcome["output"]).partition("\n")[2].strip()
+            outcome = {"status": "needs_you", "question": question,
+                       "reason": f"asks you: {' '.join(question.split())[:200]}"}
         self.outputs.setdefault(node.name, []).append({"index": i, **outcome})
         if outcome.get("status") == "ok":
             self.store.add_answer(node.name, i, node.out, outcome["output"])
@@ -627,7 +728,7 @@ class TreeExecutor(Invokable):
                     if self.git is not None and node.side_by_side else None
                 for i in range(node.count):
                     prompt, flow = node_prompt(self.spec, node, i, self.store,
-                                               self._failures())
+                                               self._failures(), self.told)
                     if attempts:
                         a = attempts[i]
                         self._where[(node.name, i)] = str(a.workdir)
@@ -645,6 +746,10 @@ class TreeExecutor(Invokable):
             stopped = self._posture() == "stopped"
             for (node, i), outcome in zip(asked, self._outcomes(tid, len(children))):
                 self._record(node, i, outcome, stopped)
+            if not stopped:
+                async for event in self._answer_questions(k, stage, envelope):
+                    yield event
+                stopped = self._posture() == "stopped" or self._halted
             if self.git is not None:
                 self.git.commit_stage([n.name for n in stage])
                 for node in stage:
@@ -656,6 +761,9 @@ class TreeExecutor(Invokable):
                         async for event in self._keep(node, kept, envelope):
                             yield event
             self.publish()
+            if self._halted:
+                self._stop_rest(stages[k + 1:])
+                break
             if self.spec.pause_after in [n.name for n in stage] and k + 1 < len(stages) \
                     and self.ask is not None and not stopped:
                 if not await self._wait_for_go(self.spec.pause_after):
