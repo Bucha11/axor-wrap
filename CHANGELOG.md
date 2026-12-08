@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- **Rename a session, take an ended one off the list, from the phone.** Two commands of a device with control rights: `rename {session, name}` keeps a name (up to 80 characters; empty takes it off) in the session's record, and the row's title is that name instead of its folder's; `delete {session}` removes an ended session's record — the agent's own transcript stays, so "Continue in this folder" still finds it. A session that still runs is refused: end it in its terminal first.
+
 ## 0.5.21 — 2026-12-08
 
 ### Fixed

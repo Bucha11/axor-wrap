@@ -262,6 +262,28 @@ def adopt(agent: str, session_id: str, *, cwd: str, transcript_path: str,
     })
 
 
+def rename(agent: str, session_id: str, name: str) -> bool:
+    """A session's name, as its owner gave it on the phone ("" takes it off:
+    its folder's name again). False when there is no such record."""
+    path = _path(agent, session_id)
+    try:
+        rec = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    if name:
+        rec["name"] = name
+    else:
+        rec.pop("name", None)
+    return _write(path, rec)
+
+
+def forget(agent: str, session_id: str) -> None:
+    """A session taken off the list: its record goes; the agent's own
+    transcript stays where it is."""
+    with contextlib.suppress(FileNotFoundError):
+        _path(agent, session_id).unlink()
+
+
 def _write(path: Path, rec: dict[str, Any]) -> bool:
     fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".rec-")
     try:

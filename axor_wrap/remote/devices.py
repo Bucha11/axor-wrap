@@ -111,7 +111,8 @@ class Device:
     def may(self, command: str) -> bool:
         if command in ("sync", "history", "screen", "changes"):
             return True
-        if command in ("text", "keys", "answer", "commit", "pr", "git_identity", "branch", "pull"):
+        if command in ("text", "keys", "answer", "commit", "pr", "git_identity", "branch", "pull",
+                       "rename", "delete"):
             return self.rights == "control"
         if command in ("spawn", "resume", "folder_sessions"):  # start an agent here
             return self.rights == "control" and self.allow_spawn

@@ -628,3 +628,41 @@ def test_a_failed_heartbeat_is_said_and_tried_again_never_fatal(
     host.run(stop)                       # returns: it did not raise
     assert len(beats) == 2 and next(ticks) >= 1
     assert "heartbeat: POST /v1/machines/heartbeat: HTTP 500" in capsys.readouterr().err
+
+
+# ── a name for a session, and one taken off the list ────────────────────────
+def test_a_session_renamed_from_the_phone_wears_the_name_until_taken_off() -> None:
+    registry.record(_event(), ENV)
+    host = _host(_Plane(), _Runner({"list": "[]"}))
+    out = host.handle({"type": "rename", "session": "claude-code:s1", "name": "  rate   limiter ", "seq": 1})
+    assert out["ok"], out
+    (s,) = host.snapshot()
+    assert s["title"] == "rate limiter"
+    assert not host.handle({"type": "rename", "session": "claude-code:s1", "name": "x" * 81})["ok"]
+    assert host.handle({"type": "rename", "session": "claude-code:s1", "name": ""})["ok"]
+    (s,) = host.snapshot()
+    assert s["title"] == "api"
+    assert not host.handle({"type": "rename", "session": "claude-code:nope", "name": "a"})["ok"]
+
+
+def test_only_an_ended_session_is_taken_off_the_list_and_its_transcript_stays(tmp_path: Path) -> None:
+    t = tmp_path / "s.jsonl"
+    _jsonl(t, [{"type": "user", "uuid": "u1", "message": {"role": "user", "content": "hi"}}])
+    registry.record(_event(transcript=str(t)), ENV)
+    host = _host(_Plane(), _Runner({"list": "[]"}))
+    out = host.handle({"type": "delete", "session": "claude-code:s1", "seq": 1})
+    assert not out["ok"] and "still runs" in out["error"]
+    registry.record(_event("SessionEnd", transcript=str(t)), ENV)
+    assert host.handle({"type": "delete", "session": "claude-code:s1", "seq": 2})["ok"]
+    assert host.snapshot() == []
+    assert t.exists()
+
+
+def test_a_device_that_only_watches_may_neither_rename_nor_delete() -> None:
+    from axor_wrap.remote.devices import Device
+
+    watch = Device(id="d", label="phone", pub="", rights="view", allow_spawn=False)
+    control = Device(id="d", label="phone", pub="", rights="control", allow_spawn=False)
+    for kind in ("rename", "delete"):
+        assert not watch.may(kind)
+        assert control.may(kind)
