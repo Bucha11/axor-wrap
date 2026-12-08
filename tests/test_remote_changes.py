@@ -481,3 +481,40 @@ def test_the_header_has_ahead_behind_and_the_last_commit(tmp_path: Path) -> None
     git(empty, "init", "-q", "-b", "main")
     got = changes.collect(str(empty))
     assert got["last_commit"] is None and got["ahead"] is None
+
+
+def test_the_phone_always_gets_an_answer_never_silence(tmp_path: Path,
+                                                      monkeypatch: pytest.MonkeyPatch) -> None:
+    r = repo(tmp_path)
+    (r / "a.txt").write_text("a\n")
+    host, phone, plane = _host(tmp_path, r, rights="view")
+
+    # something that is not git's refusal breaks on the laptop: said, not swallowed
+    def broken(cwd: str) -> dict:
+        raise RuntimeError("disk on fire")
+    monkeypatch.setattr(changes, "collect", broken)
+    (got,) = _ask(host, phone, plane, {"type": "changes"})
+    assert got["type"] == "changes" and got["id"] == "c1" and not got["ok"]
+    assert "RuntimeError: disk on fire" in got["error"]
+    monkeypatch.undo()
+
+    # git slower than the phone waits: said before the phone gives up
+    monkeypatch.setattr(changes, "ANSWER_S", 0.0)
+    (got,) = _ask(host, phone, plane, {"type": "changes"}, seq=2)
+    assert not got["ok"] and "git is slow in this folder" in got["error"]
+
+
+def test_untracked_files_past_the_cap_are_counted_not_read_into_the_answer(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(changes, "CAP_BYTES", 2000)
+    monkeypatch.setattr(changes, "COUNT_BYTES", 50_000)
+    r = repo(tmp_path)
+    (r / "small.txt").write_text("hello\n")
+    (r / "mid.txt").write_text("m\n" * 3000)                   # past the cap: counted
+    (r / "big.bin").write_bytes(b"\0" * 100_000)               # past counting: not read
+    got = changes.collect(str(r))
+    files = {f["path"]: f for f in got["files"]}
+    assert files["small.txt"]["diff"]
+    assert files["mid.txt"]["added"] == 3000 and files["mid.txt"]["cut"] and not files["mid.txt"]["diff"]
+    assert files["big.bin"]["binary"]
+    assert got["truncated"] and "not shown" in got["note"]

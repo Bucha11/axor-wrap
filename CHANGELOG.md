@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.5.24 — 2026-12-08
+
+### Fixed
+
+- **The phone's Changes panel always gets an answer.** It waits 30 s; the laptop could leave it with "the machine did not answer" in two ways. Anything breaking while the changes were read that was not git's own refusal (a file vanishing mid-read, an error writing the answer) was only printed to the daemon's log, and the phone heard nothing; it now gets the failure, in a sentence ("changes failed on the laptop: …"), and so does a commit, a branch, a pull or a PR. And each git call could take up to 60 s, so a folder where git is slow (a big working tree, a cold disk) outlasted the phone; reading the changes now answers within 20 s — "git is slow in this folder … see them on the laptop" — before the phone gives up.
+- **Untracked files past what one answer shows are counted, not read into it.** Every untracked file was read whole (up to 20 MB each, up to 1000 of them) even once the answer's 300 KB of diffs was full; past it a file is only counted (up to 2 MB) and marked not shown.
+
 ## 0.5.23 — 2026-12-08
 
 ### Added
