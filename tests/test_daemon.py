@@ -197,3 +197,17 @@ def test_host_run_alone_keeps_the_machines_jobs_on_the_console(
     ((_, path, body),) = plane.calls
     assert path == "/v1/machines/heartbeat" and body["machine_id"] == host_mod.machine_id()
     assert body["jobs"] and "repos" in body
+
+
+def test_each_line_of_the_daemons_log_says_when() -> None:
+    import io
+
+    out = io.StringIO()
+    log = daemon.Stamped(out, clock=lambda: "2026-12-08 16:56:30")
+    log.write("[axor host] inbox: timed out\n[axor daemon] jobs: ")
+    log.write("refused\nTraceback (most recent call last):\n  File x\n")
+    assert out.getvalue() == ("2026-12-08 16:56:30 [axor host] inbox: timed out\n"
+                              "2026-12-08 16:56:30 [axor daemon] jobs: refused\n"
+                              "2026-12-08 16:56:30 Traceback (most recent call last):\n"
+                              "2026-12-08 16:56:30   File x\n")
+    log.flush()

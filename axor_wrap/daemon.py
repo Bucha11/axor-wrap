@@ -34,6 +34,32 @@ def _say(text: str) -> None:
     print(f"[axor daemon] {text}", file=sys.stderr, flush=True)
 
 
+class Stamped:
+    """The daemon's stderr (its log, ``~/.axor/daemon.log``) with the local
+    time ahead of each line: without it, a run of failures could not be laid
+    beside what an agent's transcript says happened when."""
+
+    def __init__(self, out: Any, clock: Callable[[], str] | None = None) -> None:  # noqa: ANN401
+        import time
+
+        self._out = out
+        self._clock = clock or (lambda: time.strftime("%Y-%m-%d %H:%M:%S"))
+        self._fresh = True
+
+    def write(self, text: str) -> int:
+        stamped = []
+        for part in text.splitlines(keepends=True):
+            if self._fresh:
+                stamped.append(f"{self._clock()} ")
+            stamped.append(part)
+            self._fresh = part.endswith("\n")
+        self._out.write("".join(stamped))
+        return len(text)
+
+    def __getattr__(self, name: str) -> Any:  # noqa: ANN401 - flush, fileno, encoding, …
+        return getattr(self._out, name)
+
+
 def _toplevel(folder: str) -> str:
     from axor_wrap.agents.repo import _git
 
@@ -132,6 +158,7 @@ def main() -> int:
     from axor_wrap.remote.host import Host
     from axor_wrap.worker import http_client
 
+    sys.stderr = Stamped(sys.stderr)
     url, key = connection.plane_url(), connection.ingest_key()
     if not url or not key:
         _say("not connected — run `axor-wrap connect <plane url> --key <key>` first")
