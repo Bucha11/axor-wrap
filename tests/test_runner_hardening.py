@@ -330,7 +330,7 @@ def test_a_tree_waiting_for_its_owner_stops_when_the_key_is_refused(
     plane = Plane(progress_fails=403)
     _worker(plane, tmp_path, run_tree=run_tree,
             stop_processes=lambda job_id: stopped.append(job_id) or 0).loop(once=True)
-    assert seen["answer"] == "stop" and stopped == ["job-1"]
+    assert seen["answer"] == ("stop", "") and stopped == ["job-1"]
     (done,) = [b for m, p, b in plane.sent if p.endswith("/complete")]
     assert done["state"] == "failed" and done["error"] == w.REVOKED
 

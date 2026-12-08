@@ -138,3 +138,48 @@ class _Excising:
             return None
         refs, self.refs = self.refs, []
         return SimpleNamespace(target_refs=tuple(refs)) if refs else None
+
+
+def test_a_node_asks_its_person_through_the_context_server(tmp_path) -> None:
+    """Given a file (the runner's, per run), the server offers ask: the
+    question is left there, the agent told to end its turn — and the answer
+    declares its provenance like every other, so the asker is not tainted."""
+    from axor_wrap.agents.sidecar import context_provenance
+
+    path = str(tmp_path / "ctx.json")
+    store = store_with()
+    store.path = path
+    store.save()
+    ask_file = tmp_path / "asked.txt"
+    ask_file.write_text("")
+    tools = context_mcp.handle(path, {"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
+                               str(ask_file))
+    assert {t["name"] for t in tools["result"]["tools"]} == {"search", "get", "ask"}
+    said = context_mcp.handle(path, {"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                                     "params": {"name": "ask", "arguments": {
+                                         "question": "  Redis or memory?\n- Redis\n- memory "}}},
+                              str(ask_file))
+    assert ask_file.read_text() == "Redis or memory?\n- Redis\n- memory"
+    assert not said["result"]["isError"]
+    assert "End your turn now" in json.loads(said["result"]["content"][0]["text"])["asked"]
+    assert context_provenance(said["result"]) == (False, [])
+    # without a file there is nobody to ask: no such tool
+    none = context_mcp.handle(path, {"jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                                     "params": {"name": "ask", "arguments": {"question": "x"}}})
+    assert none["error"]["message"] == "unknown tool"
+
+
+def test_a_tree_node_asks_through_axor_context_never_claude_codes_own_dialog() -> None:
+    from axor_wrap.agents import runners
+
+    argv = runners.default_argv("claude-code", "", "p", read_only=True,
+                                context_store="/s.json", ask_file="/a.txt")
+    assert argv[argv.index("--disallowedTools") + 1] == \
+        "Write,Edit,MultiEdit,NotebookEdit,AskUserQuestion"
+    mcp = json.loads(argv[argv.index("--mcp-config") + 1])
+    assert mcp["mcpServers"]["axor_context"]["args"][-2:] == ["/s.json", "/a.txt"]
+    codex = runners.default_argv("codex", "", "p", read_only=False,
+                                 context_store="/s.json", ask_file="/a.txt")
+    assert any(a.endswith('"/s.json", "/a.txt"]') for a in codex)
+    assert "--disallowedTools" not in runners.default_argv("claude-code", "", "p",
+                                                           read_only=False)

@@ -871,3 +871,46 @@ def test_a_session_opened_while_a_job_runs_is_not_the_jobs(two_accounts: Path) -
         console.open(str(two_accounts), ["claude"], {})
     assert ENV_JOB not in opened[0] and "CLAUDE_CONFIG_DIR" not in opened[0]
     assert ENV_JOB not in w.os.environ
+
+
+def test_a_tree_waiting_on_its_person_hears_their_words_for_that_wait_alone(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A step's question, then the plan: each wait goes to the plane with an
+    id of its own, and the answer — the person's words with it — is heard
+    only for that wait."""
+    import asyncio
+
+    monkeypatch.setattr(w, "ASK_POLL_S", 0)
+
+    class Answers(FakePlane):
+        def __call__(self, method, path, body=None):  # noqa: ANN001, ANN204
+            if path.endswith("/progress") and body["progress"].get("wait"):
+                self.calls.append((method, path, body))
+                self.progress.append(body["progress"])
+                p = body["progress"]
+                said = "Redis" if p.get("question") else "per user, not per IP"
+                return {"cancel_requested": False, "continue_requested": True, "answer": said}
+            return super().__call__(method, path, body)
+
+    plane = Answers([TREE_JOB])
+    heard: list[tuple[str, str]] = []
+
+    def run_tree(job, root, url, key, *, on_start, ask, on_note, on_result):  # noqa: ANN001, ANN202
+        on_start("tree-abc12345", 2)
+
+        async def both():
+            heard.append(await ask({"node": "impl", "run": 0, "question": "Redis or memory?"}))
+            heard.append(await ask({"node": "plan", "plan": "1. add a limiter"}))
+        asyncio.run(both())
+        return "tree-abc12345"
+
+    worker = _worker(plane, None, tmp_path)
+    worker.run_tree = run_tree
+    worker.loop(once=True)
+    assert heard == [("continue", "Redis"), ("continue", "per user, not per IP")]
+    waits = [p for p in plane.progress if p.get("wait")]
+    question, plan = waits[0], waits[-1]
+    assert question["waiting"] == "impl" and question["question"] == "Redis or memory?"
+    assert "plan" not in question
+    assert plan["waiting"] == "plan" and plan["plan"] == "1. add a limiter" and "question" not in plan
+    assert question["wait"] != plan["wait"]
