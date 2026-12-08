@@ -7,7 +7,10 @@ a Windows console's code page (cp1251) never decides how a diff reads.
 * :func:`collect` — the branch against where it left the default branch
   (``origin/HEAD``, else ``main`` / ``master``); on the default branch, or with
   none found, against ``HEAD``: the work not committed yet. Untracked files
-  count as added. The diffs together are cut at :data:`CAP_BYTES`.
+  count as added. The diffs together are cut at :data:`CAP_BYTES`. All of it
+  within :data:`ANSWER_S`: the phone waits 30 s, so a git that is slow in this
+  folder is said — "took longer than …" — before the phone gives up, never
+  left unanswered.
 * :func:`commit` — ``git add`` the paths given (or everything), then commit.
 * :func:`pr` — push the current branch (``-u``, never forced) and open a pull
   request with ``gh``; never from the default branch.
@@ -27,6 +30,8 @@ import os
 import re
 import shutil
 import subprocess
+import threading
+import time
 from collections.abc import Callable
 from typing import Any
 
@@ -37,6 +42,9 @@ MAX_FILES = 1000             # files listed in one answer
 MAX_MESSAGE = 5000
 MAX_UNTRACKED = 20_000_000    # an untracked file bigger than this is not read
 EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
+ANSWER_S = 20.0              # collect answers within this; the phone waits 30 s
+COUNT_BYTES = 2_000_000      # an untracked file past the cap is still counted up to this
+_deadline = threading.local()
 _DIFF = ["-c", "core.quotepath=false", "diff", "--no-color", "--no-ext-diff", "--no-textconv",
          "-M", "--src-prefix=a/", "--dst-prefix=b/"]
 _URL = re.compile(r"https://\S+/pull/\d+")
@@ -67,7 +75,23 @@ BEHIND = "the remote has newer commits — pull first?"
 GH_AUTH = "gh isn't signed in on this laptop: run `gh auth login` there"
 
 
+def _left() -> float | None:
+    """Seconds left of the answer's time, or None outside :func:`collect`."""
+    until = getattr(_deadline, "at", None)
+    return None if until is None else until - time.monotonic()
+
+
+def _slow() -> GitError:
+    return GitError(f"git is slow in this folder: reading the changes took longer than "
+                    f"{int(ANSWER_S)} s — see them on the laptop", "slow")
+
+
 def _run(argv: list[str], cwd: str, timeout: float = 60) -> tuple[int, str, str]:
+    left = _left()
+    if left is not None:
+        if left <= 0:
+            raise _slow()
+        timeout = min(timeout, left)
     env = {**os.environ, "GIT_TERMINAL_PROMPT": "0", "GIT_OPTIONAL_LOCKS": "0",
            "GH_PROMPT_DISABLED": "1", "NO_COLOR": "1"}
     try:
@@ -77,6 +101,8 @@ def _run(argv: list[str], cwd: str, timeout: float = 60) -> tuple[int, str, str]
     except FileNotFoundError:
         raise GitError(f"{os.path.basename(argv[0])} is not installed on the laptop") from None
     except subprocess.TimeoutExpired:
+        if left is not None and timeout == left:
+            raise _slow() from None
         raise GitError(f"{os.path.basename(argv[0])} {argv[1] if len(argv) > 1 else ''} "
                        f"took longer than {int(timeout)} s and was stopped") from None
     except OSError as exc:
@@ -191,12 +217,21 @@ def _status(chunk: str) -> str:
     return "modified"
 
 
-def _untracked(top: str, path: str) -> tuple[dict[str, Any], str]:
-    """An untracked file as an added one, and its diff."""
+def _untracked(top: str, path: str, room: int = CAP_BYTES) -> tuple[dict[str, Any], str]:
+    """An untracked file as an added one, and its diff. ``room``: what is left
+    of the answer's diff: a file past it is counted, not shown."""
     full = os.path.join(top, path)
     head = f"diff --git a/{path} b/{path}\nnew file mode 100644\n"
     try:
-        if os.path.getsize(full) > MAX_UNTRACKED:
+        size = os.path.getsize(full)
+        if size > room and size <= COUNT_BYTES:
+            with open(full, "rb") as f:
+                data = f.read()
+            binary = b"\0" in data[:8000]
+            lines = 0 if binary else data.count(b"\n") + (0 if data.endswith(b"\n") else 1)
+            return ({"path": path, "added": lines, "removed": 0, "binary": binary,
+                     "cut": not binary}, "")
+        if size > MAX_UNTRACKED or size > room:
             return ({"path": path, "added": 0, "removed": 0, "binary": True},
                     head + f"Binary files /dev/null and b/{path} differ (too big to show)\n")
         with open(full, "rb") as f:
@@ -217,7 +252,16 @@ def _untracked(top: str, path: str) -> tuple[dict[str, Any], str]:
 
 def collect(cwd: str) -> dict[str, Any]:
     """What the phone's Changes panel shows. Not a repository: ``repo`` false
-    and the sentence in ``message``."""
+    and the sentence in ``message``. Within :data:`ANSWER_S`, or a GitError
+    saying git was slow."""
+    _deadline.at = time.monotonic() + ANSWER_S
+    try:
+        return _collect(cwd)
+    finally:
+        _deadline.at = None
+
+
+def _collect(cwd: str) -> dict[str, Any]:
     try:
         top = _top(cwd)
     except _NotRepo as exc:
@@ -231,15 +275,21 @@ def collect(cwd: str) -> dict[str, Any]:
         chunk = chunks[i] if i < len(chunks) else ""
         files.append({**st, "status": _status(chunk) if chunk else "modified", "diff": chunk})
     raw = _git(top, "-c", "core.quotepath=false", "ls-files", "--others", "--exclude-standard", "-z")
+    room = CAP_BYTES - sum(len(f["diff"].encode("utf-8")) for f in files)
     for path in [p for p in raw.split("\0") if p][:MAX_FILES]:
-        st, chunk = _untracked(top, path)
+        if (_left() or 1) <= 0:
+            raise _slow()
+        st, chunk = _untracked(top, path, max(0, room))
+        room -= len(chunk.encode("utf-8"))
         files.append({**st, "status": "untracked", "diff": chunk})
     more = max(0, len(files) - MAX_FILES)
     files = files[:MAX_FILES]
     used, cut = 0, 0
     for f in files:
         size = len(f["diff"].encode("utf-8"))
-        if used + size > CAP_BYTES:
+        if f.get("cut"):
+            cut += 1
+        elif used + size > CAP_BYTES:
             f["diff"], f["cut"] = "", True
             cut += 1
         else:

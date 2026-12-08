@@ -1026,7 +1026,18 @@ class Host:
         try:
             self._git(kind, command, device, echo)
         except Exception as exc:  # noqa: BLE001 - a worker thread: said, never raised
-            _say(f"{kind}: {exc}")
+            # the phone waits for an answer: it gets the failure, not silence
+            _say(f"{kind}: {type(exc).__name__}: {exc}")
+            sid = str(command.get("session") or "")
+            text = f"{kind} failed on the laptop: {type(exc).__name__}: {exc}"[:500]
+            frame = ({"type": "changes", "session": sid, **echo, "ok": False, "error": text}
+                     if kind == "changes" else
+                     {"type": "act", "act": kind, "session": sid, **echo, "ok": False,
+                      "text": text})
+            try:
+                self.emit([frame], only=device)
+            except Exception as again:  # noqa: BLE001 - the plane is out of reach: said
+                _say(f"{kind}: the answer could not be sent either: {again}")
         finally:
             if kind != "changes":
                 with self._lock:

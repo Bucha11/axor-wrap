@@ -484,6 +484,11 @@ class Sidecar:
         session.job_key = event.job_key
         session.provider, session.region = event.provider, event.region
         session.link = self._open_link(node_id, event.job_key)
+        # held before anything is posted on its link: an event that failed
+        # after the link opened made the next one open another, each beating
+        # its heartbeat until the sidecar stopped (hundreds a session)
+        self.sessions[key] = session
+        self.by_node[node_id] = session
         if session.link is not None and self._link_factory is None:
             link, agent, dev = session.link, event.agent, self.developer
             repo, label, job = self.repo, self.repo_label, event.job
@@ -495,10 +500,11 @@ class Sidecar:
                     **({"backend": event.backend} if event.backend else {}),
                     **({"provider": event.provider, "region": event.region}
                        if event.provider else {})}
-            link.submit(lambda: link.connector.post_profile("coding", agent, dev, repo, label,
-                                                            **more))
-        self.sessions[key] = session
-        self.by_node[node_id] = session
+            try:
+                link.submit(lambda: link.connector.post_profile("coding", agent, dev, repo, label,
+                                                                **more))
+            except Exception as exc:  # noqa: BLE001 - a profile not said must not stop the agent
+                _log.warning("axor: could not say what %s is to the plane: %s", node_id, exc)
         return session
 
     def _subagent(self, event: HookEvent) -> _Session:
