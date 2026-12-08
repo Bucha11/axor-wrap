@@ -1,13 +1,11 @@
 # Changelog
 
-## Unreleased
+## 0.5.24 — 2026-12-08
 
 ### Added
 
 - **A tree step that needs its person asks, and the tree waits for the answer.** Every step of a tree gets a third tool on its `axor_context` server, `ask(question)`: the question is left in a file the runner gives each run (Claude Code, Codex and Qwen Code alike; a `command` node writes it to `AXOR_ASK_FILE`), the agent is told to end its turn, and the run's outcome is `needs_you` with the question — whatever it said last. Claude Code's own `AskUserQuestion` is turned off in a tree step (`--disallowedTools`): nobody can answer its dialog in `claude -p`. A queued tree waits, paused, like after its plan: the job's progress says `waiting` (the step), `question` and `wait` (an id of its own); the answer comes back on progress (`continue_requested`, `answer`), and that run of the step goes again with the question and the person's words in its prompt (at most 3 times); Stop stops the tree. The snapshot keeps the earlier runs of a step that asked (`rounds`: node id, question, answer). `axor-wrap tree run`, with nobody to wait for, ends the step `needs_you` with its question in its reason.
 - **What to change in the plan, given with Continue.** After "ask me after the plan", the person's words for the plan (`answer` with `continue_requested`) go into the prompt of every step after the plan, under it: "where it differs from the plan, follow it". The snapshot keeps them on the plan's node (`told`).
-
-## 0.5.24 — 2026-12-08
 
 ### Fixed
 
