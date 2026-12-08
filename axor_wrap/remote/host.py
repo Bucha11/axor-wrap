@@ -42,6 +42,7 @@ HEARTBEAT_S = 15.0
 HEARTBEAT_RETRY_S = 5.0     # after a heartbeat the plane did not take
 ALIVE_TTL_S = 10.0     # how long "this pane still answers" is trusted
 ACCOUNTS_S = 30.0      # how long the accounts found on disk are trusted
+NAME_MAX = 80          # a session's name, as its owner gives it
 TOPIC_TTL_S = 10.0     # how long a session's topic (its pane's title, its transcript) is trusted
 TICK_S = 1.0
 INBOX_WAIT_S = 20
@@ -244,7 +245,8 @@ class Host:
                 # the id its agent resumes it by: the conversation it went on in
                 "session_id": rec.get("resume_id") or rec.get("session_id", ""),
                 "cwd": rec.get("cwd", ""),
-                "title": os.path.basename((rec.get("cwd") or "").rstrip("/")) or sid,
+                "title": rec.get("name") or os.path.basename((rec.get("cwd") or "").rstrip("/"))
+                or sid,
                 # no folder for New session: a spawn there is refused (_spawn)
                 "home_folder": bool(rec.get("cwd")) and accounts_mod.is_home_or_root(rec["cwd"]),
                 "profile": prof["name"] if prof else None,
@@ -607,6 +609,9 @@ class Host:
         if kind == "resume":
             self._resume(command)
             return
+        if kind in ("rename", "delete"):
+            self._rename_or_delete(kind, command)
+            return
         sid = str(command.get("session") or "")
         with self._lock:
             pane = self.panes.get(sid)
@@ -639,6 +644,29 @@ class Host:
             self._answer(backend, pane, session, command)
         else:
             raise ValueError(f"unknown command {kind!r}")
+
+    def _rename_or_delete(self, kind: str, command: dict[str, Any]) -> None:
+        """A name for a session (its record's, shown instead of its folder's),
+        or an ended session taken off the list (its record goes; its agent's
+        transcript stays, and "Continue in this folder" still finds it)."""
+        sid = str(command.get("session") or "")
+        rec = registry.load(sid, now=self._clock())
+        if rec is None:
+            raise ValueError("no such session on this machine")
+        agent, session_id = str(rec["agent"]), str(rec.get("session_id") or "")
+        if kind == "rename":
+            name = " ".join(str(command.get("name") or "").split())
+            if len(name) > NAME_MAX:
+                raise ValueError(f"a session's name is at most {NAME_MAX} characters")
+            if not registry.rename(agent, session_id, name):
+                raise ValueError("the session's record could not be written")
+            return
+        if rec.get("status") != "ended":
+            raise ValueError("the session still runs — end it in its terminal first")
+        registry.forget(agent, session_id)
+        with self._lock:
+            self.sessions.pop(sid, None)
+            self.panes.pop(sid, None)
 
     @staticmethod
     def _agent_runs(backend: Any, pane: terminal.Pane) -> bool:  # noqa: ANN401
