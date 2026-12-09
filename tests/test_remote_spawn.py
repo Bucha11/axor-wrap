@@ -59,6 +59,53 @@ def test_a_new_session_opens_where_the_last_one_runs() -> None:
     assert s.choose(None, recent) == "terminal_app"
 
 
+class _Tmux(_Native):
+    """tmux whose server has (or has not) a terminal attached."""
+
+    def __init__(self, attached: bool) -> None:
+        super().__init__("tmux")
+        self.attached = attached
+
+    def seen(self, pane: Pane | None = None) -> bool:
+        return self.attached
+
+
+def test_a_tmux_nobody_is_attached_to_is_the_last_choice() -> None:
+    # the last session runs in a tmux no terminal shows: a resume or a new
+    # session there would run where nobody at the computer sees it
+    recent = [(Pane("tmux", "%1", (("TMUX_SOCKET", "/s"),)), {"TMUX_PANE": "%1"}),
+              (Pane("wezterm", "3"), {"WEZTERM_PANE": "3"})]
+    assert _spawner([_Native("wezterm"), _Tmux(False)]).choose(None, recent) == "wezterm"
+    assert _spawner([_Tmux(False), _Native("wezterm")]).choose(None, []) == "wezterm"
+    assert _spawner([_Tmux(False)], {"alacritty": _Opener()}).choose(None, []) == "alacritty"
+    # attached, it is where the last one runs; with nothing else, it still opens there
+    assert _spawner([_Native("wezterm"), _Tmux(True)]).choose(None, recent) == "tmux"
+    assert _spawner([_Tmux(False)]).choose(None, recent) == "tmux"
+    # asked for by name, it is taken as asked
+    assert _spawner([_Native("wezterm"), _Tmux(False)]).choose("tmux", recent) == "tmux"
+
+
+def test_tmux_is_seen_when_a_client_is_attached() -> None:
+    from axor_wrap.remote.term_tmux import Tmux
+
+    calls: list[list[str]] = []
+
+    def run(argv: list[str], _stdin: object) -> str:
+        calls.append(argv)
+        return answer
+
+    answer = ""
+    assert Tmux(run).seen(Pane("tmux", "%1", (("TMUX_SOCKET", "/s"),))) is False
+    assert calls[-1] == ["tmux", "-S", "/s", "list-clients", "-F", "#{client_name}"]
+    answer = "/dev/pts/3\n"
+    assert Tmux(run).seen() is True
+
+    def down(argv: list[str], _stdin: object) -> str:
+        raise terminal.TerminalError("no server running")
+
+    assert Tmux(down).seen() is False
+
+
 def test_with_nothing_to_go_by_a_native_backend_then_an_opener() -> None:
     assert _spawner([_Native("kitty"), _Native("wezterm")]).choose(None, []) == "wezterm"
     s = _spawner([_Native("kitty")], {"ghostty": _Opener(False), "alacritty": _Opener()})

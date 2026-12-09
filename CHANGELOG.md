@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- **A resumed or new session opens where someone sees it.** With no terminal asked for, it opened where the last session runs; when that was a tmux with no terminal attached, the session ran in a window nobody at the computer could reach. A tmux server with no client attached is now the last choice: a windowed terminal (WezTerm, or the opener the machine has) comes first. Asked for by name, tmux is still used.
+
 ## 0.5.24 — 2026-12-08
 
 ### Added
