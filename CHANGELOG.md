@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- **A push when a session finishes its task: "Done · <session>".** When a session goes from working to done (its turn ended), each paired device gets a notice of the new kind `session_done`, sealed for it alone like "Waits for you" and "Asks for permission", within the profile's quiet hours. A session that starts, one that was asking or waiting for permission, and what the first look finds say nothing.
+
 ## 0.5.24 — 2026-12-08
 
 ### Added

@@ -517,6 +517,51 @@ def test_a_session_that_turns_to_wait_pushes_a_notice_only_its_phone_reads(
     assert inner["title"] == "Waits for you · api"
 
 
+def test_a_session_that_finishes_its_task_pushes_done(tmp_path: Path) -> None:
+    _turn(tmp_path, "SessionStart")
+    plane = Plane()
+    host = _host(plane, Runner())
+    phone = Phone(host.host_key.public_b64())
+    Devices().add(Device(id=phone.id, label="iPhone", pub=phone.pub))
+    host.tick()                                  # the first look: no notice
+    _turn(tmp_path, "UserPromptSubmit")
+    host.tick()
+    assert plane.notices == []                   # started, nothing finished
+    _turn(tmp_path, "Stop")
+    host.tick()
+    (notice,) = plane.notices
+    assert notice["kind"] == "session_done"
+    assert "api" not in json.dumps(notice)
+    inner = e2e.open_sealed(phone.key, e2e.H2P, MACHINE, phone.id, notice["sealed"])
+    assert inner["title"] == "Done · api"
+    assert inner["url"] == "/#/sessions/h-test/claude-code%3As1"
+    host.tick()                                  # still done: said once
+    _turn(tmp_path, "Notification", "idle_prompt Claude is waiting for your input")
+    host.tick()
+    assert len(plane.notices) == 1
+    _turn(tmp_path, "Notification", "elicitation_dialog Claude Code needs your input")
+    host.tick()
+    _turn(tmp_path, "Stop")                      # an answered question is not a task done
+    host.tick()
+    assert [n["kind"] for n in plane.notices] == ["session_done", "session_waiting"]
+
+
+def test_a_session_that_starts_or_is_done_at_the_first_look_pushes_nothing(
+        tmp_path: Path) -> None:
+    plane = Plane()
+    host = _host(plane, Runner())
+    phone = Phone(host.host_key.public_b64())
+    Devices().add(Device(id=phone.id, label="iPhone", pub=phone.pub))
+    host.tick()                                  # no session yet
+    _turn(tmp_path, "SessionStart")              # a new session comes in done
+    host.tick()
+    assert plane.notices == []
+    _turn(tmp_path, "UserPromptSubmit")
+    _turn(tmp_path, "Stop")                      # done before a look saw it working
+    host.tick()
+    assert plane.notices == []
+
+
 def test_a_profiles_quiet_hours_hold_its_notices(tmp_path: Path) -> None:
     (tmp_path / "profiles.json").write_text(json.dumps({"profiles": [
         {"name": "Работа", "match": {"home": "/h"}, "notify": "09:00-19:00"}]}))
@@ -531,6 +576,10 @@ def test_a_profiles_quiet_hours_hold_its_notices(tmp_path: Path) -> None:
     Devices().add(Device(id=phone.id, label="iPhone", pub=phone.pub))
     host.tick()
     _turn(tmp_path, "Notification", "elicitation_dialog Claude Code needs your input")
+    host.tick()
+    _turn(tmp_path, "UserPromptSubmit")
+    host.tick()
+    _turn(tmp_path, "Stop")
     host.tick()
     assert plane.notices == []
     assert profiles.notify_now("22:00-08:00", 23 * 60) and profiles.notify_now("22:00-08:00", 60)
