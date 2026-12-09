@@ -2,8 +2,16 @@
 
 ## Unreleased
 
+### Added
+
+- **A push when a session finishes its task: "Done · <session>".** When a session goes from working to done (its turn ended), each paired device gets a notice of the new kind `session_done`, sealed for it alone like "Waits for you" and "Asks for permission", within the profile's quiet hours. A session that starts, one that was asking or waiting for permission, and what the first look finds say nothing.
+- **Each session says when it last finished a task: `finished`** (ISO time, "" for never) in the `sessions` frame. The hooks' record keeps it when a turn of work ends; a start, an answered question or permission and Claude Code's idle reminder leave it as it was. The phone's Inbox shows sessions that finished since their chat was last opened.
+
 ### Fixed
 
+- **A resumed or new session opens where someone sees it.** With no terminal asked for, it opened where the last session runs; when that was a tmux with no terminal attached, the session ran in a window nobody at the computer could reach. A tmux server with no client attached is now the last choice: a windowed terminal (WezTerm, or the opener the machine has) comes first. Asked for by name, tmux is still used.
+- **A recipe draft leaves no session in the list.** The agent that drafts a tree recipe from words runs in a scratch folder; its hooks recorded that run as one of the machine's sessions, so each draft left an "ended" row in a folder that no longer exists. Its record goes with the folder now.
+- Tests write session records only under their own scratch folder (`AXOR_HOST_DIR`), never the machine's `~/.axor/host`, even when run without a scratch `HOME`.
 - **A message sent while the agent works shows in the chat once it takes it.** Claude Code queues a message typed during a turn and writes it, when the agent reads it, as a `queued_command` attachment rather than a user line; the chat skipped those, so the phone kept the message as "sent · the agent reads it at its next turn" for good and it never joined the conversation. It is now the person's message, in its place; a queued task notification is one short line, as elsewhere.
 
 ## 0.5.24 — 2026-12-08

@@ -22,6 +22,14 @@ def _isolated_machine_id(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Non
 
 
 @pytest.fixture(autouse=True)
+def _isolated_host_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """No test, nor a hook it runs in a subprocess, writes the real machine's
+    session records (~/.axor/host): a run without a scratch HOME once left
+    hundreds of test sessions in the laptop's list."""
+    monkeypatch.setenv("AXOR_HOST_DIR", str(tmp_path / ".axor" / "host"))
+
+
+@pytest.fixture(autouse=True)
 def _no_hold(monkeypatch: pytest.MonkeyPatch) -> None:
     """A paused call is refused at once in tests (test_session_controls waits)."""
     monkeypatch.setattr("axor_wrap.agents.sidecar.HOLD_SECONDS", 0.0)

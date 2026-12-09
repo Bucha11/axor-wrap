@@ -102,6 +102,22 @@ def test_a_turn_that_ended_or_started_is_done_not_asking() -> None:
     assert registry.load_all(now=5.0)[0]["status"] == "done"
 
 
+def test_finished_is_when_a_turn_of_work_ended() -> None:
+    registry.record(_event("SessionStart"), ENV, now=1.0)
+    assert registry.load_all(now=2.0)[0]["finished"] == 0         # a start finished nothing
+    registry.record(_event("UserPromptSubmit"), ENV, now=3.0)
+    registry.record(_event("Stop"), ENV, now=4.0)
+    assert registry.load_all(now=5.0)[0]["finished"] == 4.0
+    registry.record(_event("Notification"), ENV, message="idle_prompt Claude is waiting "
+                    "for your input", now=6.0)
+    rec = registry.load_all(now=7.0)[0]
+    assert (rec["updated"], rec["finished"]) == (6.0, 4.0)        # the reminder is no new task
+    registry.record(_event("Notification"), ENV, message="permission_prompt Claude needs "
+                    "your permission to use Bash", now=8.0)
+    registry.record(_event("Stop"), ENV, now=9.0)                 # refused: nothing more done
+    assert registry.load_all(now=10.0)[0]["finished"] == 4.0
+
+
 def test_a_question_tool_asks_until_it_is_answered() -> None:
     registry.record(_event("PreToolUse", tool_name="AskUserQuestion"), ENV, now=1.0)
     assert registry.load_all(now=2.0)[0]["status"] == "asks"
@@ -302,7 +318,7 @@ def test_a_sessions_topic_is_its_panes_title_without_the_glyph(tmp_path: Path) -
                            '\u043e\u0442\u043a\u043b\u0438\u043a\u0438"}]'})
     (s,) = _host(_Plane(), run).snapshot()
     assert s["topic"] == "Массовые отклики"
-    assert s["started"] and s["updated"]
+    assert s["started"] and s["updated"] and s["finished"] == ""
     for title, topic in (("◐ WSS-5372", "WSS-5372"), ("⠂ fix the tests", "fix the tests"),
                          ("✳ Claude Code", ""), ("claude", "")):
         assert transcript.pane_topic(title) == topic

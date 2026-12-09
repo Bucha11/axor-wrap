@@ -142,6 +142,10 @@ def record(event: HookEvent, env: dict[str, str], *, message: str = "",
         else old["profile_inputs"],
         "started": old.get("started", ts),
         "updated": ts,
+        # when it last finished a task: a turn that ended after work, not a
+        # start, an answered ask or the idle reminder (the phone's "Finished")
+        "finished": ts if status == "done" and old.get("status") == "working"
+        else old.get("finished", 0),
     }
     return path if _write(path, rec) else None
 

@@ -90,6 +90,13 @@ def launched(agent: str, argv: Sequence[str]) -> list[str]:
     return [sys.executable, "-m", "axor_wrap.cli", "provider-exec", agent, "--", *argv[1:]]
 
 
+def _unseen(backend: Any, pane: terminal.Pane | None) -> bool:  # noqa: ANN401
+    """A backend whose new pane nobody at the computer would see: a tmux
+    server with no client attached."""
+    seen = getattr(backend, "seen", None)
+    return seen is not None and not seen(pane)
+
+
 def _opens_alone(backend: Any) -> bool:  # noqa: ANN401
     """A native backend that can open a pane with no pane to go through."""
     if backend.name == "kitty":
@@ -134,9 +141,15 @@ class Spawner:
                         name in self.openers and self.openers[name].available()):
                     raise terminal.TerminalError(f"terminal {name!r} is not available here")
                 return name
+        # a backend nobody at the computer sees (tmux with no client attached):
+        # only when there is nothing else
+        unseen: str | None = None
         for pane, anchors in recent:
             if pane is not None and pane.backend != "pty" and self._native(pane.backend):
-                return pane.backend
+                if not _unseen(self._native(pane.backend), pane):
+                    return pane.backend
+                unseen = unseen or pane.backend
+                continue
             opener = _BY_TERM_PROGRAM.get(anchors.get("TERM_PROGRAM", ""))
             if anchors.get("ALACRITTY_WINDOW_ID"):
                 opener = "alacritty"
@@ -144,10 +157,14 @@ class Spawner:
                 return opener
         for b in self.backends:
             if b.available() and getattr(b, "opens", True) and _opens_alone(b):
-                return b.name
+                if not _unseen(b, None):
+                    return b.name
+                unseen = unseen or b.name
         for name in OPENER_ORDER:
             if name in self.openers and self.openers[name].available():
                 return name
+        if unseen:
+            return unseen
         if "custom" in self.openers:
             return "custom"
         raise terminal.TerminalError(

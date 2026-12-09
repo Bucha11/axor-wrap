@@ -139,7 +139,7 @@ class Host:
         self._boot: str | None = None
         self._stale = False
         # the status each session had at the last tick: a push goes out when
-        # one turns to asks / permission, not while it stays there
+        # one turns to asks / permission, or from working to done; not while it stays
         self._statuses: dict[str, str] | None = None
         # sessions with a commit or a pull request under way (one at a time each)
         self._git_busy: set[str] = set()
@@ -274,6 +274,7 @@ class Host:
                 if prof is not None else "",
                 "started": _iso(float(rec.get("started") or 0)),
                 "updated": _iso(float(rec.get("updated") or 0)),
+                "finished": _iso(float(rec.get("finished") or 0)),
                 "_transcript": rec.get("transcript_path", ""),
                 # ended a while ago: its chat no longer changes, so none goes out
                 # with each tick (a phone that opens it asks for its history)
@@ -503,7 +504,8 @@ class Host:
     # ── push: a session turned to ask its person something ───────────────────
     # (a turn that ended — `done` — pushes nothing: no category for it yet)
     _NOTICE = {"asks": ("session_waiting", "Waits for you"),
-               "permission": ("session_permission", "Asks for permission")}
+               "permission": ("session_permission", "Asks for permission"),
+               "done": ("session_done", "Done")}
 
     def _notify_turns(self, sessions: list[dict[str, Any]]) -> None:
         now = {s["id"]: s["status"] for s in sessions}
@@ -515,6 +517,8 @@ class Host:
             if status not in self._NOTICE or before.get(s["id"]) == status \
                     or s["profile"] is None:
                 continue
+            if status == "done" and before.get(s["id"]) != "working":
+                continue                    # a task finished, not a start or an answered ask
             if not profiles.notify_now(s.get("_notify"), self._local_minutes()):
                 continue                    # the profile's quiet hours
             self.notify(s, status)
