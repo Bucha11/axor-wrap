@@ -37,3 +37,23 @@ def test_a_compaction_summary_is_one_line_not_the_persons_message() -> None:
         [event] = claude_events(line)
         assert event["role"] == "tool"
         assert "Summary" not in event["text"] and "compacted" in event["text"]
+
+
+def _queued(prompt: object, **more: object) -> dict:
+    # what Claude Code writes when it takes a message typed while the agent worked
+    return {"type": "attachment", "uuid": "q1", "timestamp": "t", "isSidechain": False,
+            "attachment": {"type": "queued_command", "prompt": prompt, "commandMode": "prompt",
+                           "origin": {"kind": "user"}, "humanTurn": True}, **more}
+
+
+def test_a_message_typed_while_the_agent_worked_is_the_persons_message() -> None:
+    [event] = claude_events(_queued("  go on  "))
+    assert (event["id"], event["role"], event["text"]) == ("q1", "user", "go on")
+    # a queued task notification is one short line, as in a user line
+    [note] = claude_events(_queued(NOTE))
+    assert note["role"] == "tool" and note["tool"] == "notification"
+    # nothing else an attachment holds, nor a subagent's queue, is a message
+    assert claude_events(_queued("x", isSidechain=True)) == []
+    assert claude_events(_queued("")) == []
+    assert claude_events({"type": "attachment", "uuid": "a", "attachment": {"type": "other", "prompt": "x"}}) == []
+    assert claude_events({"type": "queue-operation", "operation": "enqueue", "content": "go on"}) == []

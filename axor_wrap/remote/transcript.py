@@ -89,6 +89,19 @@ def _notice(text: str) -> str | None:
 
 def claude_events(line: dict[str, Any]) -> list[dict[str, Any]]:
     kind = line.get("type")
+    if kind == "attachment" and not line.get("isSidechain"):
+        # a message typed while the agent worked: Claude Code queues it and
+        # writes it, when the agent takes it, as this — not as a user line
+        att = line.get("attachment")
+        prompt = att.get("prompt") if isinstance(att, dict) and att.get("type") == "queued_command" \
+            else None
+        if not isinstance(prompt, str) or not prompt.strip():
+            return []
+        uid, ts, text = str(line.get("uuid") or ""), str(line.get("timestamp") or ""), prompt.strip()
+        note = _notice(text)        # a queued task notification is no message of the person's
+        if note is None:
+            return [_event(uid, "user", text, ts)]
+        return [_event(uid, "tool", note, ts, "notification")] if note else []
     if kind not in ("user", "assistant") or line.get("isSidechain") or line.get("isMeta"):
         return []
     msg = line.get("message")

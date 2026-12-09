@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- **A message sent while the agent works shows in the chat once it takes it.** Claude Code queues a message typed during a turn and writes it, when the agent reads it, as a `queued_command` attachment rather than a user line; the chat skipped those, so the phone kept the message as "sent · the agent reads it at its next turn" for good and it never joined the conversation. It is now the person's message, in its place; a queued task notification is one short line, as elsewhere.
+
 ## 0.5.24 — 2026-12-08
 
 ### Added
