@@ -135,4 +135,15 @@ def draft_recipe(text: str, *, agent: str = "claude-code") -> dict[str, Any]:
         if settings:
             os.unlink(settings)
         shutil.rmtree(work, ignore_errors=True)
+        _forget_sessions_in(work)
     return {**read_draft(answer), "agent": agent}
+
+
+def _forget_sessions_in(work: Path) -> None:
+    """The draft's own agent session (its hooks recorded it, in a scratch
+    folder now gone) is no session of the person's: off the machine's list."""
+    from axor_wrap.remote import registry
+
+    for rec in registry.load_all():
+        if rec.get("cwd") == str(work):
+            registry.forget(str(rec.get("agent") or ""), str(rec.get("session_id") or ""))
