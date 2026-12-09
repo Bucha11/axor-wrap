@@ -34,7 +34,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from axor_wrap.agents import checks, rules, taxonomy, team_skills
+from axor_wrap.agents import checks, own_rules, rules, taxonomy, team_skills
 from axor_wrap.agents.repo import repo_identity
 from axor_wrap.agents.events import CLAUDE_LIKE, HookEvent
 from axor_wrap.windows import IS_WINDOWS, host_slug, protect, user_tag
@@ -1185,16 +1185,29 @@ class Sidecar:
             rule = rules.check_call(tool, args, self.root, allowed)
         if rule is not None:
             excepted = None
+        # the team's own rules (own_rules): one that refuses is never asked
+        # about; one that asks goes the way a built-in rule's refusal does.
+        # Neither an exception nor the repository's own allow lifts them.
+        own = own_rules.match(own_rules.team_own_rules(policy), tool, args, self.root) \
+            if team is not None else None
+        if own is not None and own.action == "refuse" and enforce:
+            return self._deny(session, event, own_rules.refusal(own), "consequence")
         once = None
-        if rule is not None and enforce:
+        if (rule is not None or own is not None) and enforce:
             # the developer allowed exactly this call once, from their phone
             once = self._allowed_once(session, event, tool, args)
-            if once is None:
+            if once is None and rule is not None:
                 said, asked = self._ask(session, tool, args, rule.id, rule.what,
                                         rules.refusal(rule, team=team is not None,
                                                       runner=runner))
                 return self._deny(session, event, said, "consequence", asked=asked)
-            rule = None
+            if once is None and own is not None:
+                said, asked = self._ask(session, tool, args, own_rules.RULE_ID,
+                                        own_rules.what(own), own_rules.refusal(own, asked=True))
+                if not asked:
+                    said = own_rules.refusal(own)
+                return self._deny(session, event, said, "consequence", asked=asked)
+            rule = own = None
         # not asked: what a skill's script does is read from its file, which can
         # change between the ask and the repeat — the command line an allow
         # names would not say what runs
@@ -1225,6 +1238,10 @@ class Sidecar:
             said = rules.refusal(rule, team=team is not None, runner=runner)
             note = f"axor (observe only) would deny this call: {said}"
             would = {"gate": "consequence", "rule": rule.id, "reason": said}
+        elif own is not None:
+            said = own_rules.refusal(own)
+            note = f"axor (observe only) would deny this call: {said}"
+            would = {"gate": "consequence", "rule": own_rules.RULE_ID, "reason": said}
         elif not decision.allowed:
             from axor_core.governor import gate_of
 
