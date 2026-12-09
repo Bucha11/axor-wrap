@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### Added
+
+- **A push when a session finishes its task: "Done · <session>".** When a session goes from working to done (its turn ended), each paired device gets a notice of the new kind `session_done`, sealed for it alone like "Waits for you" and "Asks for permission", within the profile's quiet hours. A session that starts, one that was asking or waiting for permission, and what the first look finds say nothing.
+- **Each session says when it last finished a task: `finished`** (ISO time, "" for never) in the `sessions` frame. The hooks' record keeps it when a turn of work ends; a start, an answered question or permission and Claude Code's idle reminder leave it as it was. The phone's Inbox shows sessions that finished since their chat was last opened.
+
 ### Fixed
 
 - **A resumed or new session opens where someone sees it.** With no terminal asked for, it opened where the last session runs; when that was a tmux with no terminal attached, the session ran in a window nobody at the computer could reach. A tmux server with no client attached is now the last choice: a windowed terminal (WezTerm, or the opener the machine has) comes first. Asked for by name, tmux is still used.
