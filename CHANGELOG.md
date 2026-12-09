@@ -5,6 +5,7 @@
 ### Added
 
 - **A push when a session finishes its task: "Done · <session>".** When a session goes from working to done (its turn ended), each paired device gets a notice of the new kind `session_done`, sealed for it alone like "Waits for you" and "Asks for permission", within the profile's quiet hours. A session that starts, one that was asking or waiting for permission, and what the first look finds say nothing.
+- **Each session says when it last finished a task: `finished`** (ISO time, "" for never) in the `sessions` frame. The hooks' record keeps it when a turn of work ends; a start, an answered question or permission and Claude Code's idle reminder leave it as it was. The phone's Inbox shows sessions that finished since their chat was last opened.
 
 ## 0.5.24 — 2026-12-08
 

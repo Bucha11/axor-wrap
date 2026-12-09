@@ -274,6 +274,7 @@ class Host:
                 if prof is not None else "",
                 "started": _iso(float(rec.get("started") or 0)),
                 "updated": _iso(float(rec.get("updated") or 0)),
+                "finished": _iso(float(rec.get("finished") or 0)),
                 "_transcript": rec.get("transcript_path", ""),
                 # ended a while ago: its chat no longer changes, so none goes out
                 # with each tick (a phone that opens it asks for its history)
