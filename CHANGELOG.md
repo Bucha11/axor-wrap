@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- **A resumed or new session opens where someone sees it.** With no terminal asked for, it opened where the last session runs; when that was a tmux with no terminal attached, the session ran in a window nobody at the computer could reach. A tmux server with no client attached is now the last choice: a windowed terminal (WezTerm, or the opener the machine has) comes first. Asked for by name, tmux is still used.
+- **A recipe draft leaves no session in the list.** The agent that drafts a tree recipe from words runs in a scratch folder; its hooks recorded that run as one of the machine's sessions, so each draft left an "ended" row in a folder that no longer exists. Its record goes with the folder now.
+- Tests write session records only under their own scratch folder (`AXOR_HOST_DIR`), never the machine's `~/.axor/host`, even when run without a scratch `HOME`.
+
 ## 0.5.24 — 2026-12-08
 
 ### Added
