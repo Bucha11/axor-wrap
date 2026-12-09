@@ -346,6 +346,13 @@ def test_without_a_pane_title_the_topic_is_the_summary_else_the_first_prompt(
     assert topics["s2"] == "Rate limiter for login"
 
 
+def test_a_pasted_first_prompt_is_a_topic_without_its_markup(tmp_path: Path) -> None:
+    t = tmp_path / "p.jsonl"
+    _jsonl(t, [{"type": "user", "uuid": "u1", "message": {"role": "user", "content":
+                '<pasted_content id="1" lines="40">Apply to the jobs below</pasted_content> please'}}])
+    assert transcript.topic(str(t), "claude-code") == "Apply to the jobs below please"
+
+
 def test_the_host_reports_sessions_and_their_chat(tmp_path: Path) -> None:
     t = tmp_path / "s.jsonl"
     _jsonl(t, [{"type": "user", "uuid": "u1", "message": {"role": "user", "content": "hi"}}])

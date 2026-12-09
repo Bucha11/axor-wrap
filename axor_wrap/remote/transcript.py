@@ -264,7 +264,13 @@ def topic(path: str, agent: str) -> str:
             text = next((e["text"] for e in events if e["role"] == "user"), "")
             if text:
                 break
-    return _cut(" ".join(text.split()), TOPIC_LEN)
+    return _cut(" ".join(untagged(text).split()), TOPIC_LEN)
+
+
+def untagged(text: str) -> str:
+    """A prompt as a topic reads it: markup a client wraps around what it
+    pastes ("<pasted_content …>…</pasted_content>") left out, its text kept."""
+    return re.sub(r"</?[A-Za-z][\w:-]*(?:\s[^<>]*)?/?>", " ", text)
 
 
 def model(path: str) -> str:
