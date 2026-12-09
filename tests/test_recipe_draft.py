@@ -72,3 +72,26 @@ def test_a_recipe_draft_says_its_agent_is_missing(
     assert plane.completed[0]["state"] == "failed"
     assert "Claude Code is not installed" in plane.completed[0]["error"]
     assert "recipe_draft" in w.KINDS
+
+
+def test_the_drafts_own_agent_session_is_no_row(monkeypatch: pytest.MonkeyPatch) -> None:
+    # the agent's hooks record its session, in the scratch folder the draft runs in
+    import subprocess
+
+    from axor_wrap.remote import registry
+
+    def run(argv: list[str], *, cwd: Path, env: dict, **_: object) -> subprocess.CompletedProcess:
+        for sid, folder in (("s-draft", str(cwd)), ("s-mine", "/home/ada/api")):
+            path = registry.sessions_dir() / f"claude-code-{sid}.json"
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(json.dumps({"id": f"claude-code:{sid}", "agent": "claude-code",
+                                        "session_id": sid, "cwd": folder, "status": "ended",
+                                        "started": 0, "updated": __import__("time").time()}))
+        return subprocess.CompletedProcess(argv, 0, '{"result": "{}"}', "")
+
+    monkeypatch.setattr(recipe_draft.subprocess, "run", run)
+    monkeypatch.setattr("axor_wrap.agents.client.ensure_sidecar", lambda *_: None)
+    monkeypatch.setattr("axor_wrap.agents.client.workspace_root", lambda folder: folder)
+    with pytest.raises(DraftError):
+        recipe_draft.draft_recipe("x")           # "{}" is no recipe: the record goes all the same
+    assert [r["session_id"] for r in registry.load_all()] == ["s-mine"]
