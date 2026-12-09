@@ -385,18 +385,59 @@ def _persistence(tool: str, args: dict, root: str) -> bool:
     return False
 
 
-def _writes_outside(tool: str, args: dict, root: str) -> bool:
+def claude_project_slug(path: str) -> str:
+    """Claude Code's name for a project's folder under ``<config>/projects``:
+    the path with every character but a letter or a digit as ``-``
+    (``/home/u/work/app`` → ``-home-u-work-app``, ``C:\\work\\app`` →
+    ``C--work-app``)."""
+    return re.sub(r"[^A-Za-z0-9]", "-", path)
+
+
+def agent_memory_dirs(agent: str, root: str, cwd: str = "", transcript_path: str = "") -> tuple[str, ...]:
+    """Where Claude Code keeps THIS project's auto-memory:
+    ``<config>/projects/<slug>/memory``. The config folder is the one the
+    session's transcript is in (``<config>/projects/<slug>/<id>.jsonl``),
+    else ``CLAUDE_CONFIG_DIR``, else ``~/.claude``; the slug is the
+    transcript's folder and the repository's and the session's folder named
+    the way Claude Code names them."""
+    if agent != "claude-code":
+        return ()
+    config = os.environ.get("CLAUDE_CONFIG_DIR") or "~/.claude"
+    dirs = []
+    parts = _slash(transcript_path).rsplit("/", 3)
+    if len(parts) == 4 and parts[1] == "projects" and parts[3].endswith(".jsonl"):
+        config = parts[0]
+        dirs.append(os.path.join(config, "projects", parts[2], "memory"))
+    dirs += [os.path.join(config, "projects", claude_project_slug(p), "memory") for p in (root, cwd) if p]
+    return tuple(dict.fromkeys(_slash(os.path.normpath(os.path.expanduser(_slash(d)))) for d in dirs))
+
+
+def _memory_file(path: str, memory: tuple[str, ...]) -> bool:
+    """A note in this project's auto-memory folder — not the folder itself,
+    not anything but a ``.md`` file, and not through a link that leads out."""
+    if not path.lower().endswith(".md"):
+        return False
+    for folder in memory:
+        if path != folder and _inside(path, folder) \
+                and _inside(_slash(os.path.realpath(path)), _slash(os.path.realpath(folder))):
+            return True
+    return False
+
+
+def _writes_outside(tool: str, args: dict, root: str, memory: tuple[str, ...] = ()) -> bool:
     if tool == "write":
         raw = args.get("path", "")
         if not raw:
             return False
         path = _resolve(raw, root)
-        return not _inside(path, root) and not _temp(path)
+        return not _inside(path, root) and not _temp(path) and not _memory_file(path, memory)
     if tool == "bash":
         for target in _write_targets(args.get("command", "")):
             if target.startswith("&") or target.startswith("/dev/"):
                 continue
             path = _resolve(target, root)
+            if _memory_file(path, memory):
+                continue
             if path.startswith(SYSTEM_DIRS) or (not _inside(path, root) and not _temp(path)
                                                 and (target.startswith(("~", "$HOME", "/", ".."))
                                                      or (IS_WINDOWS and re.match(r"[A-Za-z]:", target))
@@ -703,14 +744,18 @@ def trusted_host(url: str, sources: list[str]) -> str | None:
     return None
 
 
-def check_call(tool: str, args: dict, root: str, allow: set[str] | frozenset[str] = frozenset()) -> Rule | None:
-    """The first rule this canonical call breaks, or None."""
+def check_call(tool: str, args: dict, root: str, allow: set[str] | frozenset[str] = frozenset(),
+               memory: tuple[str, ...] = ()) -> Rule | None:
+    """The first rule this canonical call breaks, or None. ``memory``: the
+    agent's own memory folders for this project (:func:`agent_memory_dirs`),
+    which it may write though they are outside the repository."""
     args = {k: (v if isinstance(v, str) else str(v)) for k, v in (args or {}).items()}
     for rule_id, match in _MATCH.items():
         if rule_id in allow:
             continue
         try:
-            if match(tool, args, root):
+            if (_writes_outside(tool, args, root, memory) if rule_id == "writes_outside"
+                    else match(tool, args, root)):
                 return RULES[rule_id]
         except Exception:  # noqa: BLE001 - a rule that cannot parse a call never breaks it
             continue
