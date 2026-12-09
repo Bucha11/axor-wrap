@@ -175,6 +175,7 @@ class Spawner:
               panes: Sequence[terminal.Pane]) -> terminal.Pane | None:
         """The pane it opened in (a native backend's); None for an opener's window."""
         native = self._native(name)
+        asked = list(argv)
         if native is not None and env.get(ENV_SEALED):
             # a provider's key, sealed: the agent starts through the launcher
             # that opens it in its own process (the opener's wrapper does so too)
@@ -184,6 +185,16 @@ class Spawner:
             if name == "kitty" and via is None:
                 raise terminal.TerminalError("kitty opens a tab only next to an open kitty "
                                              "window with remote control on")
-            return native.spawn(cwd, list(argv), env, via=via)
+            try:
+                return native.spawn(cwd, list(argv), env, via=via)
+            except terminal.TerminalError as exc:
+                start = getattr(native, "start", None)
+                if start is None or getattr(native, "windows_gui", False) \
+                        or not terminal.wezterm_down(exc):
+                    raise
+                # no WezTerm runs (it was closed): open it, with the agent in the
+                # wrapper, so the phone types into it as into an opener's window
+                start(cwd, wrapped(agent, asked), env)
+                return None
         self.openers[name].open(cwd, wrapped(agent, argv), env)
         return None
