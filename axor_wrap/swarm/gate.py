@@ -138,6 +138,7 @@ class GateRunner:
         self.halted = False
         self.merges = 0
         self.main_seq = 0
+        self.announced_main = ""
         self.log: list[dict] = []
 
     # ── git ──────────────────────────────────────────────────────────────────
@@ -547,6 +548,7 @@ class GateRunner:
         signer (its "current main"), the plane's pre-launch check (``main.<gate>``)
         and the operator's inbox when they do not."""
         self.main_seq += 1
+        self.announced_main = sha
         checks = self.invariants_at(sha)
         failed = [c["command"] for c in checks if not c["ok"]]
         doc = {"type": "main", "main_sha": sha, "seq": self.main_seq, "gate": self.name,
@@ -825,6 +827,11 @@ class GateRunner:
                                            "needed": doc["reviews_required"] - doc["reviews"]})
             _say(f"{doc['pr']}: waiting on reviews")
             return
+        base = str(doc.get("base_sha") or "")
+        if base and base != self.announced_main:
+            # main moved without this gate (a push it did not make): tell the
+            # signer first, or it holds a stale main and refuses every merge
+            self._announce_main(base)
         signed = sign(self.key, GATE_TAG, doc, self.pubkey)
         self.relay.send("signer", {"kind": "gate_result", "signed": signed})
         self.relay.send("controller", {"kind": "gate_event", "event": {

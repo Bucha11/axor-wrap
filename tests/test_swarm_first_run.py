@@ -160,7 +160,7 @@ def test_agent_pr_reducing_assertions_is_refused_as_weakened(world) -> None:
     assert "d.flag" not in world.main()
 
 
-def test_main_moving_before_the_merge_order_regates_the_pr_and_never_lands_the_stale_sha(
+def test_main_moving_before_the_merge_order_regates_and_merges_the_pr_never_the_stale_sha(
         world) -> None:
     world.pr("p1", {"a.flag": "on"})
     world.run(1)                             # gated; the signer signed the merge order
@@ -181,6 +181,10 @@ def test_main_moving_before_the_merge_order_regates_the_pr_and_never_lands_the_s
     assert {"refused": "merge: main moved — the PR is gated again"} in world.gate.log
     again = [e for e in _gate_events(world, "gate_result") if e["pr"] == "p1"][1:]
     assert again and again[0]["base_sha"] == moved != first["base_sha"]
+    assert not _on_main(world, stale)
+    world.run()
+    [merged] = _gate_events(world, "merged")   # the signer learned the moved main
+    assert merged["pr"] == "p1" and _on_main(world, moved) and "a.flag" in world.main()
     assert not _on_main(world, stale)
 
 
@@ -404,3 +408,30 @@ def test_stop_with_an_agent_that_never_answers_reports_it_as_unconfirmed() -> No
         sw.round(t)
     stop = (sw.plane.reports[-1].get("commands") or {}).get("stop") or {}
     assert sorted(stop.get("unknown", [])) == sorted(a for a in silent if a.startswith("answers"))
+
+
+def test_agent_alive_but_writing_nothing_is_stopped_as_idle_and_its_slot_respawns(
+        tmp_path: Path) -> None:
+    sw = Swarm()
+    for h, host in sw.hosts.items():
+        sw.launchers[h].root = tmp_path / h
+        host.idle_limit = 60
+    sw.round(0)
+    hung, paused = "answers/0#1", "safety/0#1"
+    _command(sw.plane, {"command": "pause", "selector": {"slot": "safety/0"}})
+    for t in range(5, 200, 10):
+        for h, agents in sw.live().items():
+            for agent in agents:
+                if agent not in (hung, paused):      # the working agents write as they go
+                    work = sw.launchers[h].workdir(agent)
+                    work.mkdir(parents=True, exist_ok=True)
+                    (work / "sessions.jsonl").open("a").write(f"{t}\n")
+        sw.round(t)
+    stopped = sw.launchers["h1"].stopped + sw.launchers["h2"].stopped
+    assert hung in stopped                           # its process was alive all along
+    assert paused not in stopped
+    assert [e for e in _slot_events(sw, "slot_spawn") if e["lane"] == "answers"
+            and e["slot"] == 0 and e["attempt"] == 2]
+    live = sw.live()["h1"] + sw.live()["h2"]
+    assert {"answers/1#1", "answers/2#1", paused} <= set(live)
+    assert not any("already runs" in r for r in _signer_refusals(_sw_inbox(sw)))

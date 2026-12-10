@@ -24,6 +24,7 @@ import re
 import sys
 import time
 from collections.abc import Callable, Mapping
+from pathlib import Path
 from typing import Any
 
 from axor_core.federation.signing import Signer, Verifier
@@ -450,13 +451,28 @@ _NAME = re.compile(r"^[A-Za-z0-9._-]{1,100}$")
 _SHA_HEX = re.compile(r"^[0-9a-f]{7,64}$")
 
 
+def _progress(work: Path) -> tuple[int, int]:
+    """(newest mtime, total size) of the files an agent writes as it works."""
+    newest = total = 0
+    for path in (*work.glob("*"), *work.glob("outbox/*")):
+        try:
+            st = path.stat()
+        except OSError:
+            continue
+        if path.is_file():
+            newest, total = max(newest, st.st_mtime_ns), total + st.st_size
+    return newest, total
+
+
 class HostService:
     def __init__(self, relay: Relay, name: str, federation: Verifier, trust: SwarmTrust,
                  launcher: Launcher, *, key: Signer | None = None, pubkey: str = "",
                  gates: tuple[str, ...] = (), gate_key: str = "",
                  reads: ReadBook | None = None, sessions: SessionBook | None = None,
-                 exfil_every: int = 10) -> None:
+                 exfil_every: int = 10, idle_limit: int = 900) -> None:
         self.relay, self.name, self.federation = relay, name, federation
+        # an agent alive but writing nothing for this long is hung: stopped (0: off)
+        self.idle_limit = idle_limit
         self.trust, self.launcher = trust, launcher
         # this host's key (pinned in the spec's host_keys): it signs what its
         # agents announce — a PR, a review — with the labels it spawned them with
@@ -664,6 +680,18 @@ class HostService:
             held = self.agents[agent]
             held["lease_until"] = max(held["lease_until"], until)
 
+    def _idle(self, held: dict, work: Path, now: int) -> bool:
+        """Whether the agent wrote nothing in its work dir (its hook's reads and
+        sessions, its log, its outbox) for longer than ``idle_limit``. A live
+        process says nothing about progress; a paused one is not idle."""
+        if not self.idle_limit:
+            return False
+        mark = _progress(work)
+        if held["paused"] or mark != held.get("progress"):
+            held["progress"], held["progress_at"] = mark, now
+            return False
+        return now - held.get("progress_at", now) > self.idle_limit
+
     def _end(self, agent: str, reason: str) -> None:
         if agent in self.agents:
             self.launcher.stop(agent)
@@ -718,7 +746,9 @@ class HostService:
                 self.sessions.scan(agent, work / "sessions.jsonl", work)
             self._share_reputation(agent, held)
             self._outbox(agent)
-            if not self.launcher.alive(agent):
+            if work is not None and self._idle(held, work, now):
+                self._end(agent, "idle")
+            elif not self.launcher.alive(agent):
                 held["ended"] = "exited"
             beats[agent] = {"finished": bool(held.get("ended")),
                             "level": "PAUSED" if held["paused"] else "NORMAL"}

@@ -36,6 +36,8 @@ def add_parser(sub: argparse._SubParsersAction) -> None:
     p.add_argument("--name", help="host: this machine's name in the spec's pools")
     p.add_argument("--dir", type=Path, default=Path.cwd() / ".axor-swarm")
     p.add_argument("--period", type=float, default=10.0)
+    p.add_argument("--idle", type=int, default=900,
+                   help="host: stop an agent that wrote nothing for this many seconds (0: off)")
     g = p.add_argument_group("gate")
     g.add_argument("--repo", help="the remote agents push their branches to")
     g.add_argument("--tests", help="the test command (exit 0: pass)")
@@ -216,7 +218,8 @@ def main(args: argparse.Namespace) -> int:  # noqa: PLR0911, PLR0912 - one branc
                           ProcessLauncher(command, args.dir),
                           key=_signer(args.key) if args.key else None,
                           pubkey=_pub(args.key) if args.key else "", gates=gates,
-                          gate_key=gate_key, reads=book, sessions=sessions)
+                          gate_key=gate_key, reads=book, sessions=sessions,
+                          idle_limit=args.idle)
         run(svc.step, args.period)
     return 0
 
