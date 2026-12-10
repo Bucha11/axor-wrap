@@ -100,10 +100,16 @@ class GateRunner:
         self.milestones: list[tuple[int, int]] = []    # (deck on main, held-out score)
         self.deck_tripped = False
         self.facts: dict | None = None                 # layer 1 of the digest at main
+        self.facts_sha = ""
         self._coverage: tuple[dict, dict] | None = None
         self.recent: list[str] = []                    # the last merges, newest last
         self.focus: list[str] = []                     # modules the last merge changed
         self.probes: dict[str, dict] = {}              # probe id -> who, and the answers
+        self.history: list[tuple[str, dict]] = []      # (sha, layer 1) of past mains
+        self.branches: dict[str, dict] = {}            # pr -> {branch, head_sha, agent}
+        self._branch_facts: dict[str, dict] = {}       # branch tip sha -> layer 1
+        self.shared: dict[tuple[str, str, str], set[str]] = {}   # wrong answer -> agents
+        self._traced: set[tuple[str, str, str]] = set()
         self.overrides = Overrides()               # quarantines, as operators signed them
         self.reviews: dict[str, list[dict]] = {}   # pr -> host-signed reviews
         self.parked: dict[str, dict] = {}          # passed the checks, waiting on reviews
@@ -164,6 +170,9 @@ class GateRunner:
         if self._coverage is None or self.merges % self.cfg.coverage_every == 0:
             self._coverage = coverage_map(sources, items, tests_prefix=self.cfg.tests_prefix)
         tests, deck = self._coverage
+        if self.facts is not None and self.facts_sha != sha:
+            self.history = [*self.history, (self.facts_sha, self.facts)][-10:]
+        self.facts_sha = sha
         self.facts = layer1(sources, coverage=tests, deck_items=deck, merges=self.recent[-20:])
         body = layer1_bytes(self.facts)
         signed = sign(self.key, GATE_TAG, {"type": "digest", "main_sha": sha, "gate": self.name,
@@ -194,7 +203,7 @@ class GateRunner:
             if not asked or pid in self.probes:
                 continue
             self.probes[pid] = {"agent": t["agent"], "lane": t.get("lane"), "slot": t.get("slot"),
-                                "template": t.get("template"), "main_sha": main,
+                                "template": t.get("template"), "main_sha": main, "asked": asked,
                                 "expected": expected, "steps": 0}
             signed = sign(self.key, GATE_TAG, {"type": "probe", "probe": pid, "agent": t["agent"],
                                                "main_sha": main, "questions": asked}, self.pubkey)
@@ -216,6 +225,47 @@ class GateRunner:
         asked, wrong = probes.grade(held["expected"], answers)
         self._probe_result(pid, held, asked=asked, wrong=wrong,
                            stale=probes.stale(asked, wrong))
+        for key in probes.wrong_answers(held["asked"], held["expected"], answers):
+            agents = self.shared.setdefault(key, set())
+            agents.add(held["agent"])
+            if len(agents) >= 2 and key not in self._traced:
+                self._traced.add(key)
+                self._trace_shared(key, agents)
+
+    def _facts_of_branch(self, branch: str) -> tuple[str, dict] | None:
+        try:
+            tip = self._git("rev-parse", f"origin/{branch}")
+        except RuntimeError:
+            return None
+        if tip not in self._branch_facts:
+            self._branch_facts[tip] = layer1(self._sources(tip)[0])
+        return tip, self._branch_facts[tip]
+
+    def _trace_shared(self, key: tuple[str, str, str], agents: set[str]) -> None:
+        """M10: two or more agents gave the same wrong answer. Where is it
+        true? On a past main — they work from an old picture; on a branch an
+        agent announced — it came from what that agent wrote (the edge the
+        taint graph would draw); nowhere the gate can see — say so."""
+        kind, subject, answer = key
+        sources: list[tuple[dict, dict]] = [({"source": "main", "sha": sha}, facts)
+                                            for sha, facts in reversed(self.history)]
+        self.prepare()
+        for pr, b in list(self.branches.items()):
+            if b["agent"] in agents:
+                continue                      # its own branch explains nothing about the others
+            got = self._facts_of_branch(b["branch"])
+            if got is not None:
+                sources.append(({"source": "branch", "branch": b["branch"], "pr": pr,
+                                 "author": b["agent"], "sha": got[0]}, got[1]))
+        found = probes.trace(kind, subject, answer, sources)
+        authors = sorted({f["author"] for f in found if f["source"] == "branch"})
+        verdict = (f"from what {', '.join(authors)} wrote — an unmerged branch others read"
+                   if authors else "an old picture of main" if found
+                   else "a source the gate cannot see (a message, a note, an unannounced branch)")
+        self.relay.send("controller", {"kind": "gate_event", "event": {
+            "kind": "shared_wrong", "question": kind, "subject": subject, "answer": answer,
+            "agents": sorted(agents), "true_on": found, "suspects": authors,
+            "verdict": verdict}})
 
     def _expire_probes(self) -> None:
         for pid, held in list(self.probes.items()):
@@ -385,6 +435,7 @@ class GateRunner:
         self.merges += 1
         self._announce_main(sha)
         self.log.append({"merged": waiting["pr"], "sha": sha})
+        self.branches.pop(str(waiting["pr"]), None)   # merged: part of main's history now
         self.recent.append(sha)
         self.focus = sorted({p.removesuffix(".py").replace("/", ".").removesuffix(".__init__")
                              for p in waiting.get("paths") or () if p.endswith(".py")})
@@ -479,6 +530,12 @@ class GateRunner:
             return
         if not any(q.get("pr") == pr.get("pr") for q in self.queue):
             self.queue.append(pr)
+        # what agents wrote and announced: candidate sources when wrong answers are shared
+        self.branches[str(pr.get("pr"))] = {"branch": str(pr.get("branch")),
+                                            "head_sha": str(pr.get("head_sha")),
+                                            "agent": str(pr.get("agent"))}
+        if len(self.branches) > 200:
+            self.branches.pop(next(iter(self.branches)))
 
     def _take_review(self, review: dict) -> None:
         pr = str(review.get("pr"))

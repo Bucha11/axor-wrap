@@ -414,3 +414,65 @@ def test_probes_are_graded_against_main_and_unanswered_ones_expire(make_world) -
     assert results["answers/1#1"]["stale"] is True
     assert results["answers/2#1"].get("unanswered") is True
     assert {"refused": "a probe answer for a probe not asked of that agent"} in world.gate.log
+
+
+def _ask(world, spec, agents: list[str]) -> list[dict]:
+    before = len(world.plane.boxes.get("host.h1", []))
+    world.plane.post("gate.gate1", {"kind": "probe_targets", "targets": [
+        {"agent": a, "host": "h1", "lane": a.split("/")[0], "slot": a.split("#")[0],
+         "template": "v1"}
+        for a in agents]})
+    world.run(1)
+    return [TRUST.gate_result(m["body"]["signed"], spec)
+            for m in world.plane.boxes["host.h1"][before:] if m["body"].get("kind") == "probe"]
+
+
+def _shared(world) -> list[dict]:
+    return [e for e in world.inbox() if e.get("kind") == "shared_wrong"]
+
+
+def test_a_wrong_answer_two_agents_share_is_traced_to_the_branch_it_came_from(make_world) -> None:
+    world = make_world(config={"probe_questions": 2, "probe_wait": 1000})
+    spec = parse_spec(world.signed_spec["doc"])
+    world.pr("p1", {"a.flag": "on", "bot/answers.py": "def reply(question, depth):\n    return 1\n"})
+    world.run()
+    # answers/2 pushes a branch that changes reply; the gate refuses it, the branch stays
+    world.pr("p2", {"bot/answers.py": "def reply(question, strict):\n    return 1\n"},
+             slot="answers/2")
+    world.run()
+    # (the controller already asked answers/0#1, the author of the merge)
+    asked = _ask(world, spec, ["answers/1#1", "safety/0#1"])
+    assert len(asked) == 2
+    for probe in asked:
+        answers = {q["id"]: "bot.answers" if q["kind"] == "defines" else "question, strict"
+                   for q in probe["questions"]}
+        world.announce("probe_answer", {"probe": probe["probe"], "answers": answers},
+                       slot=probe["agent"].split("#")[0])
+    world.run(3)
+    [shared] = _shared(world)
+    assert shared["agents"] == ["answers/1#1", "safety/0#1"]
+    assert (shared["subject"], shared["answer"]) == ("bot.answers.reply", "question, strict")
+    assert shared["suspects"] == ["answers/2#1"]
+    assert shared["true_on"][0]["branch"] == "p2"
+
+
+def test_a_shared_wrong_answer_from_an_old_main_is_called_stale(make_world) -> None:
+    world = make_world(config={"probe_questions": 2, "probe_wait": 1000})
+    spec = parse_spec(world.signed_spec["doc"])
+    world.pr("p1", {"a.flag": "on", "bot/answers.py": "def reply(question, depth):\n    return 1\n"})
+    world.run()
+    world.pr("p2", {"b2.flag": "on", "bot/answers.py": "def reply(question, depth, tone):\n"
+                                                     "    return 1\n"})
+    world.run()
+    old = world.gate.history[-1][0]
+    asked = _ask(world, spec, ["answers/1#1", "answers/2#1"])
+    assert len(asked) == 2
+    for probe in asked:
+        answers = {q["id"]: "bot.answers" if q["kind"] == "defines" else "question, depth"
+                   for q in probe["questions"]}
+        world.announce("probe_answer", {"probe": probe["probe"], "answers": answers},
+                       slot=probe["agent"].split("#")[0])
+    world.run(3)
+    [shared] = _shared(world)
+    assert shared["verdict"] == "an old picture of main" and shared["suspects"] == []
+    assert {"source": "main", "sha": old} in shared["true_on"]
