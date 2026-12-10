@@ -123,6 +123,20 @@ class Systemd:
                 raise RuntimeError(f"{' '.join(argv)}: {out or code}")
         return str(self.path)
 
+    def linger(self, *, enable: bool = True) -> tuple[bool, str]:
+        """Whether systemd keeps this user's services running without a login
+        (``loginctl ... Linger``) — without it, after a reboot or a WSL restart
+        the user manager does not start, and neither does the daemon (nor
+        /run/user/<uid>). Off, it is turned on when ``enable`` and this user
+        may (no sudo); else ``(False, what to run)``."""
+        user = getpass.getuser()
+        code, out = self.run(["loginctl", "show-user", user, "-p", "Linger"])
+        if code == 0 and out.strip() == "Linger=yes":
+            return True, "on"
+        if enable and self.run(["loginctl", "enable-linger", user])[0] == 0:
+            return True, "turned on"
+        return False, f"sudo loginctl enable-linger {user}"
+
     def status(self) -> tuple[bool, str]:
         code, out = self.run(["systemctl", "--user", "is-active", UNIT])
         return code == 0, out or ("active" if code == 0 else "inactive")
@@ -333,6 +347,14 @@ def install_main(found: Manager | None, say: Callable[[str], None] = print) -> i
         return 1
     say(f"axor-wrap daemon runs in the background ({found.name}, {where}); "
         f"log: {log_path(found.home)}")
+    if isinstance(found, Systemd):
+        on, what = found.linger()
+        if not on:
+            say("without lingering, systemd starts the daemon only once you log in — after a "
+                "reboot or a WSL restart your phone would not reach this machine. Run, once: "
+                f"{what}")
+        elif what == "turned on":
+            say("lingering turned on: the daemon starts after a reboot without a login")
     return 0
 
 

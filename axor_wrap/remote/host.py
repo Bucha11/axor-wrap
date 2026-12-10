@@ -68,6 +68,11 @@ RESUME_WAIT_S = 60.0
 # how often an ended Claude Code session whose transcript was never written is
 # looked for in its folder's other files (past.claude_holder)
 HOLDER_S = 60.0
+# what a paired device with control asks of a session's agent itself, carried
+# to the workspace's sidecar (axor_wrap.agents.sidecar.Sidecar.device): the
+# laptop trusts the device it paired, so no operator key is needed — the plane
+# only learns the outcome (a `control` frame), for its Inbox, Agents and audit
+GOVERN_KINDS = ("allow_once", "hold", "cap")
 GIT_KINDS = {"changes": "", "commit": "Commit", "pr": "Pull request",
              "git_identity": "Git identity", "branch": "New branch", "pull": "Pull"}
 
@@ -1006,6 +1011,8 @@ class Host:
                 found = {"ok": False, "error": str(exc)[:500], "sessions": []}
             frames = [{"type": "folder_sessions", **echo, "agent": command.get("agent"),
                        "folder": command.get("folder"), **found}]
+        elif kind in GOVERN_KINDS:
+            return self._govern(command, envelope, device, seq, echo)
         elif kind in GIT_KINDS:
             # git and gh can take a while (a push): never on this thread, which
             # types into the sessions; the answer goes out when they are done
@@ -1024,6 +1031,49 @@ class Host:
         else:
             frames = [{**self.handle({**command, "seq": seq}), **echo}]
         return self.emit(frames, only=device)
+
+    def _govern(self, command: dict[str, Any], envelope: dict[str, Any],
+                device: devices_mod.Device, seq: int,
+                echo: dict[str, Any]) -> list[dict[str, Any]]:
+        """Allow once, pause / resume / stop, a calls limit — from a device
+        paired here with control: the sealed frame itself goes to the session's
+        sidecar, which opens it with this laptop's key and checks it again (so
+        nothing else on this machine can speak for the device there), and
+        carries it out as an operator's command. The outcome goes to the plane
+        (never what the call was: that stays sealed), then the answer to the
+        device."""
+        from axor_wrap.agents import client
+
+        label = devices_mod.printable(device.label)[:60] or device.id
+        rec = registry.load(str(command.get("session") or ""), now=self._clock())
+        if rec is None:
+            got: dict[str, Any] = {"ok": False, "error": "no such session on this machine"}
+        else:
+            try:
+                got = client.device(str(rec.get("cwd") or ""), {
+                    "machine": self.machine,
+                    "sealed": {k: envelope.get(k) for k in ("from", "n", "nonce", "ct")}})
+            except (OSError, ValueError):
+                got = {"ok": False, "error": "Axor does not run for this session on the laptop "
+                                             "— its agent made no call through Axor yet"}
+        ok = got.get("ok") is True
+        node, act = got.get("node_id"), got.get("act")
+        if ok and isinstance(node, str) and isinstance(act, str):
+            frame = {"type": "control", "act": act, "node": node, "device": device.id,
+                     "label": label, **({"ask": got["ask"]} if "ask" in got else {}),
+                     **({"cap": got.get("cap")} if act in ("cap", "uncap") else {})}
+            try:
+                with self._send_lock:
+                    self.post([frame])
+            except Exception as exc:  # noqa: BLE001 - done on the laptop; its record is said
+                _say(f"the plane's record of {act}: {exc}")
+        _say(f"{act or command.get('type')} from {label}: "
+             + ("done" if ok else str(got.get("error"))))
+        # after the plane's record: the phone that reads the plane on its
+        # answer finds it there
+        return self.emit([{"type": "result", "ref": seq, **echo, "ok": ok,
+                           "error": None if ok else str(got.get("error") or "refused")[:500]}],
+                         only=device)
 
     def _git_job(self, kind: str, command: dict[str, Any], device: devices_mod.Device,
                  echo: dict[str, Any]) -> None:
@@ -1346,6 +1396,15 @@ def doctor() -> int:
     configured = profiles.load()
     print(f"profiles   {profiles.config_path()}: "
           f"{'none (every session is default)' if configured is None else len(configured)}")
+    from axor_wrap import service
+
+    unit = service.manager()
+    if isinstance(unit, service.Systemd):
+        on, what = unit.linger()
+        print(f"service    {unit.name}: " + (f"lingering {what}" if on else
+              f"lingering off — after a reboot or a WSL restart the daemon waits for "
+              f"a login; run: {what}"))
+        ok &= on
     seen = registry.load_all()
     print(f"sessions   {len(seen)} recorded in {registry.sessions_dir()}"
           + ("" if seen else " — run an agent once with axor hooks installed "

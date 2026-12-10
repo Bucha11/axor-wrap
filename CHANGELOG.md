@@ -2,7 +2,13 @@
 
 ## Unreleased
 
+### Added
+
+- **Approve from the phone, with no operator key.** A device paired with this laptop with control rights can now allow a refused call once, pause, resume or stop a session's agent, and set or remove its calls limit. The device's sealed command (`allow_once`, `hold`, `cap`) is checked by the host (pairing key, counter, rights), which passes the sealed frame on to the session's own sidecar. The sidecar opens it again with the laptop's key and checks the device, its rights and that this is its newest frame, so nothing else on the machine, the agent included, can act as the device. It then applies the command exactly as it applies an operator's. An allow lets through only a call that session was refused and asked about, matched by its tool, its arguments' hash and the command the person was shown, once, for 15 minutes. The plane gets the outcome only (a `control` frame: what, which node, which device), never the call. A watching device, an unpaired one, a replayed frame and anything sent in the clear do nothing.
+
 ### Fixed
+
+- **`axor-wrap connect` keeps the daemon running after a reboot.** On Linux and WSL the systemd user service starts only when the user manager does, which without lingering is at a login, so after a reboot or a WSL restart neither the daemon nor `/run/user/<uid>` was there. Connect now turns lingering on (`loginctl enable-linger`, no sudo). When this user may not, it prints `sudo loginctl enable-linger <user>` and why. `axor-wrap host doctor` shows whether lingering is on.
 
 - **Resume with WezTerm closed opens WezTerm.** The session's terminal was WezTerm, and with no WezTerm running `wezterm cli spawn` could not connect: the phone showed its raw error. WezTerm is now started (`wezterm start`) with the agent inside `axor-wrap session`, so the phone types into it as before. Any other `wezterm cli` call with no WezTerm running says "WezTerm is not running on this computer — open it, then try again" instead of its stderr.
 - **A pasted first prompt makes a readable topic.** A client that wraps what it pastes in `<pasted_content …>` left the tag as the session's topic; markup is left out of a topic now, its text kept.
