@@ -84,6 +84,8 @@ class PlaneSession:
     level_floors: dict = field(default_factory=dict)
     # plan L3: an intent admitted and not yet followed by the next boundary
     in_flight: bool = False
+    # plan O1–O5: the node's org (axor_wrap.plane.org.OrgState), or None
+    org: object | None = None
     _pending_injection: Injection | None = None
     _pending_excision: Excision | None = None
     _pending_replan: dict | None = None
@@ -472,6 +474,22 @@ class PlaneSession:
         if not self.stopped:
             return "running"
         return "applied" if self.in_flight else "drained"
+
+    def apply_org(self, document: dict) -> AppliedEffect:
+        """An org document (axor_wrap.plane.org): verified against the org root
+        pinned in local config, applied only within the closed narrowing set."""
+        if self.org is None:
+            effect = AppliedEffect("sig_invalid", "no org root is pinned on this node")
+        else:
+            try:
+                kind, detail = self.org.apply(self, document)
+            except Exception as exc:  # noqa: BLE001 - off the wire: refuse, never raise
+                kind, detail = "sig_invalid", f"malformed org document ({type(exc).__name__})"
+            effect = AppliedEffect(kind, detail)
+        self.outbox.append({"kind": "org_ack", "payload": {
+            "effect": effect.kind, "detail": effect.detail,
+            "seq": getattr(self.org, "seq", 0)}})
+        return effect
 
     def heartbeat(self, level: str, budget_remaining: int | None) -> dict:
         return {

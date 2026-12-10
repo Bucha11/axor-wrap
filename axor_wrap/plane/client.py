@@ -29,6 +29,8 @@ HEARTBEAT_PERIOD = 10.0  # protocol section 9: static T=10s, stale=3T
 # instantly cannot become a reconnect storm.
 RECONNECT_DELAY = 1.0
 _TELEMETRY_ATTEMPTS = 3   # in-flush retries before falling back to the spool
+# kinds the plane reads as its own telemetry, not as kernel trace lines
+PLANE_KINDS = frozenset({"node_exited"})
 
 
 class _AuthRejected(Exception):
@@ -577,7 +579,7 @@ class PlaneClient:
 
         seq = self._seq
         self._seq += 1
-        return {
+        line = {
             "schema_version": "1.0",
             "seq": seq,
             "node_id": self.session.node_id,
@@ -590,6 +592,11 @@ class PlaneClient:
             "verdict": event.get("verdict"),
             "payload": event.get("payload", {}),
         }
+        if event["kind"] in PLANE_KINDS:
+            # plane telemetry, not a kernel trace line: a plane pinned to an
+            # older kernel refuses a kind it cannot read under the schema
+            del line["schema_version"]
+        return line
 
     # ── downstream subscription ───────────────────────────────────────────────
 
@@ -685,5 +692,7 @@ class PlaneClient:
                 data.get("operator", ""), data.get("timestamp", ""),
                 data.get("sig", ""),
             )
+        elif event_name == "org":
+            self.session.apply_org(dict(data))
         elif event_name == "fact" and self._on_fact is not None:
             self._on_fact(data.get("fact", {}))

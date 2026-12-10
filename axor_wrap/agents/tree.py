@@ -313,6 +313,17 @@ class TreeExecutor(Invokable):
         self.runs[name][i] = {"index": i, "node_id": node_id, "status": "running"}
         self.publish()
 
+    def note_exit(self, node_id: str, exit_: dict) -> None:
+        """Plan L5: a child's process ended under this runner — the one
+        party that may tell the plane the node is gone (a node's own claim to
+        have exited is not taken)."""
+        emit = getattr(self.plane, "emit", None)
+        if emit is None:
+            return
+        emit([{"kind": "node_exited", "payload": {
+            "child_node_id": node_id, "returncode": exit_.get("returncode"),
+            "observed_by": exit_.get("observed_by", "runner")}}])
+
     def snapshot(self) -> dict:
         nodes = {}
         for n in self.spec.nodes:
@@ -776,6 +787,7 @@ async def run_tree(spec: TreeSpec, workspace: str, *, report: Any = None,
                 role.executor.channel_key = accept_key
     for role in roles:
         role.executor.on_start = executor.note_start
+        role.executor.on_exit = executor.note_exit
     session = GovernedSession(
         executor=executor,
         capability_executor=CapabilityExecutor(),

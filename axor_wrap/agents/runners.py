@@ -157,6 +157,10 @@ class CliAgent(Invokable):
         self._env = env
         self._reports: dict[str, dict] = {}
         self.registered: dict[str, bool] = {}
+        # plan L5: the exits this runner saw — it started and waited on the
+        # process, so it is the supervisor that may say the node is destroyed
+        self._exits: dict[str, dict] = {}
+        self.on_exit: Any = None   # (node_id, exit) -> None, set by run_tree
 
     @property
     def label(self) -> str:
@@ -222,6 +226,14 @@ class CliAgent(Invokable):
                 if proc.returncode != 0 and not text:
                     tail = err.decode(errors="replace").strip()[-400:]
                     text = f"[{self.label} exited {proc.returncode}: {tail}]"
+            if proc.returncode is not None:
+                self._exits[envelope.node_id] = {"returncode": proc.returncode,
+                                                 "observed_by": "axor-wrap runner"}
+                if self.on_exit is not None:
+                    try:
+                        self.on_exit(envelope.node_id, self._exits[envelope.node_id])
+                    except Exception:  # noqa: BLE001 - reporting never fails a run
+                        pass
         except FileNotFoundError:
             text, usage = f"[{self.label}: the {self.agent} CLI is not installed here]", {}
         finally:
@@ -265,6 +277,10 @@ class CliAgent(Invokable):
         await proc.stdin.drain()
         proc.stdin.close()
         return proc
+
+    def exit_observed(self, node_id: str) -> dict | None:
+        """Plan L5: the node's process exit as this runner saw it, or None."""
+        return self._exits.get(node_id)
 
     # ── what the node did, as its hooks saw it ───────────────────────────────
 

@@ -217,6 +217,13 @@ class PlaneLink:
     def budget_cap_calls(self) -> int | None:
         return self._admission.budget_cap_calls()
 
+    def tool_refusal(self, tool: str) -> str | None:
+        return self._admission.tool_refusal(tool)
+
+    def org_log(self) -> list[dict]:
+        org = getattr(self.session, "org", None)
+        return list(getattr(org, "log", []) or [])
+
     def take_excision(self, provenance):  # noqa: ANN001, ANN201 - core types
         """Hand over the queued excision once every ref it names is in the
         current context. A LangChain invocation rebuilds its context, so a cut

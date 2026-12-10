@@ -288,6 +288,11 @@ class PlaneConnector:
             test_bench=self._test_bench,
             local_budget_cap=self._local_budget_cap,
         )
+        # plan O1–O5: the org this node belongs to, from the root key pinned
+        # in LOCAL config — None when none is (no org commands are taken)
+        from axor_wrap.plane.org import OrgState
+
+        self.session.org = OrgState.from_config(self.node_id)
         self._client = plane_client_cls(
             self.backend_url,
             self.session,

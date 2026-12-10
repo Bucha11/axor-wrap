@@ -261,6 +261,7 @@ class _Session:
     memory_given: bool = False     # the team's memory was given to this session
     plan_said: bool = False        # the developer was told the plan does not show it
     titled: bool = False           # its first request was sent as its title
+    org_seen: int = 0              # org commands already shown to the developer
     refused: list = field(default_factory=list)   # what was refused, in the agent's words
     # a subagent (Claude Code's Agent tool): the session that started it. It
     # is a node of its own on the plane — its calls, its pause and stop — but
@@ -335,6 +336,8 @@ class Sidecar:
         self._registered: dict[str, tuple[str, int, str]] = {}
         self._pids: dict[int, str] = {}
         self.forged: dict[str, int] = {}
+        # plan W4: set when another federation already runs under this OS user
+        self.federation_conflict: str | None = None
         self.accepted: dict[str, dict] = {}
         self._merge_roots: dict[str, Any] = {}
         self.developer = developer_id(root)
@@ -858,6 +861,10 @@ class Sidecar:
     def handle(self, event: HookEvent) -> dict:
         """The answer to one hook event: ``{"allow": bool, "reason": str,
         "note": str}``. Only a pre_tool answer can deny."""
+        if self.federation_conflict and event.kind == "pre_tool":
+            # plan W4: fail closed — this sidecar shares an OS user with
+            # another federation's
+            return {"allow": False, "reason": self.federation_conflict}
         if event.kind == "pre_tool" and HOLD_SECONDS > 0:
             self._wait_while_paused(event)
         with self._lock:
@@ -893,6 +900,8 @@ class Sidecar:
             if event.kind in ("post_tool", "prompt"):
                 answer = self._with_notes(session, event, answer)
                 answer = self._with_plan(session, answer)
+            if event.kind in ("pre_tool", "post_tool", "prompt"):
+                answer = self._with_org(session, answer)
             elif event.kind == "stop" and event.agent == "claude-code" \
                     and session.parent is None:
                 # what reached this session while it worked — a peer agent's
@@ -904,6 +913,25 @@ class Sidecar:
                               **({"user_message": given["user_message"]}
                                  if given.get("user_message") else {})}
             return answer
+
+    def _with_org(self, session: _Session, answer: dict) -> dict:
+        """Plan O3: every org command applied to this session is shown to the
+        developer, with who signed it and why — governance the developer
+        cannot see is surveillance, and it would hide a leaked admin key."""
+        log_of = getattr(session.link, "org_log", None)
+        entries = log_of() if callable(log_of) else []
+        if not isinstance(entries, list):
+            return answer
+        new = [e for e in entries[session.org_seen:] if isinstance(e, dict)]
+        if not new:
+            return answer
+        session.org_seen = len(entries)
+        lines = [f"your organization ({', '.join(e['signers'])}) applied "
+                 f"{', '.join(sorted(e['delta']))}"
+                 + (f" — {e['reason']}" if e.get("reason") else "") for e in new]
+        text = "Axor: " + "; ".join(lines) + "."
+        given = answer.get("user_message")
+        return {**answer, "user_message": f"{given}\n{text}" if given else text}
 
     def _with_plan(self, session: _Session, answer: dict) -> dict:
         """Past the free plan (a second developer, a second agent family) the
@@ -970,6 +998,12 @@ class Sidecar:
             return self._deny(session, event, f"{who} — wait until it is resumed, then "
                               "try the call again", "capability", "paused")
         if link is not None:
+            # plan O2: the org's ceiling and revoked capabilities, intersected
+            # with this machine's config at the adapter
+            ask = getattr(link, "tool_refusal", None)
+            org_refusal = ask(event.tool) if callable(ask) else None
+            if isinstance(org_refusal, str) and org_refusal:
+                return self._deny(session, event, org_refusal, "capability", "org")
             cap = link.budget_cap_calls()
             if cap is not None and session.calls >= cap:
                 return self._deny(session, event,
@@ -1526,11 +1560,61 @@ class Sidecar:
         self.sessions.clear()
 
 
+# ── one federation per OS user (plan W4) ─────────────────────────────────────
+
+FEDERATION_CLAIM = "federation.json"
+
+
+def claim_federation(directory: str, fingerprint: str, pid: int | None = None) -> str | None:
+    """Plan W4: a second federation on one host only under OS-level isolation.
+
+    Everything a sidecar keeps — its socket, the shared value ledger, the
+    write ledger — is reachable by any process of the same OS user. Two
+    federations (two operator keysets) under one user could read each other's
+    labels and mint carried ones: no isolation at all. The per-user runtime
+    directory holds the federation that runs here; a sidecar of another
+    federation under the same user is refused while that one lives. Another
+    user, or a container, has a directory of its own. The open posture (no
+    keys) is no federation and claims nothing."""
+    if not fingerprint:
+        return None
+    pid = os.getpid() if pid is None else pid
+    path = Path(directory) / FEDERATION_CLAIM
+    try:
+        held = json.loads(path.read_text())
+    except (OSError, ValueError):
+        held = None
+    if isinstance(held, dict) and held.get("fingerprint") not in (None, fingerprint):
+        owner = held.get("pid")
+        if isinstance(owner, int) and owner != pid and _pid_alive(owner):
+            return (f"axor: another federation ({held.get('fingerprint')}) already runs "
+                    f"under this OS user (pid {owner}); a second one needs OS-level "
+                    "isolation — another user or a container")
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps({"fingerprint": fingerprint, "pid": pid}))
+    os.replace(tmp, path)
+    return None
+
+
+def _pid_alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
 # ── the socket server ─────────────────────────────────────────────────────────
 
 async def serve(root: str, path: str, *, idle: float | None = None,
                 sidecar: Sidecar | None = None) -> None:
     sidecar = sidecar if sidecar is not None else Sidecar(root)
+    from axor_wrap.agents.signed import fingerprint
+
+    sidecar.federation_conflict = claim_federation(
+        os.path.dirname(path), fingerprint(sidecar._root_keys))
     idle = float(os.environ.get(ENV_IDLE, "1800")) if idle is None else idle
 
     async def on_client(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:

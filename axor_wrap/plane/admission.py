@@ -104,6 +104,12 @@ class PlaneAdmission:
         floors = self._session.level_floors
         return max((int(floors[n]) for n in path if n in floors), default=0)
 
+    def tool_refusal(self, tool: str) -> str | None:
+        """Plan O2: the org ceiling and revoked capabilities, intersected with
+        local config; None without an org."""
+        org = getattr(self._session, "org", None)
+        return org.tool_refusal(tool) if org is not None else None
+
     def budget_cap_calls(self) -> int | None:
         """The session's cap: the adapter's local one, lowered by any operator
         command (the session already refuses a widening)."""
