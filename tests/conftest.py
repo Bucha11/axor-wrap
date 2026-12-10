@@ -30,6 +30,12 @@ def _isolated_host_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.fixture(autouse=True)
+def _isolated_uploads(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """No test writes a phone's attachments under the real ~/.axor/uploads."""
+    monkeypatch.setattr("axor_wrap.remote.uploads.root", lambda: tmp_path / ".axor" / "uploads")
+
+
+@pytest.fixture(autouse=True)
 def _no_hold(monkeypatch: pytest.MonkeyPatch) -> None:
     """A paused call is refused at once in tests (test_session_controls waits)."""
     monkeypatch.setattr("axor_wrap.agents.sidecar.HOLD_SECONDS", 0.0)
