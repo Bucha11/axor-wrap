@@ -33,7 +33,9 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import os
 import uuid
+import time
 from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -285,6 +287,7 @@ class TreeExecutor(Invokable):
         self.runs: dict[str, dict[int, dict]] = {n.name: {} for n in spec.nodes}
         # passes the root's pause / stop to running nodes (the local sidecar)
         self.hold: Any = None
+        self.on_stage_done: Any = None   # after each stage (plan W3 acceptances)
         self.poll = 1.0
         # prompt → the runs it was issued for, in order (identical prompts —
         # readers with no questions to share out — are told apart by order)
@@ -502,6 +505,11 @@ class TreeExecutor(Invokable):
                 self.outputs.setdefault(node.name, []).append({"index": i, **outcome})
                 if outcome.get("status") == "ok":
                     self.store.add_answer(node.name, i, node.out, outcome["output"])
+            if self.on_stage_done is not None:
+                try:
+                    self.on_stage_done()
+                except Exception:  # noqa: BLE001 - a notice, never the run
+                    pass
             self.publish()
         yield ExecutorEvent(kind=ExecutorEventKind.TEXT,
                             payload={"text": json.dumps(self.report())},
@@ -583,6 +591,31 @@ def _fetch_entitlements(plane_url: str, ingest_key: str | None) -> dict:
         req.add_header("Authorization", f"Bearer {ingest_key}")
     with urllib.request.urlopen(req, timeout=10) as resp:  # noqa: S310 - operator's plane
         return json.loads(resp.read().decode())
+
+
+def _send_acceptances(ledger: dict, root_dir: str, tree_run: str, key: bytes,
+                      sent: set) -> None:
+    from axor_core.contracts.trace import TraceEventKind
+
+    from axor_wrap.agents import client
+
+    session = ledger.get("session")
+    if session is None:
+        return
+    for trace in session.all_traces():
+        for e in trace.events:
+            if e.kind != TraceEventKind.CHILD_ACCEPTED:
+                continue
+            p = getattr(e, "payload", None) or {}
+            ident = (p.get("task_id"), p.get("attempt"), p.get("artifact_digest"))
+            if ident in sent or not p.get("artifact_digest"):
+                continue
+            sent.add(ident)
+            client.accepted(root_dir, tree_run, {
+                "digest": str(p["artifact_digest"]),
+                "node": str(p.get("child_node_id", "")),
+                "task_id": str(p.get("task_id", "")), "attempt": int(p.get("attempt") or 0),
+                "eval_tainted": bool(p.get("eval_tainted"))}, key)
 
 
 def _acceptance(node: NodeSpec, root_dir: str, pins: dict | None) -> dict:
@@ -686,7 +719,9 @@ async def run_tree(spec: TreeSpec, workspace: str, *, report: Any = None,
         )
         for node in spec.nodes
     ]
+    started = time.time()
     for node, role in zip(spec.nodes, roles):
+        role.executor.run_started = started
         if node.accept is not None and node.accept.paths:
             role.executor.protected = tuple(node.accept.paths)
     from axor_wrap.agents.context import ContextStore
@@ -705,6 +740,14 @@ async def run_tree(spec: TreeSpec, workspace: str, *, report: Any = None,
     executor = TreeExecutor(spec, store, plane)
     if start_sidecar:
         executor.hold = lambda ids, state: client.hold(root_dir, ids, state)
+        # plan W3: the sidecar lets a node's commits be merged only once the
+        # parent's check accepted them; this run's acceptances are signed with
+        # a key registered before any node runs
+        accept_key = os.urandom(32)
+        sent: set = set()
+        if client.register_tree(root_dir, tree_run, accept_key):
+            executor.on_stage_done = lambda: _send_acceptances(
+                ledger, root_dir, tree_run, accept_key, sent)
     for role in roles:
         role.executor.on_start = executor.note_start
     session = GovernedSession(

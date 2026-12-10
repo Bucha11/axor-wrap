@@ -126,6 +126,39 @@ def hold(root: str, node_ids: list[str], state: str) -> dict:
         return {"held": {}}
 
 
+def node_root(root: str, node_id: str) -> list[str] | None:
+    """The sources in a node's context root, as the sidecar holds it (for the
+    ``Axor-Root`` commit trailer, plan W3). None when the sidecar is not there."""
+    try:
+        answer = _request(socket_path(root), {"op": "node_root", "node_id": node_id}, 5.0)
+    except (OSError, ValueError):
+        return None
+    sources = answer.get("sources")
+    return list(sources) if isinstance(sources, list) else None
+
+
+def register_tree(root: str, tree_run: str, key: bytes) -> bool:
+    """Give the sidecar the key a tree run signs its acceptances with. Only
+    the first registration of a run, before any of its nodes is seen, counts."""
+    try:
+        return bool(_request(socket_path(root), {"op": "tree_key", "tree_run": tree_run,
+                                                 "key": key.hex()}, 10.0).get("ok"))
+    except (OSError, ValueError):
+        return False
+
+
+def accepted(root: str, tree_run: str, record: dict, key: bytes) -> bool:
+    """Tell the sidecar a node's artifact was accepted (plan W3's merge gate)."""
+    from axor_wrap.agents.githooks import sign_accepted
+
+    try:
+        return bool(_request(socket_path(root), {
+            "op": "accepted", "tree_run": tree_run, "record": record,
+            "mac": sign_accepted(key, record)}, 10.0).get("ok"))
+    except (OSError, ValueError):
+        return False
+
+
 def decide(event: HookEvent, *, autostart: bool = True, timeout: float = 30.0) -> dict:
     root = workspace_root(event.cwd)
     path = socket_path(root)

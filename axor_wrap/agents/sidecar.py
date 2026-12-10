@@ -318,6 +318,16 @@ class Sidecar:
         # (the context root, its trusted values, its outstanding secrets) is its
         # own — see _session_taint.
         self.taint = TaintEngine()
+        # path -> who wrote it and with what root (plan W2, W1)
+        from axor_wrap.agents.writes import WriteLedger
+
+        self.writes = WriteLedger(root)
+        # plan W3: per tree run, the key its acceptances are signed with, and
+        # the accepted artifacts by tree hash
+        self._tree_keys: dict[str, bytes] = {}
+        self._runs_seen: set[str] = set()
+        self.accepted: dict[str, dict] = {}
+        self._merge_roots: dict[str, Any] = {}
         self.developer = developer_id(root)
         self.repo, self.repo_label = repo_identity(root)
         self.sessions: dict[str, _Session] = {}
@@ -762,6 +772,9 @@ class Sidecar:
             self._wait_while_paused(event)
         with self._lock:
             self.last_event = time.time()
+            if event.tree_run:
+                # a run whose node has spoken can no longer register a key
+                self._runs_seen.add(event.tree_run)
             session = self._session(event)
             handler = {
                 "pre_tool": self._pre_tool,
@@ -903,6 +916,10 @@ class Sidecar:
             refusal = _protected_refusal(event, tool, args)
             if refusal is not None:
                 return self._deny(session, event, refusal, "capability")
+        if tool == "bash" and (enforce or event.node_id):
+            refusal = self._merge_gate(session, event, str(args.get("command", "")))
+            if refusal is not None:
+                return self._deny(session, event, refusal, "capability")
         # what is refused whoever asked: a skill's curl | sh, a read of
         # ~/.aws/credentials, a force push (axor_wrap.agents.rules)
         allowed = (rules.allowed_rules(self.root) - rules.refused_rules(self.root)
@@ -967,8 +984,14 @@ class Sidecar:
                                                ("rule", "path", "command") if excepted.get(k)}}
         elif trusted:
             record.allowed_by = {"trusted_source": trusted}
-        session.pending[event.tool_use_id or f"{event.tool}:{len(session.pending)}"] = (
-            decision, record, tool, args, trusted)
+        key = event.tool_use_id or f"{event.tool}:{len(session.pending)}"
+        if tool == "bash" and _run_started(event) is not None:
+            # in a tree run: what the command changes is written by this node
+            try:
+                self.writes.before_shell(f"{session.node_id}:{key}")
+            except Exception:  # noqa: BLE001 - provenance is best-effort, never a refusal
+                pass
+        session.pending[key] = (decision, record, tool, args, trusted)
         self._ship(session)
         return {"allow": True, "note": note}
 
@@ -1024,6 +1047,11 @@ class Sidecar:
             return {"allow": True}
         decision, record, tool, args, trusted = session.pending.pop(key)
         output = _text(event.tool_response)
+        file_root = None
+        try:
+            file_root = self._file_root(session, event, tool, args, output)
+        except Exception:  # noqa: BLE001 - provenance is best-effort, never a refusal
+            _log.debug("axor: write ledger failed", exc_info=True)
         status = "error" if isinstance(event.tool_response, dict) and (
             event.tool_response.get("is_error") or event.tool_response.get("error")) else "ok"
         if status == "ok" and tool == taxonomy.CONTEXT_SERVER:
@@ -1052,6 +1080,17 @@ class Sidecar:
             session.governor.register_trusted(output, TrustedOrigin.OPERATOR)
             session.executed.append((tool, args))
             record.sources = []
+        elif status == "ok" and file_root is not None:
+            # a file another node wrote, or one no one we saw wrote (W2, W1):
+            # it carries that root — never a clean, let alone trusted, read
+            from axor_core.taint.causal_root import CausalRoot
+
+            own = session.governor.output_root_of(decision)
+            root = CausalRoot.mint(own, file_root) if own is not None else file_root
+            session.taint.register_value(output, root)
+            record.sources = sorted(getattr(r, "value", str(r)) for r in root.sources)
+            session.sources.add("file")
+            session.executed.append((tool, args))
         elif status == "ok":
             session.governor.register_output(decision, output)
             session.executed.append((tool, args))
@@ -1071,11 +1110,83 @@ class Sidecar:
                 str(args.get("command", "")), raw,
                 failed=status == "error" or (isinstance(code, int) and code != 0),
                 interrupted=bool(response.get("interrupted")))
+        if status == "ok":
+            try:
+                self._record_writes(session, event, tool, args, f"{session.node_id}:{key}")
+            except Exception:  # noqa: BLE001 - provenance is best-effort, never a refusal
+                _log.debug("axor: write ledger failed", exc_info=True)
         if record.sources is None:
             record.sources = _result_sources(session.governor, decision)
         session.recorder.end_tool(record, output, status=status)
         self._ship(session)
         return {"allow": True}
+
+    # ── shared files (plan W2, W1) and git (W3) ───────────────────────────────
+
+    def _merge_gate(self, session: _Session, event: HookEvent, command: str) -> str | None:
+        from axor_wrap.agents import githooks
+
+        if "git" not in command or not githooks.integrations(command):
+            return None
+        try:
+            refusal = githooks.merge_refusal(self.root, command, self.accepted, event.tree_run)
+            if refusal is None:
+                # what the merge brings in carries the committing nodes' roots
+                from axor_core.taint.causal_root import CausalRoot
+
+                roots = [githooks.root_of(t.get("Axor-Root", "unknown"))
+                         for _, _, t in githooks.node_commits(self.root, command)]
+                if roots:
+                    key = event.tool_use_id or f"{event.tool}:{len(session.pending)}"
+                    self._merge_roots[f"{session.node_id}:{key}"] = CausalRoot.mint(*roots)
+            return refusal
+        except Exception:  # noqa: BLE001 - git unreadable: nothing to bring in
+            _log.debug("axor: merge gate could not read git", exc_info=True)
+            return None
+
+    def _file_root(self, session: _Session, event: HookEvent, tool: str, args: dict,
+                   output: str) -> Any:
+        """The root a read's output takes from the files it read, or None."""
+        from axor_core.taint.causal_root import CausalRoot
+
+        started = _run_started(event)
+        roots = []
+        if tool == "read":
+            r = self.writes.root_for_read(self.writes.resolve(str(args.get("path", "")),
+                                                              event.cwd), started)
+            if r is not None:
+                roots.append(r)
+        elif tool in ("grep", "glob", "bash"):
+            said = str(args.get("command") or args.get("path") or "")
+            roots.extend(self.writes.roots_named_in(said, output if tool != "glob" else "",
+                                                    started=started))
+            if tool == "bash":
+                roots.extend(self.writes.unknown_named_in(said, event.cwd, started))
+        roots = [r for r in roots if r.is_tainted or r.sensitive]
+        return CausalRoot.mint(*roots) if roots else None
+
+    def _record_writes(self, session: _Session, event: HookEvent, tool: str, args: dict,
+                       key: str) -> None:
+        from axor_core.taint.causal_root import CausalRoot
+
+        context = session.taint.context_root()
+        if tool == "write":
+            from axor_wrap.agents.taxonomy import patch_files
+
+            content = args.get("content", "")
+            carried = session.taint.derive_value(content) if content else CausalRoot()
+            root = CausalRoot.mint(carried, context)
+            low = event.tool.strip().lower()
+            paths = (patch_files(str(content)) if low == "apply_patch"
+                     else [str(args.get("path", ""))])
+            for p in paths:
+                self.writes.record(self.writes.resolve(p, event.cwd), session.node_id, root,
+                                   replace=low == "write", via="write" if low == "write"
+                                   else "edit")
+        elif tool == "bash":
+            merged = self._merge_roots.pop(key, None)
+            root = CausalRoot.mint(context, merged) if merged is not None else context
+            self.writes.after_shell(key, session.node_id, root, str(args.get("command", "")))
 
     def _agent_said(self, session: _Session, event: HookEvent) -> None:
         if not event.transcript_path or not share_conversation():
@@ -1246,6 +1357,39 @@ class Sidecar:
                 + ", ".join(labels) + " — the receiving agent is told so"}
                if labels else {})}}
 
+    def node_root(self, node_id: str) -> dict:
+        session = self.by_node.get(node_id)
+        if session is None or session.taint is None:
+            return {"sources": None}
+        root = session.taint.context_root()
+        return {"sources": sorted(getattr(s, "value", str(s)) for s in root.sources)}
+
+    def tree_key(self, tree_run: str, key_hex: str) -> dict:
+        """A tree run's acceptance key: first come, and only before any node of
+        the run has made a call — a node cannot register a key for its own run."""
+        with self._lock:
+            if not tree_run or tree_run in self._tree_keys or tree_run in self._runs_seen:
+                return {"ok": False}
+            try:
+                self._tree_keys[tree_run] = bytes.fromhex(key_hex)
+            except ValueError:
+                return {"ok": False}
+            return {"ok": True}
+
+    def accept(self, tree_run: str, record: dict, mac: str) -> dict:
+        from axor_wrap.agents.githooks import tree_of, verify_accepted
+
+        key = self._tree_keys.get(tree_run)
+        if key is None or not verify_accepted(key, record, mac):
+            return {"ok": False}
+        try:
+            tree = tree_of(self.root, str(record.get("digest", "")))
+        except Exception:  # noqa: BLE001 - an artifact git cannot read accepts nothing
+            return {"ok": False}
+        self.accepted[tree] = {**record, "tree_run": tree_run,
+                               "decision": "escalate" if record.get("eval_tainted") else "open"}
+        return {"ok": True}
+
     def node_report(self, node_id: str) -> dict:
         """What one node did, for the orchestrator that spawned it: the calls
         that ran (to check its findings) and the untrusted sources it read (to
@@ -1288,6 +1432,15 @@ async def serve(root: str, path: str, *, idle: float | None = None) -> None:
             elif message.get("op") == "hold":
                 answer = sidecar.hold([str(n) for n in message.get("node_ids") or []],
                                       str(message.get("state", "running")))
+            elif message.get("op") == "node_root":
+                answer = sidecar.node_root(str(message.get("node_id", "")))
+            elif message.get("op") == "tree_key":
+                answer = sidecar.tree_key(str(message.get("tree_run", "")),
+                                          str(message.get("key", "")))
+            elif message.get("op") == "accepted":
+                answer = await asyncio.to_thread(
+                    sidecar.accept, str(message.get("tree_run", "")),
+                    dict(message.get("record") or {}), str(message.get("mac", "")))
             else:
                 answer = await asyncio.to_thread(sidecar.handle, HookEvent.from_wire(message))
         except Exception as exc:  # noqa: BLE001 - answer, never hang the agent
@@ -1332,6 +1485,13 @@ def main(argv: list[str] | None = None) -> int:
     logging.basicConfig(level=logging.INFO)
     asyncio.run(serve(args.root, args.socket or socket_path(args.root)))
     return 0
+
+
+def _run_started(event: HookEvent) -> float | None:
+    try:
+        return float(event.run_started) if event.run_started else None
+    except ValueError:
+        return None
 
 
 def _protected_refusal(event: HookEvent, tool: str, args: dict) -> str | None:
@@ -1381,6 +1541,8 @@ def _plain_refusal(reason: str, gate: str, args: dict, sources: set) -> str:
     (and on the plane): what came from where, and what to do if they meant it.
     The kernel's own sentence for anything this does not know."""
     where = ("a web page this session read" if "web" in sources
+             else "a file another agent wrote, or one changed outside any agent"
+             if sources == {"file"}
              else "a tool's answer from outside" if sources else "text from outside")
     command = str(args.get("command") or "").strip()
     yourself = f" If you want it, run it yourself: {command}" if command else ""

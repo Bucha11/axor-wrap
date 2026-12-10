@@ -139,6 +139,7 @@ class CliAgent(Invokable):
     ) -> None:
         # the files this node's acceptance check reads: it may not change them
         self.protected = tuple(protected)
+        self.run_started: float | None = None   # set by run_tree (plan W1)
         self.context_store = context_store
         # (node_id, task) when a run of this node starts — how a tree learns
         # which plane node each of its runs is, while they run
@@ -174,7 +175,18 @@ class CliAgent(Invokable):
             "AXOR_PROTECTED": __import__("json").dumps(list(self.protected))
             if self.protected else "",
             "AXOR_CONTEXT_STORE": self.context_store,
+            "AXOR_RUN_STARTED": f"{self.run_started:.6f}" if self.run_started else "",
         })
+        if self.tree_run:
+            # the node's commits carry its id, run and context root (plan W3)
+            try:
+                from axor_wrap.agents.githooks import git_env
+                from axor_wrap.agents.sidecar import socket_path
+
+                env.update(git_env(self.workspace,
+                                   os.path.dirname(socket_path(self.workspace)), env))
+            except Exception:  # noqa: BLE001 - no trailers is not a reason not to run
+                pass
         # the context server imports this axor_wrap from wherever it was loaded
         package_parent = str(__import__("pathlib").Path(__file__).resolve().parents[2])
         env["PYTHONPATH"] = os.pathsep.join(

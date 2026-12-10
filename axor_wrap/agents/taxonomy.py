@@ -32,6 +32,11 @@ def _path(args: dict) -> str:
     return ""
 
 
+def patch_files(patch: str) -> list[str]:
+    """Every file an ``apply_patch`` body adds, updates or deletes."""
+    return _PATCH_FILE.findall(patch)
+
+
 def canonical(agent: str, tool: str, args: dict) -> tuple[str, dict]:
     """(tool, args) as the governor should see them. The raw call is what the
     trace records; this is only what the gates read."""

@@ -57,6 +57,9 @@ class HookEvent:
     access: str = ""            # "read" = a read-only node of a tree
     # JSON list of globs: files the node's acceptance check reads (plan E2)
     protected: str = ""
+    # when the tree run began (epoch seconds, as text): a file changed after it
+    # with no write record has an unknown writer (plan W1)
+    run_started: str = ""
     hook: str = ""              # the agent's own event name (PostToolUseFailure, …)
     # Claude Code: the event fired inside a subagent (its Agent tool) — which
     # one, and its type ("Explore", "general-purpose", a custom agent's name)
@@ -105,6 +108,7 @@ def parse_event(agent: str, raw: str | dict, env: dict | None = None) -> HookEve
         role=env.get("AXOR_ROLE", ""),
         access=env.get("AXOR_ACCESS", ""),
         protected=env.get("AXOR_PROTECTED", ""),
+        run_started=env.get("AXOR_RUN_STARTED", ""),
         hook=str(data.get("hook_event_name") or ""),
         subagent_id=str(data.get("agent_id") or ""),
         subagent_type=str(data.get("agent_type") or "") if data.get("agent_id") else "",
