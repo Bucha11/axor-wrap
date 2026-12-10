@@ -57,3 +57,17 @@ def test_a_message_typed_while_the_agent_worked_is_the_persons_message() -> None
     assert claude_events(_queued("")) == []
     assert claude_events({"type": "attachment", "uuid": "a", "attachment": {"type": "other", "prompt": "x"}}) == []
     assert claude_events({"type": "queue-operation", "operation": "enqueue", "content": "go on"}) == []
+
+
+def test_a_bang_command_is_the_persons_command_and_its_output_a_result() -> None:
+    [said] = claude_events(_line("<bash-input> ls -la /tmp</bash-input>"))
+    assert (said["role"], said["text"]) == ("user", "! ls -la /tmp")
+    [out] = claude_events(_line("<bash-stdout>a\nb</bash-stdout><bash-stderr></bash-stderr>"))
+    assert (out["role"], out["tool"], out["text"], out["is_error"]) == ("tool_result", "Bash", "a\nb", False)
+    [err] = claude_events(_line("<bash-stdout></bash-stdout><bash-stderr>no such file</bash-stderr>"))
+    assert (err["text"], err["is_error"]) == ("no such file", True)
+    [quiet] = claude_events(_line("<bash-stdout></bash-stdout><bash-stderr></bash-stderr>"))
+    assert quiet["text"] == "(no output)"
+    # the tags inside other words stay words
+    [plain] = claude_events(_line("what does <bash-input> mean?"))
+    assert plain["role"] == "user" and plain["text"] == "what does <bash-input> mean?"
