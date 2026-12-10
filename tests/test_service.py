@@ -3,6 +3,7 @@ Linux, a LaunchAgent on macOS, none elsewhere — against recorded systemctl /
 launchctl, in a temporary HOME. No real service is touched."""
 from __future__ import annotations
 
+import getpass
 import http.server
 import json
 import os
@@ -59,9 +60,40 @@ def test_on_linux_a_user_unit_runs_the_daemon_and_logs_under_axor(home: Path) ->
     assert f"StandardOutput=append:{home}/.axor/daemon.log" in unit
     assert "Restart=always" in unit and "WantedBy=default.target" in unit
     assert 'Environment="PATH=' in unit
-    assert ctl.calls[1:] == [["systemctl", "--user", "daemon-reload"],
-                             ["systemctl", "--user", "enable", "axor-wrap.service"],
-                             ["systemctl", "--user", "restart", "axor-wrap.service"]]
+    assert ctl.calls[1:4] == [["systemctl", "--user", "daemon-reload"],
+                              ["systemctl", "--user", "enable", "axor-wrap.service"],
+                              ["systemctl", "--user", "restart", "axor-wrap.service"]]
+
+
+def test_lingering_is_turned_on_so_the_daemon_starts_after_a_reboot(home: Path) -> None:
+    """Without it the user manager starts only at a login: after a reboot or a
+    WSL restart neither the daemon nor /run/user/<uid> is there."""
+    user = getpass.getuser()
+    ctl = Ctl(answers={"show-user": "Linger=no"})
+    said: list[str] = []
+    assert service.install_main(service.manager(home=home, system="Linux", run=ctl),
+                                say=said.append) == 0
+    assert ctl.calls[-2:] == [["loginctl", "show-user", user, "-p", "Linger"],
+                              ["loginctl", "enable-linger", user]]
+    assert "lingering turned on" in said[-1]
+
+
+def test_lingering_already_on_is_left_alone(home: Path) -> None:
+    ctl = Ctl(answers={"show-user": "Linger=yes"})
+    said: list[str] = []
+    service.install_main(service.manager(home=home, system="Linux", run=ctl), say=said.append)
+    assert not [c for c in ctl.calls if "enable-linger" in c]
+    assert len(said) == 1
+
+
+def test_lingering_this_user_may_not_turn_on_is_said_with_the_command(home: Path) -> None:
+    user = getpass.getuser()
+    ctl = Ctl(fail=("enable-linger",), answers={"show-user": "Linger=no"})
+    said: list[str] = []
+    assert service.install_main(service.manager(home=home, system="Linux", run=ctl),
+                                say=said.append) == 0          # the service itself is on
+    assert said[-1].endswith(f"sudo loginctl enable-linger {user}")
+    assert "reboot" in said[-1] and "WSL restart" in said[-1]
 
 
 def test_installing_again_updates_the_one_unit(home: Path) -> None:

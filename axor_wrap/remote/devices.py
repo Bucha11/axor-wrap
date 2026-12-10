@@ -112,7 +112,10 @@ class Device:
         if command in ("sync", "history", "screen", "changes"):
             return True
         if command in ("text", "keys", "answer", "commit", "pr", "git_identity", "branch", "pull",
-                       "rename", "delete"):
+                       "rename", "delete",
+                       # a session's agent itself: allow a refused call once, pause,
+                       # resume, stop, a calls limit (host.py's _govern)
+                       "allow_once", "hold", "cap"):
             return self.rights == "control"
         if command in ("spawn", "resume", "folder_sessions"):  # start an agent here
             return self.rights == "control" and self.allow_spawn

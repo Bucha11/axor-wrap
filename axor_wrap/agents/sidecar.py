@@ -51,6 +51,9 @@ NOTES_TTL = float(os.environ.get("AXOR_NOTES_TTL", "3"))
 # a paused agent's call waits this long for the resume before it is refused
 # (inside the agents' 30 s hook timeout): a short pause costs it nothing
 HOLD_SECONDS = float(os.environ.get("AXOR_HOLD_SECONDS", "20"))
+# how long a paired device's "allow once" waits for the agent to repeat the
+# call: what the browser asks of the plane's
+DEVICE_ALLOW_S = 15 * 60
 # set by `axor-wrap worker` for a skill eval's trial runs: governed here, but
 # not reported — a trial in the eval's throwaway copy is not one of the team's
 # sessions, and its commands are not what the team's memory learns from (QA-505)
@@ -345,6 +348,9 @@ class _Session:
     asked: dict = field(default_factory=dict)
     # "allow once" taken from the developer and not used yet: call_key → payload
     allowances: dict = field(default_factory=dict)
+    # what a device paired with this laptop did to this session (Sidecar.device),
+    # not told yet: (line for the agent, line for the person)
+    device_lines: list = field(default_factory=list)
     # the provider Claude Code talks to (its ANTHROPIC_BASE_URL) and its
     # region; whether the team's policy refusing it was reported (an incident)
     provider: str = ""
@@ -428,6 +434,13 @@ class Sidecar:
         # every "allow once" taken here, (node, ask id): each is good for one
         # call, however often the plane hands it over
         self._allows_seen: set[tuple[str, int]] = set()
+        # what a device paired with this laptop said, through the laptop's own
+        # host daemon (Sidecar.device): node → "paused" | "stopped", and node →
+        # the calls it may have made in all
+        self.device_holds: dict[str, str] = {}
+        self.device_caps: dict[str, int] = {}
+        # the sealed commands carried out here, (device, counter): each once
+        self._device_frames: set[tuple[str, int]] = set()
 
     # ── sessions ──────────────────────────────────────────────────────────────
 
@@ -705,6 +718,15 @@ class Sidecar:
         result or prompt. A teammate's note is taken as the developer's own
         words; a note from someone outside the team as outside text — what is
         built from it meets the same rules as what came from the web."""
+        if session.device_lines:
+            # said by this sidecar for the laptop's own paired device, never the plane
+            lines, session.device_lines = session.device_lines, []
+            prior, prior_tell = answer.get("note"), answer.get("user_message")
+            note = ("From the developer, on a device paired with this laptop:\n"
+                    + "\n".join(agent for agent, _ in lines))
+            answer = {**answer, "note": f"{prior}\n\n{note}" if prior else note,
+                      "user_message": "\n".join(([prior_tell] if prior_tell else [])
+                                                + ["Axor: " + person for _, person in lines])}
         link = session.link
         now = time.time()
         if link is None or (not force and now - session.notes_asked < NOTES_TTL):
@@ -937,6 +959,116 @@ class Sidecar:
                     self.held[node] = state
         return {"held": {n: self.held.get(n, "running") for n in node_ids}}
 
+    def device(self, message: dict) -> dict:
+        """A command a device paired with this laptop sealed for it — allow
+        once, pause / resume / stop, a calls limit — handed over by the
+        laptop's host daemon (axor_wrap.remote.host) after it took the frame.
+        It is opened HERE, with the laptop's own key, and the device's rights
+        and counter are checked here too: whatever reaches this socket (the
+        agent itself can) carries out nothing it could not seal as the device,
+        and the plane can neither read nor forge one. The answer names the
+        act and the node, for the plane's record."""
+        from axor_wrap.remote import devices as devices_mod
+        from axor_wrap.remote import registry
+
+        opened = _open_device_command(message)
+        if isinstance(opened, str):
+            return {"ok": False, "error": opened}
+        command, device, n = opened
+        with self._lock:
+            if (device.id, n) in self._device_frames:
+                return {"ok": False, "error": "that command was carried out already"}
+            self._device_frames.add((device.id, n))
+        label = devices_mod.printable(device.label)[:60] or device.id
+        kind = str(command.get("type") or "")
+        more = command.get("more")
+        if kind == "hold":
+            act = {"paused": "pause", "running": "resume",
+                   "stopped": "stop"}.get(str(command.get("state") or ""), "")
+        elif kind == "cap":
+            act = "uncap" if more is None else "cap"
+        else:
+            act = kind
+        rec = registry.load(str(command.get("session") or ""))
+        if rec is None:
+            return {"ok": False, "error": "no such session on this machine"}
+        ask = command.get("ask")
+        ask = ask if isinstance(ask, int) and not isinstance(ask, bool) else None
+        agent = str(rec.get("agent") or "")
+        ids = {str(x) for x in (rec.get("session_id"), rec.get("resume_id")) if x}
+        said = {"act": act, **({"ask": ask} if ask is not None else {})}
+        with self._lock:
+            session = next((s for s in self.sessions.values() if s.parent is None
+                            and s.agent == agent and s.session_id in ids), None)
+            if session is None:
+                return {"ok": False, "error": "Axor has not seen this session make a call "
+                                              "on the laptop — nothing to do"}
+            return {**said, **self._device_act(session, act, command, label, ask)}
+
+    def _device_act(self, session: _Session, act: str, command: dict, label: str,
+                    ask: int | None) -> dict:
+        node = session.node_id
+        if act == "allow_once":
+            return self._device_allow(session, command, label, ask)
+        if act in ("pause", "resume", "stop"):
+            if self.device_holds.get(node) == "stopped":
+                return {"ok": False, "node_id": node, "error": "the agent was stopped — "
+                                                               "a stop stands"}
+            if act == "resume":
+                self.device_holds.pop(node, None)
+            else:
+                self.device_holds[node] = "paused" if act == "pause" else "stopped"
+            return {"ok": True, "node_id": node, "state": self.device_holds.get(node, "running")}
+        if act == "cap":
+            more = command.get("more")
+            if not isinstance(more, int) or isinstance(more, bool) or not 0 < more <= 100_000:
+                return {"ok": False, "error": "a calls limit is 1 to 100000 more calls"}
+            cap = session.calls + more
+            old = self.device_caps.get(node)
+            self.device_caps[node] = cap if old is None else min(cap, old)
+            return {"ok": True, "node_id": node, "cap": self.device_caps[node],
+                    "calls": session.calls}
+        if act == "uncap":
+            self.device_caps.pop(node, None)
+            return {"ok": True, "node_id": node, "cap": None, "calls": session.calls}
+        return {"ok": False, "error": "a paired device asks allow_once, hold (paused, running, "
+                                      "stopped) or cap here"}
+
+    def _device_allow(self, session: _Session, message: dict, label: str,
+                      ask_id: int | None) -> dict:
+        """Let exactly one refused call through, once: the call must be one
+        this session (or a subagent of it) was refused and asked about, by its
+        tool, its arguments' hash AND the command the person was shown — so a
+        plane that showed them one call cannot get another let through."""
+        tool, key = str(message.get("tool") or ""), str(message.get("args_hash") or "")
+        detail = str(message.get("detail") or "")
+        for s in (session, *(x for x in self.sessions.values() if x.parent is session)):
+            asked = s.asked.get(key)
+            if asked is not None and asked[0] == tool and asked[2] == detail:
+                break
+        else:
+            return {"ok": False, "node_id": session.node_id,
+                    "error": "no refused call like this waits in that session on the "
+                             "laptop — nothing was let through"}
+        from datetime import UTC, datetime, timedelta
+
+        expires = (datetime.now(UTC) + timedelta(seconds=DEVICE_ALLOW_S)).isoformat()
+        if ask_id is not None:
+            # one ask is answered once, whichever way the answer came
+            if (s.node_id, ask_id) in self._allows_seen:
+                return {"ok": False, "node_id": s.node_id,
+                        "error": "that allow was taken already — it lets one call through"}
+            self._allows_seen.add((s.node_id, ask_id))
+        s.allowances[key] = {"kind": "allow_once", "node_id": s.node_id, "tool": tool,
+                             "args_hash": key, "rule": asked[1], "expires_ts": expires,
+                             "ask_id": ask_id if ask_id is not None else -1}
+        del s.asked[key]
+        s.device_lines.append((
+            f"- allowed once from {label} — repeat exactly the call that was refused"
+            f"{f' ({detail[:300]})' if detail else ''} now; it passes once",
+            f"allowed once from {label}: {detail[:300]}"))
+        return {"ok": True, "node_id": s.node_id}
+
     def posture(self, session: _Session) -> tuple[str, str]:
         """(``running`` | ``paused`` | ``stopped``, by whom) — the session's own
         command, its tree's, or the team's brake an admin pulled. A subagent is
@@ -953,13 +1085,18 @@ class Sidecar:
     def _posture_of(self, session: _Session) -> tuple[str, str]:
         link = session.link
         own = link.posture() if link is not None else "running"
+        device = self.device_holds.get(session.node_id)
         if own == "stopped" or self.held.get(session.node_id) == "stopped":
             return "stopped", "own" if own == "stopped" else "tree"
+        if device == "stopped":
+            return "stopped", "device"
         brake = self._brake(link)
         if own == "paused":
             return "paused", "own"
         if self.held.get(session.node_id) == "paused":
             return "paused", "tree"
+        if device == "paused":
+            return "paused", "device"
         if brake:
             return "paused", "brake"
         return "running", ""
@@ -1114,7 +1251,9 @@ class Sidecar:
                               "Plane — make no more calls; report what you have found so far",
                               "capability", "stopped", halt=False)
         if state == "stopped":
-            return self._deny(session, event, "this agent was stopped from the Control Plane"
+            return self._deny(session, event, ("this agent was stopped from its developer's "
+                                               "paired device" if by == "device" else
+                                               "this agent was stopped from the Control Plane")
                               + (" (its tree was stopped)" if by == "tree" else "")
                               + (" (the session that started it was stopped)"
                                  if by == "parent" else "")
@@ -1124,16 +1263,21 @@ class Sidecar:
                    "brake": "your team's admin paused every agent from the Control Plane",
                    "parent": "the session that started this subagent is paused from the "
                              "Control Plane",
+                   "device": "its developer paused this agent from their paired device",
                    }.get(by, "this agent is paused from the Control Plane")
             return self._deny(session, event, f"{who} — wait until it is resumed, then "
                               "try the call again", "capability", "paused")
-        if link is not None:
-            cap = link.budget_cap_calls()
-            if cap is not None and session.calls >= cap:
-                return self._deny(session, event,
-                                  f"the call budget set from the Control Plane ({cap}) "
-                                  "is spent — stop here and say what is left to do",
-                                  "budget", "budget")
+        cap = link.budget_cap_calls() if link is not None else None
+        mine = self.device_caps.get(session.node_id)
+        if mine is not None and (cap is None or mine < cap):
+            cap, where = mine, "from its developer's paired device"
+        else:
+            where = "from the Control Plane"
+        if cap is not None and session.calls >= cap:
+            return self._deny(session, event,
+                              f"the call budget set {where} ({cap}) "
+                              "is spent — stop here and say what is left to do",
+                              "budget", "budget")
         pair = pair_tool(event.tool)
         if pair is not None:
             # the agent writes to a peer's agent: the MCP server will ask for
@@ -1627,6 +1771,37 @@ class Sidecar:
         self.sessions.clear()
 
 
+def _open_device_command(message: dict) -> tuple[dict, Any, int] | str:
+    """``(command, device, counter)`` of a paired device's sealed command, or
+    why not: opened with this laptop's key (never made here — a laptop with
+    none has paired nothing), sealed by a device paired now with the right to
+    it, and the newest frame that device sent (the host took its counter
+    before handing it here: an older one is a replay)."""
+    from axor_wrap.remote import devices as devices_mod
+    from axor_wrap.remote import e2e
+
+    envelope, machine = message.get("sealed"), str(message.get("machine") or "")
+    if not isinstance(envelope, dict) or not machine:
+        return "a paired device's sealed command is needed here"
+    device = devices_mod.Devices().load().get(str(envelope.get("from") or ""))
+    if device is None:
+        return "that device is not paired with this laptop"
+    host_key = devices_mod.HostKey()
+    try:
+        n = int(envelope["n"])
+        if not host_key.path.exists():
+            raise ValueError("this laptop has no key")
+        key = e2e.pair_key(e2e.shared_secret(host_key.private(), device.pub), machine, device.id)
+        command = e2e.open_sealed(key, e2e.D2H, machine, device.id, envelope)
+    except (e2e.E2EError, KeyError, TypeError, ValueError, RuntimeError, OSError, ImportError):
+        return "the command does not open with this laptop's key — nothing was done"
+    if n != device.last_n:
+        return "an old command, sent again — nothing was done"
+    if not isinstance(command, dict) or not device.may(str(command.get("type") or "")):
+        return "this device may not do that here — pair it again with control"
+    return command, device, n
+
+
 # ── the socket server ─────────────────────────────────────────────────────────
 
 async def serve(root: str, path: str, *, idle: float | None = None) -> None:
@@ -1642,6 +1817,8 @@ async def serve(root: str, path: str, *, idle: float | None = None) -> None:
                 answer = await asyncio.to_thread(
                     sidecar.pair_call, str(message.get("tool", "")),
                     dict(message.get("args") or {}))
+            elif message.get("op") == "device":
+                answer = await asyncio.to_thread(sidecar.device, message)
             elif message.get("op") == "hold":
                 answer = sidecar.hold([str(n) for n in message.get("node_ids") or []],
                                       str(message.get("state", "running")))

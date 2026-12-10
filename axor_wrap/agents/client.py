@@ -19,7 +19,7 @@ from pathlib import Path
 
 from axor_wrap import issued
 from axor_wrap.agents.events import HookEvent, parse_event, render_decision
-from axor_wrap.agents.sidecar import Sidecar, dial, socket_path
+from axor_wrap.agents.sidecar import ENV_SOCKET, Sidecar, dial, socket_path
 from axor_wrap.windows import spawn_detached
 
 ENV_FAIL_CLOSED = "AXOR_FAIL_CLOSED"
@@ -126,6 +126,29 @@ def hold(root: str, node_ids: list[str], state: str) -> dict:
                                             "state": state}, 10.0)
     except (OSError, ValueError):
         return {"held": {}}
+
+
+def device(cwd: str, message: dict) -> dict:
+    """What a device paired with this laptop asked of a session in ``cwd``,
+    for its workspace's sidecar (see Sidecar.device). Raises OSError when no
+    sidecar answers there: the session's agent made no call through Axor yet.
+
+    The laptop's daemon may not see the runtime folder the agent's terminal
+    does (a service without XDG_RUNTIME_DIR, or the other way round): the
+    other usual place is tried too."""
+    root = workspace_root(cwd)
+    paths = [socket_path(root)]
+    if not os.environ.get(ENV_SOCKET) and os.name != "nt":
+        import tempfile
+
+        name = Path(paths[0]).name
+        folder = Path(paths[0]).parent.name
+        paths += [str(Path(base) / folder / name)
+                  for base in (f"/run/user/{os.getuid()}", tempfile.gettempdir())]
+    for path in dict.fromkeys(paths):
+        if os.path.exists(path):
+            return _request(path, {"op": "device", **message}, 10.0)
+    raise FileNotFoundError(paths[0])
 
 
 def decide(event: HookEvent, *, autostart: bool = True, timeout: float = 30.0) -> dict:
