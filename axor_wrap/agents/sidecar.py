@@ -26,7 +26,6 @@ import os
 import re
 import secrets
 import socket
-import tempfile
 import threading
 import time
 from collections.abc import Callable
@@ -37,7 +36,7 @@ from typing import Any
 from axor_wrap.agents import checks, rules, taxonomy, team_skills
 from axor_wrap.agents.repo import repo_identity
 from axor_wrap.agents.events import CLAUDE_LIKE, HookEvent
-from axor_wrap.windows import IS_WINDOWS, host_slug, protect, user_tag
+from axor_wrap.windows import IS_WINDOWS, host_slug, protect, runtime_dir, user_tag
 
 _log = logging.getLogger("axor.wrap.agents.sidecar")
 
@@ -106,7 +105,7 @@ def socket_path(root: str) -> str:
     explicit = os.environ.get(ENV_SOCKET)
     if explicit:
         return explicit
-    base = os.environ.get("XDG_RUNTIME_DIR") or tempfile.gettempdir()
+    base = runtime_dir()
     directory = Path(base) / f"axor-{user_tag()}"
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
     digest = hashlib.sha256(os.path.realpath(root).encode()).hexdigest()[:16]
