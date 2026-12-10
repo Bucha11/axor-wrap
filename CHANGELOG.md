@@ -4,6 +4,12 @@
 
 ### Fixed
 
+- **Hooks no longer fail when `XDG_RUNTIME_DIR` names a folder that is not there.** WSL (or any Linux whose user manager has not started yet) sets it to `/run/user/<uid>` before that folder exists; every hook then failed with "Permission denied" creating the sidecar's socket folder. A runtime folder that is missing or not ours to write is passed over for the temp folder, for the sidecar's socket and the wrapper's pty sockets alike.
+
+## Unreleased
+
+### Fixed
+
 - **Resume with WezTerm closed opens WezTerm.** The session's terminal was WezTerm, and with no WezTerm running `wezterm cli spawn` could not connect: the phone showed its raw error. WezTerm is now started (`wezterm start`) with the agent inside `axor-wrap session`, so the phone types into it as before. Any other `wezterm cli` call with no WezTerm running says "WezTerm is not running on this computer — open it, then try again" instead of its stderr.
 - **A pasted first prompt makes a readable topic.** A client that wraps what it pastes in `<pasted_content …>` left the tag as the session's topic; markup is left out of a topic now, its text kept.
 
