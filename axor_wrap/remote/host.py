@@ -35,6 +35,7 @@ from axor_wrap.remote import devices as devices_mod
 from axor_wrap.remote import changes as changes_mod
 from axor_wrap.remote import e2e, past, profiles, prompts, providers, registry, spawn, terminal
 from axor_wrap.remote import transcript as transcript_mod
+from axor_wrap.remote import uploads as uploads_mod
 from axor_wrap.remote.transcript import Reader
 from axor_wrap.windows import host_name, machine_traits
 
@@ -154,6 +155,8 @@ class Host:
         self._holders: dict[str, float] = {}
         # what each session's pane asks its person now (prompts.build), as sent
         self.prompts: dict[str, dict[str, Any]] = {}
+        # files a paired device attaches to a message, as their pieces arrive
+        self.uploads = uploads_mod.Uploads(clock)
         self._sleep: Callable[[float], None] = time.sleep
         self._local_minutes: Callable[[], int] = lambda: (
             time.localtime().tm_hour * 60 + time.localtime().tm_min)
@@ -605,12 +608,13 @@ class Host:
         """Carry out one command; the result frame for the plane."""
         seq = command.get("seq", 0)
         try:
-            self._do(command)
+            more = self._do(command)
         except (terminal.TerminalError, ValueError, KeyError, StopIteration) as exc:
             return {"type": "result", "ref": seq, "ok": False, "error": str(exc)[:500]}
-        return {"type": "result", "ref": seq, "ok": True, "error": None}
+        return {"type": "result", "ref": seq, "ok": True, "error": None, **(more or {})}
 
-    def _do(self, command: dict[str, Any]) -> None:
+    def _do(self, command: dict[str, Any]) -> dict[str, Any] | None:
+        """Carry out one command; for a message with files, what was typed."""
         kind = command.get("type")
         if kind == "spawn":
             self._spawn(command)
@@ -632,6 +636,9 @@ class Host:
             return
         if pane is None or session is None or session["profile"] is None:
             raise ValueError("this session cannot be typed into from here")
+        if kind == "upload":
+            self.uploads.piece(sid, command)
+            return None
         backend = self._backend(pane)
         if kind in ("text", "keys", "answer") and not self._agent_runs(backend, pane):
             # the agent died without a SessionEnd hook, or the pane id went to
@@ -641,9 +648,16 @@ class Host:
                 self.panes.pop(sid, None)
             raise ValueError("the agent no longer runs in that terminal — nothing was typed")
         if kind == "text":
-            backend.send_text(pane, str(command.get("text") or ""))
+            text = str(command.get("text") or "")
+            files = command.get("files")
+            if files:
+                # the files' paths after the text: the agent reads them from there
+                text = uploads_mod.typed(text, self.uploads.take(sid, files))
+            backend.send_text(pane, text)
             if command.get("submit", True):
                 backend.send_keys(pane, ["enter"])
+            # what the transcript will show, so the phone knows its message there
+            return {"typed": text} if files else None
         elif kind == "keys":
             keys = [k for k in command.get("keys") or [] if k in terminal.KEY_BYTES]
             if not keys:

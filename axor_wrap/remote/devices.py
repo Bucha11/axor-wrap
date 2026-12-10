@@ -111,7 +111,7 @@ class Device:
     def may(self, command: str) -> bool:
         if command in ("sync", "history", "screen", "changes"):
             return True
-        if command in ("text", "keys", "answer", "commit", "pr", "git_identity", "branch", "pull",
+        if command in ("text", "upload", "keys", "answer", "commit", "pr", "git_identity", "branch", "pull",
                        "rename", "delete",
                        # a session's agent itself: allow a refused call once, pause,
                        # resume, stop, a calls limit (host.py's _govern)
