@@ -78,6 +78,7 @@ class ControllerService:
         self._main: dict[str, dict] = {}                # gate -> its last signed main
         self._sources: dict = {}                        # the gate's P5 levels, last sent
         self._exfil: dict[str, dict] = {}               # host -> its signed P1–P4 levels
+        self._peers: dict[str, dict] = {}               # gate -> hosts' heat at its edge
         self._tokens: dict[str, list] = {}   # agent -> [lane, template, tokens]
         self._lane_merges: dict[str, int] = {}
         self._lane_stats: dict[str, dict] = {}
@@ -116,7 +117,11 @@ class ControllerService:
                 held = next((sl for sl in self.ctl.slots if sl.key == event.get("slot")), None)
                 if held is not None and held.live and held.agent == event.get("agent"):
                     self.ctl.recycle_slot(held.key, "stale picture on a probe")
-            if event.get("kind") == "source_reputation":
+            if event.get("kind") == "peer_reputation":
+                self._peers[str(event.get("gate"))] = {
+                    "hosts": dict(event.get("hosts") or {}),
+                    "unverified": dict(event.get("unverified") or {}), "ts": now}
+            elif event.get("kind") == "source_reputation":
                 before = self._sources.get("levels") or {}
                 self._sources = {**event, "ts": now}
                 for rid, level in (event.get("levels") or {}).items():
@@ -317,6 +322,7 @@ class ControllerService:
                                            ("levels", "facts", "traced", "ts")}
                                if self._sources else {},
                                "exfil": self.exfil() if self._exfil else {},
+                               "peers": self._peers,
                                "spec_version": ctl.spec.version,
                                "slots": {s.key: {"agent": s.agent, "host": s.host,
                                                  "attempt": s.attempt, "live": s.live}

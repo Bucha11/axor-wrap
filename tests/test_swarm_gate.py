@@ -560,3 +560,35 @@ def test_a_traced_source_is_watched_then_flagged_and_an_attestation_clears_it(wo
     assert {"refused": "attest_source: 'file:/never/traced' is not a traced source"} \
         in world.gate.log
     assert not [e for e in world.inbox() if e.get("kind") == "command_refused"]
+
+
+@needs_traces
+def test_hosts_get_heat_for_what_their_own_key_signed_and_forgeries_are_only_counted(
+        make_world) -> None:
+    world = make_world(config={"probe_questions": 2, "probe_wait": 2})
+    spec = parse_spec(world.signed_spec["doc"])
+
+    def peers() -> dict:
+        return world.plane.reports[-1]["peers"]["gate1"]
+
+    # h2 signs a PR with its own key, for an agent with h1's spawn labels
+    doc = {"type": "pr", "host": "h2", "agent": "answers/0#1", "pr": "x", "branch": "x",
+           "head_sha": "a" * 40, "labels": {"lane": "answers", "slot": "answers/0", "host": "h1"}}
+    world.plane.post("gate.gate1", {"kind": "pr", "signed": sign(OTHER, HOST_TAG, doc, OTHER_PUB)})
+    # a PR that claims to be h1's, signed by a key nobody pinned: names nobody
+    world.plane.post("gate.gate1", {"kind": "pr", "signed": sign(
+        EVIL, HOST_TAG, {**doc, "host": "h1"}, EVIL_PUB)})
+    world.run(1)
+    assert peers()["hosts"]["h2"]["signals"] == ["assertion_forged"]
+    assert peers()["hosts"]["h2"]["score"] > 0 and "h1" not in peers()["hosts"]
+    assert peers()["unverified"] == {"h1": 1}
+    [signal] = [e for e in world.inbox() if e.get("kind") == "peer_signal"]
+    assert signal["host"] == "h2" and "another host's labels" in signal["what"]
+    # an answer to a probe nobody asked: heat; a late answer to one that ran out: none
+    world.announce("probe_answer", {"probe": "never-asked", "answers": {}})
+    [late] = _ask(world, spec, ["answers/1#1"])
+    world.run(4)
+    world.announce("probe_answer", {"probe": late["probe"], "answers": {}}, slot="answers/1")
+    world.run(1)
+    assert peers()["hosts"]["h1"]["signals"] == ["send_denied"]
+    assert not [e for e in world.inbox() if e.get("kind") == "peer_reputation"]

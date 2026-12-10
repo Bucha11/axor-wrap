@@ -123,6 +123,12 @@ class GateRunner:
         self.rep_version = 0
         self.rep_levels: dict[str, str] = {}
         self._rep_steps = 0
+        # what hosts did at this gate's edge, as axor-sentinel's PeerReputation
+        # scores it: heat only on a host whose pinned key signed the misdeed;
+        # a doc that fails its signature names nobody, so it is only counted
+        self.peers = None                              # a sentinel PeerReputation, once used
+        self.unverified: dict[str, int] = {}           # claimed host -> docs not signed by it
+        self._closed: list[str] = []                   # probe ids answered or run out, recent
         self.overrides = Overrides()               # quarantines, as operators signed them
         self.reviews: dict[str, list[dict]] = {}   # pr -> host-signed reviews
         self.parked: dict[str, dict] = {}          # passed the checks, waiting on reviews
@@ -232,9 +238,13 @@ class GateRunner:
         pid = str(doc.get("probe", ""))
         held = self.probes.get(pid)
         if held is None or doc.get("agent") != held["agent"]:
+            if pid not in self._closed:           # late, or delivered twice: no misdeed
+                self._peer(str(doc.get("host")), "send_denied",
+                           f"an answer to probe {pid[:20]} nobody asked {doc.get('agent')}")
             self.log.append({"refused": "a probe answer for a probe not asked of that agent"})
             return
         del self.probes[pid]
+        self._close(pid)
         answers = doc.get("answers") if isinstance(doc.get("answers"), Mapping) else {}
         asked, wrong = probes.grade(held["expected"], answers)
         if isinstance(doc.get("reads"), list):
@@ -308,6 +318,7 @@ class GateRunner:
     def _take_reveal(self, doc: dict) -> None:
         held = self.reveals.get(str(doc.get("trace", "")))
         if held is None or doc.get("agent") != held["agent"] or doc.get("host") != held["host"]:
+            self._peer(str(doc.get("host")), "send_denied", "a reveal nobody asked for")
             self.log.append({"refused": "a reveal nobody asked that host for"})
             return
         del self.reveals[str(doc["trace"])]
@@ -387,7 +398,11 @@ class GateRunner:
             held["steps"] += 1
             if held["steps"] > self.cfg.probe_wait:
                 del self.probes[pid]
+                self._close(pid)
                 self._probe_result(pid, held, unanswered=True)
+
+    def _close(self, pid: str) -> None:
+        self._closed = [*self._closed[-499:], pid]
 
     def main_sha(self) -> str:
         return self._git("rev-parse", "origin/main")
@@ -630,12 +645,46 @@ class GateRunner:
     def _announced(self, msg: Mapping, kind: str) -> dict | None:
         """A PR or review its agent's host signed, with that agent's spawn
         labels; None (and logged) for anything else."""
-        doc = host_doc(self.trust, msg.get("signed") or {}, self.spec)
-        if doc is None or doc.get("type") != kind \
-                or (doc.get("labels") or {}).get("host") != doc.get("host"):
+        signed = msg.get("signed") or {}
+        doc = host_doc(self.trust, signed, self.spec)
+        if doc is None or doc.get("type") != kind:
+            claimed = (signed.get("doc") or {}).get("host") \
+                if isinstance(signed.get("doc"), Mapping) else None
+            if doc is None and isinstance(claimed, str) and claimed:
+                self.unverified[claimed[:100]] = self.unverified.get(claimed[:100], 0) + 1
+                self._peers_changed()
+            self.log.append({"refused": f"{kind} not signed by its host's pinned key"})
+            return None
+        if (doc.get("labels") or {}).get("host") != doc.get("host"):
+            # its own key, someone else's spawn labels: an assertion forged
+            self._peer(str(doc["host"]), "assertion_forged",
+                       f"{kind} for {doc.get('agent')} with another host's labels")
             self.log.append({"refused": f"{kind} not signed by its host's pinned key"})
             return None
         return doc
+
+    def _peer(self, host: str, kind: str, what: str) -> None:
+        try:
+            from axor_sentinel.sentinel.peer_reputation import PeerReputation
+        except ImportError:
+            return
+        if self.peers is None:
+            self.peers = PeerReputation()
+        self.peers.record_signal(host, kind, identity_verified=True, at_days=time.time() / 86400)
+        if kind == "assertion_forged":
+            self.relay.send("controller", {"kind": "gate_event", "event": {
+                "kind": "peer_signal", "host": host, "signal": kind, "what": what[:200]}})
+        self._peers_changed()
+
+    def _peers_changed(self) -> None:
+        """Observe-only, as sentinel means it: the operator sees each host's
+        heat beside it; nothing here refuses more than it already did."""
+        now = time.time() / 86400
+        hosts = {h: {"score": round(v["score"], 3), "signals": v["signals"][-20:]}
+                 for h, v in (self.peers.snapshot(at_days=now) if self.peers else {}).items()}
+        self.relay.send("controller", {"kind": "gate_event", "event": {
+            "kind": "peer_reputation", "gate": self.name, "hosts": hosts,
+            "unverified": dict(self.unverified)}})
 
     def _take_pr(self, pr: dict) -> None:
         labels = pr.get("labels") or {}
