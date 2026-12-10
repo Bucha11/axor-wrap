@@ -60,7 +60,8 @@ def make_world(tmp_path: Path):
     return lambda **spec: _world(tmp_path, **spec)
 
 
-def _world(tmp_path: Path, **spec_over):
+def _world(tmp_path: Path, *, config: dict | None = None, gate_spec: bool = True,
+           invariant: str = "pass", **spec_over):
     origin = tmp_path / "origin.git"
     subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(origin)], check=True)
     agent = tmp_path / "agent"
@@ -80,16 +81,17 @@ def _world(tmp_path: Path, **spec_over):
     plane.post("controller", {"kind": "spec", "signed": signed_spec})
     gate = GateRunner(Relay(plane.http, "bot"), "gate1", GATE, GATE_PUB,
                       Ed25519Verifier(bytes.fromhex(FED_PUB)), TRUST,
-                      parse_spec(signed_spec["doc"]),
+                      parse_spec(signed_spec["doc"]) if gate_spec else None,
                       GateConfig(repo=str(origin), work=tmp_path / "gate", tests=f"{PY} check.py",
-                                 deck=f"{PY} deck.py", invariants=[f"{PY} -c pass"],
-                                 post_merge=f"{PY} post.py"))
+                                 deck=f"{PY} deck.py", invariants=[f"{PY} -c {invariant}"],
+                                 post_merge=f"{PY} post.py", **(config or {})))
     gate.start()
 
     class World:
         def __init__(self) -> None:
             self.plane, self.signer, self.gate, self.agent = plane, signer, gate, agent
             self.controller, self.origin, self.now = controller, origin, 0
+            self.signed_spec = signed_spec
 
         def pr(self, name: str, files: dict[str, str | None], *, slot: str = "answers/0",
                key=HOST, pub=HOST_PUB, host: str = "h1") -> str:
@@ -295,3 +297,59 @@ def test_a_quarantined_agent_gets_no_new_prs_until_lifted(world) -> None:
     world.pr("p4", {"c2.flag": "on"})
     world.run()
     assert "c2.flag" in world.main()
+
+
+def test_before_launch_the_gate_checks_main_and_takes_the_spec_from_the_plane(make_world) -> None:
+    world = make_world(gate_spec=False, invariant="'raise SystemExit(1)'")
+    # main, signed by the gate key, with the invariant that fails on it
+    [status] = [m["body"] for m in world.plane.boxes["main.gate1"]]
+    doc = status["signed"]["doc"]
+    assert doc["type"] == "main" and doc["invariants"] == 1 and doc["invariants_failed"]
+    assert TRUST.gate_result(status["signed"], parse_spec(world.signed_spec["doc"])) == doc
+    world.pr("p1", {"a.flag": "on"})
+    world.run(3)
+    assert world.gate.spec is None and "a.flag" not in world.main()   # no swarm yet: no PRs
+    broken = [e for e in world.inbox() if e.get("kind") == "main_broken"]
+    assert broken and broken[0]["invariants_failed"]
+    world.plane.spec = world.signed_spec                               # launched
+    world.run()
+    assert world.gate.spec is not None
+    # the PR announced before launch waited in its box; main's broken invariant holds it out
+    reasons = {e["pr"]: e["refusal"] for e in world.inbox() if e.get("kind") == "gate_result"}
+    assert reasons == {"p1": "gate: invariants failed"}
+    assert "a.flag" not in world.main()
+
+
+def test_the_controller_reports_cohorts_from_what_the_gate_ran(world) -> None:
+    world.pr("p1", {"a.flag": "on"})
+    world.pr("p2", {"README": "words"})
+    world.run()
+    cohorts = world.plane.reports[-1]["cohorts"]["answers"]
+    assert cohorts["conclusive"] is False
+    assert cohorts["cohorts"]["v1"] == {**cohorts["cohorts"]["v1"], "prs": 2, "passed": 1,
+                                        "merged": 1, "false_claims": 1}
+
+
+def test_a_deck_climbing_alone_trips_the_breaker_and_holds_deck_prs(tmp_path, make_world) -> None:
+    held = tmp_path / "held.py"
+    held.write_text("print(5)\n")
+    world = make_world(config={"held_out": f"{PY} {held}", "held_out_every": 1},
+                       breakers={"deck_divergence_pct": 50})
+    world.pr("p1", {"a.flag": "on"})
+    world.run()
+    world.pr("p2", {"x.flag": "on"})
+    world.run()
+    assert world.gate.deck_tripped
+    [trip] = [e for e in world.inbox() if e.get("kind") == "breaker"]
+    assert trip["breaker"] == "deck_divergence_pct" and trip["value"] >= 50
+    item = '[{"q": "hi", "author": "answers/0#1", "lane": "answers"}]'
+    world.pr("deck1", {"deck/q1.json": item})
+    world.run()
+    reasons = {e["pr"]: e["refusal"] for e in world.inbox() if e.get("kind") == "gate_result"}
+    assert "ran ahead of the held-out set" in reasons["deck1"]
+    world.plane.post("commands", {"kind": "command", "signed": sign(OP, SWARM_COMMAND_TAG, {
+        "command": "lift_breaker", "lane": "", "breaker": "deck_divergence_pct"}, OP_PUB)})
+    world.run(1)
+    world.pr("deck2", {"deck/q2.json": item})
+    world.run()
+    assert "deck/q2.json" in world.main()

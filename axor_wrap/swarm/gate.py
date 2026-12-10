@@ -44,6 +44,7 @@ from axor_core.kernel.swarm import (
     Overrides,
     SwarmSpec,
     apply_command,
+    deck_divergence,
     gate_refusal,
     review_count,
 )
@@ -72,6 +73,7 @@ class GateConfig:
     beats: str = "strict"                      # strict: > main; else >=
     timeout: float = 1800.0
     wait_steps: int = 30                       # steps to wait for a merge order
+    divergence_window: int = 5                 # milestones compared for deck divergence
 
 
 def _say(text: str) -> None:
@@ -80,10 +82,15 @@ def _say(text: str) -> None:
 
 class GateRunner:
     def __init__(self, relay: Relay, name: str, key: Signer, pubkey: str,
-                 federation: Verifier, trust: SwarmTrust, spec: SwarmSpec,
+                 federation: Verifier, trust: SwarmTrust, spec: SwarmSpec | None,
                  config: GateConfig) -> None:
         self.relay, self.name, self.key, self.pubkey = relay, name, key, pubkey
+        # without a spec (before launch) the gate only checks and reports main;
+        # it takes the operator-signed spec, and every newer version, from the plane
         self.trust, self.spec = trust, spec
+        self._invariants: dict[str, list[dict]] = {}   # sha -> invariant results
+        self.milestones: list[tuple[int, int]] = []    # (deck on main, held-out score)
+        self.deck_tripped = False
         self.overrides = Overrides()               # quarantines, as operators signed them
         self.reviews: dict[str, list[dict]] = {}   # pr -> host-signed reviews
         self.parked: dict[str, dict] = {}          # passed the checks, waiting on reviews
@@ -169,7 +176,8 @@ class GateRunner:
         labels = dict(pr.get("labels") or {})
         doc: dict = {"type": "result", "gate": self.name, "pr": str(pr.get("pr")),
                      "base_sha": base, "lane": str(labels.get("lane", "")),
-                     "agent": str(pr.get("agent", ""))}
+                     "agent": str(pr.get("agent", "")),
+                     "template": str(labels.get("template", ""))}
         branch, head = str(pr.get("branch", "")), str(pr.get("head_sha", ""))
 
         def refuse(reason: str) -> dict:
@@ -203,8 +211,11 @@ class GateRunner:
             mode=lane.review if lane else "any")
         if changes:
             return refuse("gate: a reviewer asked for changes")
-        result = {"invariants_ok": all(self._run(c, after)[0] for c in self.cfg.invariants),
+        result = {"invariants_ok": all(c["ok"] for c in self.invariants_at(after)),
                   "reviews": approvals, "reviews_required": self.spec.reviews_required}
+        if deck and len(deck) == len(paths) and self.deck_tripped:
+            return refuse("gate: the deck ran ahead of the held-out set — deck changes "
+                          "wait until an operator lifts the breaker")
         if deck and len(deck) == len(paths):
             removed, labelled = self._deck_items(base, after, deck)
             result.update(deck_removed=removed, authors_labelled=labelled)
@@ -236,11 +247,27 @@ class GateRunner:
             ok = False
         return dict(doc) if ok and doc.get("order") == "merge" else None
 
+    def invariants_at(self, sha: str) -> list[dict]:
+        if sha not in self._invariants:
+            self._invariants[sha] = [{"command": c, "ok": self._run(c, sha)[0]}
+                                     for c in self.cfg.invariants]
+        return self._invariants[sha]
+
     def _announce_main(self, sha: str) -> None:
+        """Sign what main is now and whether its invariants hold — for the
+        signer (its "current main"), the plane's pre-launch check (``main.<gate>``)
+        and the operator's inbox when they do not."""
         self.main_seq += 1
-        signed = sign(self.key, GATE_TAG, {"type": "main", "main_sha": sha, "seq": self.main_seq,
-                                           "gate": self.name}, self.pubkey)
+        checks = self.invariants_at(sha)
+        failed = [c["command"] for c in checks if not c["ok"]]
+        doc = {"type": "main", "main_sha": sha, "seq": self.main_seq, "gate": self.name,
+               "invariants": len(checks), "invariants_failed": failed}
+        signed = sign(self.key, GATE_TAG, doc, self.pubkey)
         self.relay.send("signer", {"kind": "gate_main", "signed": signed})
+        self.relay.send(f"main.{self.name}", {"kind": "main", "signed": signed})
+        self.relay.send("controller", {"kind": "gate_event", "event": {
+            "kind": "main", "gate": self.name, "sha": sha, "invariants": len(checks),
+            "invariants_failed": failed}})
 
     def merge(self, order: Mapping) -> str | None:
         """Push the gated commit to main. None, or why not."""
@@ -257,6 +284,9 @@ class GateRunner:
         self.merges += 1
         self._announce_main(sha)
         self.log.append({"merged": waiting["pr"], "sha": sha})
+        self.relay.send("controller", {"kind": "gate_event", "event": {
+            "kind": "merged", "pr": waiting["pr"], "sha": sha, "lane": waiting.get("lane"),
+            "agent": waiting.get("agent"), "template": waiting.get("template")}})
         if self.cfg.post_merge and not self._run(self.cfg.post_merge, sha)[0]:
             self.halted = True
             self.relay.send("controller", {"kind": "gate_event", "event": {
@@ -264,12 +294,35 @@ class GateRunner:
                 "restores": waiting["base_sha"],
                 "reason": "post-merge check failed: the merge queue is halted"}})
         if self.cfg.held_out and self.merges % self.cfg.held_out_every == 0:
-            ok, out = self._run(self.cfg.held_out, sha)
-            # the score goes to the operator's inbox — never to the swarm
-            self.relay.send("controller", {"kind": "gate_event", "event": {
-                "kind": "milestone", "sha": sha, "passed": ok,
-                "score": out.strip().splitlines()[-1][:40] if out.strip() else ""}})
+            self._milestone(sha)
         return None
+
+    def _milestone(self, sha: str) -> None:
+        """The held-out run. Its score goes to the operator's inbox — never to
+        the swarm; next to the deck's score on the same main it tells whether
+        the deck is climbing on its own (M8)."""
+        assert self.cfg.held_out is not None
+        ok, out = self._run(self.cfg.held_out, sha)
+        last = out.strip().splitlines()[-1][:40] if out.strip() else ""
+        deck = self._score(sha)
+        event: dict = {"kind": "milestone", "sha": sha, "passed": ok, "score": last,
+                       "deck": deck}
+        try:
+            held = int(last)
+        except ValueError:
+            held = None
+        if ok and deck is not None and held is not None:
+            self.milestones.append((deck, held))
+            window = self.milestones[-self.cfg.divergence_window:]
+            gap = deck_divergence(window)
+            event["divergence_pct"] = gap
+            limit = self.spec.breakers.get("deck_divergence_pct") if self.spec else None
+            if gap is not None and limit is not None and gap >= limit and not self.deck_tripped:
+                self.deck_tripped = True
+                self.relay.send("controller", {"kind": "gate_event", "event": {
+                    "kind": "breaker", "lane": "", "breaker": "deck_divergence_pct",
+                    "value": gap, "threshold": limit}})
+        self.relay.send("controller", {"kind": "gate_event", "event": event})
 
     def revert(self, sha: str) -> str | None:
         """An operator's signed revert of a merge: a new commit on main undoing
@@ -329,7 +382,26 @@ class GateRunner:
         if changes or approvals >= self.spec.reviews_required:
             self.queue.insert(0, self.parked.pop(pr))     # gated again, now with reviews
 
+    def _refresh_spec(self) -> None:
+        try:
+            signed = self.relay.spec()
+        except Exception:  # noqa: BLE001 - no swarm yet, or the plane is down
+            return
+        spec = self.trust.spec(signed) if isinstance(signed, Mapping) else None
+        if spec is None or (self.spec is not None and spec.version <= self.spec.version):
+            return
+        if self.spec is not None and spec.swarm != self.spec.swarm:
+            return
+        if self.name not in spec.gate_pool:
+            _say(f"spec v{spec.version} does not name {self.name} in its gate_pool")
+            return
+        self.spec = spec
+        _say(f"spec v{spec.version}")
+
     def step(self) -> None:
+        self._refresh_spec()
+        if self.spec is None:
+            return                     # before launch: main is checked and announced, no PRs
         for msg in self.relay.receive(f"gate.{self.name}"):
             kind = msg.get("kind")
             if kind in ("pr", "review"):
@@ -356,6 +428,10 @@ class GateRunner:
                 self.halted = True
             elif cmd.get("command") == "lift_breaker" and cmd.get("breaker") == "merge_queue":
                 self.halted = False
+            elif cmd.get("command") == "lift_breaker" \
+                    and cmd.get("breaker") == "deck_divergence_pct":
+                self.deck_tripped = False
+                self.milestones = self.milestones[-1:]   # compared afresh from here
             elif cmd.get("command") in ("quarantine", "resume"):
                 self.overrides, _ = apply_command(self.spec, self.overrides, cmd)
             elif cmd.get("command") == "revert":
@@ -390,7 +466,7 @@ class GateRunner:
         self.relay.send("signer", {"kind": "gate_result", "signed": signed})
         self.relay.send("controller", {"kind": "gate_event", "event": {
             "kind": "gate_result", **{k: doc.get(k) for k in (
-                "pr", "lane", "agent", "verdict", "refusal", "base_sha")}}})
+                "pr", "lane", "agent", "template", "verdict", "refusal", "base_sha")}}})
         if doc["verdict"] == "pass":
             self.waiting = {**doc, "_pr": pr, "_steps": 0}
         _say(f"{doc['pr']}: {doc['verdict']}{' — ' + doc['refusal'] if doc.get('refusal') else ''}")

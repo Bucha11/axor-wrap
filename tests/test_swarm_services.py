@@ -33,6 +33,7 @@ class Plane:
         self.boxes: dict[str, list[dict]] = {}
         self.reports: list[dict] = []
         self.up = True
+        self.spec: dict | None = None
 
     def post(self, box: str, body: dict) -> None:
         q = self.boxes.setdefault(box, [])
@@ -50,6 +51,10 @@ class Plane:
             after = int(query or 0)
             q = self.boxes.get(box, [])
             return {"messages": [m for m in q if m["seq"] > after], "last": len(q)}
+        if tail == "spec":
+            if self.spec is None:
+                raise OSError("404: no swarm")
+            return self.spec
         if tail == "report":
             self.reports.append(body or {})
             return {}

@@ -36,7 +36,7 @@ from axor_core.federation.swarm import (
     sign,
     signed_bytes,
 )
-from axor_core.kernel.swarm import lane_aggregate
+from axor_core.kernel.swarm import cohort_compare, gate_tally, lane_aggregate
 from axor_core.swarm.controller import SwarmController
 
 from axor_wrap.swarm.launcher import Launcher
@@ -55,6 +55,9 @@ def _agent(lane: str, slot: int, attempt: int) -> str:
 
 # ── ours: the controller ──────────────────────────────────────────────────────
 
+EVENTS_MAX = 20_000      # gate events kept for breakers and cohorts
+
+
 class ControllerService:
     def __init__(self, relay: Relay, trust: SwarmTrust, *, started: int,
                  host_stale: int = 90, grace: int = 60) -> None:
@@ -66,6 +69,10 @@ class ControllerService:
         self._inbox: list[dict] = []
         self._reported_inbox = 0
         self._reported_trips = 0
+        # what the gate reported, for the lane breakers (M9) and cohorts (M12)
+        self._events: list[dict] = []
+        self._main: dict[str, dict] = {}                # gate -> its last signed main
+        self._tokens: dict[str, list] = {}   # agent -> [lane, template, tokens]
 
     def _take(self, msg: Mapping, now: int) -> None:
         kind = msg.get("kind")
@@ -84,11 +91,22 @@ class ControllerService:
             self._host_seen[host] = now
             for agent, beat in (msg.get("agents") or {}).items():
                 slot = agent.split("#", 1)[0]
+                if agent in self._tokens and isinstance(beat.get("tokens"), int):
+                    self._tokens[agent][2] = beat["tokens"]
                 self._beats[slot] = {"agent": agent, **{k: beat[k] for k in
                                      ("turns", "tokens", "finished", "level") if k in beat}}
         elif kind == "gate_event":
             event = dict(msg.get("event") or {})
-            if event.get("kind") != "gate_result" or event.get("verdict") != "pass":
+            if event.get("kind") in ("gate_result", "merged", "revert_proposal"):
+                self._events.append({**event, "ts": now})
+                self._events = self._events[-EVENTS_MAX:]
+            if event.get("kind") == "main":
+                self._main[str(event.get("gate"))] = {**event, "ts": now}
+                if event.get("invariants_failed"):
+                    self._inbox.append({**event, "kind": "main_broken"})
+            elif event.get("kind") == "merged":
+                pass                                   # counted, not an inbox entry
+            elif event.get("kind") != "gate_result" or event.get("verdict") != "pass":
                 self._inbox.append(event)
         elif kind == "review_needed" and self.ctl is not None:
             self._assign_reviewers(msg)
@@ -130,7 +148,8 @@ class ControllerService:
         for msg in self.relay.receive("commands"):
             signed = msg.get("signed") or {}
             doc = signed.get("doc") or {}
-            if doc.get("command") == "lift_breaker" and doc.get("breaker") == "merge_queue":
+            if doc.get("command") == "lift_breaker" and doc.get("breaker") in (
+                    "merge_queue", "deck_divergence_pct"):
                 continue                      # the gate runner's, not the controller's
             why = (self.ctl.lift_breaker(signed) if doc.get("command") == "lift_breaker"
                    else self.ctl.command(signed))
@@ -141,11 +160,16 @@ class ControllerService:
                 if now - self._host_seen.get(h, self.started) > self.host_stale]
         beats, self._beats = self._beats, {}
         where = {(s.lane, s.index): s.host for s in self.ctl.slots}   # before this tick
+        if lane_stats is None:
+            lane_stats = gate_tally(self._events, now=now, started=self.started,
+                                    lanes=[ln.name for ln in spec.lanes])
         decisions = self.ctl.tick(now, beats, down_hosts=down, lane_stats=lane_stats)
         orders: list[dict] = []
         for d in decisions:
             if d.kind == "slot_spawn":
                 labels = self.ctl.labels(d.lane, d.slot)
+                self._tokens[_agent(d.lane, d.slot, d.attempt)] = [d.lane,
+                                                                    str(labels.get("template")), 0]
                 orders.append({"order": "spawn", "agent": _agent(d.lane, d.slot, d.attempt),
                                "lane": d.lane, "host": d.host,
                                "template_version": d.template_version, "labels": labels})
@@ -184,7 +208,13 @@ class ControllerService:
         inbox = self._inbox[self._reported_inbox:] + ctl.inbox[self._reported_trips:]
         self._reported_inbox, self._reported_trips = len(self._inbox), len(ctl.inbox)
         try:
+            spent: dict[str, dict[str, int]] = {}
+            for lane, template, tokens in self._tokens.values():
+                per = spent.setdefault(lane, {})
+                per[template] = per.get(template, 0) + tokens
             self.relay.report({"lanes": lanes, "exceptions": exceptions, "inbox": inbox,
+                               "cohorts": cohort_compare(self._events, spent),
+                               "main": self._main,
                                "spec_version": ctl.spec.version,
                                "slots": {s.key: {"agent": s.agent, "host": s.host,
                                                  "attempt": s.attempt, "live": s.live}

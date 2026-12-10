@@ -155,16 +155,19 @@ def main(args: argparse.Namespace) -> int:  # noqa: PLR0911, PLR0912 - one branc
         from axor_wrap.swarm.gate import GateConfig, GateRunner
 
         if not (args.name and args.federation and args.key and args.repo and args.tests
-                and args.deck and args.spec):
+                and args.deck and (args.spec or args.swarm)):
             print("error: gate --name <gate host> --key <gate key> --federation <pub> "
-                  "--spec <signed spec> --repo <remote> --tests '<cmd>' --deck '<cmd>'",
-                  file=sys.stderr)
+                  "--swarm <id> | --spec <signed spec> --repo <remote> --tests '<cmd>' "
+                  "--deck '<cmd>'", file=sys.stderr)
             return 2
-        signed = _load(args.spec)
-        spec = trust.spec(signed)
-        if spec is None:
-            print("error: the spec is not signed by an --operator key", file=sys.stderr)
-            return 2
+        # without --spec the gate checks main for the pre-launch check and takes
+        # the spec from the plane once an operator launches it
+        spec = None
+        if args.spec:
+            spec = trust.spec(_load(args.spec))
+            if spec is None:
+                print("error: the spec is not signed by an --operator key", file=sys.stderr)
+                return 2
         gate = GateRunner(_relay(args.swarm or spec.swarm), args.name, _signer(args.key),
                           _pub(args.key), Ed25519Verifier(bytes.fromhex(args.federation)), trust,
                           spec,
