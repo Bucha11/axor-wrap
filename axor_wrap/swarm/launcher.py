@@ -41,7 +41,9 @@ class ProcessLauncher:
                # its hook appends what it read here (axor_wrap.swarm.reads)
                "AXOR_SWARM_READS": str(work / "reads.jsonl"),
                # where its host keeps the gate's P5 levels, a sentinel snapshot
-               "AXOR_SWARM_REPUTATION": str(work / "reputation")}
+               "AXOR_SWARM_REPUTATION": str(work / "reputation"),
+               # each call its hook saw, for sentinel's exfiltration predicates
+               "AXOR_SWARM_SESSIONS": str(work / "sessions.jsonl")}
         self._procs[agent] = subprocess.Popen(  # noqa: S603 - the operator's own command
             argv, cwd=work, env=env, start_new_session=True,
             stdout=open(work / "agent.log", "ab"), stderr=subprocess.STDOUT)  # noqa: SIM115

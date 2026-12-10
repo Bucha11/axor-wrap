@@ -207,12 +207,16 @@ def main(args: argparse.Namespace) -> int:  # noqa: PLR0911, PLR0912 - one branc
         if salt and book is None:
             print("axor swarm host: AXOR_SWARM_SALT is set but axor-sentinel is not "
                   "installed — reads are not reported", file=sys.stderr)
+        from axor_wrap.swarm import sessions as sessions_mod
+
+        # sentinel's exfiltration predicates over its agents' sessions, here
+        sessions = sessions_mod.SessionBook() if sessions_mod.available() else None
         svc = HostService(_relay(args.swarm), args.name,
                           Ed25519Verifier(bytes.fromhex(args.federation)), trust,
                           ProcessLauncher(command, args.dir),
                           key=_signer(args.key) if args.key else None,
                           pubkey=_pub(args.key) if args.key else "", gates=gates,
-                          gate_key=gate_key, reads=book)
+                          gate_key=gate_key, reads=book, sessions=sessions)
         run(svc.step, args.period)
     return 0
 

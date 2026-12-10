@@ -269,6 +269,17 @@ def hook_main(agent: str) -> int:
     if event.kind == "notification":
         return 0        # nothing to govern: it only tells the phone
     decision = decide(event)
+    if event.kind in ("pre_tool", "post_tool"):
+        # a swarm agent: each call, for sentinel's exfiltration predicates on its host
+        from axor_wrap.swarm.sessions import record_call
+
+        response = event.tool_response if event.kind == "post_tool" else None
+        failed = isinstance(response, dict) and bool(response.get("is_error")
+                                                      or response.get("error"))
+        if event.kind == "post_tool" or not decision.get("allow", True):
+            record_call(event.session_id, event.tool, event.tool_input,
+                        executed=event.kind == "post_tool" and not failed,
+                        denied=event.kind == "pre_tool")
     if event.kind == "post_tool":
         # a swarm agent: what it read, for tracing a wrong answer agents share,
         # and a word beside it when the gate traced it as a source of one

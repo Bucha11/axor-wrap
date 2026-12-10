@@ -34,6 +34,7 @@ from axor_core.federation.swarm import (
     SwarmSigner,
     SwarmTrust,
     addressed,
+    host_doc,
     sign,
     signed_bytes,
 )
@@ -42,6 +43,7 @@ from axor_core.swarm.controller import SwarmController
 
 from axor_wrap.swarm.launcher import Launcher
 from axor_wrap.swarm.reads import ReadBook, write_snapshot
+from axor_wrap.swarm.sessions import SessionBook
 from axor_wrap.swarm.relay import Relay
 
 LocalSend = Callable[[str, dict], None]     # (host, message): the client's own network
@@ -75,6 +77,7 @@ class ControllerService:
         self._events: list[dict] = []
         self._main: dict[str, dict] = {}                # gate -> its last signed main
         self._sources: dict = {}                        # the gate's P5 levels, last sent
+        self._exfil: dict[str, dict] = {}               # host -> its signed P1–P4 levels
         self._tokens: dict[str, list] = {}   # agent -> [lane, template, tokens]
         self._lane_merges: dict[str, int] = {}
         self._lane_stats: dict[str, dict] = {}
@@ -128,6 +131,8 @@ class ControllerService:
                 pass                                   # counted, not an inbox entry
             elif event.get("kind") != "gate_result" or event.get("verdict") != "pass":
                 self._inbox.append(event)
+        elif kind == "exfil" and self.ctl is not None:
+            self._take_exfil(msg.get("signed") or {})
         elif kind == "review_needed" and self.ctl is not None:
             self._assign_reviewers(msg)
         elif kind == "refused":
@@ -183,6 +188,44 @@ class ControllerService:
         if len(eligible) < needed:
             self._inbox.append({"kind": "review_short", "pr": pr,
                                 "reason": f"{needed} reviews needed, {len(eligible)} agents may review"})
+
+    def _take_exfil(self, signed: Mapping) -> None:
+        """A host's sentinel P1–P4 levels over its agents, signed with the key
+        the spec pins for it. Newest version per host; joined across hosts."""
+        doc = host_doc(self.trust, signed, self.ctl.spec)
+        if doc is None or doc.get("type") != "exfil" or not isinstance(doc.get("version"), int):
+            self._inbox.append({"kind": "exfil_refused",
+                                "reason": "exfil report not signed by its host's pinned key"})
+            return
+        host = str(doc["host"])
+        if doc["version"] <= int((self._exfil.get(host) or {}).get("version", 0)):
+            return
+        before = self.exfil()["levels"]
+        self._exfil[host] = doc
+        after = self.exfil()
+        for rid, level in after["levels"].items():
+            if level == "FLAGGED" and before.get(rid) != "FLAGGED":
+                self._inbox.append({"kind": "exfil_flagged", "resource": rid,
+                                    "facts": after["facts"].get(rid, []),
+                                    "agents": after["agents"].get(rid, [])})
+
+    def exfil(self) -> dict:
+        rank = {"WATCH": 1, "FLAGGED": 2}
+        levels: dict[str, str] = {}
+        facts: dict[str, list] = {}
+        agents: dict[str, list] = {}
+        for host in sorted(self._exfil):
+            doc = self._exfil[host]
+            for rid, level in (doc.get("levels") or {}).items():
+                if level not in rank:
+                    continue
+                if rank[level] > rank.get(levels.get(rid, ""), 0):
+                    levels[rid] = level
+                facts.setdefault(rid, []).extend(
+                    f"{host}: {f}" for f in (doc.get("facts") or {}).get(rid, []))
+                agents[rid] = sorted({*agents.get(rid, []),
+                                      *map(str, (doc.get("agents") or {}).get(rid, []))})
+        return {"levels": levels, "facts": facts, "agents": agents}
 
     def step(self, now: int, *, lane_stats: Mapping | None = None) -> list:
         for msg in self.relay.receive("controller"):
@@ -273,6 +316,7 @@ class ControllerService:
                                "sources": {k: self._sources.get(k) for k in
                                            ("levels", "facts", "traced", "ts")}
                                if self._sources else {},
+                               "exfil": self.exfil() if self._exfil else {},
                                "spec_version": ctl.spec.version,
                                "slots": {s.key: {"agent": s.agent, "host": s.host,
                                                  "attempt": s.attempt, "live": s.live}
@@ -398,7 +442,8 @@ class HostService:
     def __init__(self, relay: Relay, name: str, federation: Verifier, trust: SwarmTrust,
                  launcher: Launcher, *, key: Signer | None = None, pubkey: str = "",
                  gates: tuple[str, ...] = (), gate_key: str = "",
-                 reads: ReadBook | None = None) -> None:
+                 reads: ReadBook | None = None, sessions: SessionBook | None = None,
+                 exfil_every: int = 10) -> None:
         self.relay, self.name, self.federation = relay, name, federation
         self.trust, self.launcher = trust, launcher
         # this host's key (pinned in the spec's host_keys): it signs what its
@@ -410,6 +455,8 @@ class HostService:
         self.refused: list[str] = []
         self.local: list[dict] = []                  # what the signer sent directly
         self.reputation: dict = {}                   # the newest P5 levels the gate signed
+        # sentinel P1–P4 over its agents' sessions: only the non-clean levels go up
+        self.sessions, self.exfil_every, self._steps = sessions, exfil_every, 0
 
     def _verified(self, signed: Mapping) -> dict | None:
         doc, sig = signed.get("doc"), signed.get("sig")
@@ -474,9 +521,11 @@ class HostService:
         """What this agent read that the gate's P5 levels call FLAGGED — the
         gate then wants a review of its PR, whatever the spec says."""
         levels = self.reputation.get("levels") or {}
-        if self.reads is None or not levels:
-            return []
-        return sorted(r for r in self.reads.resources(agent) if levels.get(r) == "FLAGGED")[:20]
+        out = set() if self.reads is None else {
+            r for r in self.reads.resources(agent) if levels.get(r) == "FLAGGED"}
+        if self.sessions is not None:
+            out.update(self.sessions.flagged_for(agent))     # P1–P4 on this host
+        return sorted(out)[:20]
 
     def _reputation(self, msg: Mapping) -> None:
         doc = self._gate_doc(msg, "reputation")
@@ -650,20 +699,36 @@ class HostService:
                 # no lease, no effects: the agent stops here; its slot moves on
                 self._end(agent, "lease_expired")
                 continue
-            if self.reads is not None:
-                work = self.launcher.workdir(agent)
-                if work is not None:
-                    self.reads.scan(agent, work / "reads.jsonl", work)
+            work = self.launcher.workdir(agent)
+            if work is not None and self.reads is not None:
+                self.reads.scan(agent, work / "reads.jsonl", work)
+            if work is not None and self.sessions is not None:
+                self.sessions.scan(agent, work / "sessions.jsonl", work)
             self._share_reputation(agent, held)
             self._outbox(agent)
             if not self.launcher.alive(agent):
                 held["ended"] = "exited"
             beats[agent] = {"finished": bool(held.get("ended")),
                             "level": "PAUSED" if held["paused"] else "NORMAL"}
+        self._steps += 1
+        if self.sessions is not None and self._steps % self.exfil_every == 0:
+            self._exfil()
         try:
             self.relay.send("controller", {"kind": "heartbeats", "host": self.name,
                                            "agents": beats})
         except Exception:  # noqa: BLE001 - the next beat carries the same
+            pass
+
+    def _exfil(self) -> None:
+        """Fold its agents' sessions; when the non-clean picture changed, sign
+        it and send it to the controller — nothing else leaves the host."""
+        if not self.sessions.fold() or self.key is None:
+            return
+        doc = {"type": "exfil", "host": self.name, **self.sessions.report()}
+        try:
+            self.relay.send("controller", {"kind": "exfil",
+                                           "signed": sign(self.key, HOST_TAG, doc, self.pubkey)})
+        except Exception:  # noqa: BLE001 - the next change is sent whole
             pass
 
     def live(self) -> list[str]:
