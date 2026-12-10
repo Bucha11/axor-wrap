@@ -4,6 +4,12 @@
 
 ### Fixed
 
+- **WSL: the daemon reaches Windows programs when systemd starts it at boot.** With lingering on, the service starts with no terminal behind it and no `WSL_INTEROP`, so it could not run `wezterm.exe`: every WezTerm session turned read-only, messages were taken but never typed, and Resume fell back to a tmux nobody sees. The daemon now finds a working interop socket itself (init's, else the newest).
+
+## Unreleased
+
+### Fixed
+
 - **Resume with WezTerm closed opens WezTerm.** The session's terminal was WezTerm, and with no WezTerm running `wezterm cli spawn` could not connect: the phone showed its raw error. WezTerm is now started (`wezterm start`) with the agent inside `axor-wrap session`, so the phone types into it as before. Any other `wezterm cli` call with no WezTerm running says "WezTerm is not running on this computer — open it, then try again" instead of its stderr.
 - **A pasted first prompt makes a readable topic.** A client that wraps what it pastes in `<pasted_content …>` left the tag as the session's topic; markup is left out of a topic now, its text kept.
 

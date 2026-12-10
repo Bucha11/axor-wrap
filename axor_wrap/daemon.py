@@ -159,6 +159,9 @@ def main() -> int:
     from axor_wrap.worker import http_client
 
     sys.stderr = Stamped(sys.stderr)
+    from axor_wrap.windows import ensure_wsl_interop
+
+    ensure_wsl_interop()
     url, key = connection.plane_url(), connection.ingest_key()
     if not url or not key:
         _say("not connected — run `axor-wrap connect <plane url> --key <key>` first")
