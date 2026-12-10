@@ -23,6 +23,14 @@ parent copies it into the clean worktree only after the child is done, runs
 it, and removes it: no child ever has it in its workspace or its prompt. Pass
 visible, fail held-out = ``overfit_suspected``.
 
+``baseline: true`` and ``mutants: {dir, min}`` (E6) measure the eval itself,
+once the visible check passed. Baseline: the same command on the workspace as
+it was when the tree started; an eval that passes it does not test the change.
+Mutants: each ``*.patch`` in ``dir`` (outside the workspace, like held_out) is
+a planted defect, applied to the child's commit in the clean worktree; the
+share the command catches is ``eval_strength``, and ``min`` is the share
+acceptance requires. A patch that does not apply is not counted.
+
 The verdict, the commit and the eval's hash land in the kernel trace as
 CHILD_ACCEPTED / CHILD_REJECTED.
 """
@@ -56,6 +64,9 @@ class AcceptConfig:
     paths: tuple[str, ...] = ()
     held_out_dir: str = ""
     held_out_command: str = ""
+    baseline: bool = False
+    mutants_dir: str = ""
+    min_strength: float | None = None
 
 
 def parse_accept(raw: object, node: str) -> AcceptConfig | None:
@@ -67,7 +78,8 @@ def parse_accept(raw: object, node: str) -> AcceptConfig | None:
             or not raw["command"].strip():
         raise AcceptError(f"node {node!r}: accept needs a command, e.g. "
                           "accept: {command: \"pytest -q\"}")
-    unknown = set(raw) - {"command", "runner", "on_reject", "timeout", "paths", "held_out"}
+    unknown = set(raw) - {"command", "runner", "on_reject", "timeout", "paths", "held_out",
+                          "baseline", "mutants"}
     if unknown:
         raise AcceptError(f"node {node!r}: accept has unknown keys {sorted(unknown)}")
     runner = str(raw.get("runner", "parent"))
@@ -88,11 +100,32 @@ def parse_accept(raw: object, node: str) -> AcceptConfig | None:
                               "workspace>, command: <what runs it>}")
         held_dir, held_cmd = os.path.abspath(os.path.expanduser(held["dir"])), \
             held["command"].strip()
+    baseline = raw.get("baseline", False)
+    if not isinstance(baseline, bool):
+        raise AcceptError(f"node {node!r}: accept baseline is true or false")
+    mutants = raw.get("mutants")
+    mutants_dir, min_strength = "", None
+    if mutants is not None:
+        if isinstance(mutants, str):
+            mutants = {"dir": mutants}
+        if not isinstance(mutants, dict) or not isinstance(mutants.get("dir"), str) \
+                or set(mutants) - {"dir", "min"}:
+            raise AcceptError(f"node {node!r}: mutants is {{dir: <patches outside the "
+                              "workspace>, min: <share 0..1 the eval must catch>}")
+        mutants_dir = os.path.abspath(os.path.expanduser(mutants["dir"]))
+        if "min" in mutants:
+            try:
+                min_strength = float(mutants["min"])
+            except (TypeError, ValueError):
+                min_strength = -1.0
+            if not 0.0 <= min_strength <= 1.0:
+                raise AcceptError(f"node {node!r}: mutants min is a share 0..1")
     cfg = AcceptConfig(command=raw["command"].strip(), runner=runner,
                        on_reject=str(raw.get("on_reject", "drop")),
                        timeout=float(raw.get("timeout", 900)),
                        paths=tuple(paths), held_out_dir=held_dir,
-                       held_out_command=held_cmd)
+                       held_out_command=held_cmd, baseline=baseline,
+                       mutants_dir=mutants_dir, min_strength=min_strength)
     spec_for(cfg)  # validates on_reject
     return cfg
 
@@ -105,6 +138,10 @@ def eval_ref(cfg: AcceptConfig, pins: dict[str, str] | None = None) -> str:
         body += f"\nfile={path}:{blob}"
     if cfg.held_out_command:
         body += f"\nheld_out={cfg.held_out_command}:{_dir_digest(cfg.held_out_dir)}"
+    if cfg.baseline:
+        body += "\nbaseline=must_fail"
+    if cfg.mutants_dir:
+        body += f"\nmutants={_dir_digest(cfg.mutants_dir)}:{cfg.min_strength}"
     return "sha256:" + hashlib.sha256(body.encode()).hexdigest()
 
 
@@ -123,7 +160,8 @@ def _dir_digest(root: str) -> str:
 def spec_for(cfg: AcceptConfig, pins: dict[str, str] | None = None) -> AcceptanceSpec:
     return AcceptanceSpec(kind="command", eval_ref=eval_ref(cfg, pins), runner=cfg.runner,
                           on_reject=cfg.on_reject, command=cfg.command, paths=cfg.paths,
-                          held_out=cfg.held_out_command)
+                          held_out=cfg.held_out_command,
+                          baseline_must_fail=cfg.baseline, min_strength=cfg.min_strength)
 
 
 async def eval_files(workspace: str, commit: str, paths: tuple[str, ...]) -> dict[str, str]:
@@ -144,16 +182,18 @@ async def eval_files(workspace: str, commit: str, paths: tuple[str, ...]) -> dic
 
 
 def check_workspace(workspace: str, cfg: AcceptConfig) -> None:
-    """A held-out part must live outside the workspace the agents can read."""
-    if not cfg.held_out_dir:
-        return
+    """A held-out part and planted defects must live outside the workspace the
+    agents can read: a worker that sees the mutants can code against them."""
     ws = os.path.realpath(workspace)
-    held = os.path.realpath(cfg.held_out_dir)
-    if held == ws or held.startswith(ws + os.sep):
-        raise AcceptError(f"held_out dir {cfg.held_out_dir!r} is inside the workspace; "
-                          "the agents could read it")
-    if not os.path.isdir(held):
-        raise AcceptError(f"held_out dir {cfg.held_out_dir!r} does not exist")
+    for word, path in (("held_out", cfg.held_out_dir), ("mutants", cfg.mutants_dir)):
+        if not path:
+            continue
+        real = os.path.realpath(path)
+        if real == ws or real.startswith(ws + os.sep):
+            raise AcceptError(f"{word} dir {path!r} is inside the workspace; "
+                              "the agents could read it")
+        if not os.path.isdir(real):
+            raise AcceptError(f"{word} dir {path!r} does not exist")
 
 
 async def _git(cwd: str, *args: str, env: dict | None = None) -> str:
@@ -189,12 +229,48 @@ class CommandAcceptor:
     """Runs an accept command in a clean worktree of the child's commit."""
 
     def __init__(self, workspace: str, timeout: float = 900.0, *,
-                 pins: dict[str, str] | None = None, held_out_dir: str = "") -> None:
+                 pins: dict[str, str] | None = None, held_out_dir: str = "",
+                 baseline: str = "", mutants_dir: str = "") -> None:
         self.workspace = workspace
         self.timeout = timeout
         # the eval's files as they were when the tree started (None = not pinned)
         self.pins = pins
         self.held_out_dir = held_out_dir
+        # E6: the workspace as a commit when the tree started, and the planted defects
+        self.baseline = baseline
+        self.mutants_dir = mutants_dir
+
+    async def _baseline_passed(self, command: str, tmp: str) -> bool | None:
+        if not self.baseline:
+            return None
+        tree = os.path.join(tmp, "baseline")
+        await _git(self.workspace, "worktree", "add", "--detach", tree, self.baseline)
+        try:
+            passed, _, _, _ = await self._run(command, tree)
+            return passed
+        finally:
+            await _git(self.workspace, "worktree", "remove", "--force", tree)
+
+    async def _strength(self, command: str, tree: str, sha: str) -> float | None:
+        """Share of the planted defects the command catches, on the child's
+        commit. None when no patch applied: nothing was measured."""
+        if not self.mutants_dir:
+            return None
+        patches = sorted(p for p in os.listdir(self.mutants_dir) if p.endswith(".patch"))
+        applied = killed = 0
+        for name in patches:
+            await _git(tree, "reset", "--hard", sha)
+            await _git(tree, "clean", "-fdq")
+            try:
+                await _git(tree, "apply", os.path.join(self.mutants_dir, name))
+            except AcceptError:
+                continue
+            applied += 1
+            passed, _, _, _ = await self._run(command, tree)
+            killed += not passed
+        await _git(tree, "reset", "--hard", sha)
+        await _git(tree, "clean", "-fdq")
+        return killed / applied if applied else None
 
     async def _run(self, command: str, cwd: str) -> tuple[bool, str, str, bytes]:
         """(passed, summary, output digest, raw output) of one command."""
@@ -236,6 +312,13 @@ class CommandAcceptor:
                                        summary="eval files changed: " + ", ".join(changed[:5]))
             await _git(self.workspace, "worktree", "add", "--detach", tree, sha)
             passed, summary, digest, _ = await self._run(spec.command, tree)
+            baseline_passed: bool | None = None
+            strength: float | None = None
+            if passed:
+                # E6: what the eval can tell apart, measured before anything
+                # else is copied into the tree
+                baseline_passed = await self._baseline_passed(spec.command, tmp)
+                strength = await self._strength(spec.command, tree, sha)
             held: bool | None = None
             if spec.held_out and self.held_out_dir:
                 # copied in only now, after the child is done, into a tree no
@@ -245,7 +328,8 @@ class CommandAcceptor:
                 if not held:
                     summary = f"{summary}; held-out: {held_summary}"
             return Observation(passed=passed, output_digest=digest, summary=summary,
-                               held_out_passed=held)
+                               held_out_passed=held, baseline_passed=baseline_passed,
+                               eval_strength=strength)
         finally:
             try:
                 await _git(self.workspace, "worktree", "remove", "--force", tree)

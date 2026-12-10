@@ -73,6 +73,7 @@ class NodeSpec:
     command: list[str] | None = None
     context_tokens: int = 8000     # how much of its ancestors' output is pushed
     accept: Any = None             # AcceptConfig: the parent's own check of each child
+    swarm: str = "governed"        # none | opaque | governed: its agent's own subagents
 
 
 @dataclass
@@ -129,6 +130,7 @@ def parse_tree(data: dict) -> TreeSpec:
             command=list(raw["command"]) if raw.get("command") else None,
             context_tokens=int(raw.get("context_tokens", 8000)),
             accept=_accept(raw.get("accept"), str(name)),
+            swarm=str(raw.get("swarm", "governed")),
         )
         _check(node, [n.name for n in nodes], nodes)
         nodes.append(node)
@@ -161,6 +163,8 @@ def _check(node: NodeSpec, earlier: list[str], nodes: list[NodeSpec]) -> None:
         raise TreeSpecError(f"node {node.name!r}: count must be 1..{MAX_COUNT}")
     if node.access not in ("read", "write"):
         raise TreeSpecError(f"node {node.name!r}: access is read or write")
+    if node.swarm not in ("none", "opaque", "governed"):
+        raise TreeSpecError(f"node {node.name!r}: swarm is none, opaque or governed")
     if node.out not in OUTS:
         raise TreeSpecError(f"node {node.name!r}: out is one of {', '.join(OUTS)}")
     for a in node.after:
@@ -618,7 +622,8 @@ def _send_acceptances(ledger: dict, root_dir: str, tree_run: str, key: bytes,
                 "eval_tainted": bool(p.get("eval_tainted"))}, key)
 
 
-def _acceptance(node: NodeSpec, root_dir: str, pins: dict | None) -> dict:
+def _acceptance(node: NodeSpec, root_dir: str, pins: dict | None,
+                baseline: str = "") -> dict:
     """A node's ``accept:`` as the role's acceptance: the eval pinned by hash
     (its files included), run by the parent in a clean checkout of the child's
     commit, its files out of the node's reach."""
@@ -631,7 +636,22 @@ def _acceptance(node: NodeSpec, root_dir: str, pins: dict | None) -> dict:
         mine = pins.get(node.name, {})
     return {"accept": spec_for(node.accept, mine),
             "acceptor": CommandAcceptor(root_dir, timeout=node.accept.timeout, pins=mine,
-                                        held_out_dir=node.accept.held_out_dir)}
+                                        held_out_dir=node.accept.held_out_dir,
+                                        baseline=baseline if node.accept.baseline else "",
+                                        mutants_dir=node.accept.mutants_dir)}
+
+
+async def _baseline(spec: TreeSpec, root_dir: str) -> str:
+    """The workspace as it is before any node runs (plan E6), when a node's
+    eval must fail on it. Empty when none asks."""
+    from axor_wrap.agents.accept import AcceptError, snapshot
+
+    if not any(n.accept is not None and n.accept.baseline for n in spec.nodes):
+        return ""
+    try:
+        return await snapshot(root_dir)
+    except AcceptError as exc:
+        raise TreeSpecError(f"accept baseline needs a git workspace: {exc}") from None
 
 
 async def _pin_evals(spec: TreeSpec, root_dir: str) -> dict | None:
@@ -696,6 +716,7 @@ async def run_tree(spec: TreeSpec, workspace: str, *, report: Any = None,
         except Exception:  # noqa: BLE001 - the tree runs without a plane
             plane = None
     pins = await _pin_evals(spec, root_dir)
+    baseline = await _baseline(spec, root_dir)
     root_policy = dataclasses.replace(presets.get("federated"), name="tree:root",
                                       allow_model_switch=True, max_child_depth=1)
     read_policy = dataclasses.replace(
@@ -711,11 +732,11 @@ async def run_tree(spec: TreeSpec, workspace: str, *, report: Any = None,
             executor=CliAgent(node.agent, node.model, workspace=root_dir, tree_run=tree_run,
                               role=node.name, read_only=node.access == "read",
                               command=node.command, timeout=node.timeout, report=report,
-                              env=env),
+                              env=env, swarm=node.swarm),
             label=f"{node.agent}/{node.model}" if node.model else node.agent,
             policy=read_policy if node.access == "read" else write_policy,
             output="findings" if node.out == "findings" else "text",
-            **_acceptance(node, root_dir, pins),
+            **_acceptance(node, root_dir, pins, baseline),
         )
         for node in spec.nodes
     ]
@@ -739,15 +760,20 @@ async def run_tree(spec: TreeSpec, workspace: str, *, report: Any = None,
         role.executor.context_store = store_path
     executor = TreeExecutor(spec, store, plane)
     if start_sidecar:
-        executor.hold = lambda ids, state: client.hold(root_dir, ids, state)
         # plan W3: the sidecar lets a node's commits be merged only once the
         # parent's check accepted them; this run's acceptances are signed with
-        # a key registered before any node runs
+        # a key registered before any node runs. Plan G6: the same key
+        # registers each node's process and signs the tree's holds.
         accept_key = os.urandom(32)
         sent: set = set()
-        if client.register_tree(root_dir, tree_run, accept_key):
+        registered = client.register_tree(root_dir, tree_run, accept_key)
+        signing = accept_key if registered else None
+        executor.hold = lambda ids, state: client.hold(root_dir, ids, state, tree_run, signing)
+        if registered:
             executor.on_stage_done = lambda: _send_acceptances(
                 ledger, root_dir, tree_run, accept_key, sent)
+            for role in roles:
+                role.executor.channel_key = accept_key
     for role in roles:
         role.executor.on_start = executor.note_start
     session = GovernedSession(

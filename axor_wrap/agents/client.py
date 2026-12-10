@@ -116,12 +116,18 @@ def node_report(root: str, node_id: str) -> dict:
         return {"known": False, "calls": [], "sources": []}
 
 
-def hold(root: str, node_ids: list[str], state: str) -> dict:
+def hold(root: str, node_ids: list[str], state: str, tree_run: str = "",
+         key: bytes | None = None) -> dict:
     """A tree's orchestrator passes its root's pause / stop to the nodes it runs
-    (see Sidecar.hold). An unreachable sidecar holds nothing."""
+    (see Sidecar.hold). Signed with the run's key, a lift reaches registered
+    nodes too (plan G6). An unreachable sidecar holds nothing."""
+    from axor_wrap.agents.channel import sign_hold
+
+    message: dict = {"op": "hold", "node_ids": node_ids, "state": state}
+    if key is not None and tree_run:
+        message.update(tree_run=tree_run, mac=sign_hold(key, tree_run, node_ids, state))
     try:
-        return _request(socket_path(root), {"op": "hold", "node_ids": node_ids,
-                                            "state": state}, 10.0)
+        return _request(socket_path(root), message, 10.0)
     except (OSError, ValueError):
         return {"held": {}}
 
@@ -143,6 +149,20 @@ def register_tree(root: str, tree_run: str, key: bytes) -> bool:
     try:
         return bool(_request(socket_path(root), {"op": "tree_key", "tree_run": tree_run,
                                                  "key": key.hex()}, 10.0).get("ok"))
+    except (OSError, ValueError):
+        return False
+
+
+def register_node(root: str, tree_run: str, node_id: str, pid: int, swarm: str,
+                  key: bytes) -> bool:
+    """Name the pid a tree node's CLI runs as (plan G6), before it is let go."""
+    from axor_wrap.agents.channel import sign_node
+
+    try:
+        return bool(_request(socket_path(root), {
+            "op": "node_pid", "tree_run": tree_run, "node_id": node_id, "pid": pid,
+            "swarm": swarm, "mac": sign_node(key, tree_run, node_id, pid, swarm)},
+            10.0).get("ok"))
     except (OSError, ValueError):
         return False
 

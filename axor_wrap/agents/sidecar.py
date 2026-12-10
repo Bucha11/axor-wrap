@@ -52,6 +52,9 @@ HOLD_SECONDS = float(os.environ.get("AXOR_HOLD_SECONDS", "20"))
 # not reported — a trial in the eval's throwaway copy is not one of the team's
 # sessions, and its commands are not what the team's memory learns from (QA-505)
 ENV_EVAL_TRIAL = "AXOR_EVAL_TRIAL"
+# plan G10: what a tree node does with its agent's own subagents
+SWARM_MODES = ("none", "opaque", "governed")
+NATIVE_SUBAGENT_TOOLS = ("Agent", "Task")
 
 
 # the axor_pair MCP server's tools as each agent CLI names them in a hook:
@@ -326,6 +329,12 @@ class Sidecar:
         # the accepted artifacts by tree hash
         self._tree_keys: dict[str, bytes] = {}
         self._runs_seen: set[str] = set()
+        # plan G6: tree nodes by the pid of their CLI, registered under the
+        # tree's key — node -> (tree run, pid, swarm), pid -> node — and the
+        # events refused because their process was not the node they named
+        self._registered: dict[str, tuple[str, int, str]] = {}
+        self._pids: dict[int, str] = {}
+        self.forged: dict[str, int] = {}
         self.accepted: dict[str, dict] = {}
         self._merge_roots: dict[str, Any] = {}
         self.developer = developer_id(root)
@@ -418,6 +427,12 @@ class Sidecar:
         from axor_wrap.observe import RunRecorder
 
         parent = self._session(dataclasses.replace(event, subagent_id="", subagent_type=""))
+        if self.swarm_of(parent, event) == "opaque":
+            # plan G10: not a node of its own — its calls are the session's,
+            # judged and reported as the session's; what it returns is a child
+            # agent's answer (see _post_tool)
+            self.sessions[key] = parent
+            return parent
         kind = event.subagent_type or "subagent"
         word = "".join(c if c.isalnum() or c in "-_" else "-" for c in kind)[:40] or "subagent"
         tail = "".join(c for c in event.subagent_id if c.isalnum())[-8:] or "x"
@@ -709,11 +724,86 @@ class Sidecar:
 
     # ── events ────────────────────────────────────────────────────────────────
 
-    def hold(self, node_ids: list[str], state: str) -> dict:
-        """A tree's orchestrator passes its root's pause / stop to the nodes it
-        runs (``"running"`` lifts a pause; a stop stands)."""
+    # ── the hook channel (plan G6) ────────────────────────────────────────────
+
+    def register_node(self, tree_run: str, node_id: str, pid: int, swarm: str,
+                      mac: str) -> dict:
+        """A tree's orchestrator names the pid its node's CLI runs as, signed
+        with the run's key. Before the CLI is let go: its first hook already
+        speaks from a known process."""
+        from axor_wrap.agents.channel import verify_node
+
         with self._lock:
+            key = self._tree_keys.get(tree_run)
+            if key is None or not node_id or pid <= 1 or swarm not in SWARM_MODES \
+                    or not verify_node(key, tree_run, node_id, pid, swarm, mac):
+                return {"ok": False}
+            known = self._registered.get(node_id)
+            if known is not None and known[:2] != (tree_run, pid):
+                return {"ok": False}          # a node id is one process, once
+            self._registered[node_id] = (tree_run, pid, swarm)
+            self._pids[pid] = node_id
+            return {"ok": True}
+
+    def admit(self, event: HookEvent, peer: int | None) -> HookEvent | dict:
+        """The event as the node whose process sent it, or the answer refusing
+        it. ``peer`` is the connecting pid (None: the transport cannot say).
+
+        * from a registered node's process tree: it is that node's, whatever
+          it names — naming another is refused;
+        * naming a registered node from outside its process tree: refused;
+        * neither: as it says (an interactive session, an unregistered tree)."""
+        from axor_wrap.agents.channel import ancestry
+
+        with self._lock:
+            pids = dict(self._pids)
+            registered = dict(self._registered)
+        owner = next((pids[p] for p in ancestry(peer) if p in pids), None) \
+            if peer is not None and pids else None
+        if owner is not None:
+            if event.node_id and event.node_id != owner:
+                return self._forged(event, event.node_id,
+                                    f"this process belongs to tree node {owner}")
+            tree_run, _, _ = registered[owner]
+            return dataclasses.replace(event, node_id=owner, tree_run=tree_run)
+        if event.node_id in registered:
+            return self._forged(event, event.node_id,
+                                "the process is not one of that node's")
+        return event
+
+    def _forged(self, event: HookEvent, claimed: str, why: str) -> dict:
+        with self._lock:
+            self.forged[claimed] = self.forged.get(claimed, 0) + 1
+        _log.warning("axor sidecar: hook event naming node %s refused: %s", claimed, why)
+        reason = f"axor: hook channel refused — {why}"
+        return {"allow": event.kind != "pre_tool", "reason": reason, "channel": "refused"}
+
+    def swarm_of(self, session: _Session, event: HookEvent) -> str:
+        """none | opaque | governed (plan G10): the registration's word for a
+        registered node; the hook's environment otherwise; governed by default
+        (what a session's subagents always were here)."""
+        top = session.parent or session
+        known = self._registered.get(top.node_id)
+        if known is not None:
+            return known[2]
+        return event.spawn if event.spawn in SWARM_MODES else "governed"
+
+    def hold(self, node_ids: list[str], state: str, tree_run: str = "",
+             mac: str = "") -> dict:
+        """A tree's orchestrator passes its root's pause / stop to the nodes it
+        runs (``"running"`` lifts a pause; a stop stands). Lifting a pause on a
+        registered node takes the run's signature (plan G6): a node cannot
+        un-pause itself; anyone may pause."""
+        from axor_wrap.agents.channel import verify_hold
+
+        with self._lock:
+            key = self._tree_keys.get(tree_run)
+            signed = key is not None and verify_hold(key, tree_run, node_ids, state, mac)
             for node in node_ids:
+                known = self._registered.get(node)
+                if state == "running" and known is not None \
+                        and not (signed and known[0] == tree_run):
+                    continue
                 if state == "running":
                     if self.held.get(node) == "paused":
                         del self.held[node]
@@ -792,7 +882,8 @@ class Sidecar:
                 ask = event.tool_input
                 session.launched.append((str(ask.get("subagent_type") or "general-purpose"),
                                          str(ask.get("description") or ask.get("prompt") or "")))
-            if event.kind in ("pre_tool", "stop") and session.parent is None:
+            if event.kind in ("pre_tool", "stop") and session.parent is None \
+                    and not event.subagent_id:
                 # what the agent said before this call (or before stopping),
                 # ahead of the call itself in the feed
                 self._agent_said(session, event)
@@ -885,6 +976,10 @@ class Sidecar:
                                   f"the call budget set from the Control Plane ({cap}) "
                                   "is spent — stop here and say what is left to do",
                                   "budget", "budget")
+        if event.tool in NATIVE_SUBAGENT_TOOLS and not event.subagent_id \
+                and self.swarm_of(session, event) == "none":
+            return self._deny(session, event, "this tree node may not start subagents "
+                              "(swarm: none) — do the work yourself", "capability", "swarm")
         pair = pair_tool(event.tool)
         if pair is not None:
             # the agent writes to a peer's agent: the MCP server will ask for
@@ -1054,6 +1149,17 @@ class Sidecar:
             _log.debug("axor: write ledger failed", exc_info=True)
         status = "error" if isinstance(event.tool_response, dict) and (
             event.tool_response.get("is_error") or event.tool_response.get("error")) else "ok"
+        if status == "ok" and event.tool in NATIVE_SUBAGENT_TOOLS \
+                and session.parent is None and self.swarm_of(session, event) == "opaque":
+            # an opaque subagent's answer: nobody governed it as a node, so
+            # what it says carries a child agent's root
+            from axor_core.contracts.taint import TaintSource
+            from axor_core.taint.causal_root import CausalRoot
+
+            session.taint.register_value(
+                output, CausalRoot(sources=frozenset({TaintSource.CHILD_AGENT})))
+            record.sources = ["child_agent"]
+            session.sources.add("child_agent")
         if status == "ok" and tool == taxonomy.CONTEXT_SERVER:
             untrusted, sources = context_provenance(event.tool_response)
             if untrusted:
@@ -1237,6 +1343,8 @@ class Sidecar:
     def _subagent_stop(self, session: _Session, event: HookEvent) -> dict:
         """A subagent finished: its answer closes its run, and it is done."""
         if session.parent is None:
+            # an opaque subagent (plan G10) was its session all along
+            self.sessions.pop(f"{event.agent}:{event.session_id}:{event.subagent_id}", None)
             return {"allow": True}
         self._finish(session, event.last_message)
         self.sessions.pop(f"{event.agent}:{event.session_id}:{event.subagent_id}", None)
@@ -1402,6 +1510,10 @@ class Sidecar:
             # are checked against every file it, or a subagent of it, opened)
             subs = [s for s in self.by_node.values() if s.parent is session]
             return {"known": True,
+                    # plan G6: every event counted here came from the node's
+                    # own process tree; forged = events naming it from outside
+                    "verified": node_id in self._registered,
+                    "forged": self.forged.get(node_id, 0),
                     "calls": [list(c) for x in (session, *subs) for c in x.executed],
                     "refused": [list(r) for x in (session, *subs) for r in x.refused],
                     "sources": sorted(set(session.sources).union(*(x.sources for x in subs)))}
@@ -1416,8 +1528,9 @@ class Sidecar:
 
 # ── the socket server ─────────────────────────────────────────────────────────
 
-async def serve(root: str, path: str, *, idle: float | None = None) -> None:
-    sidecar = Sidecar(root)
+async def serve(root: str, path: str, *, idle: float | None = None,
+                sidecar: Sidecar | None = None) -> None:
+    sidecar = sidecar if sidecar is not None else Sidecar(root)
     idle = float(os.environ.get(ENV_IDLE, "1800")) if idle is None else idle
 
     async def on_client(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
@@ -1431,7 +1544,14 @@ async def serve(root: str, path: str, *, idle: float | None = None) -> None:
                     dict(message.get("args") or {}))
             elif message.get("op") == "hold":
                 answer = sidecar.hold([str(n) for n in message.get("node_ids") or []],
-                                      str(message.get("state", "running")))
+                                      str(message.get("state", "running")),
+                                      str(message.get("tree_run", "")),
+                                      str(message.get("mac", "")))
+            elif message.get("op") == "node_pid":
+                answer = sidecar.register_node(
+                    str(message.get("tree_run", "")), str(message.get("node_id", "")),
+                    int(message.get("pid") or 0), str(message.get("swarm", "governed")),
+                    str(message.get("mac", "")))
             elif message.get("op") == "node_root":
                 answer = sidecar.node_root(str(message.get("node_id", "")))
             elif message.get("op") == "tree_key":
@@ -1442,7 +1562,12 @@ async def serve(root: str, path: str, *, idle: float | None = None) -> None:
                     sidecar.accept, str(message.get("tree_run", "")),
                     dict(message.get("record") or {}), str(message.get("mac", "")))
             else:
-                answer = await asyncio.to_thread(sidecar.handle, HookEvent.from_wire(message))
+                from axor_wrap.agents.channel import peer_pid
+
+                admitted = sidecar.admit(HookEvent.from_wire(message),
+                                         peer_pid(writer.get_extra_info("socket")))
+                answer = admitted if isinstance(admitted, dict) else \
+                    await asyncio.to_thread(sidecar.handle, admitted)
         except Exception as exc:  # noqa: BLE001 - answer, never hang the agent
             _log.exception("axor sidecar: event failed")
             answer = {"allow": True, "error": f"{type(exc).__name__}: {exc}"}

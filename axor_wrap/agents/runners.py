@@ -136,7 +136,13 @@ class CliAgent(Invokable):
         context_store: str = "",
         on_start: Callable[[str, str], None] | None = None,
         protected: tuple[str, ...] = (),
+        swarm: str = "governed",
     ) -> None:
+        # plan G10: what the agent may do with its own subagents; plan G6: the
+        # run's key, set by run_tree once the sidecar has it — with it, the
+        # CLI's pid is registered before the CLI runs
+        self.swarm = swarm
+        self.channel_key: bytes | None = None
         # the files this node's acceptance check reads: it may not change them
         self.protected = tuple(protected)
         self.run_started: float | None = None   # set by run_tree (plan W1)
@@ -150,6 +156,7 @@ class CliAgent(Invokable):
         self._report_fn = report
         self._env = env
         self._reports: dict[str, dict] = {}
+        self.registered: dict[str, bool] = {}
 
     @property
     def label(self) -> str:
@@ -176,6 +183,7 @@ class CliAgent(Invokable):
             if self.protected else "",
             "AXOR_CONTEXT_STORE": self.context_store,
             "AXOR_RUN_STARTED": f"{self.run_started:.6f}" if self.run_started else "",
+            "AXOR_SPAWN": self.swarm,
         })
         if self.tree_run:
             # the node's commits carry its id, run and context root (plan W3)
@@ -199,10 +207,8 @@ class CliAgent(Invokable):
         fd, last_file = tempfile.mkstemp(prefix="axor-last-", suffix=".txt")
         os.close(fd)
         try:
-            proc = await asyncio.create_subprocess_exec(
-                *self._argv(envelope.task, last_file), cwd=self.workspace, env=env,
-                stdin=asyncio.subprocess.DEVNULL,
-                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+            proc = await self._start(self._argv(envelope.task, last_file), env,
+                                     envelope.node_id)
             try:
                 out, err = await asyncio.wait_for(proc.communicate(), self.timeout)
             except TimeoutError:
@@ -228,6 +234,37 @@ class CliAgent(Invokable):
                             node_id=envelope.node_id)
         yield ExecutorEvent(kind=ExecutorEventKind.STOP, payload={"usage": usage},
                             node_id=envelope.node_id)
+
+    async def _start(self, argv: list[str], env: dict, node_id: str):  # noqa: ANN202
+        """The CLI's process. With a channel key (plan G6) it starts held in a
+        shim, its pid is registered with the sidecar, and only then does it
+        become the CLI (exec: same pid). A registration that fails leaves the
+        node unverified — its report is then not trusted (output_provenance)."""
+        from axor_wrap.agents import channel
+
+        if self.channel_key is None or not channel.supported():
+            return await asyncio.create_subprocess_exec(
+                *argv, cwd=self.workspace, env=env, stdin=asyncio.subprocess.DEVNULL,
+                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+        import shutil
+        import sys
+
+        from axor_wrap.agents import client
+
+        if shutil.which(argv[0], path=env.get("PATH")) is None:
+            raise FileNotFoundError(argv[0])
+        proc = await asyncio.create_subprocess_exec(
+            sys.executable, "-c", channel.SHIM, *argv, cwd=self.workspace, env=env,
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+        self.registered[node_id] = await asyncio.to_thread(
+            client.register_node, self.workspace, self.tree_run, node_id, proc.pid,
+            self.swarm, self.channel_key)
+        assert proc.stdin is not None
+        proc.stdin.write(b"g")
+        await proc.stdin.drain()
+        proc.stdin.close()
+        return proc
 
     # ── what the node did, as its hooks saw it ───────────────────────────────
 
@@ -258,6 +295,10 @@ class CliAgent(Invokable):
 
         report = self._report(node_id)
         if not report.get("known"):
+            return CausalRoot.cross_process_in()
+        if self.channel_key is not None and not report.get("verified"):
+            # plan G6: the node was to speak from a registered process and
+            # did not — what it reported may be any process's word
             return CausalRoot.cross_process_in()
         names = {"web": TaintSource.WEB, "mcp": TaintSource.MCP,
                  "child_agent": TaintSource.CHILD_AGENT}
