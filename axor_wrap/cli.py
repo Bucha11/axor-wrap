@@ -46,6 +46,7 @@ def main(argv: list[str] | None = None) -> int:
         "service": _cmd_service,
         "host": _cmd_host,
         "session": _cmd_session,
+        "swarm": _cmd_swarm,
     }[args.command]
     return handler(args)
 
@@ -125,6 +126,9 @@ def _build_parser() -> argparse.ArgumentParser:
                           help="also put a `claude`/`codex` first on PATH that starts the "
                                "agent inside `axor-wrap session`, so your phone can type "
                                "into it in any terminal (axor-wrap host)")
+    from axor_wrap.swarm.cli import add_parser as _swarm_parser
+
+    _swarm_parser(sub)
     p_tree = sub.add_parser("tree", help="run a tree of coding agents (axor.tree.yaml)")
     p_tree.add_argument("action", choices=["run", "check"])
     p_tree.add_argument("spec", type=Path, nargs="?", default=Path("axor.tree.yaml"))
@@ -437,6 +441,12 @@ def _share_skill(path: Path, files: list[tuple[str, str]], report: dict) -> int:
     print("It reaches nobody until someone turns it on for the team there."
           if live != answer.get("version") else "This version is already on for the team.")
     return EXIT_OK
+
+
+def _cmd_swarm(args: argparse.Namespace) -> int:
+    from axor_wrap.swarm.cli import main as swarm_main
+
+    return swarm_main(args)
 
 
 def _cmd_tree(args: argparse.Namespace) -> int:
