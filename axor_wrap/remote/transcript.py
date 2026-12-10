@@ -73,6 +73,25 @@ def _event(eid: str, role: str, text: str, ts: str, tool: str = "",
 _NOTE = re.compile(r"<(summary|event|status|result)>(.*?)</\1>", re.S)
 
 
+_BASH_IN = re.compile(r"\A<bash-input>(.*?)</bash-input>\s*\Z", re.S)
+_BASH_OUT = re.compile(r"\A<bash-stdout>(.*?)</bash-stdout>\s*(?:<bash-stderr>(.*?)</bash-stderr>)?\s*\Z", re.S)
+
+
+def _bash_mode(uid: str, text: str, ts: str) -> list[dict[str, Any]] | None:
+    """A ``!`` command typed into Claude Code (its bash mode) and what it
+    printed: the person's ``! command``, as typed, and the output as a tool
+    result — not tags in the person's bubble. None for any other text."""
+    m = _BASH_IN.match(text)
+    if m:
+        return [_event(uid, "user", f"! {m.group(1).strip()}", ts)]
+    m = _BASH_OUT.match(text)
+    if m:
+        out, err = m.group(1).strip(), (m.group(2) or "").strip()
+        said = "\n".join(x for x in (out, err) if x) or "(no output)"
+        return [_event(uid, "tool_result", said, ts, "Bash", is_error=bool(err) and not out)]
+    return None
+
+
 def _notice(text: str) -> str | None:
     """What Claude Code put in the user's turn itself (a background task's or
     a monitor's ``<task-notification>``, a ``<system-reminder>``): one short
@@ -119,6 +138,9 @@ def claude_events(line: dict[str, Any]) -> list[dict[str, Any]]:
         text = content.strip()
         if not text or text.startswith("<command-") or text.startswith("<local-command"):
             return []
+        bash = _bash_mode(uid, text, ts) if kind == "user" else None
+        if bash is not None:
+            return bash
         note = _notice(text) if kind == "user" else None
         if note is not None:
             return [_event(uid, "tool", note, ts, "notification")] if note else []

@@ -4,6 +4,12 @@
 
 ### Fixed
 
+- **A `!` command typed into Claude Code shows as the command, and its output as a result.** Claude Code's bash mode records the command as `<bash-input>…</bash-input>` and what it printed as `<bash-stdout>…</bash-stdout><bash-stderr>…</bash-stderr>` in the person's turn; the chat showed those tags in the person's bubble, and a command sent from the phone never matched what it typed (it stayed "not seen in the chat yet"). The command is now the person's `! command`, and the output one tool result (an error when only stderr printed).
+
+## Unreleased
+
+### Fixed
+
 - **Resume with WezTerm closed opens WezTerm.** The session's terminal was WezTerm, and with no WezTerm running `wezterm cli spawn` could not connect: the phone showed its raw error. WezTerm is now started (`wezterm start`) with the agent inside `axor-wrap session`, so the phone types into it as before. Any other `wezterm cli` call with no WezTerm running says "WezTerm is not running on this computer — open it, then try again" instead of its stderr.
 - **A pasted first prompt makes a readable topic.** A client that wraps what it pastes in `<pasted_content …>` left the tag as the session's topic; markup is left out of a topic now, its text kept.
 
