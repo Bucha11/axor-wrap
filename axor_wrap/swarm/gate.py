@@ -21,6 +21,7 @@ only here, and reports the score to the operator alone.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import shlex
@@ -49,6 +50,9 @@ from axor_core.kernel.swarm import (
     review_count,
 )
 
+from axor_core.swarm import probe as probes
+from axor_core.swarm.digest import coverage_map, layer1, layer1_bytes
+
 from axor_wrap.swarm.relay import Relay
 
 _GIT_ID = ["-c", "user.name=axor-gate", "-c", "user.email=gate@axor.invalid"]
@@ -74,6 +78,10 @@ class GateConfig:
     timeout: float = 1800.0
     wait_steps: int = 30                       # steps to wait for a merge order
     divergence_window: int = 5                 # milestones compared for deck divergence
+    digest_branch: str = "axor/digest"         # where the signed lane digest is pushed
+    coverage_every: int = 5                    # merges between coverage map refreshes
+    probe_questions: int = 3                   # questions per probe
+    probe_wait: int = 60                       # steps an agent has to answer
 
 
 def _say(text: str) -> None:
@@ -91,6 +99,11 @@ class GateRunner:
         self._invariants: dict[str, list[dict]] = {}   # sha -> invariant results
         self.milestones: list[tuple[int, int]] = []    # (deck on main, held-out score)
         self.deck_tripped = False
+        self.facts: dict | None = None                 # layer 1 of the digest at main
+        self._coverage: tuple[dict, dict] | None = None
+        self.recent: list[str] = []                    # the last merges, newest last
+        self.focus: list[str] = []                     # modules the last merge changed
+        self.probes: dict[str, dict] = {}              # probe id -> who, and the answers
         self.overrides = Overrides()               # quarantines, as operators signed them
         self.reviews: dict[str, list[dict]] = {}   # pr -> host-signed reviews
         self.parked: dict[str, dict] = {}          # passed the checks, waiting on reviews
@@ -122,6 +135,94 @@ class GateRunner:
         """Clone or fetch, and tell the signer what main is now (signed)."""
         self.prepare()
         self._announce_main(self.main_sha())
+        self.build_digest(self.main_sha())
+
+    # ── the lane digest (M6a): layer 1 with its coverage map ─────────────────
+
+    def _sources(self, sha: str) -> tuple[dict[str, str], list[dict]]:
+        sources: dict[str, str] = {}
+        items: list[dict] = []
+        for path in self._git("ls-tree", "-r", "--name-only", sha).splitlines():
+            if path.endswith(".py"):
+                sources[path] = self._git("show", f"{sha}:{path}")
+            elif path.startswith(self.cfg.deck_prefixes) and path.endswith(".json"):
+                try:
+                    got = json.loads(self._git("show", f"{sha}:{path}"))
+                except (RuntimeError, ValueError):
+                    continue
+                items += [i for i in (got if isinstance(got, list) else [got])
+                          if isinstance(i, dict)]
+        return sources, items
+
+    def build_digest(self, sha: str) -> None:
+        """Layer 1 at ``sha`` — structure only, never text an agent wrote —
+        with the coverage map refreshed every ``coverage_every`` merges. It is
+        signed and pushed to the digest branch of the same remote: it stays
+        with the code, never on the plane. Fresh agents read it there and can
+        check it against the spec's gate_key."""
+        sources, items = self._sources(sha)
+        if self._coverage is None or self.merges % self.cfg.coverage_every == 0:
+            self._coverage = coverage_map(sources, items, tests_prefix=self.cfg.tests_prefix)
+        tests, deck = self._coverage
+        self.facts = layer1(sources, coverage=tests, deck_items=deck, merges=self.recent[-20:])
+        body = layer1_bytes(self.facts)
+        signed = sign(self.key, GATE_TAG, {"type": "digest", "main_sha": sha, "gate": self.name,
+                                           "layer1_sha256": hashlib.sha256(body).hexdigest()},
+                      self.pubkey)
+        text = json.dumps({"signed": signed, "layer1": self.facts}, sort_keys=True, indent=1)
+        blob = subprocess.run(["git", "hash-object", "-w", "--stdin"], cwd=self.cfg.work,
+                              input=text, capture_output=True, text=True, check=True).stdout.strip()
+        tree = subprocess.run(["git", "mktree"], cwd=self.cfg.work,
+                              input=f"100644 blob {blob}\tdigest.json\n", capture_output=True,
+                              text=True, check=True).stdout.strip()
+        commit = self._git("commit-tree", tree, "-m", f"lane digest at main {sha[:12]}")
+        self._git("push", "-q", "-f", "origin", f"{commit}:refs/heads/{self.cfg.digest_branch}")
+
+    # ── probes (M10): does an agent still see main as it is? ─────────────────
+
+    def ask(self, targets: list) -> None:
+        if self.facts is None:
+            return
+        main = self.main_sha()
+        for t in targets:
+            if not isinstance(t, Mapping) or not t.get("agent") or not t.get("host"):
+                continue
+            seed = f"{main}|{t['agent']}|{self.merges}"
+            pid = hashlib.sha256(seed.encode()).hexdigest()[:16]
+            asked, expected = probes.questions(self.facts, seed=seed, focus=self.focus,
+                                               k=self.cfg.probe_questions)
+            if not asked or pid in self.probes:
+                continue
+            self.probes[pid] = {"agent": t["agent"], "lane": t.get("lane"), "slot": t.get("slot"),
+                                "template": t.get("template"), "main_sha": main,
+                                "expected": expected, "steps": 0}
+            signed = sign(self.key, GATE_TAG, {"type": "probe", "probe": pid, "agent": t["agent"],
+                                               "main_sha": main, "questions": asked}, self.pubkey)
+            self.relay.send(f"host.{t['host']}", {"kind": "probe", "signed": signed})
+
+    def _probe_result(self, pid: str, held: dict, **result: object) -> None:
+        self.relay.send("controller", {"kind": "gate_event", "event": {
+            "kind": "probe_result", "probe": pid, "gate": self.name,
+            **{k: held[k] for k in ("agent", "lane", "slot", "template", "main_sha")}, **result}})
+
+    def _take_answer(self, doc: dict) -> None:
+        pid = str(doc.get("probe", ""))
+        held = self.probes.get(pid)
+        if held is None or doc.get("agent") != held["agent"]:
+            self.log.append({"refused": "a probe answer for a probe not asked of that agent"})
+            return
+        del self.probes[pid]
+        answers = doc.get("answers") if isinstance(doc.get("answers"), Mapping) else {}
+        asked, wrong = probes.grade(held["expected"], answers)
+        self._probe_result(pid, held, asked=asked, wrong=wrong,
+                           stale=probes.stale(asked, wrong))
+
+    def _expire_probes(self) -> None:
+        for pid, held in list(self.probes.items()):
+            held["steps"] += 1
+            if held["steps"] > self.cfg.probe_wait:
+                del self.probes[pid]
+                self._probe_result(pid, held, unanswered=True)
 
     def main_sha(self) -> str:
         return self._git("rev-parse", "origin/main")
@@ -284,8 +385,16 @@ class GateRunner:
         self.merges += 1
         self._announce_main(sha)
         self.log.append({"merged": waiting["pr"], "sha": sha})
+        self.recent.append(sha)
+        self.focus = sorted({p.removesuffix(".py").replace("/", ".").removesuffix(".__init__")
+                             for p in waiting.get("paths") or () if p.endswith(".py")})
+        try:
+            self.build_digest(sha)
+        except (RuntimeError, subprocess.SubprocessError) as exc:
+            _say(f"digest not built at {sha[:12]}: {exc}")
         self.relay.send("controller", {"kind": "gate_event", "event": {
-            "kind": "merged", "pr": waiting["pr"], "sha": sha, "lane": waiting.get("lane"),
+            "kind": "merged", "gate": self.name, "reviewers": self._approvers(waiting),
+            "pr": waiting["pr"], "sha": sha, "lane": waiting.get("lane"),
             "agent": waiting.get("agent"), "template": waiting.get("template")}})
         if self.cfg.post_merge and not self._run(self.cfg.post_merge, sha)[0]:
             self.halted = True
@@ -296,6 +405,10 @@ class GateRunner:
         if self.cfg.held_out and self.merges % self.cfg.held_out_every == 0:
             self._milestone(sha)
         return None
+
+    def _approvers(self, waiting: Mapping) -> list[str]:
+        return sorted({str(r.get("agent")) for r in self.reviews.get(str(waiting.get("pr")), ())
+                       if r.get("verdict") == "approve" and r.get("agent")})
 
     def _milestone(self, sha: str) -> None:
         """The held-out run. Its score goes to the operator's inbox — never to
@@ -404,7 +517,13 @@ class GateRunner:
             return                     # before launch: main is checked and announced, no PRs
         for msg in self.relay.receive(f"gate.{self.name}"):
             kind = msg.get("kind")
-            if kind in ("pr", "review"):
+            if kind == "probe_targets":
+                self.ask(list(msg.get("targets") or ()))
+            elif kind == "probe_answer":
+                doc = self._announced(msg, kind)
+                if doc is not None:
+                    self._take_answer(doc)
+            elif kind in ("pr", "review"):
                 doc = self._announced(msg, kind)
                 if doc is not None:
                     (self._take_pr if kind == "pr" else self._take_review)(doc)
@@ -437,6 +556,7 @@ class GateRunner:
             elif cmd.get("command") == "revert":
                 why = self.revert(str(cmd.get("sha", "")))
                 self.log.append({"reverted": cmd.get("sha")} if why is None else {"refused": why})
+        self._expire_probes()
         if self.waiting is not None:
             self.waiting["_steps"] += 1
             if self.waiting["_steps"] > self.cfg.wait_steps:

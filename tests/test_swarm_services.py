@@ -297,3 +297,55 @@ def test_hosts_sign_what_their_agents_announce_and_reviewers_get_asked(tmp_path:
     asked = [p for h in ("h1", "h2") for p in (tmp_path / h).glob("*/inbox/review-p1.json")]
     assert len(asked) == 1 and author.replace("/", "_") not in str(asked[0])
     assert json.loads(asked[0].read_text())["head_sha"] == "a" * 40
+
+
+def test_probes_reach_the_agent_and_a_stale_answer_recycles_its_slot(tmp_path: Path) -> None:
+    import json
+
+    from axor_core.federation.swarm import GATE_TAG, host_doc
+    from axor_core.kernel.swarm import parse_spec
+
+    host_keys = {h: _keys() for h in ("h1", "h2")}
+    pins = {h: pub for h, (_, pub) in host_keys.items()}
+    sw = Swarm(host_keys=pins)
+    spec = parse_spec(_spec(host_keys=pins)["doc"])
+    for h, host in sw.hosts.items():
+        host.key, host.pubkey = host_keys[h]
+        host.gates, host.gate_key = ("gate1",), GATE_PUB
+        sw.launchers[h].root = tmp_path / h
+    sw.round(0)
+    agent = sw.live()["h1"][0]
+    slot = agent.split("#")[0]
+    # a merge by this agent: the controller asks the gate to probe it
+    sw.plane.post("controller", {"kind": "gate_event", "event": {
+        "kind": "merged", "gate": "gate1", "pr": "p1", "lane": agent.split("/")[0],
+        "agent": agent, "reviewers": []}})
+    sw.round(1)
+    [ask] = [m["body"] for m in sw.plane.boxes["gate.gate1"] if m["body"]["kind"] == "probe_targets"]
+    assert [t["agent"] for t in ask["targets"]] == [agent] and ask["targets"][0]["host"] == "h1"
+    # the gate's probe (and a forged one) reach the host
+    doc = {"type": "probe", "probe": "abc123", "agent": agent, "main_sha": "f" * 40,
+           "questions": [{"id": "q1", "kind": "defines", "q": "Which module defines `f`?"}]}
+    sw.plane.post("host.h1", {"kind": "probe", "signed": sign(EVIL, GATE_TAG, {**doc, "probe": "evil"},
+                                                               EVIL_PUB)})
+    sw.plane.post("host.h1", {"kind": "probe", "signed": sign(GATE, GATE_TAG, doc, GATE_PUB)})
+    sw.round(2)
+    work = sw.launchers["h1"].workdir(agent)
+    assert [p.name for p in (work / "inbox").iterdir()] == ["probe-abc123.json"]
+    (work / "outbox").mkdir(exist_ok=True)
+    (work / "outbox" / "probe-abc123.json").write_text(json.dumps(
+        {"probe": "abc123", "answers": {"q1": "bot.old"}}))
+    sw.round(3)
+    [answer] = [m["body"] for m in sw.plane.boxes["gate.gate1"] if m["body"]["kind"] == "probe_answer"]
+    got = host_doc(TRUST, answer["signed"], spec)
+    assert got["agent"] == agent and got["answers"] == {"q1": "bot.old"}
+    # the gate graded it stale: the slot gets a fresh agent
+    sw.plane.post("controller", {"kind": "gate_event", "event": {
+        "kind": "probe_result", "agent": agent, "slot": slot, "lane": agent.split("/")[0],
+        "template": "v1", "asked": 1, "wrong": 1, "stale": True}})
+    for t in range(4, 8):
+        sw.round(t)
+    live = sw.live()["h1"] + sw.live()["h2"]
+    assert agent not in live and f"{slot}#2" in live
+    lane = sw.plane.reports[-1]["lanes"][agent.split("/")[0]]
+    assert lane["probes"] == {"asked": 1, "unanswered": 0, "questions": 1}

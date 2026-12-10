@@ -28,6 +28,7 @@ from typing import Any
 
 from axor_core.federation.signing import Signer, Verifier
 from axor_core.federation.swarm import (
+    GATE_TAG,
     HOST_TAG,
     ORDER_TAG,
     SwarmSigner,
@@ -36,7 +37,7 @@ from axor_core.federation.swarm import (
     sign,
     signed_bytes,
 )
-from axor_core.kernel.swarm import cohort_compare, gate_tally, lane_aggregate
+from axor_core.kernel.swarm import cohort_compare, gate_tally, lane_aggregate, probe_sample
 from axor_core.swarm.controller import SwarmController
 
 from axor_wrap.swarm.launcher import Launcher
@@ -73,6 +74,8 @@ class ControllerService:
         self._events: list[dict] = []
         self._main: dict[str, dict] = {}                # gate -> its last signed main
         self._tokens: dict[str, list] = {}   # agent -> [lane, template, tokens]
+        self._lane_merges: dict[str, int] = {}
+        self._lane_stats: dict[str, dict] = {}
 
     def _take(self, msg: Mapping, now: int) -> None:
         kind = msg.get("kind")
@@ -97,14 +100,22 @@ class ControllerService:
                                      ("turns", "tokens", "finished", "level") if k in beat}}
         elif kind == "gate_event":
             event = dict(msg.get("event") or {})
-            if event.get("kind") in ("gate_result", "merged", "revert_proposal"):
+            if event.get("kind") in ("gate_result", "merged", "revert_proposal", "probe_result"):
                 self._events.append({**event, "ts": now})
                 self._events = self._events[-EVENTS_MAX:]
+            if event.get("kind") == "merged" and self.ctl is not None:
+                self._probe_after_merge(event)
+            if event.get("kind") == "probe_result" and event.get("stale") \
+                    and self.ctl is not None:
+                # M6: a stale picture is not repaired, the slot gets a fresh agent
+                held = next((sl for sl in self.ctl.slots if sl.key == event.get("slot")), None)
+                if held is not None and held.live and held.agent == event.get("agent"):
+                    self.ctl.recycle_slot(held.key, "stale picture on a probe")
             if event.get("kind") == "main":
                 self._main[str(event.get("gate"))] = {**event, "ts": now}
                 if event.get("invariants_failed"):
                     self._inbox.append({**event, "kind": "main_broken"})
-            elif event.get("kind") == "merged":
+            elif event.get("kind") in ("merged", "probe_result"):
                 pass                                   # counted, not an inbox entry
             elif event.get("kind") != "gate_result" or event.get("verdict") != "pass":
                 self._inbox.append(event)
@@ -118,6 +129,30 @@ class ControllerService:
             why = self.ctl.agent_spawn(msg.get("labels") or {}, int(msg.get("count", 1)),
                                        reason=str(msg.get("reason", "")))
             _say("controller", why)
+
+    def _probe_after_merge(self, event: Mapping) -> None:
+        """M10: after a merge, its author and reviewers, and every N lane
+        merges k agents of the lane chosen by hash. The gate asks and grades;
+        the controller only says whom."""
+        ctl = self.ctl
+        assert ctl is not None
+        lane = str(event.get("lane") or "")
+        self._lane_merges[lane] = merges = self._lane_merges.get(lane, 0) + 1
+        live = {s.agent: s for s in ctl.slots if s.live and s.agent}
+        lane_agents = sorted(a for a, s in live.items() if s.lane == lane)
+        wanted = [str(event.get("agent")), *map(str, event.get("reviewers") or ()),
+                  *probe_sample(ctl.spec, lane, merges, lane_agents)]
+        targets, seen = [], set()
+        for agent in wanted:
+            s = live.get(agent)
+            if s is None or agent in seen:
+                continue
+            seen.add(agent)
+            labels = ctl.labels(s.lane, s.index)
+            targets.append({"agent": agent, "host": s.host, "lane": s.lane, "slot": s.key,
+                            "template": labels.get("template")})
+        if targets and event.get("gate"):
+            self.relay.send(f"gate.{event['gate']}", {"kind": "probe_targets", "targets": targets})
 
     def _assign_reviewers(self, msg: Mapping) -> None:
         """Reviewers by hash among live agents that may review this PR: not
@@ -163,6 +198,7 @@ class ControllerService:
         if lane_stats is None:
             lane_stats = gate_tally(self._events, now=now, started=self.started,
                                     lanes=[ln.name for ln in spec.lanes])
+        self._lane_stats = dict(lane_stats)
         decisions = self.ctl.tick(now, beats, down_hosts=down, lane_stats=lane_stats)
         orders: list[dict] = []
         for d in decisions:
@@ -205,6 +241,15 @@ class ControllerService:
             probe = {"lane": lane, "slot": "", "host": "", "template": "", "cohort": ""}
             lanes[lane]["quarantined"] = ctl.overrides.flagged("quarantine", probe)
             lanes[lane]["paused"] = ctl.overrides.flagged("pause", probe)
+            # M10: probe cost, apart from the lane's work
+            asked = [e for e in self._events
+                     if e.get("kind") == "probe_result" and e.get("lane") == lane]
+            lanes[lane]["probes"] = {
+                "asked": len(asked), "unanswered": sum(1 for e in asked if e.get("unanswered")),
+                "questions": sum(int(e.get("asked") or 0) for e in asked)}
+            stale = (self._lane_stats.get(lane) or {}).get("stale_picture_pct")
+            if stale is not None:
+                lanes[lane]["stale_picture_pct"] = stale
         inbox = self._inbox[self._reported_inbox:] + ctl.inbox[self._reported_trips:]
         self._reported_inbox, self._reported_trips = len(self._inbox), len(ctl.inbox)
         try:
@@ -339,12 +384,13 @@ _SHA_HEX = re.compile(r"^[0-9a-f]{7,64}$")
 class HostService:
     def __init__(self, relay: Relay, name: str, federation: Verifier, trust: SwarmTrust,
                  launcher: Launcher, *, key: Signer | None = None, pubkey: str = "",
-                 gates: tuple[str, ...] = ()) -> None:
+                 gates: tuple[str, ...] = (), gate_key: str = "") -> None:
         self.relay, self.name, self.federation = relay, name, federation
         self.trust, self.launcher = trust, launcher
         # this host's key (pinned in the spec's host_keys): it signs what its
         # agents announce — a PR, a review — with the labels it spawned them with
         self.key, self.pubkey, self.gates = key, pubkey, tuple(gates)
+        self.gate_key = gate_key                      # verifies the gate's probes
         self.agents: dict[str, dict[str, Any]] = {}  # agent -> {labels, lease_until, ...}
         self.refused: list[str] = []
         self.local: list[dict] = []                  # what the signer sent directly
@@ -389,6 +435,9 @@ class HostService:
             path.replace(sent / path.name)
             if not isinstance(body, dict):
                 continue
+            if path.name.startswith("probe-"):
+                self._probe_answer(agent, body)
+                continue
             pr, head = str(body.get("pr", "")), str(body.get("head_sha", ""))
             if not _NAME.match(pr) or not _SHA_HEX.match(head):
                 continue
@@ -401,6 +450,38 @@ class HostService:
                                                                              "request_changes"):
                 self._announce(agent, {"type": "review", "pr": pr, "head_sha": head,
                                        "verdict": body["verdict"]})
+
+    def _probe_answer(self, agent: str, body: Mapping) -> None:
+        pid, answers = str(body.get("probe", "")), body.get("answers")
+        if not _NAME.match(pid) or not isinstance(answers, Mapping):
+            return
+        clean = {str(k)[:20]: str(v)[:300] for k, v in list(answers.items())[:20]}
+        self._announce(agent, {"type": "probe_answer", "probe": pid, "answers": clean})
+
+    def _probe(self, msg: Mapping) -> None:
+        """A probe the gate signed (its key pinned in the spec): the questions
+        go to the agent's inbox; its answers come back through the outbox."""
+        signed = msg.get("signed") or {}
+        doc, sig = signed.get("doc"), signed.get("sig")
+        if not (self.gate_key and isinstance(doc, Mapping) and isinstance(sig, str)
+                and str(signed.get("pubkey", "")).lower() == self.gate_key.lower()):
+            return
+        try:
+            ok = self.trust.verifier_for(self.gate_key).verify(
+                signed_bytes(GATE_TAG, doc), bytes.fromhex(sig))
+        except Exception:  # noqa: BLE001 - a malformed signature verifies nothing
+            ok = False
+        agent, pid = str(doc.get("agent")), str(doc.get("probe", ""))
+        held = self.agents.get(agent)
+        work = self.launcher.workdir(agent) if held and not held.get("ended") else None
+        if not ok or doc.get("type") != "probe" or work is None or not _NAME.match(pid):
+            return
+        inbox = work / "inbox"
+        inbox.mkdir(parents=True, exist_ok=True)
+        (inbox / f"probe-{pid}.json").write_text(json.dumps({
+            "probe": pid, "main_sha": doc.get("main_sha"), "questions": doc.get("questions"),
+            "answer_to": f"outbox/probe-{pid}.json",
+            "format": {"probe": pid, "answers": {"q1": "..."}}}))
 
     def _review_request(self, msg: Mapping) -> None:
         agent = str(msg.get("agent"))
@@ -419,6 +500,9 @@ class HostService:
         kind = msg.get("kind")
         if kind == "review_request":
             self._review_request(msg)
+            return
+        if kind == "probe":
+            self._probe(msg)
             return
         if kind == "stop_agent":
             self._end(str(msg.get("agent")), str(msg.get("reason", "stopped")))

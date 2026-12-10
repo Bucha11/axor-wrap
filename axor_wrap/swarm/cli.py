@@ -191,17 +191,19 @@ def main(args: argparse.Namespace) -> int:  # noqa: PLR0911, PLR0912 - one branc
         # with its key (pinned in the spec's host_keys) the host signs what its
         # agents announce — PRs and reviews — and sends it to the spec's gates
         gates: tuple[str, ...] = ()
+        gate_key = ""
         if args.spec:
             spec = trust.spec(_load(args.spec))
             if spec is None:
                 print("error: the spec is not signed by an --operator key", file=sys.stderr)
                 return 2
-            gates = tuple(spec.gate_pool)
+            gates, gate_key = tuple(spec.gate_pool), spec.gate_key
         svc = HostService(_relay(args.swarm), args.name,
                           Ed25519Verifier(bytes.fromhex(args.federation)), trust,
                           ProcessLauncher(command, args.dir),
                           key=_signer(args.key) if args.key else None,
-                          pubkey=_pub(args.key) if args.key else "", gates=gates)
+                          pubkey=_pub(args.key) if args.key else "", gates=gates,
+                          gate_key=gate_key)
         run(svc.step, args.period)
     return 0
 

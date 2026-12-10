@@ -353,3 +353,64 @@ def test_a_deck_climbing_alone_trips_the_breaker_and_holds_deck_prs(tmp_path, ma
     world.pr("deck2", {"deck/q2.json": item})
     world.run()
     assert "deck/q2.json" in world.main()
+
+
+def _probe_answers(questions: list[dict], right: dict[str, str]) -> dict[str, str]:
+    return {q["id"]: right[q["kind"]] for q in questions}
+
+
+def test_the_digest_is_signed_and_pushed_next_to_the_code(make_world) -> None:
+    import hashlib
+    import json
+
+    from axor_core.swarm.digest import layer1_bytes
+
+    world = make_world(config={"coverage_every": 1})
+    world.pr("p1", {"a.flag": "on", "bot/answers.py": "def reply(question, depth):\n    return 1\n",
+                    "tests/test_answers.py": "from bot.answers import reply\n\n\n"
+                                             "def test_reply():\n    assert reply(1, 2)\n"})
+    world.run()
+    text = subprocess.run(["git", "--git-dir", str(world.origin), "show", "axor/digest:digest.json"],
+                          check=True, capture_output=True, text=True).stdout
+    got = json.loads(text)
+    spec = parse_spec(world.signed_spec["doc"])
+    doc = TRUST.gate_result(got["signed"], spec)
+    assert doc["type"] == "digest" and doc["main_sha"] == world.gate.main_sha()
+    assert doc["layer1_sha256"] == hashlib.sha256(layer1_bytes(got["layer1"])).hexdigest()
+    mod = got["layer1"]["modules"]["bot.answers"]
+    assert mod["functions"] == ["reply(question, depth)"]
+    assert mod["tests"] == ["tests/test_answers.py::test_reply"]
+
+
+def test_probes_are_graded_against_main_and_unanswered_ones_expire(make_world) -> None:
+    world = make_world(config={"probe_questions": 2, "probe_wait": 3})
+    world.pr("p1", {"a.flag": "on", "bot/answers.py": "def reply(question, depth):\n    return 1\n"})
+    world.run()
+    spec = parse_spec(world.signed_spec["doc"])
+    targets = [{"agent": f"answers/{i}#1", "host": "h1", "lane": "answers", "slot": f"answers/{i}",
+                "template": "v1"} for i in range(3)]
+    world.plane.post("gate.gate1", {"kind": "probe_targets", "targets": targets})
+    world.run(1)
+    asked = [TRUST.gate_result(m["body"]["signed"], spec) for m in world.plane.boxes["host.h1"]
+             if m["body"].get("kind") == "probe"]
+    # the controller already asked the author after the merge; that probe expired unanswered
+    assert asked[0]["agent"] == "answers/0#1"
+    asked = asked[-3:]
+    assert [d["agent"] for d in asked] == ["answers/0#1", "answers/1#1", "answers/2#1"]
+    assert all("reply" in q["q"] for q in asked[0]["questions"])   # what the merge changed
+    right = {"defines": "bot.answers", "params": "question, depth"}
+    world.announce("probe_answer", {"probe": asked[0]["probe"],
+                                    "answers": _probe_answers(asked[0]["questions"], right)})
+    world.announce("probe_answer", {"probe": asked[1]["probe"], "answers": {"q1": "bot.main"}},
+                   slot="answers/1")
+    # an answer from an agent the probe was not for counts for nothing
+    world.announce("probe_answer", {"probe": asked[2]["probe"], "answers": {}}, slot="answers/0")
+    world.run(6)
+    results = {
+        m["body"]["event"]["agent"]: m["body"]["event"]
+        for m in world.plane.boxes["controller"]
+        if m["body"].get("kind") == "gate_event" and m["body"]["event"]["kind"] == "probe_result"}
+    assert (results["answers/0#1"]["stale"], results["answers/0#1"]["wrong"]) == (False, 0)
+    assert results["answers/1#1"]["stale"] is True
+    assert results["answers/2#1"].get("unanswered") is True
+    assert {"refused": "a probe answer for a probe not asked of that agent"} in world.gate.log
