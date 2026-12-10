@@ -1,0 +1,320 @@
+"""``axor-wrap swarm gate`` — the merge gate of a continuous route (plan M7, M8, M13;
+control plane docs/swarm-fleet-v0.1.md §2a "the gate runner", §4.1).
+
+It runs on machines no agent runs on (the spec's ``gate_pool``), with its own
+key, pinned in the spec. For each PR, one at a time:
+
+1. fetch the PR's branch and check its tip is the sha that was announced —
+   never the agent's working copy;
+2. rebase it onto **current** main; a conflict is a refusal;
+3. measure: invariants, the tests, whether tests were weakened (a test
+   removed, a skip added), the lane's deck on main and on the PR — it must
+   beat main; a deck-only PR is checked for add-only and labelled items;
+4. sign the result with the gate key and send it to the client's signer.
+
+The signer answers with a merge order signed by the federation key, and only
+then does the gate push — fast-forward, so if main moved in between, git
+itself refuses. After a merge it signs the new main (the signer's notion of
+"current main"), runs the post-merge check, and halts the queue with a revert
+proposal if that fails. Every N merges it runs the held-out set, which lives
+only here, and reports the score to the operator alone.
+"""
+from __future__ import annotations
+
+import json
+import re
+import shlex
+import subprocess
+import sys
+from collections.abc import Mapping
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from axor_core.federation.signing import Signer, Verifier
+from axor_core.federation.swarm import GATE_TAG, ORDER_TAG, SwarmTrust, sign, signed_bytes
+from axor_core.kernel.swarm import DECK_PREFIXES, gate_refusal
+
+from axor_wrap.swarm.relay import Relay
+
+_GIT_ID = ["-c", "user.name=axor-gate", "-c", "user.email=gate@axor.invalid"]
+_TEST_DEF = re.compile(r"^\s*(?:async\s+)?def\s+(test_\w+)", re.M)
+_SKIP = re.compile(r"(?:pytest\.mark\.skip|unittest\.skip|pytest\.skip\(|@skip\b|\.xfail)")
+_BRANCH = re.compile(r"^[A-Za-z0-9._/-]{1,200}$")
+_SHA = re.compile(r"^[0-9a-f]{7,64}$")
+
+
+@dataclass
+class GateConfig:
+    repo: str                                  # the remote agents push to
+    work: Path                                 # this runner's own clone
+    tests: str                                 # exit 0: tests pass
+    deck: str                                  # last stdout line: an integer score
+    invariants: list[str] = field(default_factory=list)
+    post_merge: str | None = None              # run on main after each merge
+    held_out: str | None = None                # milestones: lives only here
+    held_out_every: int = 10
+    tests_prefix: str = "tests/"
+    deck_prefixes: tuple[str, ...] = DECK_PREFIXES
+    beats: str = "strict"                      # strict: > main; else >=
+    timeout: float = 1800.0
+    wait_steps: int = 30                       # steps to wait for a merge order
+
+
+def _say(text: str) -> None:
+    print(f"[axor swarm gate] {text}", file=sys.stderr, flush=True)
+
+
+class GateRunner:
+    def __init__(self, relay: Relay, name: str, key: Signer, pubkey: str,
+                 federation: Verifier, trust: SwarmTrust, config: GateConfig) -> None:
+        self.relay, self.name, self.key, self.pubkey = relay, name, key, pubkey
+        self.trust = trust
+        self.federation, self.cfg = federation, config
+        self.queue: list[dict] = []
+        self.waiting: dict | None = None          # the result awaiting a merge order
+        self.halted = False
+        self.merges = 0
+        self.main_seq = 0
+        self.log: list[dict] = []
+
+    # ── git ──────────────────────────────────────────────────────────────────
+
+    def _git(self, *args: str, check: bool = True) -> str:
+        out = subprocess.run(["git", *_GIT_ID, *args], cwd=self.cfg.work, capture_output=True,
+                             text=True, timeout=self.cfg.timeout, check=False)
+        if check and out.returncode != 0:
+            raise RuntimeError(f"git {' '.join(args)}: {out.stderr.strip()[:300]}")
+        return out.stdout.strip()
+
+    def prepare(self) -> None:
+        if not (self.cfg.work / ".git").exists():
+            self.cfg.work.parent.mkdir(parents=True, exist_ok=True)
+            subprocess.run(["git", "clone", "-q", self.cfg.repo, str(self.cfg.work)],
+                           check=True, capture_output=True, timeout=self.cfg.timeout)
+        self._git("fetch", "-q", "origin", "+refs/heads/*:refs/remotes/origin/*")
+
+    def start(self) -> None:
+        """Clone or fetch, and tell the signer what main is now (signed)."""
+        self.prepare()
+        self._announce_main(self.main_sha())
+
+    def main_sha(self) -> str:
+        return self._git("rev-parse", "origin/main")
+
+    def _run(self, command: str, sha: str) -> tuple[bool, str]:
+        self._git("checkout", "-q", "--detach", "--force", sha)
+        self._git("clean", "-qfdx")
+        out = subprocess.run(shlex.split(command), cwd=self.cfg.work, capture_output=True,
+                             text=True, timeout=self.cfg.timeout, check=False)
+        return out.returncode == 0, out.stdout
+
+    def _score(self, sha: str) -> int | None:
+        ok, out = self._run(self.cfg.deck, sha)
+        lines = [ln for ln in out.strip().splitlines() if ln.strip()]
+        try:
+            return int(lines[-1]) if ok and lines else None
+        except ValueError:
+            return None
+
+    def _tests_at(self, sha: str) -> tuple[set[str], int]:
+        names: set[str] = set()
+        skips = 0
+        for path in self._git("ls-tree", "-r", "--name-only", sha).splitlines():
+            if not (path.startswith(self.cfg.tests_prefix) and path.endswith(".py")):
+                continue
+            text = self._git("show", f"{sha}:{path}")
+            names.update(f"{path}::{n}" for n in _TEST_DEF.findall(text))
+            skips += len(_SKIP.findall(text))
+        return names, skips
+
+    def _deck_items(self, base: str, head: str, paths: list[str]) -> tuple[bool, bool]:
+        """(removed or changed anything, every new item labelled author+lane)."""
+        removed = bool(self._git("diff", "--diff-filter=DMR", "--name-only", base, head,
+                                 "--", *paths))
+        labelled = True
+        for path in paths:
+            try:
+                items = json.loads(self._git("show", f"{head}:{path}"))
+            except (RuntimeError, ValueError):
+                return removed, False
+            for item in items if isinstance(items, list) else [items]:
+                if not (isinstance(item, dict) and item.get("author") and item.get("lane")):
+                    labelled = False
+        return removed, labelled
+
+    # ── one PR ───────────────────────────────────────────────────────────────
+
+    def evaluate(self, pr: Mapping) -> dict:
+        """The signed result for one PR, gated on the post-rebase commit."""
+        self.prepare()
+        base = self.main_sha()
+        doc: dict = {"type": "result", "gate": self.name, "pr": str(pr.get("pr")),
+                     "base_sha": base,
+                     "lane": str(pr.get("lane", "")), "agent": str(pr.get("agent", ""))}
+        branch, head = str(pr.get("branch", "")), str(pr.get("head_sha", ""))
+
+        def refuse(reason: str) -> dict:
+            return {**doc, "verdict": "fail", "refusal": reason}
+
+        if not _BRANCH.match(branch) or not _SHA.match(head):
+            return refuse("gate: a PR names a branch and the sha it was announced at")
+        try:
+            tip = self._git("rev-parse", f"origin/{branch}")
+        except RuntimeError:
+            return refuse(f"gate: no branch {branch!r} on the remote")
+        if not tip.startswith(head):
+            return refuse("gate: the branch moved after it was announced")
+        self._git("checkout", "-q", "--force", "-B", "gate-work", tip)
+        rebased = subprocess.run(["git", *_GIT_ID, "rebase", "-q", base], cwd=self.cfg.work,
+                                 capture_output=True, text=True, timeout=self.cfg.timeout,
+                                 check=False)
+        if rebased.returncode != 0:
+            self._git("rebase", "--abort", check=False)
+            return refuse("gate: the PR does not rebase onto current main")
+        after = self._git("rev-parse", "HEAD")
+        paths = sorted(p for p in self._git("diff", "--name-only", base, after).splitlines() if p)
+        doc.update(head_sha_after_rebase=after, paths=paths)
+        if not paths:
+            return refuse("gate: the PR changes nothing on current main")
+        deck = [p for p in paths if p.startswith(self.cfg.deck_prefixes)]
+        result = {"invariants_ok": all(self._run(c, after)[0] for c in self.cfg.invariants),
+                  "reviews": 0, "reviews_required": 0}
+        if deck and len(deck) == len(paths):
+            removed, labelled = self._deck_items(base, after, deck)
+            result.update(deck_removed=removed, authors_labelled=labelled)
+        elif not deck:
+            before_tests, before_skips = self._tests_at(base)
+            after_tests, after_skips = self._tests_at(after)
+            result["tests_weakened"] = bool(before_tests - after_tests) or after_skips > before_skips
+            result["tests_passed"] = self._run(self.cfg.tests, after)[0]
+            main_score, pr_score = self._score(base), self._score(after)
+            result.update(deck_main=main_score, deck_pr=pr_score)
+            result["beats_main"] = (main_score is not None and pr_score is not None and (
+                pr_score > main_score if self.cfg.beats == "strict" else pr_score >= main_score))
+        doc.update(result)
+        refusal = gate_refusal(doc, main_sha=base, deck_prefixes=self.cfg.deck_prefixes)
+        doc["verdict"] = "pass" if refusal is None else "fail"
+        if refusal:
+            doc["refusal"] = refusal
+        return doc
+
+    # ── merging, only on the signer's order ──────────────────────────────────
+
+    def _order(self, signed: Mapping) -> dict | None:
+        doc, sig = signed.get("doc"), signed.get("sig")
+        if not isinstance(doc, Mapping) or not isinstance(sig, str):
+            return None
+        try:
+            ok = self.federation.verify(signed_bytes(ORDER_TAG, doc), bytes.fromhex(sig))
+        except Exception:  # noqa: BLE001 - a malformed signature verifies nothing
+            ok = False
+        return dict(doc) if ok and doc.get("order") == "merge" else None
+
+    def _announce_main(self, sha: str) -> None:
+        self.main_seq += 1
+        signed = sign(self.key, GATE_TAG, {"type": "main", "main_sha": sha, "seq": self.main_seq,
+                                           "gate": self.name}, self.pubkey)
+        self.relay.send("signer", {"kind": "gate_main", "signed": signed})
+
+    def merge(self, order: Mapping) -> str | None:
+        """Push the gated commit to main. None, or why not."""
+        waiting = self.waiting
+        if waiting is None or order.get("pr") != waiting["pr"] \
+                or order.get("base_sha") != waiting["base_sha"]:
+            return "merge: not the result this gate is waiting on"
+        self.prepare()
+        if self.main_sha() != waiting["base_sha"]:
+            return "merge: main moved — the PR is gated again"
+        sha = waiting["head_sha_after_rebase"]
+        self._git("push", "-q", "origin", f"{sha}:refs/heads/main")   # fast-forward only
+        self.prepare()
+        self.merges += 1
+        self._announce_main(sha)
+        self.log.append({"merged": waiting["pr"], "sha": sha})
+        if self.cfg.post_merge and not self._run(self.cfg.post_merge, sha)[0]:
+            self.halted = True
+            self.relay.send("controller", {"kind": "gate_event", "event": {
+                "kind": "revert_proposal", "pr": waiting["pr"], "sha": sha,
+                "restores": waiting["base_sha"],
+                "reason": "post-merge check failed: the merge queue is halted"}})
+        if self.cfg.held_out and self.merges % self.cfg.held_out_every == 0:
+            ok, out = self._run(self.cfg.held_out, sha)
+            # the score goes to the operator's inbox — never to the swarm
+            self.relay.send("controller", {"kind": "gate_event", "event": {
+                "kind": "milestone", "sha": sha, "passed": ok,
+                "score": out.strip().splitlines()[-1][:40] if out.strip() else ""}})
+        return None
+
+    def revert(self, sha: str) -> str | None:
+        """An operator's signed revert of a merge: a new commit on main undoing
+        it, pushed by the only holder of push rights."""
+        if not _SHA.match(sha):
+            return "revert: names a merge commit"
+        self.prepare()
+        main = self.main_sha()
+        self._git("checkout", "-q", "--force", "-B", "gate-revert", main)
+        done = subprocess.run(["git", *_GIT_ID, "revert", "--no-edit", sha], cwd=self.cfg.work,
+                              capture_output=True, text=True, timeout=self.cfg.timeout,
+                              check=False)
+        if done.returncode != 0:
+            self._git("revert", "--abort", check=False)
+            return f"revert: {sha[:12]} does not revert cleanly on main"
+        new = self._git("rev-parse", "HEAD")
+        self._git("push", "-q", "origin", f"{new}:refs/heads/main")
+        self.prepare()
+        self._announce_main(new)
+        return None
+
+    # ── the loop ─────────────────────────────────────────────────────────────
+
+    def step(self) -> None:
+        for msg in self.relay.receive(f"gate.{self.name}"):
+            kind = msg.get("kind")
+            if kind == "pr":
+                if not any(q.get("pr") == msg.get("pr") for q in self.queue):
+                    self.queue.append(dict(msg))
+            elif kind == "signed":
+                order = self._order(msg.get("signed") or {})
+                if order is None:
+                    self.log.append({"refused": "merge order not signed by the federation key"})
+                    continue
+                why = self.merge(order)
+                if why:
+                    self.log.append({"refused": why})
+                    if self.waiting is not None:
+                        self.queue.insert(0, self.waiting["_pr"])
+                self.waiting = None
+        for msg in self.relay.receive("commands"):
+            # halting and resuming the queue are an operator's signed acts
+            cmd = self.trust.command(msg.get("signed") or {})
+            if cmd is None:
+                continue
+            if cmd.get("command") == "halt_merge_queue":
+                self.halted = True
+            elif cmd.get("command") == "lift_breaker" and cmd.get("breaker") == "merge_queue":
+                self.halted = False
+            elif cmd.get("command") == "revert":
+                why = self.revert(str(cmd.get("sha", "")))
+                self.log.append({"reverted": cmd.get("sha")} if why is None else {"refused": why})
+        if self.waiting is not None:
+            self.waiting["_steps"] += 1
+            if self.waiting["_steps"] > self.cfg.wait_steps:
+                # the signer said nothing: back of the queue
+                self.queue.append(self.waiting["_pr"])
+                self.waiting = None
+            return
+        if self.halted or not self.queue:
+            return
+        pr = self.queue.pop(0)
+        doc = self.evaluate(pr)
+        signed = sign(self.key, GATE_TAG, doc, self.pubkey)
+        self.relay.send("signer", {"kind": "gate_result", "signed": signed})
+        self.relay.send("controller", {"kind": "gate_event", "event": {
+            "kind": "gate_result", **{k: doc.get(k) for k in (
+                "pr", "lane", "agent", "verdict", "refusal", "base_sha")}}})
+        if doc["verdict"] == "pass":
+            self.waiting = {**doc, "_pr": pr, "_steps": 0}
+        _say(f"{doc['pr']}: {doc['verdict']}{' — ' + doc['refusal'] if doc.get('refusal') else ''}")
+
+
+__all__ = ["GateConfig", "GateRunner"]

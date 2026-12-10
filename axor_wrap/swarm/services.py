@@ -81,6 +81,10 @@ class ControllerService:
                 slot = agent.split("#", 1)[0]
                 self._beats[slot] = {"agent": agent, **{k: beat[k] for k in
                                      ("turns", "tokens", "finished", "level") if k in beat}}
+        elif kind == "gate_event":
+            event = dict(msg.get("event") or {})
+            if event.get("kind") != "gate_result" or event.get("verdict") != "pass":
+                self._inbox.append(event)
         elif kind == "refused":
             self._inbox.append({"kind": "signer_refused", **dict(msg.get("refusal") or {})})
         elif kind == "proposal" and self.ctl is not None:
@@ -98,6 +102,8 @@ class ControllerService:
         for msg in self.relay.receive("commands"):
             signed = msg.get("signed") or {}
             doc = signed.get("doc") or {}
+            if doc.get("command") == "lift_breaker" and doc.get("breaker") == "merge_queue":
+                continue                      # the gate runner's, not the controller's
             why = (self.ctl.lift_breaker(signed) if doc.get("command") == "lift_breaker"
                    else self.ctl.command(signed))
             if why:
@@ -167,6 +173,37 @@ class SignerService:
         self.relay, self.local_send = relay, local_send
         self.signer = SwarmSigner(key, pubkey, trust, spec)
         self.hosts: dict[str, str] = {}          # agent -> host
+        # current main, as the gate runner last signed it (plan M13: a merge
+        # only on a base equal to it)
+        self.main_sha = ""
+        self.main_seq = 0
+
+    def _gate_main(self, signed: Mapping) -> None:
+        doc = self.signer.trust.gate_result(signed, self.signer.spec)
+        if doc is None or doc.get("type") != "main":
+            _say("signer", "a 'main' announcement not signed by the spec's gate key")
+            return
+        seq = doc.get("seq")
+        if isinstance(seq, int) and seq > self.main_seq:
+            self.main_seq, self.main_sha = seq, str(doc.get("main_sha", ""))
+
+    def _merge(self, signed: Mapping, now: int) -> None:
+        doc = signed.get("doc") or {}
+        if doc.get("type") != "result" or doc.get("verdict") != "pass":
+            return                                   # a refusal: nothing to sign
+        if doc.get("gate") not in self.signer.spec.gate_pool:
+            _say("signer", f"a result from {doc.get('gate')!r}, not a gate_pool host")
+            return
+        order = {"order": "merge", "pr": doc.get("pr"), "base_sha": doc.get("base_sha"),
+                 "head_sha": doc.get("head_sha_after_rebase"), "gate": doc.get("gate"),
+                 "issued": now}
+        out = self.signer.sign_order(order, now=now, main_sha=self.main_sha, gate_result=signed)
+        if out is None:
+            refusal = self.signer.refused[-1]
+            _say("signer", refusal["reason"])
+            self.relay.send("controller", {"kind": "refused", "refusal": refusal})
+            return
+        self.relay.send(f"gate.{doc.get('gate')}", {"kind": "signed", "signed": out})
 
     def _deliver(self, host: str, msg: dict, *, online: bool) -> None:
         if online:
@@ -226,6 +263,10 @@ class SignerService:
             elif kind == "orders":
                 for order in msg.get("orders") or ():
                     self._sign(order, now, online=True)
+            elif kind == "gate_main":
+                self._gate_main(msg.get("signed") or {})
+            elif kind == "gate_result":
+                self._merge(msg.get("signed") or {}, now)
 
 
 # ── the client's: a host ──────────────────────────────────────────────────────

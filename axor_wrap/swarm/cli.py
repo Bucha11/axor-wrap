@@ -6,6 +6,7 @@
   command   send a signed narrowing command
   signer    the client's signer, next to the federation key
   host      run agents on this machine for the swarm
+  gate      the merge gate, on a gate_pool machine with its own key
   controller  the reconcile loop (hosted by us; runnable anywhere for a trial)
 """
 from __future__ import annotations
@@ -16,7 +17,7 @@ import os
 import sys
 from pathlib import Path
 
-ACTIONS = ("keygen", "sign", "launch", "command", "signer", "host", "controller")
+ACTIONS = ("keygen", "sign", "launch", "command", "signer", "host", "gate", "controller")
 
 
 def add_parser(sub: argparse._SubParsersAction) -> None:
@@ -34,6 +35,13 @@ def add_parser(sub: argparse._SubParsersAction) -> None:
     p.add_argument("--name", help="host: this machine's name in the spec's pools")
     p.add_argument("--dir", type=Path, default=Path.cwd() / ".axor-swarm")
     p.add_argument("--period", type=float, default=10.0)
+    g = p.add_argument_group("gate")
+    g.add_argument("--repo", help="the remote agents push their branches to")
+    g.add_argument("--tests", help="the test command (exit 0: pass)")
+    g.add_argument("--deck", help="the deck command (last stdout line: an integer score)")
+    g.add_argument("--invariant", action="append", default=[], help="an invariant command")
+    g.add_argument("--post-merge", dest="post_merge", help="run on main after each merge")
+    g.add_argument("--held-out", dest="held_out", help="milestones; lives only on this machine")
     p.add_argument("--run", dest="agent_command", default="",
                    help="host: the agent command line ({agent}, {lane}, {template} filled in)")
 
@@ -140,6 +148,23 @@ def main(args: argparse.Namespace) -> int:  # noqa: PLR0911, PLR0912 - one branc
         svc = SignerService(_relay(args.swarm or signed["doc"]["swarm"]), _signer(args.key),
                             _pub(args.key), trust, signed)
         run(svc.step, args.period)
+    elif args.action == "gate":
+        from axor_core.federation.signing import Ed25519Verifier
+
+        from axor_wrap.swarm.gate import GateConfig, GateRunner
+
+        if not (args.name and args.federation and args.key and args.repo and args.tests
+                and args.deck):
+            print("error: gate --name <gate host> --key <gate key> --federation <pub> "
+                  "--repo <remote> --tests '<cmd>' --deck '<cmd>'", file=sys.stderr)
+            return 2
+        gate = GateRunner(_relay(args.swarm), args.name, _signer(args.key), _pub(args.key),
+                          Ed25519Verifier(bytes.fromhex(args.federation)), trust,
+                          GateConfig(repo=args.repo, work=args.dir / "gate", tests=args.tests,
+                                     deck=args.deck, invariants=args.invariant,
+                                     post_merge=args.post_merge, held_out=args.held_out))
+        gate.start()
+        run(lambda _now: gate.step(), args.period)
     elif args.action == "host":
         from axor_core.federation.signing import Ed25519Verifier
 

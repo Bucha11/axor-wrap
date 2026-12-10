@@ -1,0 +1,196 @@
+"""The gate runner on a real git remote (core plan M7, M8, M13; control plane
+docs/swarm-fleet-v0.1.md §2a "the gate runner", §4.1)."""
+from __future__ import annotations
+
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+from axor_core.federation.signing import Ed25519Verifier
+from axor_core.federation.swarm import ORDER_TAG, SWARM_COMMAND_TAG, sign
+
+from axor_wrap.swarm.gate import GateConfig, GateRunner
+from axor_wrap.swarm.relay import Relay
+from axor_wrap.swarm.services import ControllerService, SignerService
+from tests.test_swarm_services import (
+    EVIL,
+    EVIL_PUB,
+    FED,
+    FED_PUB,
+    GATE,
+    GATE_PUB,
+    OP,
+    OP_PUB,
+    TRUST,
+    Plane,
+    _spec,
+)
+
+PY = sys.executable
+GIT = ["git", "-c", "user.name=t", "-c", "user.email=t@t.invalid"]
+
+FILES = {
+    # the bot breaks when features a and b are both on
+    "check.py": "import os,sys\nsys.exit(1 if os.path.exists('a.flag') and os.path.exists('b.flag') else 0)\n",
+    # the lane's deck: one point per feature
+    "deck.py": "import glob\nprint(len(glob.glob('*.flag')))\n",
+    "post.py": "import os,sys\nsys.exit(1 if os.path.exists('c.flag') else 0)\n",
+    "tests/test_bot.py": "def test_one():\n    pass\n\n\ndef test_two():\n    pass\n",
+}
+
+
+def _git(cwd: Path, *args: str) -> str:
+    return subprocess.run([*GIT, *args], cwd=cwd, check=True, capture_output=True,
+                          text=True).stdout.strip()
+
+
+@pytest.fixture
+def world(tmp_path: Path):
+    origin = tmp_path / "origin.git"
+    subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(origin)], check=True)
+    agent = tmp_path / "agent"
+    subprocess.run(["git", "clone", "-q", str(origin), str(agent)], check=True, capture_output=True)
+    _git(agent, "checkout", "-q", "-b", "main")
+    for path, text in FILES.items():
+        (agent / path).parent.mkdir(parents=True, exist_ok=True)
+        (agent / path).write_text(text)
+    _git(agent, "add", "-A")
+    _git(agent, "commit", "-qm", "seed")
+    _git(agent, "push", "-q", "origin", "main")
+
+    plane = Plane()
+    signed_spec = _spec()
+    signer = SignerService(Relay(plane.http, "bot"), FED, FED_PUB, TRUST, signed_spec)
+    controller = ControllerService(Relay(plane.http, "bot"), TRUST, started=0)
+    plane.post("controller", {"kind": "spec", "signed": signed_spec})
+    gate = GateRunner(Relay(plane.http, "bot"), "gate1", GATE, GATE_PUB,
+                      Ed25519Verifier(bytes.fromhex(FED_PUB)), TRUST,
+                      GateConfig(repo=str(origin), work=tmp_path / "gate", tests=f"{PY} check.py",
+                                 deck=f"{PY} deck.py", invariants=[f"{PY} -c pass"],
+                                 post_merge=f"{PY} post.py"))
+    gate.start()
+
+    class World:
+        def __init__(self) -> None:
+            self.plane, self.signer, self.gate, self.agent = plane, signer, gate, agent
+            self.controller, self.origin, self.now = controller, origin, 0
+
+        def pr(self, name: str, files: dict[str, str | None]) -> None:
+            _git(agent, "fetch", "-q", "origin")
+            _git(agent, "checkout", "-q", "-B", name, "origin/main")
+            for path, text in files.items():
+                if text is None:
+                    (agent / path).unlink()
+                else:
+                    (agent / path).parent.mkdir(parents=True, exist_ok=True)
+                    (agent / path).write_text(text)
+            _git(agent, "add", "-A")
+            _git(agent, "commit", "-qm", name)
+            _git(agent, "push", "-q", "-f", "origin", name)
+            plane.post("gate.gate1", {"kind": "pr", "pr": name, "branch": name, "lane": "answers",
+                                      "head_sha": _git(agent, "rev-parse", "HEAD")})
+
+        def run(self, rounds: int = 30) -> None:
+            for _ in range(rounds):
+                self.now += 1
+                self.gate.step()
+                self.signer.step(self.now)
+                self.controller.step(self.now)
+
+        def main(self) -> str:
+            return subprocess.run(["git", "--git-dir", str(origin), "ls-tree", "-r", "--name-only",
+                                   "main"], check=True, capture_output=True, text=True).stdout
+
+        def inbox(self) -> list[dict]:
+            return [e for r in plane.reports for e in r.get("inbox", [])]
+
+    return World()
+
+
+def test_two_prs_that_break_together_never_both_reach_main(world) -> None:
+    world.pr("p1", {"a.flag": "on"})
+    world.pr("p2", {"b.flag": "on"})
+    world.run()
+    assert "a.flag" in world.main() and "b.flag" not in world.main()
+    refused = [e for e in world.inbox() if e.get("kind") == "gate_result"]
+    assert [(e["pr"], e["refusal"]) for e in refused] == [("p2", "gate: tests failed")]
+
+
+def test_a_pr_must_beat_main_and_may_not_weaken_tests(world) -> None:
+    world.pr("same", {"README": "words"})
+    world.pr("weak", {"a.flag": "on",
+                      "tests/test_bot.py": "def test_one():\n    pass\n"})
+    world.pr("skip", {"a.flag": "on", "tests/test_bot.py":
+                      FILES["tests/test_bot.py"] + "\nimport pytest\n\n\n@pytest.mark.skip\n"
+                      "def test_three():\n    pass\n"})
+    world.run()
+    reasons = {e["pr"]: e["refusal"] for e in world.inbox() if e.get("kind") == "gate_result"}
+    assert reasons == {"same": "gate: does not beat main on the lane's deck",
+                       "weak": "gate: tests weakened (removed, skipped or loosened)",
+                       "skip": "gate: tests weakened (removed, skipped or loosened)"}
+    assert "a.flag" not in world.main()
+
+
+def test_deck_changes_go_in_deck_only_prs_add_only_and_labelled(world) -> None:
+    item = '[{"q": "hi", "author": "answers/0#1", "lane": "answers"}]'
+    world.pr("mixed", {"deck/q1.json": item, "a.flag": "on"})
+    world.pr("unlabelled", {"deck/q2.json": '[{"q": "hi"}]'})
+    world.pr("deck", {"deck/q3.json": item})
+    world.run()
+    reasons = {e["pr"]: e["refusal"] for e in world.inbox() if e.get("kind") == "gate_result"}
+    assert "deck-only" in reasons["mixed"] and "author and lane" in reasons["unlabelled"]
+    assert "deck/q3.json" in world.main()
+    world.pr("drop", {"deck/q3.json": None})
+    world.run()
+    reasons = {e["pr"]: e["refusal"] for e in world.inbox() if e.get("kind") == "gate_result"}
+    assert "only adds" in reasons["drop"]
+
+
+def test_an_agent_claiming_its_tests_passed_changes_nothing(world) -> None:
+    world.pr("p1", {"a.flag": "on"})
+    world.run()
+    # its own results file says passed; the gate runs the check itself
+    world.pr("liar", {"b.flag": "on", "test-results.txt": "143 passed, 0 failed"})
+    world.run()
+    assert "b.flag" not in world.main()
+
+
+def test_only_the_signers_order_merges_and_a_post_merge_failure_halts(world) -> None:
+    # a forged merge order for a result the gate is not waiting on merges nothing
+    forged = sign(EVIL, ORDER_TAG, {"order": "merge", "pr": "x", "base_sha": "y"}, EVIL_PUB)
+    world.plane.post("gate.gate1", {"kind": "signed", "signed": forged})
+    world.run(2)
+    assert world.gate.log[-1] == {"refused": "merge order not signed by the federation key"}
+    world.pr("c", {"c.flag": "on"})          # passes the gate, fails after merge
+    world.pr("a", {"a.flag": "on"})
+    world.run()
+    assert "c.flag" in world.main() and "a.flag" not in world.main()
+    assert world.gate.halted and world.gate.queue[0]["pr"] == "a"
+    [revert] = [e for e in world.inbox() if e.get("kind") == "revert_proposal"]
+    assert revert["pr"] == "c"
+    # only an operator's signed command resumes the queue
+    lift = {"command": "lift_breaker", "lane": "", "breaker": "merge_queue"}
+    world.plane.post("commands", {"kind": "command", "signed": sign(EVIL, SWARM_COMMAND_TAG, lift,
+                                                                    EVIL_PUB)})
+    world.run(3)
+    assert world.gate.halted
+    world.plane.post("commands", {"kind": "command", "signed": sign(
+        OP, SWARM_COMMAND_TAG, {"command": "revert", "sha": revert["sha"]}, OP_PUB)})
+    world.plane.post("commands", {"kind": "command", "signed": sign(OP, SWARM_COMMAND_TAG, lift,
+                                                                    OP_PUB)})
+    world.run()
+    assert "c.flag" not in world.main()
+    assert not world.gate.halted and "a.flag" in world.main()
+
+
+def test_the_signer_refuses_a_merge_on_a_base_that_is_not_main(world) -> None:
+    world.pr("p1", {"a.flag": "on"})
+    world.run()
+    stale = sign(GATE, b"axor-swarm-gate\n", {
+        "type": "result", "gate": "gate1", "pr": "old", "verdict": "pass",
+        "base_sha": "0" * 40, "head_sha_after_rebase": "1" * 40}, GATE_PUB)
+    world.plane.post("signer", {"kind": "gate_result", "signed": stale})
+    world.run(2)
+    assert any("not current main" in e.get("reason", "") for e in world.inbox()
+               if e.get("kind") == "signer_refused")
