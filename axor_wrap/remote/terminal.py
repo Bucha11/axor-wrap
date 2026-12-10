@@ -47,6 +47,9 @@ class TerminalError(RuntimeError):
 # and the Windows daemon does not answer for it — `wsl --shutdown` mends it
 INTEROP = "wsl_interop"
 INTEROP_RETRY_S = 60.0
+# `wezterm cli` with no WezTerm running: what it prints, and what Axor says
+_WEZTERM_DOWN_SIGNS = ("failed to connect to", "no running wezterm")
+WEZTERM_DOWN = "WezTerm is not running on this computer"
 # what a Windows program run from WSL says (or does) when interop is broken
 _INTEROP_SIGNS = ("UtilAcceptVsock", "WSL ERROR", "timed out", "Exec format error")
 
@@ -156,8 +159,15 @@ def default_runner(argv: Sequence[str], env: dict[str, str] | None = None) -> st
     except (OSError, subprocess.SubprocessError) as exc:
         raise TerminalError(f"{argv[0]}: {exc}") from exc
     if out.returncode != 0:
+        if wezterm and any(s in out.stderr.lower() for s in _WEZTERM_DOWN_SIGNS):
+            raise TerminalError(f"{WEZTERM_DOWN} — open it, then try again")
         raise TerminalError(f"{' '.join(argv[:3])}: {out.stderr.strip()[:300] or out.returncode}")
     return out.stdout
+
+
+def wezterm_down(exc: BaseException) -> bool:
+    """A ``wezterm cli`` call that failed because no WezTerm runs."""
+    return str(exc).startswith(WEZTERM_DOWN)
 
 
 class WezTerm:
@@ -313,6 +323,25 @@ class WezTerm:
         if not out.isdigit():
             raise TerminalError(f"wezterm cli spawn answered {out[:80]!r}, not a pane id")
         return Pane(self.name, out, via.env if via else ())
+
+    def start(self, cwd: str, argv: Sequence[str], env: dict[str, str],
+              popen: Callable[..., Any] = subprocess.Popen) -> None:
+        """No WezTerm runs: start it, with ``argv`` in its first window (the
+        program gets the environment of the process WezTerm starts with)."""
+        from axor_wrap.remote.accounts import own_environ
+        from axor_wrap.windows import CREATE_NEW_PROCESS_GROUP, IS_WINDOWS
+
+        extra: dict[str, Any] = {}
+        if IS_WINDOWS:
+            extra["creationflags"] = CREATE_NEW_PROCESS_GROUP | 0x00000008  # DETACHED_PROCESS
+        else:
+            extra["start_new_session"] = True
+        try:
+            popen([self._bin, "start", "--cwd", cwd, "--", *argv], cwd=cwd,
+                  env={**own_environ(), **env}, stdin=subprocess.DEVNULL,
+                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, **extra)
+        except OSError as exc:
+            raise TerminalError(f"{WEZTERM_DOWN}, and it did not start: {exc}") from exc
 
 
 class Pty:
