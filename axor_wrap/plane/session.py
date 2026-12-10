@@ -79,6 +79,11 @@ class PlaneSession:
     paused: bool = False
     stopped: bool = False
     budget_cap_calls: int | None = None
+    # plan G7: operator level floors by subtree root (node id -> level int),
+    # raised only — a lower floor is refused like a higher call cap
+    level_floors: dict = field(default_factory=dict)
+    # plan L3: an intent admitted and not yet followed by the next boundary
+    in_flight: bool = False
     _pending_injection: Injection | None = None
     _pending_excision: Excision | None = None
     _pending_replan: dict | None = None
@@ -237,6 +242,21 @@ class PlaneSession:
                 self._report(effect, version)
                 return effect
             self.budget_cap_calls = requested
+
+        if isinstance(state.get("level_floor"), dict):
+            lf = state["level_floor"]
+            scope = str(lf.get("scope") or self.node_id)
+            try:
+                requested = int(lf.get("level", 0))
+            except (TypeError, ValueError):
+                requested = -1
+            current = int(self.level_floors.get(scope, 0))
+            if requested < current or requested < 0:
+                effect = AppliedEffect(
+                    "rejected_widening", f"level floor {requested} < floor {current}")
+                self._report(effect, version)
+                return effect
+            self.level_floors[scope] = min(requested, 4)
 
         if state.get("replan"):
             # Replan is a one-shot operator directive (not a lattice field): "drop
@@ -445,6 +465,14 @@ class PlaneSession:
 
     # ── upstream ──────────────────────────────────────────────────────────────
 
+    def stop_phase(self) -> str:
+        """Plan L3: ``running`` until a stop is applied; ``applied`` while an
+        intent admitted before it may still be acting; ``drained`` once the
+        node is past its last boundary with nothing in flight."""
+        if not self.stopped:
+            return "running"
+        return "applied" if self.in_flight else "drained"
+
     def heartbeat(self, level: str, budget_remaining: int | None) -> dict:
         return {
             "kind": "heartbeat",
@@ -453,6 +481,7 @@ class PlaneSession:
                 "consumed_injection_ids": sorted(self.consumed_ids),
                 "level": level,
                 "budget_remaining": budget_remaining,
+                "stop_phase": self.stop_phase(),
             },
         }
 

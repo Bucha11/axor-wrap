@@ -36,10 +36,13 @@ class PlaneAdmission:
         return "paused" if self._session.paused else "running"
 
     async def await_admission(self, node_id: str) -> bool:
+        # the loop is at a boundary: whatever it admitted before has finished
+        self._session.in_flight = False
         while True:
             if self._session.stopped:
                 return False
             if not self._session.paused:
+                self._session.in_flight = True
                 return True
             self._changed.clear()
             try:
@@ -91,6 +94,15 @@ class PlaneAdmission:
         return InjectionDirective(
             injection_id=inj.injection_id, text=inj.text, operator=inj.operator,
         )
+
+    def finished(self) -> None:
+        """The loop ended: nothing of this node is in flight any more."""
+        self._session.in_flight = False
+
+    def level_floor(self, path) -> int:  # noqa: ANN001 - a tuple of node ids
+        """Plan G7: the highest operator floor on any node of ``path``."""
+        floors = self._session.level_floors
+        return max((int(floors[n]) for n in path if n in floors), default=0)
 
     def budget_cap_calls(self) -> int | None:
         """The session's cap: the adapter's local one, lowered by any operator
