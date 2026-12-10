@@ -78,6 +78,11 @@ class Launcher:
     def resume(self, agent: str) -> None:
         self.paused.discard(agent)
 
+    root: Path | None = None
+
+    def workdir(self, agent: str) -> Path | None:
+        return None if self.root is None else self.root / agent.replace("/", "_")
+
 
 def _spec(version: int = 1, **over) -> dict:
     doc = {"swarm": "bot", "version": version, "template": {"name": "coder", "version": "v1"},
@@ -250,3 +255,40 @@ def test_the_cli_makes_keys_and_signs_a_spec_the_trust_accepts(tmp_path: Path, c
     bad.write_text(json.dumps({**_spec()["doc"], "template": {"name": "c", "version": "1",
                                                               "allow_spawn": True}}))
     assert main(["swarm", "sign", str(bad), "--key", str(key)]) == 2
+
+
+def test_hosts_sign_what_their_agents_announce_and_reviewers_get_asked(tmp_path: Path) -> None:
+    import json
+
+    from axor_core.federation.swarm import host_doc
+    from axor_core.kernel.swarm import parse_spec
+
+    host_keys = {h: _keys() for h in ("h1", "h2")}
+    sw = Swarm(host_keys={h: pub for h, (_, pub) in host_keys.items()}, reviews_required=1)
+    spec = parse_spec(_spec(host_keys={h: pub for h, (_, pub) in host_keys.items()})["doc"])
+    for h, host in sw.hosts.items():
+        host.key, host.pubkey = host_keys[h]
+        host.gates = ("gate1",)
+        sw.launchers[h].root = tmp_path / h
+    sw.round(0)
+    author = sw.live()["h1"][0]
+    out = sw.launchers["h1"].workdir(author) / "outbox"
+    out.mkdir(parents=True)
+    # the agent writes what it wants announced, and tries to say who it is
+    (out / "pr-1.json").write_text(json.dumps({"pr": "p1", "branch": "agent/p1",
+                                               "head_sha": "a" * 40, "agent": "safety/0#1"}))
+    (out / "pr-2.json").write_text("not json")
+    sw.round(1)
+    [msg] = [m["body"] for m in sw.plane.boxes["gate.gate1"]]
+    doc = host_doc(TRUST, msg["signed"], spec)
+    assert doc["agent"] == author and doc["labels"] == sw.launchers["h1"].running[author]
+    assert not list(out.glob("*.json"))               # each file is read once
+    # the gate asks for a reviewer; the controller picks one that is not the author
+    sw.plane.post("controller", {"kind": "review_needed", "pr": "p1", "branch": "agent/p1",
+                                 "head_sha": "a" * 40, "needed": 1,
+                                 "author": {"agent": author, **doc["labels"]}})
+    sw.round(2)
+    sw.round(3)
+    asked = [p for h in ("h1", "h2") for p in (tmp_path / h).glob("*/inbox/review-p1.json")]
+    assert len(asked) == 1 and author.replace("/", "_") not in str(asked[0])
+    assert json.loads(asked[0].read_text())["head_sha"] == "a" * 40

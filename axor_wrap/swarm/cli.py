@@ -31,7 +31,8 @@ def add_parser(sub: argparse._SubParsersAction) -> None:
     p.add_argument("--operator", action="append", default=[],
                    help="a pinned operator public key (hex); repeat for several")
     p.add_argument("--federation", help="host: the federation public key (hex)")
-    p.add_argument("--spec", type=Path, help="signer: the operator-signed spec, pinned locally")
+    p.add_argument("--spec", type=Path,
+                   help="signer/gate/host: the operator-signed spec, pinned locally")
     p.add_argument("--name", help="host: this machine's name in the spec's pools")
     p.add_argument("--dir", type=Path, default=Path.cwd() / ".axor-swarm")
     p.add_argument("--period", type=float, default=10.0)
@@ -154,12 +155,19 @@ def main(args: argparse.Namespace) -> int:  # noqa: PLR0911, PLR0912 - one branc
         from axor_wrap.swarm.gate import GateConfig, GateRunner
 
         if not (args.name and args.federation and args.key and args.repo and args.tests
-                and args.deck):
+                and args.deck and args.spec):
             print("error: gate --name <gate host> --key <gate key> --federation <pub> "
-                  "--repo <remote> --tests '<cmd>' --deck '<cmd>'", file=sys.stderr)
+                  "--spec <signed spec> --repo <remote> --tests '<cmd>' --deck '<cmd>'",
+                  file=sys.stderr)
             return 2
-        gate = GateRunner(_relay(args.swarm), args.name, _signer(args.key), _pub(args.key),
-                          Ed25519Verifier(bytes.fromhex(args.federation)), trust,
+        signed = _load(args.spec)
+        spec = trust.spec(signed)
+        if spec is None:
+            print("error: the spec is not signed by an --operator key", file=sys.stderr)
+            return 2
+        gate = GateRunner(_relay(args.swarm or spec.swarm), args.name, _signer(args.key),
+                          _pub(args.key), Ed25519Verifier(bytes.fromhex(args.federation)), trust,
+                          spec,
                           GateConfig(repo=args.repo, work=args.dir / "gate", tests=args.tests,
                                      deck=args.deck, invariants=args.invariant,
                                      post_merge=args.post_merge, held_out=args.held_out))
@@ -177,9 +185,20 @@ def main(args: argparse.Namespace) -> int:  # noqa: PLR0911, PLR0912 - one branc
             print("error: host --name <host> --federation <pub> --run '<agent command>'",
                   file=sys.stderr)
             return 2
+        # with its key (pinned in the spec's host_keys) the host signs what its
+        # agents announce — PRs and reviews — and sends it to the spec's gates
+        gates: tuple[str, ...] = ()
+        if args.spec:
+            spec = trust.spec(_load(args.spec))
+            if spec is None:
+                print("error: the spec is not signed by an --operator key", file=sys.stderr)
+                return 2
+            gates = tuple(spec.gate_pool)
         svc = HostService(_relay(args.swarm), args.name,
                           Ed25519Verifier(bytes.fromhex(args.federation)), trust,
-                          ProcessLauncher(command, args.dir))
+                          ProcessLauncher(command, args.dir),
+                          key=_signer(args.key) if args.key else None,
+                          pubkey=_pub(args.key) if args.key else "", gates=gates)
         run(svc.step, args.period)
     return 0
 

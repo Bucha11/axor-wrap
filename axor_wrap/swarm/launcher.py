@@ -15,6 +15,7 @@ class Launcher(Protocol):
     def stop(self, agent: str) -> None: ...
     def pause(self, agent: str) -> None: ...
     def resume(self, agent: str) -> None: ...
+    def workdir(self, agent: str) -> Path | None: ...
 
 
 class ProcessLauncher:
@@ -27,8 +28,11 @@ class ProcessLauncher:
         self.command, self.root, self.env = command, root, env or {}
         self._procs: dict[str, subprocess.Popen] = {}
 
+    def workdir(self, agent: str) -> Path:
+        return self.root / agent.replace("/", "_").replace("#", "-")
+
     def start(self, agent: str, labels: dict, template_version: str) -> None:
-        work = self.root / agent.replace("/", "_").replace("#", "-")
+        work = self.workdir(agent)
         work.mkdir(parents=True, exist_ok=True)
         argv = [p.replace("{agent}", agent).replace("{lane}", str(labels.get("lane", "")))
                  .replace("{template}", template_version) for p in self.command]

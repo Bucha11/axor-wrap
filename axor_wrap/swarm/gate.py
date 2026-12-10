@@ -31,8 +31,22 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from axor_core.federation.signing import Signer, Verifier
-from axor_core.federation.swarm import GATE_TAG, ORDER_TAG, SwarmTrust, sign, signed_bytes
-from axor_core.kernel.swarm import DECK_PREFIXES, gate_refusal
+from axor_core.federation.swarm import (
+    GATE_TAG,
+    ORDER_TAG,
+    SwarmTrust,
+    host_doc,
+    sign,
+    signed_bytes,
+)
+from axor_core.kernel.swarm import (
+    DECK_PREFIXES,
+    Overrides,
+    SwarmSpec,
+    apply_command,
+    gate_refusal,
+    review_count,
+)
 
 from axor_wrap.swarm.relay import Relay
 
@@ -66,9 +80,13 @@ def _say(text: str) -> None:
 
 class GateRunner:
     def __init__(self, relay: Relay, name: str, key: Signer, pubkey: str,
-                 federation: Verifier, trust: SwarmTrust, config: GateConfig) -> None:
+                 federation: Verifier, trust: SwarmTrust, spec: SwarmSpec,
+                 config: GateConfig) -> None:
         self.relay, self.name, self.key, self.pubkey = relay, name, key, pubkey
-        self.trust = trust
+        self.trust, self.spec = trust, spec
+        self.overrides = Overrides()               # quarantines, as operators signed them
+        self.reviews: dict[str, list[dict]] = {}   # pr -> host-signed reviews
+        self.parked: dict[str, dict] = {}          # passed the checks, waiting on reviews
         self.federation, self.cfg = federation, config
         self.queue: list[dict] = []
         self.waiting: dict | None = None          # the result awaiting a merge order
@@ -148,9 +166,10 @@ class GateRunner:
         """The signed result for one PR, gated on the post-rebase commit."""
         self.prepare()
         base = self.main_sha()
+        labels = dict(pr.get("labels") or {})
         doc: dict = {"type": "result", "gate": self.name, "pr": str(pr.get("pr")),
-                     "base_sha": base,
-                     "lane": str(pr.get("lane", "")), "agent": str(pr.get("agent", ""))}
+                     "base_sha": base, "lane": str(labels.get("lane", "")),
+                     "agent": str(pr.get("agent", ""))}
         branch, head = str(pr.get("branch", "")), str(pr.get("head_sha", ""))
 
         def refuse(reason: str) -> dict:
@@ -177,8 +196,15 @@ class GateRunner:
         if not paths:
             return refuse("gate: the PR changes nothing on current main")
         deck = [p for p in paths if p.startswith(self.cfg.deck_prefixes)]
+        lane = self.spec.lane(doc["lane"])
+        approvals, changes = review_count(
+            self.reviews.get(doc["pr"], ()), pr=doc["pr"], head_sha=head,
+            author={"agent": doc["agent"], "slot": labels.get("slot"), "lane": doc["lane"]},
+            mode=lane.review if lane else "any")
+        if changes:
+            return refuse("gate: a reviewer asked for changes")
         result = {"invariants_ok": all(self._run(c, after)[0] for c in self.cfg.invariants),
-                  "reviews": 0, "reviews_required": 0}
+                  "reviews": approvals, "reviews_required": self.spec.reviews_required}
         if deck and len(deck) == len(paths):
             removed, labelled = self._deck_items(base, after, deck)
             result.update(deck_removed=removed, authors_labelled=labelled)
@@ -267,12 +293,49 @@ class GateRunner:
 
     # ── the loop ─────────────────────────────────────────────────────────────
 
+    def _announced(self, msg: Mapping, kind: str) -> dict | None:
+        """A PR or review its agent's host signed, with that agent's spawn
+        labels; None (and logged) for anything else."""
+        doc = host_doc(self.trust, msg.get("signed") or {}, self.spec)
+        if doc is None or doc.get("type") != kind \
+                or (doc.get("labels") or {}).get("host") != doc.get("host"):
+            self.log.append({"refused": f"{kind} not signed by its host's pinned key"})
+            return None
+        return doc
+
+    def _take_pr(self, pr: dict) -> None:
+        labels = pr.get("labels") or {}
+        if self.overrides.flagged("quarantine", labels):
+            self.relay.send("controller", {"kind": "gate_event", "event": {
+                "kind": "gate_result", "pr": pr.get("pr"), "lane": labels.get("lane"),
+                "agent": pr.get("agent"), "verdict": "fail",
+                "refusal": "gate: the author is quarantined — no new PRs"}})
+            return
+        if not any(q.get("pr") == pr.get("pr") for q in self.queue):
+            self.queue.append(pr)
+
+    def _take_review(self, review: dict) -> None:
+        pr = str(review.get("pr"))
+        self.reviews.setdefault(pr, []).append(review)
+        parked = self.parked.get(pr)
+        if parked is None:
+            return
+        labels = parked.get("labels") or {}
+        lane = self.spec.lane(str(labels.get("lane")))
+        approvals, changes = review_count(
+            self.reviews[pr], pr=pr, head_sha=str(parked.get("head_sha")),
+            author={"agent": parked.get("agent"), "slot": labels.get("slot"),
+                    "lane": labels.get("lane")}, mode=lane.review if lane else "any")
+        if changes or approvals >= self.spec.reviews_required:
+            self.queue.insert(0, self.parked.pop(pr))     # gated again, now with reviews
+
     def step(self) -> None:
         for msg in self.relay.receive(f"gate.{self.name}"):
             kind = msg.get("kind")
-            if kind == "pr":
-                if not any(q.get("pr") == msg.get("pr") for q in self.queue):
-                    self.queue.append(dict(msg))
+            if kind in ("pr", "review"):
+                doc = self._announced(msg, kind)
+                if doc is not None:
+                    (self._take_pr if kind == "pr" else self._take_review)(doc)
             elif kind == "signed":
                 order = self._order(msg.get("signed") or {})
                 if order is None:
@@ -293,6 +356,8 @@ class GateRunner:
                 self.halted = True
             elif cmd.get("command") == "lift_breaker" and cmd.get("breaker") == "merge_queue":
                 self.halted = False
+            elif cmd.get("command") in ("quarantine", "resume"):
+                self.overrides, _ = apply_command(self.spec, self.overrides, cmd)
             elif cmd.get("command") == "revert":
                 why = self.revert(str(cmd.get("sha", "")))
                 self.log.append({"reverted": cmd.get("sha")} if why is None else {"refused": why})
@@ -306,7 +371,21 @@ class GateRunner:
         if self.halted or not self.queue:
             return
         pr = self.queue.pop(0)
+        if self.overrides.flagged("quarantine", pr.get("labels") or {}):
+            self._take_pr(pr)                  # quarantined while it waited
+            return
         doc = self.evaluate(pr)
+        if doc.get("refusal") == "gate: reviews missing":
+            # everything else passed: ask for reviewers instead of failing it
+            self.parked[doc["pr"]] = pr
+            self.relay.send("controller", {"kind": "review_needed", "pr": doc["pr"],
+                                           "branch": pr.get("branch"),
+                                           "head_sha": pr.get("head_sha"),
+                                           "author": {"agent": pr.get("agent"),
+                                                      **dict(pr.get("labels") or {})},
+                                           "needed": self.spec.reviews_required - doc["reviews"]})
+            _say(f"{doc['pr']}: waiting on reviews")
+            return
         signed = sign(self.key, GATE_TAG, doc, self.pubkey)
         self.relay.send("signer", {"kind": "gate_result", "signed": signed})
         self.relay.send("controller", {"kind": "gate_event", "event": {

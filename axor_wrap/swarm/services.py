@@ -18,6 +18,9 @@ test drives all three against one in-memory plane, and ``run`` just loops.
 """
 from __future__ import annotations
 
+import hashlib
+import json
+import re
 import sys
 import time
 from collections.abc import Callable, Mapping
@@ -25,10 +28,12 @@ from typing import Any
 
 from axor_core.federation.signing import Signer, Verifier
 from axor_core.federation.swarm import (
+    HOST_TAG,
     ORDER_TAG,
     SwarmSigner,
     SwarmTrust,
     addressed,
+    sign,
     signed_bytes,
 )
 from axor_core.kernel.swarm import lane_aggregate
@@ -85,6 +90,8 @@ class ControllerService:
             event = dict(msg.get("event") or {})
             if event.get("kind") != "gate_result" or event.get("verdict") != "pass":
                 self._inbox.append(event)
+        elif kind == "review_needed" and self.ctl is not None:
+            self._assign_reviewers(msg)
         elif kind == "refused":
             self._inbox.append({"kind": "signer_refused", **dict(msg.get("refusal") or {})})
         elif kind == "proposal" and self.ctl is not None:
@@ -93,6 +100,27 @@ class ControllerService:
             why = self.ctl.agent_spawn(msg.get("labels") or {}, int(msg.get("count", 1)),
                                        reason=str(msg.get("reason", "")))
             _say("controller", why)
+
+    def _assign_reviewers(self, msg: Mapping) -> None:
+        """Reviewers by hash among live agents that may review this PR: not
+        its author's slot, from another lane where the lane says so."""
+        ctl = self.ctl
+        assert ctl is not None
+        author = dict(msg.get("author") or {})
+        lane = ctl.spec.lane(str(author.get("lane")))
+        pr = str(msg.get("pr"))
+        eligible = [s for s in ctl.slots if s.live and s.key != author.get("slot")
+                    and not (lane and lane.review == "other_lane" and s.lane == lane.name)]
+        eligible.sort(key=lambda s: hashlib.sha256(f"{pr}|{s.agent}".encode()).hexdigest())
+        needed = int(msg.get("needed") or 1)
+        for s in eligible[:needed]:
+            self.relay.send(f"host.{s.host}", {"kind": "review_request", "agent": s.agent,
+                                                "pr": pr, "branch": msg.get("branch"),
+                                                "head_sha": msg.get("head_sha"),
+                                                "author": author})
+        if len(eligible) < needed:
+            self._inbox.append({"kind": "review_short", "pr": pr,
+                                "reason": f"{needed} reviews needed, {len(eligible)} agents may review"})
 
     def step(self, now: int, *, lane_stats: Mapping | None = None) -> list:
         for msg in self.relay.receive("controller"):
@@ -150,6 +178,9 @@ class ControllerService:
             lanes[lane]["replicas"] = next((ln.replicas for ln in ctl.spec.lanes
                                             if ln.name == lane), 0)
             lanes[lane]["tripped"] = sorted(b for ln, b in ctl.tripped if ln == lane)
+            probe = {"lane": lane, "slot": "", "host": "", "template": "", "cohort": ""}
+            lanes[lane]["quarantined"] = ctl.overrides.flagged("quarantine", probe)
+            lanes[lane]["paused"] = ctl.overrides.flagged("pause", probe)
         inbox = self._inbox[self._reported_inbox:] + ctl.inbox[self._reported_trips:]
         self._reported_inbox, self._reported_trips = len(self._inbox), len(ctl.inbox)
         try:
@@ -271,11 +302,19 @@ class SignerService:
 
 # ── the client's: a host ──────────────────────────────────────────────────────
 
+_NAME = re.compile(r"^[A-Za-z0-9._-]{1,100}$")
+_SHA_HEX = re.compile(r"^[0-9a-f]{7,64}$")
+
+
 class HostService:
     def __init__(self, relay: Relay, name: str, federation: Verifier, trust: SwarmTrust,
-                 launcher: Launcher) -> None:
+                 launcher: Launcher, *, key: Signer | None = None, pubkey: str = "",
+                 gates: tuple[str, ...] = ()) -> None:
         self.relay, self.name, self.federation = relay, name, federation
         self.trust, self.launcher = trust, launcher
+        # this host's key (pinned in the spec's host_keys): it signs what its
+        # agents announce — a PR, a review — with the labels it spawned them with
+        self.key, self.pubkey, self.gates = key, pubkey, tuple(gates)
         self.agents: dict[str, dict[str, Any]] = {}  # agent -> {labels, lease_until, ...}
         self.refused: list[str] = []
         self.local: list[dict] = []                  # what the signer sent directly
@@ -290,8 +329,67 @@ class HostService:
             ok = False
         return dict(doc) if ok else None
 
+    def _announce(self, agent: str, doc: dict) -> None:
+        if self.key is None:
+            return
+        held = self.agents[agent]
+        full = {**doc, "host": self.name, "agent": agent, "labels": held["labels"]}
+        signed = sign(self.key, HOST_TAG, full, self.pubkey)
+        for gate in self.gates:
+            self.relay.send(f"gate.{gate}", {"kind": doc["type"], "signed": signed})
+
+    def _outbox(self, agent: str) -> None:
+        """What the agent asks its host to announce: ``outbox/pr-*.json``
+        ``{pr, branch, head_sha}`` and ``outbox/review-*.json`` ``{pr,
+        head_sha, verdict}``. The agent chooses the content; the host adds
+        who it is."""
+        if self.key is None:
+            return                               # nothing to sign announcements with
+        work = self.launcher.workdir(agent)
+        box = work / "outbox" if work is not None else None
+        if box is None or not box.is_dir():
+            return
+        sent = box / "sent"
+        for path in sorted(box.glob("*.json")):
+            try:
+                body = json.loads(path.read_text()[:20_000])
+            except (OSError, ValueError):
+                body = None
+            sent.mkdir(exist_ok=True)
+            path.replace(sent / path.name)
+            if not isinstance(body, dict):
+                continue
+            pr, head = str(body.get("pr", "")), str(body.get("head_sha", ""))
+            if not _NAME.match(pr) or not _SHA_HEX.match(head):
+                continue
+            if path.name.startswith("pr-") and _NAME.match(str(body.get("branch", "")).replace("/", "_")):
+                if self.agents[agent].get("quarantined"):
+                    continue                     # no new PRs from a quarantined agent
+                self._announce(agent, {"type": "pr", "pr": pr, "branch": str(body["branch"]),
+                                       "head_sha": head})
+            elif path.name.startswith("review-") and body.get("verdict") in ("approve",
+                                                                             "request_changes"):
+                self._announce(agent, {"type": "review", "pr": pr, "head_sha": head,
+                                       "verdict": body["verdict"]})
+
+    def _review_request(self, msg: Mapping) -> None:
+        agent = str(msg.get("agent"))
+        held = self.agents.get(agent)
+        work = self.launcher.workdir(agent) if held and not held.get("ended") else None
+        pr = str(msg.get("pr", ""))
+        if work is None or not _NAME.match(pr):
+            return
+        inbox = work / "inbox"
+        inbox.mkdir(parents=True, exist_ok=True)
+        (inbox / f"review-{pr}.json").write_text(json.dumps({
+            "pr": pr, "branch": msg.get("branch"), "head_sha": msg.get("head_sha"),
+            "author_lane": (msg.get("author") or {}).get("lane")}))
+
     def _take(self, msg: Mapping, now: int) -> None:
         kind = msg.get("kind")
+        if kind == "review_request":
+            self._review_request(msg)
+            return
         if kind == "stop_agent":
             self._end(str(msg.get("agent")), str(msg.get("reason", "stopped")))
             return
@@ -337,6 +435,8 @@ class HostService:
                 self._end(agent, str(name))
             elif name == "quarantine":
                 held["quarantined"] = True
+            elif name == "resume" and cmd.get("lift") == "quarantine":
+                held["quarantined"] = False
 
     def step(self, now: int) -> None:
         msgs: list[dict] = []
@@ -359,6 +459,7 @@ class HostService:
                 # no lease, no effects: the agent stops here; its slot moves on
                 self._end(agent, "lease_expired")
                 continue
+            self._outbox(agent)
             if not self.launcher.alive(agent):
                 held["ended"] = "exited"
             beats[agent] = {"finished": bool(held.get("ended")),

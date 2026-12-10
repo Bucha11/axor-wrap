@@ -8,7 +8,8 @@ from pathlib import Path
 
 import pytest
 from axor_core.federation.signing import Ed25519Verifier
-from axor_core.federation.swarm import ORDER_TAG, SWARM_COMMAND_TAG, sign
+from axor_core.federation.swarm import HOST_TAG, ORDER_TAG, SWARM_COMMAND_TAG, sign
+from axor_core.kernel.swarm import parse_spec
 
 from axor_wrap.swarm.gate import GateConfig, GateRunner
 from axor_wrap.swarm.relay import Relay
@@ -24,8 +25,12 @@ from tests.test_swarm_services import (
     OP_PUB,
     TRUST,
     Plane,
+    _keys,
     _spec,
 )
+
+HOST, HOST_PUB = _keys()
+OTHER, OTHER_PUB = _keys()
 
 PY = sys.executable
 GIT = ["git", "-c", "user.name=t", "-c", "user.email=t@t.invalid"]
@@ -46,7 +51,16 @@ def _git(cwd: Path, *args: str) -> str:
 
 
 @pytest.fixture
-def world(tmp_path: Path):
+def world(make_world):
+    return make_world()
+
+
+@pytest.fixture
+def make_world(tmp_path: Path):
+    return lambda **spec: _world(tmp_path, **spec)
+
+
+def _world(tmp_path: Path, **spec_over):
     origin = tmp_path / "origin.git"
     subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(origin)], check=True)
     agent = tmp_path / "agent"
@@ -60,12 +74,13 @@ def world(tmp_path: Path):
     _git(agent, "push", "-q", "origin", "main")
 
     plane = Plane()
-    signed_spec = _spec()
+    signed_spec = _spec(host_keys={"h1": HOST_PUB, "h2": OTHER_PUB}, **spec_over)
     signer = SignerService(Relay(plane.http, "bot"), FED, FED_PUB, TRUST, signed_spec)
     controller = ControllerService(Relay(plane.http, "bot"), TRUST, started=0)
     plane.post("controller", {"kind": "spec", "signed": signed_spec})
     gate = GateRunner(Relay(plane.http, "bot"), "gate1", GATE, GATE_PUB,
                       Ed25519Verifier(bytes.fromhex(FED_PUB)), TRUST,
+                      parse_spec(signed_spec["doc"]),
                       GateConfig(repo=str(origin), work=tmp_path / "gate", tests=f"{PY} check.py",
                                  deck=f"{PY} deck.py", invariants=[f"{PY} -c pass"],
                                  post_merge=f"{PY} post.py"))
@@ -76,7 +91,8 @@ def world(tmp_path: Path):
             self.plane, self.signer, self.gate, self.agent = plane, signer, gate, agent
             self.controller, self.origin, self.now = controller, origin, 0
 
-        def pr(self, name: str, files: dict[str, str | None]) -> None:
+        def pr(self, name: str, files: dict[str, str | None], *, slot: str = "answers/0",
+               key=HOST, pub=HOST_PUB, host: str = "h1") -> str:
             _git(agent, "fetch", "-q", "origin")
             _git(agent, "checkout", "-q", "-B", name, "origin/main")
             for path, text in files.items():
@@ -88,8 +104,18 @@ def world(tmp_path: Path):
             _git(agent, "add", "-A")
             _git(agent, "commit", "-qm", name)
             _git(agent, "push", "-q", "-f", "origin", name)
-            plane.post("gate.gate1", {"kind": "pr", "pr": name, "branch": name, "lane": "answers",
-                                      "head_sha": _git(agent, "rev-parse", "HEAD")})
+            head = _git(agent, "rev-parse", "HEAD")
+            self.announce("pr", {"pr": name, "branch": name, "head_sha": head}, slot=slot,
+                          key=key, pub=pub, host=host)
+            return head
+
+        def announce(self, kind: str, body: dict, *, slot: str = "answers/0", key=HOST,
+                     pub=HOST_PUB, host: str = "h1") -> None:
+            lane = slot.split("/")[0]
+            doc = {"type": kind, "host": host, "agent": f"{slot}#1", **body,
+                   "labels": {"lane": lane, "slot": slot, "host": host, "template": "v1",
+                              "cohort": "stable"}}
+            plane.post("gate.gate1", {"kind": kind, "signed": sign(key, HOST_TAG, doc, pub)})
 
         def run(self, rounds: int = 30) -> None:
             for _ in range(rounds):
@@ -194,3 +220,78 @@ def test_the_signer_refuses_a_merge_on_a_base_that_is_not_main(world) -> None:
     world.run(2)
     assert any("not current main" in e.get("reason", "") for e in world.inbox()
                if e.get("kind") == "signer_refused")
+
+
+def _approved(world, pr: str) -> list:
+    return [m["body"] for m in world.plane.boxes.get("controller", [])
+            if m["body"].get("kind") == "review_needed" and m["body"]["pr"] == pr]
+
+
+def test_a_pr_is_only_what_its_host_signed(world) -> None:
+    world.plane.post("gate.gate1", {"kind": "pr", "pr": "p1", "branch": "p1", "lane": "answers",
+                                    "head_sha": "a" * 40})
+    # signed by h1's key but claiming to come from h2
+    world.pr("p2", {"a.flag": "on"}, host="h2")
+    world.run(3)
+    assert world.gate.log == [{"refused": "pr not signed by its host's pinned key"}] * 2
+    assert "a.flag" not in world.main()
+
+
+def test_reviews_from_other_slots_let_a_pr_merge(make_world) -> None:
+    world = make_world(reviews_required=1)
+    head = world.pr("p1", {"a.flag": "on"})
+    world.run(3)
+    [ask] = _approved(world, "p1")
+    assert ask["needed"] == 1 and ask["author"]["slot"] == "answers/0"
+    # its own slot approving counts for nothing
+    world.announce("review", {"pr": "p1", "head_sha": head, "verdict": "approve"})
+    world.run(3)
+    assert "a.flag" not in world.main() and "p1" in world.gate.parked
+    # another slot, on another host, signed by that host: it merges
+    world.announce("review", {"pr": "p1", "head_sha": head, "verdict": "approve"},
+                   slot="answers/1", key=OTHER, pub=OTHER_PUB, host="h2")
+    world.run()
+    assert "a.flag" in world.main()
+
+
+def test_a_request_for_changes_refuses_and_other_lane_reviews_count_only_across(make_world) -> None:
+    lanes = [{"name": "answers", "replicas": 3, "review": "other_lane"},
+             {"name": "safety", "replicas": 1}]
+    world = make_world(reviews_required=1, lanes=lanes)
+    head = world.pr("p1", {"a.flag": "on"})
+    world.run(3)
+    world.announce("review", {"pr": "p1", "head_sha": head, "verdict": "approve"},
+                   slot="answers/1", key=OTHER, pub=OTHER_PUB, host="h2")
+    world.run(3)
+    assert "p1" in world.gate.parked                  # same lane: does not count
+    world.announce("review", {"pr": "p1", "head_sha": head, "verdict": "request_changes"},
+                   slot="safety/0", key=OTHER, pub=OTHER_PUB, host="h2")
+    world.run()
+    reasons = {e["pr"]: e["refusal"] for e in world.inbox() if e.get("kind") == "gate_result"}
+    assert reasons == {"p1": "gate: a reviewer asked for changes"}
+    assert "a.flag" not in world.main()
+
+
+def test_a_quarantined_agent_gets_no_new_prs_until_lifted(world) -> None:
+    def command(doc: dict) -> None:
+        world.plane.post("commands", {"kind": "command",
+                                      "signed": sign(OP, SWARM_COMMAND_TAG, doc, OP_PUB)})
+
+    command({"command": "quarantine", "selector": {"slot": "answers/0"}})
+    world.run(1)
+    world.pr("p1", {"a.flag": "on"})
+    world.pr("p2", {"b.flag": "on"}, slot="answers/1")
+    world.run()
+    reasons = {e["pr"]: e["refusal"] for e in world.inbox() if e.get("kind") == "gate_result"}
+    assert reasons == {"p1": "gate: the author is quarantined — no new PRs"}
+    assert "b.flag" in world.main()
+    # a plain resume lifts a pause, not a quarantine
+    command({"command": "resume", "selector": {"slot": "answers/0"}})
+    world.pr("p3", {"c2.flag": "on"})
+    world.run()
+    assert "c2.flag" not in world.main()
+    command({"command": "resume", "selector": {"slot": "answers/0"}, "lift": "quarantine"})
+    world.run(1)
+    world.pr("p4", {"c2.flag": "on"})
+    world.run()
+    assert "c2.flag" in world.main()
