@@ -378,6 +378,7 @@ class Sidecar:
         from axor_wrap.agents import signed
 
         self.root = root
+        self._remote_hosts: set[str] | None = None
         if enforce is None:
             enforce = os.environ.get(ENV_ENFORCE, "1") not in ("0", "off", "false")
         self.enforce = enforce
@@ -600,6 +601,39 @@ class Sidecar:
         except Exception as exc:  # noqa: BLE001 - a plane outage must not stop the agent
             _log.warning("axor: no Control-Plane link for %s: %s", node_id, exc)
             return None
+
+    def _own_network(self, session: _Session, decision: Any, args: dict) -> bool:  # noqa: ANN401
+        """Whether a shell line the kernel reads as a network read (any
+        ``fetch `` or URL in it) only used the developer's own tools: its
+        output is then registered as nothing — no outside text. Only a plain
+        web read is: a secret or a file outside the repository keeps its label."""
+        try:
+            root = session.governor.output_root_of(decision)
+        except Exception:  # noqa: BLE001 - an older kernel: the kernel's label stands
+            return False
+        if root is None or root.sensitive \
+                or {getattr(x, "value", str(x)) for x in root.sources} != {"web"}:
+            return False
+        trusted = rules.trusted_sources(self._coding_policy[1])
+        return not rules.reads_outside(str(args.get("command", "")), self._own_hosts(), trusted)
+
+    def _own_hosts(self) -> set[str]:
+        """The hosts of this repository's git remotes (asked once)."""
+        if self._remote_hosts is None:
+            import subprocess
+
+            hosts: set[str] = set()
+            try:
+                out = subprocess.run(["git", "-C", str(self.root), "remote", "-v"],
+                                     capture_output=True, text=True, timeout=5).stdout
+            except (OSError, subprocess.SubprocessError):
+                out = ""
+            for line in out.splitlines():
+                url = line.split()[1] if len(line.split()) > 1 else ""
+                if m := (rules.URL_HOST.match(url) or rules.COPY_HOST.match(url)):
+                    hosts.add(m.group(1).lower())
+            self._remote_hosts = hosts
+        return self._remote_hosts
 
     def _policy(self, link: Any, *, force: bool = False) -> tuple[dict | None, bool]:
         """The organization's coding policy, asked of the plane at most every
@@ -1508,6 +1542,11 @@ class Sidecar:
             from axor_core.contracts.taint import TrustedOrigin
 
             session.governor.register_trusted(output, TrustedOrigin.OPERATOR)
+            session.executed.append((tool, args))
+            record.sources = []
+        elif status == "ok" and tool == "bash" and self._own_network(session, decision, args):
+            # the developer's own tools talked to the network (git to the
+            # repo's remote, its PR's checks): its output is no outside text
             session.executed.append((tool, args))
             record.sources = []
         elif status == "ok":
