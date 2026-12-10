@@ -8,7 +8,7 @@ key, pinned in the spec. For each PR, one at a time:
    never the agent's working copy;
 2. rebase it onto **current** main; a conflict is a refusal;
 3. measure: invariants, the tests, whether tests were weakened (a test
-   removed, a skip added), the lane's deck on main and on the PR — it must
+   removed, a skip added, fewer assertions), the lane's deck on main and on the PR — it must
    beat main; a deck-only PR is checked for add-only and labelled items;
 4. sign the result with the gate key and send it to the client's signer.
 
@@ -54,10 +54,10 @@ from axor_core.kernel.swarm import (
 from axor_core.swarm import probe as probes
 from axor_core.swarm.digest import coverage_map, layer1, layer1_bytes
 
+from axor_wrap.gate.weakened import tests_in
 from axor_wrap.swarm.relay import Relay
 
 _GIT_ID = ["-c", "user.name=axor-gate", "-c", "user.email=gate@axor.invalid"]
-_TEST_DEF = re.compile(r"^\s*(?:async\s+)?def\s+(test_\w+)", re.M)
 _SKIP = re.compile(r"(?:pytest\.mark\.skip|unittest\.skip|pytest\.skip\(|@skip\b|\.xfail)")
 _BRANCH = re.compile(r"^[A-Za-z0-9._/-]{1,200}$")
 _SHA = re.compile(r"^[0-9a-f]{7,64}$")
@@ -422,16 +422,18 @@ class GateRunner:
         except ValueError:
             return None
 
-    def _tests_at(self, sha: str) -> tuple[set[str], int]:
-        names: set[str] = set()
+    def _tests_at(self, sha: str) -> tuple[dict[str, tuple[int, bool]], int]:
+        """test id -> (assertions, skipped), read with ``ast``, plus a count of
+        skip markers anywhere in the tests (module-level ``pytestmark`` too)."""
+        tests: dict[str, tuple[int, bool]] = {}
         skips = 0
         for path in self._git("ls-tree", "-r", "--name-only", sha).splitlines():
             if not (path.startswith(self.cfg.tests_prefix) and path.endswith(".py")):
                 continue
             text = self._git("show", f"{sha}:{path}")
-            names.update(f"{path}::{n}" for n in _TEST_DEF.findall(text))
+            tests.update({f"{path}::{n}": v for n, v in tests_in(text).items()})
             skips += len(_SKIP.findall(text))
-        return names, skips
+        return tests, skips
 
     def _deck_items(self, base: str, head: str, paths: list[str]) -> tuple[bool, bool]:
         """(removed or changed anything, every new item labelled author+lane)."""
@@ -505,7 +507,11 @@ class GateRunner:
         elif not deck:
             before_tests, before_skips = self._tests_at(base)
             after_tests, after_skips = self._tests_at(after)
-            result["tests_weakened"] = bool(before_tests - after_tests) or after_skips > before_skips
+            result["tests_weakened"] = after_skips > before_skips or any(
+                name not in after_tests                      # removed
+                or after_tests[name][1] and not was_skipped  # skipped
+                or after_tests[name][0] < asserts            # fewer assertions
+                for name, (asserts, was_skipped) in before_tests.items())
             result["tests_passed"] = self._run(self.cfg.tests, after)[0]
             main_score, pr_score = self._score(base), self._score(after)
             result.update(deck_main=main_score, deck_pr=pr_score)

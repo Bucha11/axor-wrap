@@ -253,6 +253,7 @@ class ControllerService:
                 if now - self._host_seen.get(h, self.started) > self.host_stale]
         beats, self._beats = self._beats, {}
         where = {(s.lane, s.index): s.host for s in self.ctl.slots}   # before this tick
+        held = {(s.lane, s.index): s.agent for s in self.ctl.slots if s.agent}
         if lane_stats is None:
             lane_stats = gate_tally(self._events, now=now, started=self.started,
                                     lanes=[ln.name for ln in spec.lanes])
@@ -261,6 +262,11 @@ class ControllerService:
         orders: list[dict] = []
         for d in decisions:
             if d.kind == "slot_spawn":
+                old = held.get((d.lane, d.slot))
+                if old and old != _agent(d.lane, d.slot, d.attempt):
+                    # the attempt it replaces finished on its own (no fence or
+                    # recycle carried it): the signer must stop counting it
+                    self.relay.send("signer", {"kind": "ended", "agent": old})
                 labels = self.ctl.labels(d.lane, d.slot)
                 self._tokens[_agent(d.lane, d.slot, d.attempt)] = [d.lane,
                                                                     str(labels.get("template")), 0]
