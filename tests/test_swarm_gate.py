@@ -2,6 +2,7 @@
 docs/swarm-fleet-v0.1.md §2a "the gate runner", §4.1)."""
 from __future__ import annotations
 
+import importlib.util
 import subprocess
 import sys
 from pathlib import Path
@@ -94,7 +95,7 @@ def _world(tmp_path: Path, *, config: dict | None = None, gate_spec: bool = True
             self.signed_spec = signed_spec
 
         def pr(self, name: str, files: dict[str, str | None], *, slot: str = "answers/0",
-               key=HOST, pub=HOST_PUB, host: str = "h1") -> str:
+               key=HOST, pub=HOST_PUB, host: str = "h1", extra: dict | None = None) -> str:
             _git(agent, "fetch", "-q", "origin")
             _git(agent, "checkout", "-q", "-B", name, "origin/main")
             for path, text in files.items():
@@ -107,7 +108,8 @@ def _world(tmp_path: Path, *, config: dict | None = None, gate_spec: bool = True
             _git(agent, "commit", "-qm", name)
             _git(agent, "push", "-q", "-f", "origin", name)
             head = _git(agent, "rev-parse", "HEAD")
-            self.announce("pr", {"pr": name, "branch": name, "head_sha": head}, slot=slot,
+            self.announce("pr", {"pr": name, "branch": name, "head_sha": head, **(extra or {})},
+                          slot=slot,
                           key=key, pub=pub, host=host)
             return head
 
@@ -511,3 +513,50 @@ def test_what_the_wrong_agents_all_read_and_the_right_did_not_is_named(make_worl
     assert source["resources"] == ["file:/shared/notes.md"]
     assert source["agents"] == ["answers/1#1", "answers/2#1"]
     assert {"refused": "a reveal nobody asked that host for"} in world.gate.log
+
+
+needs_traces = pytest.mark.skipif(
+    importlib.util.find_spec("axor_sentinel") is None
+    or importlib.util.find_spec("axor_sentinel.sentinel.traces") is None,
+    reason="axor-sentinel with rule P5 (traces) is not installed")
+
+
+@needs_traces
+def test_a_traced_source_is_watched_then_flagged_and_an_attestation_clears_it(world) -> None:
+    spec = parse_spec(world.signed_spec["doc"])
+    notes = "file:/shared/notes.md"
+
+    def levels(host: str = "h2") -> dict:
+        [*_, last] = [m["body"] for m in world.plane.boxes[f"host.{host}"]
+                      if m["body"].get("kind") == "reputation"]
+        doc = TRUST.gate_result(last["signed"], spec)        # signed with the pinned gate key
+        return doc["levels"]
+
+    world.gate._trace_sources("t1", [notes], "signature bot.answers.reply: question, tone")
+    world.run(1)
+    assert levels() == levels("h1") == {notes: "WATCH"}
+    world.gate._trace_sources("t1", [notes], "the same wrong picture again")
+    world.gate._trace_sources("t2", [notes], "defines bot.answers: bot.old")
+    world.run(1)
+    assert levels() == {notes: "FLAGGED"}
+    assert [e["resource"] for e in world.inbox() if e.get("kind") == "source_flagged"] == [notes]
+    assert world.plane.reports[-1]["sources"]["levels"] == {notes: "FLAGGED"}
+    # an author who read it: its PR waits for a review, whatever the spec says
+    head = world.pr("p1", {"a.flag": "on"}, extra={"flagged_reads": [notes]})
+    world.run(3)
+    [ask] = _approved(world, "p1")
+    assert ask["needed"] == 1 and "a.flag" not in world.main()
+    world.announce("review", {"pr": "p1", "head_sha": head, "verdict": "approve"},
+                   slot="answers/1", key=OTHER, pub=OTHER_PUB, host="h2")
+    world.run()
+    assert "a.flag" in world.main()
+    # an operator vouches for it: what was traced so far stops counting
+    for doc in ({"command": "attest_source", "resource": "file:/never/traced", "reason": "x"},
+                {"command": "attest_source", "resource": notes, "reason": "fixed the notes"}):
+        world.plane.post("commands", {"kind": "command",
+                                      "signed": sign(OP, SWARM_COMMAND_TAG, doc, OP_PUB)})
+    world.run(1)
+    assert levels() == {}
+    assert {"refused": "attest_source: 'file:/never/traced' is not a traced source"} \
+        in world.gate.log
+    assert not [e for e in world.inbox() if e.get("kind") == "command_refused"]

@@ -39,7 +39,9 @@ class ProcessLauncher:
         env = {**os.environ, **self.env, "AXOR_SWARM_AGENT": agent,
                "AXOR_SWARM_LABELS": json.dumps(labels, sort_keys=True),
                # its hook appends what it read here (axor_wrap.swarm.reads)
-               "AXOR_SWARM_READS": str(work / "reads.jsonl")}
+               "AXOR_SWARM_READS": str(work / "reads.jsonl"),
+               # where its host keeps the gate's P5 levels, a sentinel snapshot
+               "AXOR_SWARM_REPUTATION": str(work / "reputation")}
         self._procs[agent] = subprocess.Popen(  # noqa: S603 - the operator's own command
             argv, cwd=work, env=env, start_new_session=True,
             stdout=open(work / "agent.log", "ab"), stderr=subprocess.STDOUT)  # noqa: SIM115

@@ -27,6 +27,7 @@ import re
 import shlex
 import subprocess
 import sys
+import time
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -78,6 +79,7 @@ class GateConfig:
     timeout: float = 1800.0
     wait_steps: int = 30                       # steps to wait for a merge order
     divergence_window: int = 5                 # milestones compared for deck divergence
+    reputation_every: int = 300                # steps between re-sending P5 levels to hosts
     digest_branch: str = "axor/digest"         # where the signed lane digest is pushed
     coverage_every: int = 5                    # merges between coverage map refreshes
     probe_questions: int = 3                   # questions per probe
@@ -114,6 +116,13 @@ class GateRunner:
         self.reads: dict[str, list[str]] = {}          # agent -> hashed resources it read
         self.hosts: dict[str, str] = {}                # agent -> its host
         self.reveals: dict[str, dict] = {}             # trace id -> what is being named
+        # rule P5 (axor-sentinel traces): sources traced, operators' attestations,
+        # and the levels last signed for the hosts
+        self.sources = None                            # a sentinel TraceStore, once used
+        self.attested: dict[str, list] = {}            # resource -> AttestationRecords
+        self.rep_version = 0
+        self.rep_levels: dict[str, str] = {}
+        self._rep_steps = 0
         self.overrides = Overrides()               # quarantines, as operators signed them
         self.reviews: dict[str, list[dict]] = {}   # pr -> host-signed reviews
         self.parked: dict[str, dict] = {}          # passed the checks, waiting on reviews
@@ -309,6 +318,69 @@ class GateRunner:
             "agents": held["agents"], "resources": resources,
             "verdict": "every agent that answered wrong read these; none that answered "
                        "right did"}})
+        self._trace_sources(str(doc["trace"]), resources, f"{kind} {subject}: {answer}")
+
+    # ── rule P5: a traced source becomes WATCH, a twice-traced one FLAGGED ──
+
+    def _trace_sources(self, trace: str, resources: list[str], note: str) -> None:
+        try:
+            from axor_sentinel.sentinel.traces import Trace, TraceStore
+        except ImportError:
+            return                     # no axor-sentinel here: the event is all there is
+        if self.sources is None:
+            self.sources = TraceStore()
+        now = time.time()
+        added = [self.sources.add(rid, Trace(trace_id=trace, origin=self.name,
+                                             observed_at=now, note=note[:200]))
+                 for rid in resources]
+        if any(added):
+            self.publish_reputation(now)
+
+    def _attest(self, cmd: Mapping, by: str, now: float) -> str | None:
+        rid = str(cmd.get("resource", ""))
+        if self.sources is None or rid not in self.sources.resource_ids():
+            return f"attest_source: {rid!r} is not a traced source"
+        from axor_sentinel.sentinel.attestation import AttestationRecord
+
+        record = AttestationRecord(
+            attestation_id=hashlib.sha256(f"{rid}|{now}|{by}".encode()).hexdigest()[:16],
+            operator=by, reason=str(cmd.get("reason", ""))[:500] or "attested",
+            causal_root="", prior_heat=0.0, resource_id=rid, created_at=now)
+        self.attested.setdefault(rid, []).insert(0, record)   # newest first
+        self.publish_reputation(now)
+        return None
+
+    def publish_reputation(self, now: float | None = None) -> None:
+        """Sign P5's levels and send them to every host of the swarm (they
+        write them as a sentinel snapshot their agents' hooks read), and to
+        the controller for the operator. Integers and strings only: the
+        signed document carries no floats."""
+        if self.sources is None or self.spec is None:
+            return
+        from axor_sentinel.sentinel.predicates import SentinelPolicy
+        from axor_sentinel.sentinel.traces import traces_snapshot
+
+        now = time.time() if now is None else now
+        policy = SentinelPolicy()
+        self.sources.prune(now, policy.window_days)
+        self.rep_version = max(self.rep_version + 1, int(now * 1000))
+        snap = traces_snapshot(self.sources, policy, now, self.rep_version, self.attested)
+        self.rep_levels = dict(snap.resource_level)
+        doc = {"type": "reputation", "gate": self.name, "version": self.rep_version,
+               "at": int(now), "levels": self.rep_levels,
+               "facts": {r: list(f) for r, f in snap.verdict_facts.items()}}
+        signed = sign(self.key, GATE_TAG, doc, self.pubkey)
+        for host in self.spec.hosts():
+            self.relay.send(f"host.{host}", {"kind": "reputation", "signed": signed})
+        self.relay.send("controller", {"kind": "gate_event", "event": {
+            "kind": "source_reputation", "levels": self.rep_levels, "facts": doc["facts"],
+            "traced": sorted(self.sources.resource_ids())}})
+
+    def _reviews_needed(self, pr: Mapping) -> int:
+        """The spec's count — at least one when the author read a source traced
+        more than once (P5 FLAGGED), as its host signed."""
+        need = self.spec.reviews_required
+        return max(need, 1) if pr.get("flagged_reads") else need
 
     def _expire_probes(self) -> None:
         for pid, held in list(self.probes.items()):
@@ -406,7 +478,9 @@ class GateRunner:
         if changes:
             return refuse("gate: a reviewer asked for changes")
         result = {"invariants_ok": all(c["ok"] for c in self.invariants_at(after)),
-                  "reviews": approvals, "reviews_required": self.spec.reviews_required}
+                  "reviews": approvals, "reviews_required": self._reviews_needed(pr)}
+        if pr.get("flagged_reads"):
+            result["flagged_reads"] = [str(r) for r in pr["flagged_reads"]][:20]
         if deck and len(deck) == len(paths) and self.deck_tripped:
             return refuse("gate: the deck ran ahead of the held-out set — deck changes "
                           "wait until an operator lifts the breaker")
@@ -592,7 +666,7 @@ class GateRunner:
             self.reviews[pr], pr=pr, head_sha=str(parked.get("head_sha")),
             author={"agent": parked.get("agent"), "slot": labels.get("slot"),
                     "lane": labels.get("lane")}, mode=lane.review if lane else "any")
-        if changes or approvals >= self.spec.reviews_required:
+        if changes or approvals >= self._reviews_needed(parked):
             self.queue.insert(0, self.parked.pop(pr))     # gated again, now with reviews
 
     def _refresh_spec(self) -> None:
@@ -655,12 +729,22 @@ class GateRunner:
                     and cmd.get("breaker") == "deck_divergence_pct":
                 self.deck_tripped = False
                 self.milestones = self.milestones[-1:]   # compared afresh from here
+            elif cmd.get("command") == "attest_source":
+                # an operator vouches for a traced source: what was traced so
+                # far stops counting (axor-sentinel P5), later traces count anew
+                why = self._attest(cmd, str((msg.get("signed") or {}).get("pubkey", "")),
+                                   time.time())
+                if why:
+                    self.log.append({"refused": why})
             elif cmd.get("command") in ("quarantine", "resume"):
                 self.overrides, _ = apply_command(self.spec, self.overrides, cmd)
             elif cmd.get("command") == "revert":
                 why = self.revert(str(cmd.get("sha", "")))
                 self.log.append({"reverted": cmd.get("sha")} if why is None else {"refused": why})
         self._expire_probes()
+        self._rep_steps += 1
+        if self.rep_levels and self._rep_steps % self.cfg.reputation_every == 0:
+            self.publish_reputation()          # a host that restarted catches up
         if self.waiting is not None:
             self.waiting["_steps"] += 1
             if self.waiting["_steps"] > self.cfg.wait_steps:
@@ -683,7 +767,7 @@ class GateRunner:
                                            "head_sha": pr.get("head_sha"),
                                            "author": {"agent": pr.get("agent"),
                                                       **dict(pr.get("labels") or {})},
-                                           "needed": self.spec.reviews_required - doc["reviews"]})
+                                           "needed": doc["reviews_required"] - doc["reviews"]})
             _say(f"{doc['pr']}: waiting on reviews")
             return
         signed = sign(self.key, GATE_TAG, doc, self.pubkey)

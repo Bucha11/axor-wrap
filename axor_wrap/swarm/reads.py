@@ -24,6 +24,7 @@ from pathlib import Path
 
 ENV_READS = "AXOR_SWARM_READS"
 ENV_SALT = "AXOR_SWARM_SALT"          # shared by the client's hosts; never on the plane
+ENV_REPUTATION = "AXOR_SWARM_REPUTATION"   # the snapshot dir the host keeps for its agent
 # the argument names axor-sentinel derives an identity from
 LOCATOR_KEYS = ("path", "file_path", "file", "url", "uri", "provider_id", "item_id",
                 "drive_item_id", "object_id", "filename", "size", "last_modified")
@@ -47,6 +48,72 @@ def record(tool: str, args: Mapping, response: object, env: Mapping | None = Non
             out.write(json.dumps({"tool": tool, "args": named, "ts": int(time.time())}) + "\n")
     except OSError:
         pass
+
+
+def warning(tool: str, args: Mapping, env: Mapping | None = None) -> str | None:
+    """The hook's side, after a call came back: if what it read is a traced
+    source of a wrong picture (axor-sentinel rule P5, levels the gate signed
+    and the host wrote as a sentinel snapshot), say so beside the result. It
+    tightens nothing by itself and refuses nothing. Never raises."""
+    env = os.environ if env is None else env
+    folder = env.get(ENV_REPUTATION)
+    if not folder or not isinstance(args, Mapping):
+        return None
+    try:
+        import warnings
+
+        from axor_sentinel.sentinel.snapshot import load_snapshot
+
+        with warnings.catch_warnings():
+            # unsigned without AXOR_SNAPSHOT_KEY: it sits in the agent's own
+            # directory, and only words come of it here — the review its PR
+            # needs comes from the host's memory, not from this file
+            warnings.simplefilter("ignore")
+            snap = load_snapshot(Path(folder))
+        rid = _identity(tool, {k: args[k] for k in LOCATOR_KEYS if k in args}) \
+            if snap is not None else None
+        level = snap.resource_level.get(rid, "CLEAN") if snap is not None and rid else "CLEAN"
+    except Exception:  # noqa: BLE001 - never in the agent's way
+        return None
+    if level == "CLEAN":
+        return None
+    why = "; ".join(snap.verdict_facts.get(rid, ())[:3])
+    if level == "FLAGGED":
+        return (f"axor: {rid} was traced by the swarm's gate as the source of more than one "
+                f"wrong picture of this code ({why}). Do not rely on it: check what it says "
+                "against current main and its tests. A PR from you now needs a review.")
+    return (f"axor: {rid} was traced by the swarm's gate as the source of a wrong picture "
+            f"of this code ({why}). Check what it says against current main before relying "
+            "on it.")
+
+
+def write_snapshot(folder: Path, doc: Mapping) -> bool:
+    """The host's side: the levels the gate signed, as an axor-sentinel
+    snapshot its agent's hook reads (checksummed; HMAC-signed when
+    AXOR_SNAPSHOT_KEY is set). False when sentinel is not installed or the
+    version is not newer than the one there."""
+    try:
+        from axor_sentinel.sentinel.predicates import LEVEL_SUSPICION, ReputationLevel
+        from axor_sentinel.sentinel.snapshot import (
+            ReputationSnapshot,
+            atomic_swap,
+            live_snapshot_version,
+        )
+    except ImportError:
+        return False
+    version = int(doc.get("version", 0))
+    folder.mkdir(parents=True, exist_ok=True)
+    if version <= live_snapshot_version(folder):
+        return False
+    levels = {str(r): str(v) for r, v in (doc.get("levels") or {}).items()
+              if v in ("WATCH", "FLAGGED")}
+    facts = {str(r): [str(f) for f in fs][:10] for r, fs in (doc.get("facts") or {}).items()
+             if r in levels and isinstance(fs, list)}
+    atomic_swap(folder, ReputationSnapshot(
+        version=version, generated_at=float(doc.get("at", 0)),
+        resource_reputation={r: LEVEL_SUSPICION[ReputationLevel[v]] for r, v in levels.items()},
+        resource_level=levels, verdict_facts=facts).with_checksum())
+    return True
 
 
 def _identity(tool: str, args: Mapping) -> str | None:
@@ -107,8 +174,13 @@ class ReadBook:
             out.append(h)
         return out
 
+    def resources(self, agent: str) -> list[str]:
+        """What the agent read, by resource id — this host only, never sent."""
+        return list(self._reads.get(agent, ()))
+
     def reveal(self, hashes: list[str]) -> dict[str, str]:
         return {h: self._names[h] for h in hashes if h in self._names}
 
 
-__all__ = ["ENV_READS", "ENV_SALT", "LOCATOR_KEYS", "ReadBook", "available", "record"]
+__all__ = ["ENV_READS", "ENV_REPUTATION", "ENV_SALT", "LOCATOR_KEYS", "ReadBook", "available",
+           "record", "warning", "write_snapshot"]

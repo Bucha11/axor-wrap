@@ -41,7 +41,7 @@ from axor_core.kernel.swarm import cohort_compare, gate_tally, lane_aggregate, p
 from axor_core.swarm.controller import SwarmController
 
 from axor_wrap.swarm.launcher import Launcher
-from axor_wrap.swarm.reads import ReadBook
+from axor_wrap.swarm.reads import ReadBook, write_snapshot
 from axor_wrap.swarm.relay import Relay
 
 LocalSend = Callable[[str, dict], None]     # (host, message): the client's own network
@@ -74,6 +74,7 @@ class ControllerService:
         # what the gate reported, for the lane breakers (M9) and cohorts (M12)
         self._events: list[dict] = []
         self._main: dict[str, dict] = {}                # gate -> its last signed main
+        self._sources: dict = {}                        # the gate's P5 levels, last sent
         self._tokens: dict[str, list] = {}   # agent -> [lane, template, tokens]
         self._lane_merges: dict[str, int] = {}
         self._lane_stats: dict[str, dict] = {}
@@ -112,7 +113,14 @@ class ControllerService:
                 held = next((sl for sl in self.ctl.slots if sl.key == event.get("slot")), None)
                 if held is not None and held.live and held.agent == event.get("agent"):
                     self.ctl.recycle_slot(held.key, "stale picture on a probe")
-            if event.get("kind") == "main":
+            if event.get("kind") == "source_reputation":
+                before = self._sources.get("levels") or {}
+                self._sources = {**event, "ts": now}
+                for rid, level in (event.get("levels") or {}).items():
+                    if level == "FLAGGED" and before.get(rid) != "FLAGGED":
+                        self._inbox.append({"kind": "source_flagged", "resource": rid,
+                                            "facts": (event.get("facts") or {}).get(rid, [])})
+            elif event.get("kind") == "main":
                 self._main[str(event.get("gate"))] = {**event, "ts": now}
                 if event.get("invariants_failed"):
                     self._inbox.append({**event, "kind": "main_broken"})
@@ -184,8 +192,9 @@ class ControllerService:
         for msg in self.relay.receive("commands"):
             signed = msg.get("signed") or {}
             doc = signed.get("doc") or {}
-            if doc.get("command") == "lift_breaker" and doc.get("breaker") in (
-                    "merge_queue", "deck_divergence_pct"):
+            if doc.get("command") == "attest_source" or (
+                    doc.get("command") == "lift_breaker" and doc.get("breaker") in (
+                        "merge_queue", "deck_divergence_pct")):
                 continue                      # the gate runner's, not the controller's
             why = (self.ctl.lift_breaker(signed) if doc.get("command") == "lift_breaker"
                    else self.ctl.command(signed))
@@ -261,6 +270,9 @@ class ControllerService:
             self.relay.report({"lanes": lanes, "exceptions": exceptions, "inbox": inbox,
                                "cohorts": cohort_compare(self._events, spent),
                                "main": self._main,
+                               "sources": {k: self._sources.get(k) for k in
+                                           ("levels", "facts", "traced", "ts")}
+                               if self._sources else {},
                                "spec_version": ctl.spec.version,
                                "slots": {s.key: {"agent": s.agent, "host": s.host,
                                                  "attempt": s.attempt, "live": s.live}
@@ -397,6 +409,7 @@ class HostService:
         self.agents: dict[str, dict[str, Any]] = {}  # agent -> {labels, lease_until, ...}
         self.refused: list[str] = []
         self.local: list[dict] = []                  # what the signer sent directly
+        self.reputation: dict = {}                   # the newest P5 levels the gate signed
 
     def _verified(self, signed: Mapping) -> dict | None:
         doc, sig = signed.get("doc"), signed.get("sig")
@@ -447,12 +460,45 @@ class HostService:
             if path.name.startswith("pr-") and _NAME.match(str(body.get("branch", "")).replace("/", "_")):
                 if self.agents[agent].get("quarantined"):
                     continue                     # no new PRs from a quarantined agent
-                self._announce(agent, {"type": "pr", "pr": pr, "branch": str(body["branch"]),
-                                       "head_sha": head})
+                doc = {"type": "pr", "pr": pr, "branch": str(body["branch"]), "head_sha": head}
+                flagged = self._flagged_reads(agent)
+                if flagged:
+                    doc["flagged_reads"] = flagged
+                self._announce(agent, doc)
             elif path.name.startswith("review-") and body.get("verdict") in ("approve",
                                                                              "request_changes"):
                 self._announce(agent, {"type": "review", "pr": pr, "head_sha": head,
                                        "verdict": body["verdict"]})
+
+    def _flagged_reads(self, agent: str) -> list[str]:
+        """What this agent read that the gate's P5 levels call FLAGGED — the
+        gate then wants a review of its PR, whatever the spec says."""
+        levels = self.reputation.get("levels") or {}
+        if self.reads is None or not levels:
+            return []
+        return sorted(r for r in self.reads.resources(agent) if levels.get(r) == "FLAGGED")[:20]
+
+    def _reputation(self, msg: Mapping) -> None:
+        doc = self._gate_doc(msg, "reputation")
+        if doc is None or not isinstance(doc.get("version"), int) \
+                or doc["version"] <= int(self.reputation.get("version", 0)):
+            return
+        self.reputation = doc
+
+    def _share_reputation(self, agent: str, held: dict) -> None:
+        """The levels, as a sentinel snapshot in the agent's own directory
+        (``AXOR_SWARM_REPUTATION``): its hook warns beside what it reads."""
+        version = int(self.reputation.get("version", 0))
+        if not version or held.get("reputation", 0) >= version:
+            return
+        work = self.launcher.workdir(agent)
+        if work is None:
+            return
+        try:
+            write_snapshot(work / "reputation", self.reputation)
+        except Exception:  # noqa: BLE001 - the next step tries again; never in the way
+            return
+        held["reputation"] = version
 
     def _probe_answer(self, agent: str, body: Mapping) -> None:
         pid, answers = str(body.get("probe", "")), body.get("answers")
@@ -532,6 +578,9 @@ class HostService:
         if kind == "reveal_request":
             self._reveal(msg)
             return
+        if kind == "reputation":
+            self._reputation(msg)
+            return
         if kind == "stop_agent":
             self._end(str(msg.get("agent")), str(msg.get("reason", "stopped")))
             return
@@ -605,6 +654,7 @@ class HostService:
                 work = self.launcher.workdir(agent)
                 if work is not None:
                     self.reads.scan(agent, work / "reads.jsonl", work)
+            self._share_reputation(agent, held)
             self._outbox(agent)
             if not self.launcher.alive(agent):
                 held["ended"] = "exited"

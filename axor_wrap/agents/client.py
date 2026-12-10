@@ -268,12 +268,18 @@ def hook_main(agent: str) -> int:
     _remember(event, raw)
     if event.kind == "notification":
         return 0        # nothing to govern: it only tells the phone
-    out, code = render_decision(event, decide(event))
+    decision = decide(event)
     if event.kind == "post_tool":
-        # a swarm agent: what it read, for tracing a wrong answer agents share
-        from axor_wrap.swarm.reads import record
+        # a swarm agent: what it read, for tracing a wrong answer agents share,
+        # and a word beside it when the gate traced it as a source of one
+        from axor_wrap.swarm.reads import record, warning
 
         record(event.tool, event.tool_input, event.tool_response)
+        warn = warning(event.tool, event.tool_input)
+        if warn:
+            note = decision.get("note")
+            decision = {**decision, "note": f"{note}\n\n{warn}" if note else warn}
+    out, code = render_decision(event, decision)
     if out:
         print(out)
     return code
