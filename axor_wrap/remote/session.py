@@ -50,7 +50,7 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
-from axor_wrap.windows import IS_WINDOWS, cli_argv, protect, user_tag
+from axor_wrap.windows import IS_WINDOWS, cli_argv, protect, runtime_dir, user_tag
 
 ENV_SESSION = "AXOR_SESSION"
 LOCAL_QUIET_S = 1.5
@@ -65,12 +65,10 @@ def pty_dir() -> Path:
     """Short, private, per user — where the sidecar's sockets live too. A unix
     socket path has a hard limit (104 bytes on macOS, 108 on Linux); under a
     long home directory ~/.axor/host/pty overran it and the wrapper died."""
-    import tempfile
-
     explicit = os.environ.get("AXOR_PTY_DIR")
     if explicit:
         return Path(explicit)
-    base = os.environ.get("XDG_RUNTIME_DIR") or tempfile.gettempdir()
+    base = runtime_dir()
     return Path(base) / f"axor-{user_tag()}" / "pty"
 
 
