@@ -1314,7 +1314,10 @@ class Sidecar:
         runner = self.runner or session.runner or event.runner
         allowed = (rules.allowed_rules(self.root, runner=runner) - rules.refused_rules(self.root)
                    if team is None else team[0])
-        rule = rules.check_call(tool, args, self.root, allowed)
+        # Claude Code's own notes on this project (its auto-memory) are not
+        # "outside the repository"
+        memory = rules.agent_memory_dirs(event.agent, self.root, event.cwd, event.transcript_path)
+        rule = rules.check_call(tool, args, self.root, allowed, memory)
         # the admin let exactly this through one rule, for the team — the
         # call is then checked against the rest (an exception for sending to
         # the team's stand does not let the same line read a secret)
@@ -1325,7 +1328,7 @@ class Sidecar:
             if hit is None:
                 break
             excepted, allowed = hit, set(allowed) | {rule.id}
-            rule = rules.check_call(tool, args, self.root, allowed)
+            rule = rules.check_call(tool, args, self.root, allowed, memory)
         if rule is not None:
             excepted = None
         # the team's own rules (own_rules): one that refuses is never asked

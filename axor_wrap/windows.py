@@ -57,6 +57,39 @@ def in_wsl() -> bool:
         return False
 
 
+def ensure_wsl_interop(run_dir: str = "/run/WSL") -> str:
+    """WSL: a working ``WSL_INTEROP`` for this process and what it starts, so
+    Windows programs (wezterm.exe, cmd.exe) can be run. A terminal has it; a
+    service systemd starts at boot (lingering) does not — every WezTerm pane
+    went read-only and a resume fell back to a tmux nobody sees. Kept when
+    the one set is a live socket; else init's (``1_interop``), else the newest
+    there. Returns what is set ("" off WSL or with none to find)."""
+    import stat
+
+    if not in_wsl():
+        return ""
+
+    def live(path: str) -> bool:
+        try:
+            return stat.S_ISSOCK(os.stat(path).st_mode)
+        except OSError:
+            return False
+
+    have = os.environ.get("WSL_INTEROP", "")
+    if have and live(have):
+        return have
+    try:
+        found = sorted((e for e in os.scandir(run_dir) if e.name.endswith("_interop")
+                        and live(e.path)), key=lambda e: e.stat().st_mtime, reverse=True)
+    except OSError:
+        found = []
+    init = os.path.join(run_dir, "1_interop")
+    pick = init if live(init) else (found[0].path if found else "")
+    if pick:
+        os.environ["WSL_INTEROP"] = pick
+    return pick
+
+
 def machine_traits() -> dict[str, Any]:
     """What a machine's heartbeat says of it: its system, and what it offers
     beyond jobs — remote sessions, on every system."""
