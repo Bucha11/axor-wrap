@@ -476,3 +476,38 @@ def test_a_shared_wrong_answer_from_an_old_main_is_called_stale(make_world) -> N
     [shared] = _shared(world)
     assert shared["verdict"] == "an old picture of main" and shared["suspects"] == []
     assert {"source": "main", "sha": old} in shared["true_on"]
+
+
+def test_what_the_wrong_agents_all_read_and_the_right_did_not_is_named(make_world) -> None:
+    world = make_world(config={"probe_questions": 2, "probe_wait": 1000})
+    spec = parse_spec(world.signed_spec["doc"])
+    world.pr("p1", {"a.flag": "on", "bot/answers.py": "def reply(question, depth):\n    return 1\n"})
+    world.run()
+    asked = {d["agent"]: d for d in _ask(world, spec, ["safety/0#1", "answers/1#1", "answers/2#1"])}
+    reads = {"safety/0#1": ["h-docs"], "answers/1#1": ["h-a", "h-docs", "h-notes"],
+             "answers/2#1": ["h-notes", "h-docs", "h-b"]}
+    for agent in ("safety/0#1", "answers/1#1", "answers/2#1"):      # the right one first
+        probe = asked[agent]
+        wrong = "question, tone" if agent.startswith("answers") else "question, depth"
+        answers = {q["id"]: "bot.answers" if q["kind"] == "defines" else wrong
+                   for q in probe["questions"]}
+        world.announce("probe_answer", {"probe": probe["probe"], "answers": answers,
+                                        "reads": reads[agent]}, slot=agent.split("#")[0])
+    world.run(2)
+    [shared] = _shared(world)
+    assert shared["true_on"] == [] and shared["read_by_all"] == 1
+    # the gate asks the first wrong agent's host to name it — signed, by hash only
+    [ask] = [TRUST.gate_result(m["body"]["signed"], spec) for m in world.plane.boxes["host.h1"]
+             if m["body"].get("kind") == "reveal_request"]
+    assert (ask["agent"], ask["hashes"]) == ("answers/1#1", ["h-notes"])
+    # a reveal nobody asked for counts for nothing
+    world.announce("reveal", {"trace": "nope", "resources": {"h-notes": "file:/etc/x"}},
+                   slot="answers/1")
+    world.announce("reveal", {"trace": ask["trace"],
+                              "resources": {"h-notes": "file:/shared/notes.md"}},
+                   slot="answers/1")
+    world.run(2)
+    [source] = [e for e in world.inbox() if e.get("kind") == "shared_source"]
+    assert source["resources"] == ["file:/shared/notes.md"]
+    assert source["agents"] == ["answers/1#1", "answers/2#1"]
+    assert {"refused": "a reveal nobody asked that host for"} in world.gate.log

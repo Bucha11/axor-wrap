@@ -269,6 +269,11 @@ def hook_main(agent: str) -> int:
     if event.kind == "notification":
         return 0        # nothing to govern: it only tells the phone
     out, code = render_decision(event, decide(event))
+    if event.kind == "post_tool":
+        # a swarm agent: what it read, for tracing a wrong answer agents share
+        from axor_wrap.swarm.reads import record
+
+        record(event.tool, event.tool_input, event.tool_response)
     if out:
         print(out)
     return code

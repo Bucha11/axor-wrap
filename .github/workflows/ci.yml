@@ -38,6 +38,7 @@ jobs:
         run: |
           pip install "axor-core @ git+https://github.com/Bucha11/axor-core@main"
           pip install -e ".[dev]"
+          pip install "axor-sentinel @ git+https://github.com/Bucha11/axor-sentinel@main"
           pip install "httpx>=0.27" "cryptography>=42.0"
 
       - name: Lint

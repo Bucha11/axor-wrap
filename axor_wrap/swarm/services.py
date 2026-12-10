@@ -41,6 +41,7 @@ from axor_core.kernel.swarm import cohort_compare, gate_tally, lane_aggregate, p
 from axor_core.swarm.controller import SwarmController
 
 from axor_wrap.swarm.launcher import Launcher
+from axor_wrap.swarm.reads import ReadBook
 from axor_wrap.swarm.relay import Relay
 
 LocalSend = Callable[[str, dict], None]     # (host, message): the client's own network
@@ -384,13 +385,15 @@ _SHA_HEX = re.compile(r"^[0-9a-f]{7,64}$")
 class HostService:
     def __init__(self, relay: Relay, name: str, federation: Verifier, trust: SwarmTrust,
                  launcher: Launcher, *, key: Signer | None = None, pubkey: str = "",
-                 gates: tuple[str, ...] = (), gate_key: str = "") -> None:
+                 gates: tuple[str, ...] = (), gate_key: str = "",
+                 reads: ReadBook | None = None) -> None:
         self.relay, self.name, self.federation = relay, name, federation
         self.trust, self.launcher = trust, launcher
         # this host's key (pinned in the spec's host_keys): it signs what its
         # agents announce — a PR, a review — with the labels it spawned them with
         self.key, self.pubkey, self.gates = key, pubkey, tuple(gates)
         self.gate_key = gate_key                      # verifies the gate's probes
+        self.reads = reads                            # what each agent read (hashed out)
         self.agents: dict[str, dict[str, Any]] = {}  # agent -> {labels, lease_until, ...}
         self.refused: list[str] = []
         self.local: list[dict] = []                  # what the signer sent directly
@@ -456,25 +459,47 @@ class HostService:
         if not _NAME.match(pid) or not isinstance(answers, Mapping):
             return
         clean = {str(k)[:20]: str(v)[:300] for k, v in list(answers.items())[:20]}
-        self._announce(agent, {"type": "probe_answer", "probe": pid, "answers": clean})
+        doc: dict = {"type": "probe_answer", "probe": pid, "answers": clean}
+        if self.reads is not None:
+            doc["reads"] = self.reads.hashes(agent)
+        self._announce(agent, doc)
 
-    def _probe(self, msg: Mapping) -> None:
-        """A probe the gate signed (its key pinned in the spec): the questions
-        go to the agent's inbox; its answers come back through the outbox."""
+    def _gate_doc(self, msg: Mapping, kind: str) -> dict | None:
+        """A document the gate signed (its key pinned in the spec), or None."""
         signed = msg.get("signed") or {}
         doc, sig = signed.get("doc"), signed.get("sig")
         if not (self.gate_key and isinstance(doc, Mapping) and isinstance(sig, str)
                 and str(signed.get("pubkey", "")).lower() == self.gate_key.lower()):
-            return
+            return None
         try:
             ok = self.trust.verifier_for(self.gate_key).verify(
                 signed_bytes(GATE_TAG, doc), bytes.fromhex(sig))
         except Exception:  # noqa: BLE001 - a malformed signature verifies nothing
             ok = False
+        return dict(doc) if ok and doc.get("type") == kind else None
+
+    def _reveal(self, msg: Mapping) -> None:
+        """The gate suspects resources by hash: name them — only on its signed
+        request, only for one of this host's agents, only what it already saw."""
+        doc = self._gate_doc(msg, "reveal")
+        agent = str((doc or {}).get("agent"))
+        if doc is None or self.reads is None or agent not in self.agents \
+                or doc.get("host") != self.name:
+            return
+        hashes = [str(h) for h in (doc.get("hashes") or ())][:20]
+        self._announce(agent, {"type": "reveal", "trace": str(doc.get("trace", ""))[:64],
+                               "resources": self.reads.reveal(hashes)})
+
+    def _probe(self, msg: Mapping) -> None:
+        """A probe the gate signed (its key pinned in the spec): the questions
+        go to the agent's inbox; its answers come back through the outbox."""
+        doc = self._gate_doc(msg, "probe")
+        if doc is None:
+            return
         agent, pid = str(doc.get("agent")), str(doc.get("probe", ""))
         held = self.agents.get(agent)
         work = self.launcher.workdir(agent) if held and not held.get("ended") else None
-        if not ok or doc.get("type") != "probe" or work is None or not _NAME.match(pid):
+        if work is None or not _NAME.match(pid):
             return
         inbox = work / "inbox"
         inbox.mkdir(parents=True, exist_ok=True)
@@ -503,6 +528,9 @@ class HostService:
             return
         if kind == "probe":
             self._probe(msg)
+            return
+        if kind == "reveal_request":
+            self._reveal(msg)
             return
         if kind == "stop_agent":
             self._end(str(msg.get("agent")), str(msg.get("reason", "stopped")))
@@ -573,6 +601,10 @@ class HostService:
                 # no lease, no effects: the agent stops here; its slot moves on
                 self._end(agent, "lease_expired")
                 continue
+            if self.reads is not None:
+                work = self.launcher.workdir(agent)
+                if work is not None:
+                    self.reads.scan(agent, work / "reads.jsonl", work)
             self._outbox(agent)
             if not self.launcher.alive(agent):
                 held["ended"] = "exited"

@@ -58,6 +58,12 @@ plane = [
 eval = [
     "axor-eval>=0.3.3",
 ]
+# swarm hosts report what their agents read as axor-sentinel resource ids
+# (axor_wrap.swarm.reads); without it a host reports no reads. ReputationBook
+# (axor_wrap.observe) uses the same package.
+sentinel = [
+    "axor-sentinel>=0.4.3",
+]
 # `axor-wrap host` / `session`: the terminal view on the phone is a real VT
 # screen with pyte; without it, the tail of the output with escapes stripped.
 remote = [

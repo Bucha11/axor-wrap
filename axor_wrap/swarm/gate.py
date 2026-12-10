@@ -110,6 +110,10 @@ class GateRunner:
         self._branch_facts: dict[str, dict] = {}       # branch tip sha -> layer 1
         self.shared: dict[tuple[str, str, str], set[str]] = {}   # wrong answer -> agents
         self._traced: set[tuple[str, str, str]] = set()
+        self.right: dict[tuple[str, str], set[str]] = {}   # question -> agents right on it
+        self.reads: dict[str, list[str]] = {}          # agent -> hashed resources it read
+        self.hosts: dict[str, str] = {}                # agent -> its host
+        self.reveals: dict[str, dict] = {}             # trace id -> what is being named
         self.overrides = Overrides()               # quarantines, as operators signed them
         self.reviews: dict[str, list[dict]] = {}   # pr -> host-signed reviews
         self.parked: dict[str, dict] = {}          # passed the checks, waiting on reviews
@@ -204,6 +208,7 @@ class GateRunner:
                 continue
             self.probes[pid] = {"agent": t["agent"], "lane": t.get("lane"), "slot": t.get("slot"),
                                 "template": t.get("template"), "main_sha": main, "asked": asked,
+                                "host": str(t["host"]),
                                 "expected": expected, "steps": 0}
             signed = sign(self.key, GATE_TAG, {"type": "probe", "probe": pid, "agent": t["agent"],
                                                "main_sha": main, "questions": asked}, self.pubkey)
@@ -223,6 +228,11 @@ class GateRunner:
         del self.probes[pid]
         answers = doc.get("answers") if isinstance(doc.get("answers"), Mapping) else {}
         asked, wrong = probes.grade(held["expected"], answers)
+        if isinstance(doc.get("reads"), list):
+            self.reads[held["agent"]] = [str(h) for h in doc["reads"]][-500:]
+            self.hosts[held["agent"]] = held["host"]
+        for key in probes.right_answers(held["asked"], held["expected"], answers):
+            self.right.setdefault(key, set()).add(held["agent"])
         self._probe_result(pid, held, asked=asked, wrong=wrong,
                            stale=probes.stale(asked, wrong))
         for key in probes.wrong_answers(held["asked"], held["expected"], answers):
@@ -262,10 +272,43 @@ class GateRunner:
         verdict = (f"from what {', '.join(authors)} wrote — an unmerged branch others read"
                    if authors else "an old picture of main" if found
                    else "a source the gate cannot see (a message, a note, an unannounced branch)")
+        event = {"kind": "shared_wrong", "question": kind, "subject": subject,
+                 "answer": answer, "agents": sorted(agents), "true_on": found,
+                 "suspects": authors, "verdict": verdict}
+        wrong = sorted(agents)
+        if all(a in self.reads for a in wrong):
+            # what each of them read (hashed by their hosts, axor-sentinel's
+            # resource ids): every wrong one read it, no right one did
+            right = sorted(self.right.get((kind, subject), set()) - agents)
+            common = probes.common_reads([self.reads[a] for a in wrong],
+                                         [self.reads.get(a, []) for a in right])
+            event["read_by_all"] = len(common)
+            if common:
+                self._ask_reveal(key, wrong, common[-5:])
+        self.relay.send("controller", {"kind": "gate_event", "event": event})
+
+    def _ask_reveal(self, key: tuple[str, str, str], agents: list[str], hashes: list[str]) -> None:
+        trace = hashlib.sha256("|".join(key).encode()).hexdigest()[:16]
+        agent = agents[0]
+        host = self.hosts[agent]
+        self.reveals[trace] = {"key": key, "agents": agents, "agent": agent, "host": host}
+        signed = sign(self.key, GATE_TAG, {"type": "reveal", "trace": trace, "host": host,
+                                           "agent": agent, "hashes": hashes}, self.pubkey)
+        self.relay.send(f"host.{host}", {"kind": "reveal_request", "signed": signed})
+
+    def _take_reveal(self, doc: dict) -> None:
+        held = self.reveals.get(str(doc.get("trace", "")))
+        if held is None or doc.get("agent") != held["agent"] or doc.get("host") != held["host"]:
+            self.log.append({"refused": "a reveal nobody asked that host for"})
+            return
+        del self.reveals[str(doc["trace"])]
+        kind, subject, answer = held["key"]
+        resources = sorted(str(r) for r in (doc.get("resources") or {}).values())
         self.relay.send("controller", {"kind": "gate_event", "event": {
-            "kind": "shared_wrong", "question": kind, "subject": subject, "answer": answer,
-            "agents": sorted(agents), "true_on": found, "suspects": authors,
-            "verdict": verdict}})
+            "kind": "shared_source", "question": kind, "subject": subject, "answer": answer,
+            "agents": held["agents"], "resources": resources,
+            "verdict": "every agent that answered wrong read these; none that answered "
+                       "right did"}})
 
     def _expire_probes(self) -> None:
         for pid, held in list(self.probes.items()):
@@ -580,6 +623,10 @@ class GateRunner:
                 doc = self._announced(msg, kind)
                 if doc is not None:
                     self._take_answer(doc)
+            elif kind == "reveal":
+                doc = self._announced(msg, kind)
+                if doc is not None:
+                    self._take_reveal(doc)
             elif kind in ("pr", "review"):
                 doc = self._announced(msg, kind)
                 if doc is not None:

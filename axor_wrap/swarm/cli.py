@@ -198,12 +198,21 @@ def main(args: argparse.Namespace) -> int:  # noqa: PLR0911, PLR0912 - one branc
                 print("error: the spec is not signed by an --operator key", file=sys.stderr)
                 return 2
             gates, gate_key = tuple(spec.gate_pool), spec.gate_key
+        # what agents read, hashed with a salt the client's hosts share
+        # (AXOR_SWARM_SALT, never on the plane), resource ids by axor-sentinel
+        from axor_wrap.swarm import reads as reads_mod
+
+        salt = os.environ.get(reads_mod.ENV_SALT, "")
+        book = reads_mod.ReadBook(salt.encode()) if salt and reads_mod.available() else None
+        if salt and book is None:
+            print("axor swarm host: AXOR_SWARM_SALT is set but axor-sentinel is not "
+                  "installed — reads are not reported", file=sys.stderr)
         svc = HostService(_relay(args.swarm), args.name,
                           Ed25519Verifier(bytes.fromhex(args.federation)), trust,
                           ProcessLauncher(command, args.dir),
                           key=_signer(args.key) if args.key else None,
                           pubkey=_pub(args.key) if args.key else "", gates=gates,
-                          gate_key=gate_key)
+                          gate_key=gate_key, reads=book)
         run(svc.step, args.period)
     return 0
 
