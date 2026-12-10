@@ -135,7 +135,10 @@ class CliAgent(Invokable):
         env: dict | None = None,
         context_store: str = "",
         on_start: Callable[[str, str], None] | None = None,
+        protected: tuple[str, ...] = (),
     ) -> None:
+        # the files this node's acceptance check reads: it may not change them
+        self.protected = tuple(protected)
         self.context_store = context_store
         # (node_id, task) when a run of this node starts — how a tree learns
         # which plane node each of its runs is, while they run
@@ -168,6 +171,8 @@ class CliAgent(Invokable):
             "AXOR_TREE_RUN": self.tree_run,
             "AXOR_ROLE": self.role,
             "AXOR_ACCESS": "read" if self.read_only else "write",
+            "AXOR_PROTECTED": __import__("json").dumps(list(self.protected))
+            if self.protected else "",
             "AXOR_CONTEXT_STORE": self.context_store,
         })
         # the context server imports this axor_wrap from wherever it was loaded

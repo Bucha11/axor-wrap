@@ -585,15 +585,40 @@ def _fetch_entitlements(plane_url: str, ingest_key: str | None) -> dict:
         return json.loads(resp.read().decode())
 
 
-def _acceptance(node: NodeSpec, root_dir: str) -> dict:
-    """A node's ``accept:`` as the role's acceptance: the eval pinned by hash,
-    run by the parent in a clean checkout of the child's commit."""
+def _acceptance(node: NodeSpec, root_dir: str, pins: dict | None) -> dict:
+    """A node's ``accept:`` as the role's acceptance: the eval pinned by hash
+    (its files included), run by the parent in a clean checkout of the child's
+    commit, its files out of the node's reach."""
     if node.accept is None:
         return {}
     from axor_wrap.agents.accept import CommandAcceptor, spec_for
 
-    return {"accept": spec_for(node.accept),
-            "acceptor": CommandAcceptor(root_dir, timeout=node.accept.timeout)}
+    mine = None
+    if node.accept.paths and pins is not None:
+        mine = pins.get(node.name, {})
+    return {"accept": spec_for(node.accept, mine),
+            "acceptor": CommandAcceptor(root_dir, timeout=node.accept.timeout, pins=mine,
+                                        held_out_dir=node.accept.held_out_dir)}
+
+
+async def _pin_evals(spec: TreeSpec, root_dir: str) -> dict | None:
+    """The eval files each accepting node's check reads, as they are now."""
+    from axor_wrap.agents.accept import AcceptError, check_workspace, eval_files, snapshot
+
+    nodes = [n for n in spec.nodes if n.accept is not None]
+    for n in nodes:
+        try:
+            check_workspace(root_dir, n.accept)
+        except AcceptError as exc:
+            raise TreeSpecError(str(exc)) from None
+    if not any(n.accept.paths for n in nodes):
+        return None
+    try:
+        start = await snapshot(root_dir)
+    except AcceptError as exc:
+        raise TreeSpecError(f"accept paths need a git workspace to pin them: {exc}") from None
+    return {n.name: await eval_files(root_dir, start, n.accept.paths)
+            for n in nodes if n.accept.paths}
 
 
 async def run_tree(spec: TreeSpec, workspace: str, *, report: Any = None,
@@ -637,6 +662,7 @@ async def run_tree(spec: TreeSpec, workspace: str, *, report: Any = None,
             plane.submit(lambda: plane.connector.post_profile("tree"))
         except Exception:  # noqa: BLE001 - the tree runs without a plane
             plane = None
+    pins = await _pin_evals(spec, root_dir)
     root_policy = dataclasses.replace(presets.get("federated"), name="tree:root",
                                       allow_model_switch=True, max_child_depth=1)
     read_policy = dataclasses.replace(
@@ -656,10 +682,13 @@ async def run_tree(spec: TreeSpec, workspace: str, *, report: Any = None,
             label=f"{node.agent}/{node.model}" if node.model else node.agent,
             policy=read_policy if node.access == "read" else write_policy,
             output="findings" if node.out == "findings" else "text",
-            **_acceptance(node, root_dir),
+            **_acceptance(node, root_dir, pins),
         )
         for node in spec.nodes
     ]
+    for node, role in zip(spec.nodes, roles):
+        if node.accept is not None and node.accept.paths:
+            role.executor.protected = tuple(node.accept.paths)
     from axor_wrap.agents.context import ContextStore
     from axor_wrap.agents.sidecar import socket_path
 

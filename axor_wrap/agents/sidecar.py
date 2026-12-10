@@ -894,6 +894,15 @@ class Sidecar:
             refusal = taxonomy.read_only_refusal(tool, args)
             if refusal is not None:
                 return self._deny(session, event, refusal, "capability")
+        if event.protected:
+            # the files this node's acceptance check reads (axor-core E2): it
+            # may read and run them, never change them. Refused whether or not
+            # the hooks enforce anything else — the eval is the parent's, not
+            # the team's rule. Asked of both the agent's own tool name and the
+            # canonical one, so an unmapped tool cannot slip past.
+            refusal = _protected_refusal(event, tool, args)
+            if refusal is not None:
+                return self._deny(session, event, refusal, "capability")
         # what is refused whoever asked: a skill's curl | sh, a read of
         # ~/.aws/credentials, a force push (axor_wrap.agents.rules)
         allowed = (rules.allowed_rules(self.root) - rules.refused_rules(self.root)
@@ -1323,6 +1332,18 @@ def main(argv: list[str] | None = None) -> int:
     logging.basicConfig(level=logging.INFO)
     asyncio.run(serve(args.root, args.socket or socket_path(args.root)))
     return 0
+
+
+def _protected_refusal(event: HookEvent, tool: str, args: dict) -> str | None:
+    from axor_core.policy.protected_paths import normalize_patterns, protected_refusal
+
+    try:
+        patterns = normalize_patterns(json.loads(event.protected))
+    except (ValueError, TypeError):
+        # an unreadable list protects everything rather than nothing
+        return "this node's protected eval paths could not be read — no writes"
+    return (protected_refusal(tool, args, patterns)
+            or protected_refusal(event.tool, event.tool_input or {}, patterns))
 
 
 class _Allowed:
