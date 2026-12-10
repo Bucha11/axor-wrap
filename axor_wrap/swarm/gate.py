@@ -47,6 +47,7 @@ from axor_core.kernel.swarm import (
     SwarmSpec,
     apply_command,
     deck_divergence,
+    effective_open_prs,
     gate_refusal,
     review_count,
 )
@@ -702,6 +703,12 @@ class GateRunner:
                 "agent": pr.get("agent"), "verdict": "fail",
                 "refusal": "gate: the author is quarantined — no new PRs"}})
             return
+        why = self._open_refusal(pr)
+        if why:
+            self.relay.send("controller", {"kind": "gate_event", "event": {
+                "kind": "gate_result", "pr": pr.get("pr"), "lane": labels.get("lane"),
+                "agent": pr.get("agent"), "verdict": "fail", "refusal": why}})
+            return
         if not any(q.get("pr") == pr.get("pr") for q in self.queue):
             self.queue.append(pr)
         # what agents wrote and announced: candidate sources when wrong answers are shared
@@ -710,6 +717,34 @@ class GateRunner:
                                             "agent": str(pr.get("agent"))}
         if len(self.branches) > 200:
             self.branches.pop(next(iter(self.branches)))
+
+    def _open(self) -> list[dict]:
+        """The PRs this gate holds open: queued, awaiting the signer, parked
+        for reviews."""
+        held = [*self.queue, *self.parked.values()]
+        if self.waiting is not None:
+            held.append(self.waiting["_pr"])
+        return held
+
+    def _open_refusal(self, pr: Mapping) -> str | None:
+        """M13: an agent holds at most ``open_prs_per_agent`` open PRs, a lane
+        at most its (possibly throttled) ``open_prs`` when the spec sets one.
+        A PR over the limit is refused, not queued: the agent opens it again
+        once one of its PRs is merged or refused."""
+        assert self.spec is not None
+        others = [q for q in self._open() if q.get("pr") != pr.get("pr")]
+        mine = sum(1 for q in others if q.get("agent") == pr.get("agent"))
+        if mine >= self.spec.open_prs_per_agent:
+            return (f"gate: the author already holds {mine} open PRs "
+                    f"(open_prs_per_agent {self.spec.open_prs_per_agent})")
+        lane = str((pr.get("labels") or {}).get("lane"))
+        spec_lane = self.spec.lane(lane)
+        if spec_lane is not None and spec_lane.open_prs > 0:
+            limit = effective_open_prs(self.spec, self.overrides, lane)
+            held = sum(1 for q in others if (q.get("labels") or {}).get("lane") == lane)
+            if held >= limit:
+                return f"gate: lane '{lane}' already holds {held} open PRs (open_prs {limit})"
+        return None
 
     def _take_review(self, review: dict) -> None:
         pr = str(review.get("pr"))
@@ -793,7 +828,7 @@ class GateRunner:
                                    time.time())
                 if why:
                     self.log.append({"refused": why})
-            elif cmd.get("command") in ("quarantine", "resume"):
+            elif cmd.get("command") in ("quarantine", "resume", "throttle"):
                 self.overrides, _ = apply_command(self.spec, self.overrides, cmd)
             elif cmd.get("command") == "revert":
                 why = self.revert(str(cmd.get("sha", "")))

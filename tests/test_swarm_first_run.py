@@ -4,8 +4,8 @@ local bare git repos. A fake agent is what the harnesses already provide —
 (tests/test_swarm_gate.py), outbox files written into the fake ``Launcher``'s
 work dir, and heartbeats its host sends (tests/test_swarm_services.py).
 
-Known gaps are ``xfail(strict=True, reason="GAP: …")``: they fail today for
-that reason, and turn red the day the gap is fixed, so the marker comes off.
+Known gaps were ``xfail(strict=True, reason="GAP: …")`` markers; all of them
+are fixed now, and a new gap gets one the same way.
 """
 # ruff: noqa: F811  (the `world` fixture is imported and taken as a parameter)
 from __future__ import annotations
@@ -14,7 +14,6 @@ import json
 import subprocess
 from pathlib import Path
 
-import pytest
 from axor_core.federation.swarm import GATE_TAG, SWARM_COMMAND_TAG, host_doc, sign
 from axor_core.kernel.swarm import parse_spec
 
@@ -213,8 +212,6 @@ def test_quarantined_slot_pr_is_refused_and_other_slots_merge(world) -> None:
     assert "a.flag" not in world.main() and "d.flag" in world.main()
 
 
-@pytest.mark.xfail(strict=True, reason="GAP: M5 SignerService never reads `commands`, "
-                                       "so halt_merge_queue only stops the gate")
 def test_halt_arriving_after_a_gate_result_makes_the_signer_refuse_the_merge(world) -> None:
     world.run(1)
     before = _origin_main(world)
@@ -346,39 +343,50 @@ def test_pause_by_lane_matches_spawn_labels_not_what_an_agent_says_about_itself(
     assert pr["agent"] == liar and pr["labels"]["lane"] == "safety"
 
 
-@pytest.mark.xfail(strict=True, reason="GAP: M13 open_prs / open_prs_per_agent not enforced")
-def test_agent_opening_more_prs_than_open_prs_per_agent_gets_the_extra_one_dropped(
+def test_agent_opening_more_prs_than_open_prs_per_agent_gets_the_extra_one_refused(
+        make_world) -> None:
+    world = make_world(open_prs_per_agent=2)
+    world.pr("p1", {"a.flag": "on"})
+    world.pr("p2", {"d.flag": "on"})
+    world.pr("p3", {"e.flag": "on"})                 # the same agent, a third open PR
+    world.pr("other", {"f.flag": "on"}, slot="answers/1")
+    world.run()
+    assert _refusals(world) == {
+        "p3": "gate: the author already holds 2 open PRs (open_prs_per_agent 2)"}
+    assert [e["pr"] for e in _gate_events(world, "merged")] == ["p1", "p2", "other"]
+    assert "e.flag" not in world.main()
+    world.pr("p4", {"e.flag": "on"})                 # its PRs merged: it may open more
+    world.run()
+    assert "e.flag" in world.main()
+
+
+def test_spend_metered_over_usd_per_hour_stops_new_spawns_and_tells_the_operator(
         tmp_path: Path) -> None:
-    sw, spec = _keyed_swarm(tmp_path, open_prs_per_agent=2)
-    sw.round(0)
-    agent = "answers/0#1"
-    host = _host_of(sw, agent)
-    for name in ("p1", "p2", "p3"):
-        _write_pr(sw, host, agent, name)
-    sw.round(5)
-    assert [d["pr"] for d in _announced(sw, spec)] == ["p1", "p2"]
-
-
-@pytest.mark.xfail(strict=True, reason="GAP: M9/M13 ControllerService.step never passes "
-                                       "spent_* to tick, and nothing meters spend")
-def test_spend_reported_over_usd_per_hour_stops_new_spawns_and_tells_the_operator() -> None:
-    # The source this test uses is the recommended one: each host meters its
-    # agents (provider usage, client-side) and reports cumulative cents per
-    # agent in its heartbeats. Nothing produces or reads `usd_cents` today.
+    # the source: each agent's runner writes the provider usage so far to
+    # usage.json in its work dir (AXOR_SWARM_USAGE); its host passes it on
     sw = Swarm()
+    for h in sw.hosts:
+        sw.launchers[h].root = tmp_path / h
     sw.round(0)
     over = sw.signer.signer.spec.usd_per_hour + 1
-    sw.plane.post("controller", {"kind": "heartbeats", "host": "h1", "agents": {
-        a: {"finished": False, "level": "NORMAL", "usd_cents": over} for a in sw.live()["h1"]}})
+    agent = "answers/0#1"
+    work = sw.launchers[_host_of(sw, agent)].workdir(agent)
+    work.mkdir(parents=True)
+    (work / "usage.json").write_text(json.dumps({"usd_cents": over}))
+    sw.round(5)
     _command(sw.plane, {"command": "recycle", "selector": {"slot": "safety/0"}})
-    for t in (5, 6, 7):
+    for t in (6, 7, 8):
         sw.round(t)
+    assert [e["slot"] for e in _slot_events(sw, "slot_recycle")] == [0]
     assert not [e for e in _slot_events(sw, "slot_spawn") if e["attempt"] == 2]
-    assert any("usd" in json.dumps(e) for e in _sw_inbox(sw))
+    [budget] = [e for e in _sw_inbox(sw) if e["kind"] == "budget"]
+    assert budget["spent_last_hour"] == over and budget["usd_per_hour"] == over - 1
+    assert sw.plane.reports[-1]["spend"]["budget_out"] is True
+    for t in range(3700, 3720, 5):                   # an hour on, the rate is under again
+        sw.round(t)
+    assert [e for e in _slot_events(sw, "slot_spawn") if e["attempt"] == 2]
 
 
-@pytest.mark.xfail(strict=True, reason="GAP: M5 HostService._command matches `resume and "
-                                       "paused` before the quarantine lift")
 def test_resume_lifting_quarantine_of_a_paused_agent_lets_it_open_prs_again(
         tmp_path: Path) -> None:
     sw, spec = _keyed_swarm(tmp_path)
@@ -394,10 +402,9 @@ def test_resume_lifting_quarantine_of_a_paused_agent_lets_it_open_prs_again(
     _write_pr(sw, host, agent, "after")
     sw.round(10)
     assert [d["pr"] for d in _announced(sw, spec)] == ["after"]
+    assert agent in sw.launchers[host].paused        # lifting a quarantine is not a resume
 
 
-@pytest.mark.xfail(strict=True, reason="GAP: M5 no command acknowledgement and no "
-                                       "stop_phase for swarms")
 def test_stop_with_an_agent_that_never_answers_reports_it_as_unconfirmed() -> None:
     sw = Swarm()
     sw.round(0)
@@ -408,6 +415,9 @@ def test_stop_with_an_agent_that_never_answers_reports_it_as_unconfirmed() -> No
         sw.round(t)
     stop = (sw.plane.reports[-1].get("commands") or {}).get("stop") or {}
     assert sorted(stop.get("unknown", [])) == sorted(a for a in silent if a.startswith("answers"))
+    assert sorted(stop.get("confirmed", [])) == sorted(
+        a for a in sw.launchers["h1"].stopped if a.startswith("answers"))
+    assert stop["confirmed"]                          # h1 had answers agents to stop
 
 
 def test_agent_alive_but_writing_nothing_is_stopped_as_idle_and_its_slot_respawns(

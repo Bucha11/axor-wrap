@@ -24,6 +24,7 @@ import re
 import sys
 import time
 from collections.abc import Callable, Mapping
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -39,7 +40,14 @@ from axor_core.federation.swarm import (
     sign,
     signed_bytes,
 )
-from axor_core.kernel.swarm import cohort_compare, gate_tally, lane_aggregate, probe_sample
+from axor_core.kernel.swarm import (
+    apply_command,
+    cohort_compare,
+    gate_tally,
+    labels_match,
+    lane_aggregate,
+    probe_sample,
+)
 from axor_core.swarm.controller import SwarmController
 
 from axor_wrap.swarm.launcher import Launcher
@@ -83,6 +91,15 @@ class ControllerService:
         self._tokens: dict[str, list] = {}   # agent -> [lane, template, tokens]
         self._lane_merges: dict[str, int] = {}
         self._lane_stats: dict[str, dict] = {}
+        # spend (M9/M13): each host meters its agents and reports cumulative
+        # cents per agent; the controller keeps the deltas for the last hour
+        self._usd: dict[str, int] = {}                  # agent -> cents so far
+        self._usd_ledger: list[tuple[int, int]] = []    # (when, cents added)
+        self._budget_out = False
+        # M5: who a stop reached — an agent's host confirms it ended; an agent
+        # whose host says nothing stays unknown (never assumed stopped)
+        self._stopping: dict[str, str] = {}             # agent -> its host
+        self._stopped: set[str] = set()
 
     def _take(self, msg: Mapping, now: int) -> None:
         kind = msg.get("kind")
@@ -99,10 +116,21 @@ class ControllerService:
         elif kind == "heartbeats":
             host = str(msg.get("host", ""))
             self._host_seen[host] = now
+            beating = msg.get("agents") or {}
+            for agent in [a for a, h in self._stopping.items() if h == host]:
+                # its host beats without it, or says it finished: it ended
+                if agent not in beating or (beating[agent] or {}).get("finished"):
+                    del self._stopping[agent]
+                    self._stopped.add(agent)
             for agent, beat in (msg.get("agents") or {}).items():
                 slot = agent.split("#", 1)[0]
                 if agent in self._tokens and isinstance(beat.get("tokens"), int):
                     self._tokens[agent][2] = beat["tokens"]
+                cents = beat.get("usd_cents")
+                if isinstance(cents, int) and not isinstance(cents, bool) \
+                        and cents > self._usd.get(agent, 0):
+                    self._usd_ledger.append((now, cents - self._usd.get(agent, 0)))
+                    self._usd[agent] = cents
                 self._beats[slot] = {"agent": agent, **{k: beat[k] for k in
                                      ("turns", "tokens", "finished", "level") if k in beat}}
         elif kind == "gate_event":
@@ -249,6 +277,11 @@ class ControllerService:
                    else self.ctl.command(signed))
             if why:
                 self._inbox.append({"kind": "command_refused", "reason": why})
+            elif doc.get("command") == "stop":
+                spec, sel = self.ctl.spec, dict(doc.get("selector") or {})
+                self._stopping.update({sl.agent: str(sl.host) for sl in self.ctl.slots
+                                       if sl.live and sl.agent
+                                       and labels_match(sel, sl.labels(spec))})
         spec = self.ctl.spec
         down = [h for h in spec.hosts()
                 if now - self._host_seen.get(h, self.started) > self.host_stale]
@@ -259,7 +292,9 @@ class ControllerService:
             lane_stats = gate_tally(self._events, now=now, started=self.started,
                                     lanes=[ln.name for ln in spec.lanes])
         self._lane_stats = dict(lane_stats)
-        decisions = self.ctl.tick(now, beats, down_hosts=down, lane_stats=lane_stats)
+        last_hour, total = self._spend(now)
+        decisions = self.ctl.tick(now, beats, down_hosts=down, lane_stats=lane_stats,
+                                  spent_last_hour=last_hour, spent_total=total)
         orders: list[dict] = []
         for d in decisions:
             if d.kind == "slot_spawn":
@@ -290,6 +325,24 @@ class ControllerService:
             self.relay.send("signer", {"kind": "orders", "orders": orders})
         self._report(beats)
         return decisions
+
+    def _spend(self, now: int) -> tuple[int, int]:
+        """(cents in the last hour, cents in all) — and one inbox entry when
+        the budget runs out: the reconcile loop then spawns nothing."""
+        assert self.ctl is not None
+        self._usd_ledger = [(t, c) for t, c in self._usd_ledger if t > now - 3600]
+        last_hour = sum(c for _, c in self._usd_ledger)
+        total = sum(self._usd.values())
+        spec, ov = self.ctl.spec, self.ctl.overrides
+        per_hour = ov.usd_per_hour if ov.usd_per_hour is not None else spec.usd_per_hour
+        out = total >= spec.usd_total or last_hour >= per_hour
+        if out and not self._budget_out:
+            self._inbox.append({"kind": "budget", "spent_total": total,
+                                "usd_total": spec.usd_total, "spent_last_hour": last_hour,
+                                "usd_per_hour": per_hour,
+                                "action": "no new spawns until spend falls under the limits"})
+        self._budget_out = out
+        return last_hour, total
 
     def _report(self, beats: Mapping[str, Mapping]) -> None:
         ctl = self.ctl
@@ -331,6 +384,13 @@ class ControllerService:
                                "exfil": self.exfil() if self._exfil else {},
                                "peers": self._peers,
                                "spec_version": ctl.spec.version,
+                               "commands": {"stop": {
+                                   "confirmed": sorted(self._stopped),
+                                   "unknown": sorted(self._stopping)}},
+                               "spend": {"usd_cents_total": sum(self._usd.values()),
+                                         "usd_cents_last_hour": sum(
+                                             c for _, c in self._usd_ledger),
+                                         "budget_out": self._budget_out},
                                "slots": {s.key: {"agent": s.agent, "host": s.host,
                                                  "attempt": s.attempt, "live": s.live}
                                          for s in ctl.slots}})
@@ -353,6 +413,21 @@ class SignerService:
         # only on a base equal to it)
         self.main_sha = ""
         self.main_seq = 0
+
+    def _command(self, signed: Mapping) -> None:
+        """The operator's narrowing commands bind the signer too: a halted
+        queue, lowered replicas or a lowered spend rate refuse orders here,
+        whatever the controller or the gate did with them."""
+        cmd = self.signer.trust.command(signed)
+        if cmd is None:
+            return
+        name, sig = cmd.get("command"), self.signer
+        if name == "lift_breaker" and cmd.get("breaker") == "merge_queue":
+            sig.overrides = replace(sig.overrides, merge_queue_halted=False)
+        elif name in ("halt_merge_queue", "scale_down", "throttle"):
+            sig.overrides, why = apply_command(sig.spec, sig.overrides, cmd)
+            if why:
+                _say("signer", why)
 
     def _gate_main(self, signed: Mapping) -> None:
         doc = self.signer.trust.gate_result(signed, self.signer.spec)
@@ -417,6 +492,8 @@ class SignerService:
 
     def step(self, now: int) -> None:
         try:
+            for cmd in self.relay.receive("commands"):   # before the orders they may refuse
+                self._command(cmd.get("signed") or {})
             msgs = self.relay.receive("signer")
         except Exception:  # noqa: BLE001 - the plane is unreachable
             # keep running agents' leases alive, up to offline_grace — then
@@ -449,6 +526,17 @@ class SignerService:
 
 _NAME = re.compile(r"^[A-Za-z0-9._-]{1,100}$")
 _SHA_HEX = re.compile(r"^[0-9a-f]{7,64}$")
+
+
+def _usage(work: Path) -> int | None:
+    """What the agent's runner metered so far (``usage.json``: provider usage,
+    in cents). The host passes it on; it does not price tokens itself."""
+    try:
+        cents = json.loads((work / "usage.json").read_text()).get("usd_cents")
+    except (OSError, ValueError, AttributeError):
+        return None
+    return cents if isinstance(cents, int) and not isinstance(cents, bool) and cents >= 0 \
+        else None
 
 
 def _progress(work: Path) -> tuple[int, int]:
@@ -708,6 +796,10 @@ class HostService:
             if name == "pause":
                 self.launcher.pause(agent)
                 held["paused"] = True
+            elif name == "resume" and cmd.get("lift") == "quarantine":
+                # lifts the quarantine only, as the kernel's apply_command: a
+                # pause stays until a plain resume
+                held["quarantined"] = False
             elif name == "resume" and held["paused"]:
                 self.launcher.resume(agent)
                 held["paused"] = False
@@ -715,8 +807,6 @@ class HostService:
                 self._end(agent, str(name))
             elif name == "quarantine":
                 held["quarantined"] = True
-            elif name == "resume" and cmd.get("lift") == "quarantine":
-                held["quarantined"] = False
 
     def step(self, now: int) -> None:
         msgs: list[dict] = []
@@ -752,6 +842,9 @@ class HostService:
                 held["ended"] = "exited"
             beats[agent] = {"finished": bool(held.get("ended")),
                             "level": "PAUSED" if held["paused"] else "NORMAL"}
+            cents = _usage(work) if work is not None else None
+            if cents is not None:
+                beats[agent]["usd_cents"] = cents
         self._steps += 1
         if self.sessions is not None and self._steps % self.exfil_every == 0:
             self._exfil()

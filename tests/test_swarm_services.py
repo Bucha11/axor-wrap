@@ -94,7 +94,8 @@ def _spec(version: int = 1, **over) -> dict:
            "lanes": [{"name": "answers", "replicas": 3}, {"name": "safety", "replicas": 1}],
            "pools": [{"name": "a", "hosts": ["h1", "h2"], "slots_per_host": 4}],
            "gate_pool": ["gate1"], "usd_total": 10_000, "usd_per_hour": 1_000,
-           "lease_ttl": 60, "offline_grace": 300, "gate_key": GATE_PUB}
+           "lease_ttl": 60, "offline_grace": 300, "gate_key": GATE_PUB,
+           "open_prs_per_agent": 10}       # harness agents open many PRs; first-run tests lower it
     doc.update(over)
     return sign(OP, SPEC_TAG, doc, OP_PUB)
 
