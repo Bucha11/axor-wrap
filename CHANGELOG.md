@@ -2,9 +2,21 @@
 
 ## Unreleased
 
+### Added
+
+- **The team's own rules, checked in the hooks with the built-in ones (`axor_wrap.agents.own_rules`).** The team's policy carries them (`rules.own`, from the Control Plane's Policy → Your rules): what a call is checked on (`command`: every command of a shell line, a `bash -c` or `pwsh -Command` script too, without `sudo`, `nohup` or `FOO=1` before it; `path`: a read, write or edit's file, every file an `apply_patch` touches, and the paths a shell line names or writes to; `host`: a fetch's URL, every URL on a shell line and the places `curl`, `ssh`, `scp`, `iwr` and the like are given), how (`contains`, `starts`, or `matches` a glob: in a path `*` stays in a folder, `**/` crosses any; `*.prod.example.com` is that name too) and what a match gets: `refuse` (refused outright, nobody asked) or `ask` (refused and the developer asked to allow that one call, the same allow once as the built-in rules). Case is ignored and `\` reads as `/`, so Windows paths and PowerShell commands match. A rule that refuses is checked before one that asks. The reason names the rule (``your team's rule "command contains `prisma migrate reset` → ask me" (rule 'own_rule')``); with observe on, the call is recorded as what would have been refused. Neither `.axor/rules.json`, `AXOR_ALLOW_RULES` nor an exception for a built-in rule lifts them, and with operator keys they come only from the signed policy, like the rest of the team's rules. Matching is local: no network call per tool call.
+
 ### Fixed
 
+- **Hooks no longer fail when `XDG_RUNTIME_DIR` names a folder that is not there.** WSL (or any Linux whose user manager has not started yet) sets it to `/run/user/<uid>` before that folder exists; every hook then failed with "Permission denied" creating the sidecar's socket folder. A runtime folder that is missing or not ours to write is passed over for the temp folder, for the sidecar's socket and the wrapper's pty sockets alike.
 - **Claude Code may keep its notes on the project it works in.** The rule "writes outside the repository" refused Claude Code's own auto-memory (`<config folder>/projects/<project>/memory/*.md`, the config folder being `CLAUDE_CONFIG_DIR` or `~/.claude`). A note in the current project's memory folder now passes; another project's memory, the config folder's settings and hooks, anything else under it, and a path that climbs out with `..` or through a link are still refused.
+
+## Unreleased
+
+### Fixed
+
+- **Resume with WezTerm closed opens WezTerm.** The session's terminal was WezTerm, and with no WezTerm running `wezterm cli spawn` could not connect: the phone showed its raw error. WezTerm is now started (`wezterm start`) with the agent inside `axor-wrap session`, so the phone types into it as before. Any other `wezterm cli` call with no WezTerm running says "WezTerm is not running on this computer — open it, then try again" instead of its stderr.
+- **A pasted first prompt makes a readable topic.** A client that wraps what it pastes in `<pasted_content …>` left the tag as the session's topic; markup is left out of a topic now, its text kept.
 
 ## 0.5.25 — 2026-12-09
 
