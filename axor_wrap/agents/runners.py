@@ -220,6 +220,16 @@ class CliAgent(Invokable):
                                       else {"known": False, "calls": [], "sources": []})
         return self._reports[node_id]
 
+    async def artifact_digest(self, node_id: str) -> str | None:
+        """The workspace as this child left it, as a commit (``git:<sha>``) —
+        what the parent's acceptance check runs on. None outside a git repo."""
+        from axor_wrap.agents.accept import GIT_PREFIX, AcceptError, snapshot
+
+        try:
+            return GIT_PREFIX + await snapshot(self.workspace)
+        except (AcceptError, OSError):
+            return None
+
     def executed_calls(self, node_id: str) -> list[tuple[str, dict]]:
         return [(c[0], c[1]) for c in self._report(node_id).get("calls", [])]
 

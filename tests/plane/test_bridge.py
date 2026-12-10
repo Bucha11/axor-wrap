@@ -156,3 +156,24 @@ def test_translated_trace_folds_and_recomputes_level() -> None:
     result = replay(events)  # scrubber-mode fold
     # the degradation fact drives the recompute to RESTRICTED
     assert result.steps[-1].state.level is DegradationLevel.RESTRICTED
+
+
+def test_fencing_and_acceptance_reach_the_plane_as_facts() -> None:
+    from axor_core.contracts.trace import TraceEvent, TraceEventKind
+    from axor_core.kernel.events import EventKind
+
+    from axor_wrap.plane.bridge import trace_event_to_kernel
+
+    rejected = trace_event_to_kernel(TraceEvent(
+        kind=TraceEventKind.CHILD_REJECTED, node_id="p", sequence=4,
+        payload={"eval_ref": "sha256:e", "artifact_digest": "git:abc",
+                 "task_id": "t", "attempt": 1, "claim_mismatch": True,
+                 "claim": "All tests pass", "tightened": True}))
+    assert rejected.kind is EventKind.FACT
+    assert rejected.payload["fact_type"] == "child_rejected"
+    assert rejected.payload["severity"] == 1 and rejected.payload["claim_mismatch"]
+    orphan = trace_event_to_kernel(TraceEvent(
+        kind=TraceEventKind.ORPHAN_RESULT, node_id="p", sequence=5,
+        payload={"task_id": "t", "attempt": 1, "epoch": 0}))
+    assert orphan.payload["fact_type"] == "orphan_result"
+    assert orphan.payload["severity"] == 0

@@ -48,6 +48,10 @@ OUTS = ("text", "plan", "findings")
 MAX_COUNT = 8
 
 
+# how axor-core hands a parent a child whose acceptance check failed
+REJECTED = "[child rejected by acceptance"
+
+
 class TreeSpecError(ValueError):
     pass
 
@@ -66,6 +70,7 @@ class NodeSpec:
     timeout: float = 1800.0
     command: list[str] | None = None
     context_tokens: int = 8000     # how much of its ancestors' output is pushed
+    accept: Any = None             # AcceptConfig: the parent's own check of each child
 
 
 @dataclass
@@ -121,11 +126,21 @@ def parse_tree(data: dict) -> TreeSpec:
             shard=str(raw.get("shard", "")), timeout=float(raw.get("timeout", 1800)),
             command=list(raw["command"]) if raw.get("command") else None,
             context_tokens=int(raw.get("context_tokens", 8000)),
+            accept=_accept(raw.get("accept"), str(name)),
         )
         _check(node, [n.name for n in nodes], nodes)
         nodes.append(node)
         previous = node.name
     return TreeSpec(task=data["task"], nodes=nodes)
+
+
+def _accept(raw: object, name: str):  # noqa: ANN202 - AcceptConfig | None
+    from axor_wrap.agents.accept import AcceptError, parse_accept
+
+    try:
+        return parse_accept(raw, name)
+    except (AcceptError, ValueError) as exc:
+        raise TreeSpecError(str(exc)) from None
 
 
 def _check(node: NodeSpec, earlier: list[str], nodes: list[NodeSpec]) -> None:
@@ -481,6 +496,9 @@ class TreeExecutor(Invokable):
                     # its answer is not the work: it was stopped mid-way
                     outcome = {"status": "stopped",
                                "reason": "stopped from the Control Plane"}
+                elif str(outcome.get("output", "")).startswith(REJECTED):
+                    # the parent's own check failed: the answer is not the work
+                    outcome = {"status": "rejected", "reason": outcome["output"]}
                 self.outputs.setdefault(node.name, []).append({"index": i, **outcome})
                 if outcome.get("status") == "ok":
                     self.store.add_answer(node.name, i, node.out, outcome["output"])
@@ -499,6 +517,8 @@ class TreeExecutor(Invokable):
                         {"reason": c.get("reason", "")})}
                     for c in result["children"]]
         if isinstance(result, str):
+            if result.startswith(REJECTED):
+                return [{"status": "rejected", "reason": result}]
             failed = result.startswith(("[child spawn denied", "[child failed",
                                         "[child spawn failed"))
             return [{"status": "failed", "reason": result} if failed
@@ -565,6 +585,17 @@ def _fetch_entitlements(plane_url: str, ingest_key: str | None) -> dict:
         return json.loads(resp.read().decode())
 
 
+def _acceptance(node: NodeSpec, root_dir: str) -> dict:
+    """A node's ``accept:`` as the role's acceptance: the eval pinned by hash,
+    run by the parent in a clean checkout of the child's commit."""
+    if node.accept is None:
+        return {}
+    from axor_wrap.agents.accept import CommandAcceptor, spec_for
+
+    return {"accept": spec_for(node.accept),
+            "acceptor": CommandAcceptor(root_dir, timeout=node.accept.timeout)}
+
+
 async def run_tree(spec: TreeSpec, workspace: str, *, report: Any = None,
                    start_sidecar: bool = True, plane: Any = None,
                    plane_url: str | None = None, env: dict | None = None,
@@ -625,6 +656,7 @@ async def run_tree(spec: TreeSpec, workspace: str, *, report: Any = None,
             label=f"{node.agent}/{node.model}" if node.model else node.agent,
             policy=read_policy if node.access == "read" else write_policy,
             output="findings" if node.out == "findings" else "text",
+            **_acceptance(node, root_dir),
         )
         for node in spec.nodes
     ]

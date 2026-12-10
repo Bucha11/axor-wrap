@@ -160,6 +160,20 @@ def trace_event_to_kernel(event: TraceEvent, node_id: str | None = None) -> Even
                 "child_id": child,
             },
         )
+    if event.kind in _RECORD_FACTS:
+        # Assignment fencing and acceptance (axor-core kernel/assignment.py,
+        # kernel/acceptance.py) are records, not denials. They reach the plane
+        # as facts so a tree shows which attempt counted and which work the
+        # parent's own check accepted. Only a rejection that tightened the
+        # parent carries severity — the fold re-derives the same level.
+        p = dict(event.payload)
+        severity = _LEVEL_SEVERITY["CAUTIOUS"] if p.get("tightened") else 0
+        return Event(
+            seq=seq, node_id=nid, kind=EventKind.FACT, ts=_ts(seq),
+            payload={"fact_id": f"{_RECORD_FACTS[event.kind]}_{seq}",
+                     "fact_type": _RECORD_FACTS[event.kind],
+                     "severity": severity, **p},
+        )
     if event.kind is TraceEventKind.CHILD_COMPLETED:
         # Normal death: the result returns up the spawn edge (message-as-source
         # at the parent, spec v2 Ch.4 §4). Carried labels ride in the payload
@@ -195,6 +209,14 @@ def trace_event_to_kernel(event: TraceEvent, node_id: str | None = None) -> Even
     # Cosmetic adapter events (tokens/cache/routing) carry no governance meaning
     # and stay in the local trace only.
     return None
+
+
+_RECORD_FACTS = {
+    TraceEventKind.ASSIGNMENT_FENCED: "assignment_fenced",
+    TraceEventKind.ORPHAN_RESULT: "orphan_result",
+    TraceEventKind.CHILD_ACCEPTED: "child_accepted",
+    TraceEventKind.CHILD_REJECTED: "child_rejected",
+}
 
 
 def _gate_of(category: str) -> str:
