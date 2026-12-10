@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- **A coding agent's own git and `gh` no longer make outside text.** The kernel reads any `fetch ` or URL in a shell line as a network read, so a `git fetch`, a `git push`, a `gh pr create` whose body names a link — and the `grep` beside it — registered their whole output as text from outside, and every later `sed` or edit of a file it named read "a command built from outside text" (on the Control Plane: "ran a command built from outside text ×24"). A shell line whose network is the repository's own git remote, its own PR's checks and runs, or a host the team trusts now registers no outside text. A web page, another host, `ssh`, an issue or a PR's comments someone else wrote, `gh api`, and a script that fetches still do; a secret or a file outside the repository keeps its label.
+
 ## 0.5.26 — 2026-12-10
 
 ### Added

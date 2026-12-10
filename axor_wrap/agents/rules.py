@@ -614,8 +614,8 @@ _WHERE = {"curl": frozenset(("-x", "--proxy", "--preproxy", "--resolve", "--conn
 _UNKNOWABLE = {"curl": frozenset(("-K", "--config", "-:", "--next")),
                "wget": frozenset(("-i", "--input-file", "-e", "--execute", "-r",
                                   "--recursive", "-m", "--mirror", "-B", "--base"))}
-_URL_HOST = re.compile(r"^[a-z][a-z0-9+.-]*://(?:[^/@\s]*@)?([^/:?#\s]+)", re.I)
-_COPY_HOST = re.compile(r"^(?:[\w.-]+@)?([\w-]+(?:\.[\w-]+)+):")
+_URL_HOST = URL_HOST = re.compile(r"^[a-z][a-z0-9+.-]*://(?:[^/@\s]*@)?([^/:?#\s]+)", re.I)
+_COPY_HOST = COPY_HOST = re.compile(r"^(?:[\w.-]+@)?([\w-]+(?:\.[\w-]+)+):")
 
 
 def _url_host(word: str) -> str | None:
@@ -667,6 +667,61 @@ def send_hosts(command: str) -> set[str] | None:
         elif re.search(rf"^{_FETCH}", head, re.I):
             return None                       # PowerShell's: not read here
     return hosts or None
+
+
+# `gh` subcommands whose output is the developer's own repository's state —
+# checks, a PR it opened or merged, runs — not text a stranger could write
+# (an issue, a PR's comments, `gh api` of anything)
+_GH_OWN = {"pr": frozenset(("checks", "create", "merge", "edit", "close", "reopen", "list",
+                            "status", "ready")),
+           "run": frozenset(("list", "view", "rerun", "watch", "cancel")),
+           "auth": frozenset(("status",)), "workflow": frozenset(("list", "run"))}
+_GIT_NET = frozenset(("fetch", "pull", "push", "clone", "ls-remote", "remote", "submodule"))
+_NET_HEADS = frozenset(("ssh", "scp", "rsync", "sftp", "ftp", "telnet", "nc", "ncat", "netcat",
+                        "socat", "http", "https", "xh", "aria2c", "lynx", "w3m", "links"))
+_INTERPRETERS = re.compile(r"^(?:python[\d.]*|node|deno|bun|ruby|perl|php|pwsh|powershell)$")
+_URLISH = re.compile(r"https?://|\burllib\b|\brequests\.|\bfetch\(", re.I)
+
+
+def reads_outside(command: str, own_hosts: set[str], trusted: list[str]) -> bool:
+    """Whether a shell line reads text from outside: a page, another host's
+    answer, an issue someone else wrote. The kernel reads any ``fetch `` or URL
+    in a line as a network read — a ``git fetch``, a ``gh pr create`` whose body
+    names a link — and the whole output, the ``grep`` beside it too, became
+    outside text: every later command naming one of its paths read as "built
+    from outside text". The developer's own git remote, their own repository's
+    checks and PRs, and the team's trusted hosts are not outside; anything this
+    cannot tell for sure is."""
+    def ok(host: str | None) -> bool:
+        return host is not None and (host in own_hosts
+                                     or any(host_matches(host, t) for t in trusted))
+
+    if NET_PIPE.search(command):
+        return True
+    for words in _chunks(command):
+        words = _unwrap(words)
+        head = words[0].rsplit("/", 1)[-1].lower() if words else ""
+        rest = words[1:]
+        if head in ("curl", "wget") or re.match(rf"^{_FETCH}", head, re.I):
+            hosts = send_hosts(" ".join(shlex.quote(w) for w in words))
+            if not hosts or not all(ok(h) for h in hosts):
+                return True
+        elif head in _NET_HEADS:
+            return True
+        elif head == "git":
+            sub = next((w for w in rest if not w.startswith("-")), "")
+            if sub in _GIT_NET:
+                for w in rest:
+                    m = _URL_HOST.match(w) or _COPY_HOST.match(w)
+                    if m and not ok(m.group(1).lower()):
+                        return True
+        elif head == "gh":
+            subs = [w for w in rest if not w.startswith("-")][:2]
+            if len(subs) < 2 or subs[1] not in _GH_OWN.get(subs[0], frozenset()):
+                return True
+        elif _INTERPRETERS.match(head) and _URLISH.search(command):
+            return True
+    return False
 
 
 _SENT_FILE = frozenset(("-T", "--upload-file", "--post-file", "--body-file"))
