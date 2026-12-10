@@ -5,6 +5,7 @@ import json
 import os
 import signal
 import subprocess
+from collections.abc import Callable
 from pathlib import Path
 from typing import Protocol
 
@@ -24,8 +25,11 @@ class ProcessLauncher:
     with its spawn labels in the environment — the agent reads them, it does
     not get to choose them."""
 
-    def __init__(self, command: list[str], root: Path, env: dict | None = None) -> None:
+    def __init__(self, command: list[str], root: Path, env: dict | None = None, *,
+                 env_for: Callable[[str], dict[str, str | None]] | None = None) -> None:
         self.command, self.root, self.env = command, root, env or {}
+        # per agent (the host's spend meter): a None value removes the variable
+        self.env_for = env_for
         self._procs: dict[str, subprocess.Popen] = {}
 
     def workdir(self, agent: str) -> Path:
@@ -43,9 +47,12 @@ class ProcessLauncher:
                # where its host keeps the gate's P5 levels, a sentinel snapshot
                "AXOR_SWARM_REPUTATION": str(work / "reputation"),
                # each call its hook saw, for sentinel's exfiltration predicates
-               "AXOR_SWARM_SESSIONS": str(work / "sessions.jsonl"),
-               # its runner writes {"usd_cents": N}, the provider usage so far
-               "AXOR_SWARM_USAGE": str(work / "usage.json")}
+               "AXOR_SWARM_SESSIONS": str(work / "sessions.jsonl")}
+        for key, value in (self.env_for(agent) if self.env_for else {}).items():
+            if value is None:
+                env.pop(key, None)
+            else:
+                env[key] = value
         self._procs[agent] = subprocess.Popen(  # noqa: S603 - the operator's own command
             argv, cwd=work, env=env, start_new_session=True,
             stdout=open(work / "agent.log", "ab"), stderr=subprocess.STDOUT)  # noqa: SIM115

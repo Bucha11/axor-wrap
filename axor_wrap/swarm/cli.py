@@ -36,6 +36,14 @@ def add_parser(sub: argparse._SubParsersAction) -> None:
     p.add_argument("--name", help="host: this machine's name in the spec's pools")
     p.add_argument("--dir", type=Path, default=Path.cwd() / ".axor-swarm")
     p.add_argument("--period", type=float, default=10.0)
+    p.add_argument("--upstream", default="https://api.anthropic.com",
+                   help="host: the provider its spend meter forwards agents' calls to")
+    p.add_argument("--prices", type=Path,
+                   help="host: the meter's price table, {model: [in, out, cache write, "
+                        "cache read]} in USD per 1M tokens (default: list prices)")
+    p.add_argument("--no-meter", action="store_true",
+                   help="host: run without the spend meter — the spec's usd limits are "
+                        "then not enforced for this host's agents")
     p.add_argument("--idle", type=int, default=900,
                    help="host: stop an agent that wrote nothing for this many seconds (0: off)")
     g = p.add_argument_group("gate")
@@ -213,13 +221,32 @@ def main(args: argparse.Namespace) -> int:  # noqa: PLR0911, PLR0912 - one branc
 
         # sentinel's exfiltration predicates over its agents' sessions, here
         sessions = sessions_mod.SessionBook() if sessions_mod.available() else None
+        # spend: the host holds the provider key, its agents call through its meter
+        meter = None
+        if not args.no_meter:
+            from axor_wrap.swarm.meter import Meter, load_prices
+
+            api_key = os.environ.get("ANTHROPIC_API_KEY", "")
+            if not api_key:
+                print("error: the spend meter needs the provider key in ANTHROPIC_API_KEY "
+                      "on the host (or --no-meter, and the spec's usd limits are not "
+                      "enforced)", file=sys.stderr)
+                return 2
+            args.dir.mkdir(parents=True, exist_ok=True)
+            meter = Meter(args.upstream, api_key, ledger=args.dir / "meter.json",
+                          prices=load_prices(args.prices) if args.prices else None)
+        else:
+            print("axor swarm host: --no-meter — spend is not metered here",
+                  file=sys.stderr)
         svc = HostService(_relay(args.swarm), args.name,
                           Ed25519Verifier(bytes.fromhex(args.federation)), trust,
-                          ProcessLauncher(command, args.dir),
+                          ProcessLauncher(command, args.dir,
+                                          env_for=meter.env if meter else None),
                           key=_signer(args.key) if args.key else None,
                           pubkey=_pub(args.key) if args.key else "", gates=gates,
                           gate_key=gate_key, reads=book, sessions=sessions,
-                          idle_limit=args.idle)
+                          idle_limit=args.idle,
+                          spend=meter.usd_cents if meter else None)
         run(svc.step, args.period)
     return 0
 

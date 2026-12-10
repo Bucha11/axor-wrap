@@ -528,17 +528,6 @@ _NAME = re.compile(r"^[A-Za-z0-9._-]{1,100}$")
 _SHA_HEX = re.compile(r"^[0-9a-f]{7,64}$")
 
 
-def _usage(work: Path) -> int | None:
-    """What the agent's runner metered so far (``usage.json``: provider usage,
-    in cents). The host passes it on; it does not price tokens itself."""
-    try:
-        cents = json.loads((work / "usage.json").read_text()).get("usd_cents")
-    except (OSError, ValueError, AttributeError):
-        return None
-    return cents if isinstance(cents, int) and not isinstance(cents, bool) and cents >= 0 \
-        else None
-
-
 def _progress(work: Path) -> tuple[int, int]:
     """(newest mtime, total size) of the files an agent writes as it works."""
     newest = total = 0
@@ -557,10 +546,13 @@ class HostService:
                  launcher: Launcher, *, key: Signer | None = None, pubkey: str = "",
                  gates: tuple[str, ...] = (), gate_key: str = "",
                  reads: ReadBook | None = None, sessions: SessionBook | None = None,
-                 exfil_every: int = 10, idle_limit: int = 900) -> None:
+                 exfil_every: int = 10, idle_limit: int = 900,
+                 spend: Callable[[str], int | None] | None = None) -> None:
         self.relay, self.name, self.federation = relay, name, federation
         # an agent alive but writing nothing for this long is hung: stopped (0: off)
         self.idle_limit = idle_limit
+        # cents each agent spent at the provider, as the host's meter priced it
+        self.spend = spend
         self.trust, self.launcher = trust, launcher
         # this host's key (pinned in the spec's host_keys): it signs what its
         # agents announce — a PR, a review — with the labels it spawned them with
@@ -842,7 +834,7 @@ class HostService:
                 held["ended"] = "exited"
             beats[agent] = {"finished": bool(held.get("ended")),
                             "level": "PAUSED" if held["paused"] else "NORMAL"}
-            cents = _usage(work) if work is not None else None
+            cents = self.spend(agent) if self.spend is not None else None
             if cents is not None:
                 beats[agent]["usd_cents"] = cents
         self._steps += 1

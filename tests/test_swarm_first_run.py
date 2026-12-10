@@ -362,29 +362,35 @@ def test_agent_opening_more_prs_than_open_prs_per_agent_gets_the_extra_one_refus
 
 def test_spend_metered_over_usd_per_hour_stops_new_spawns_and_tells_the_operator(
         tmp_path: Path) -> None:
-    # the source: each agent's runner writes the provider usage so far to
-    # usage.json in its work dir (AXOR_SWARM_USAGE); its host passes it on
-    sw = Swarm()
-    for h in sw.hosts:
-        sw.launchers[h].root = tmp_path / h
-    sw.round(0)
-    over = sw.signer.signer.spec.usd_per_hour + 1
-    agent = "answers/0#1"
-    work = sw.launchers[_host_of(sw, agent)].workdir(agent)
-    work.mkdir(parents=True)
-    (work / "usage.json").write_text(json.dumps({"usd_cents": over}))
-    sw.round(5)
-    _command(sw.plane, {"command": "recycle", "selector": {"slot": "safety/0"}})
-    for t in (6, 7, 8):
-        sw.round(t)
-    assert [e["slot"] for e in _slot_events(sw, "slot_recycle")] == [0]
-    assert not [e for e in _slot_events(sw, "slot_spawn") if e["attempt"] == 2]
-    [budget] = [e for e in _sw_inbox(sw) if e["kind"] == "budget"]
-    assert budget["spent_last_hour"] == over and budget["usd_per_hour"] == over - 1
-    assert sw.plane.reports[-1]["spend"]["budget_out"] is True
-    for t in range(3700, 3720, 5):                   # an hour on, the rate is under again
-        sw.round(t)
-    assert [e for e in _slot_events(sw, "slot_spawn") if e["attempt"] == 2]
+    # the source: the host's meter, a proxy holding the provider key, prices
+    # what the provider returns; the agent only gets the proxy's URL
+    from axor_wrap.swarm.meter import Meter
+
+    from tests.test_swarm_meter import Provider, _call
+
+    provider = Provider()                    # 1M in + 100k out on Opus 5.5: 600 cents a call
+    meter = Meter(provider.url, "sk-host-only")
+    try:
+        sw = Swarm(usd_per_hour=500)
+        for host in sw.hosts.values():
+            host.spend = meter.usd_cents
+        sw.round(0)
+        _call(meter.env("answers/0#1"))      # the fake agent's one model call
+        sw.round(5)
+        _command(sw.plane, {"command": "recycle", "selector": {"slot": "safety/0"}})
+        for t in (6, 7, 8):
+            sw.round(t)
+        assert [e["slot"] for e in _slot_events(sw, "slot_recycle")] == [0]
+        assert not [e for e in _slot_events(sw, "slot_spawn") if e["attempt"] == 2]
+        [budget] = [e for e in _sw_inbox(sw) if e["kind"] == "budget"]
+        assert budget["spent_last_hour"] == 600 and budget["usd_per_hour"] == 500
+        assert sw.plane.reports[-1]["spend"]["budget_out"] is True
+        for t in range(3700, 3720, 5):       # an hour on, the rate is under again
+            sw.round(t)
+        assert [e for e in _slot_events(sw, "slot_spawn") if e["attempt"] == 2]
+    finally:
+        meter.close()
+        provider.server.shutdown()
 
 
 def test_resume_lifting_quarantine_of_a_paused_agent_lets_it_open_prs_again(
