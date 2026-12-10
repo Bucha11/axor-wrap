@@ -99,6 +99,19 @@ def machine_traits() -> dict[str, Any]:
             "capabilities": ["remote_sessions", "tree_worktrees"]}
 
 
+def runtime_dir() -> str:
+    """Where this user's sockets go: ``XDG_RUNTIME_DIR`` when it is there and
+    ours to write, else the temp folder. WSL (or a machine whose user manager
+    has not started) sets the variable to /run/user/<uid> before — or without
+    — that directory existing, and every hook failed on it."""
+    import tempfile
+
+    base = os.environ.get("XDG_RUNTIME_DIR")
+    if base and os.path.isdir(base) and os.access(base, os.W_OK | os.X_OK):
+        return base
+    return tempfile.gettempdir()
+
+
 def user_tag() -> str:
     """This user, for a per-user folder's name: the uid, or the account name
     where there is no uid."""
