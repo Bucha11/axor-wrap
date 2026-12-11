@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- **A session's name no longer changes with its agent's `cd`.** A row was named by the last folder its hooks saw, so a session started in `app` read as `cdk` after its agent went to `app/infra/cdk`, and back again later. It is named by the folder it started in: kept in its record from its first hook, else (a session recorded before) the first folder of its Claude Code transcript.
+
 ## 0.5.29 — 2026-12-11
 
 ### Fixed
