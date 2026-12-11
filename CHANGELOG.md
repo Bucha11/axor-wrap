@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- **WSL: sessions in the Windows WezTerm no longer turn read only every minute.** When the Windows daemon was slow to answer (it does, for ten seconds or so), the WSL daemon ran `wezterm.exe cli` itself, which, outside every pane, followed the `sock` link to a bare `gui-sock-<pid>` in its own working folder and failed — so for the next 30 s every WezTerm session read as unreachable. It is now given the GUI's socket by its full Windows path (through WSLENV).
+
 ## 0.5.28 — 2026-12-11
 
 ### Fixed

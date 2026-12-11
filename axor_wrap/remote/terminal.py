@@ -11,10 +11,13 @@ a backend without the terminal installed.
 """
 from __future__ import annotations
 
+import contextlib
+import os
 import shutil
 import subprocess
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Protocol
 
 Runner = Callable[[Sequence[str], dict[str, str] | None], str]
@@ -234,7 +237,7 @@ class WezTerm:
         if time.monotonic() < self._exe_down_until:
             raise TerminalError(f"{INTEROP}: WSL cannot start Windows programs now")
         try:
-            out = self._run([self._bin, "cli", *args], None)
+            out = self._run([self._bin, "cli", *args], windows_socket_env())
         except TerminalError as exc:
             if interop_broken(str(exc)):
                 # every .exe hangs the same way: not tried again for a while
@@ -456,6 +459,30 @@ def backends(run: Runner = default_runner, settings: dict[str, Any] | None = Non
     else:
         wez = WezTerm(run, spawn_where=where)
     return [Pty(), Tmux(run), wez, Kitty(run, spawn_where=where), ITerm2(run)]
+
+
+def windows_socket_env(users: Path | None = None) -> dict[str, str] | None:
+    """For ``wezterm.exe cli`` run from WSL outside every pane (the daemon,
+    a systemd service): the Windows GUI's socket by its full Windows path,
+    passed through WSLENV. Left to itself it follows the folder's ``sock``
+    link to a bare ``gui-sock-<pid>`` it looks for in its own working folder,
+    and fails ("failed to connect to Socket(gui-sock-…)"). The newest socket
+    of any profile this user can read; None when there is none."""
+    users = users or Path("/mnt/c/Users")
+    found: list[tuple[float, Path]] = []
+    with contextlib.suppress(OSError):
+        for profile in users.iterdir():
+            with contextlib.suppress(OSError):
+                for p in (profile / ".local" / "share" / "wezterm").glob("gui-sock-*"):
+                    found.append((p.stat().st_mtime, p))
+    if not found:
+        return None
+    path = max(found)[1]
+    parts = path.parts            # (…, "mnt", "c", "Users", …): the drive follows mnt
+    at = len(parts) - 1 - parts[::-1].index("mnt")
+    win = f"{parts[at + 1].upper()}:\\" + "\\".join(parts[at + 2:])
+    wslenv = ":".join(x for x in (os.environ.get("WSLENV", ""), "WEZTERM_UNIX_SOCKET") if x)
+    return {"WEZTERM_UNIX_SOCKET": win, "WSLENV": wslenv}
 
 
 def find_pane(anchors: dict[str, str], available: Sequence[Any]) -> Pane | None:
