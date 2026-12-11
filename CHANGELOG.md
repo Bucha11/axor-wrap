@@ -4,6 +4,7 @@
 
 ### Fixed
 
+- **A note written with `cat >> notes.md <<'EOF'` is a file write.** A quoted heredoc to one file (`[cd DIR;] cat >|>> FILE <<'TAG' … TAG`) is neither expanded nor run by the shell, yet a URL in its text read as a network call and the text as a command: every note naming a link was "sent out what came from outside text", "ran a command built from outside text" and refused under enforce. It is now checked as a write of that file and recorded as `Write`. Anything more on the line (an unquoted heredoc, a variable for the file, another command) stays a shell line.
 - **A session's name no longer changes with its agent's `cd`.** A row was named by the last folder its hooks saw, so a session started in `app` read as `cdk` after its agent went to `app/infra/cdk`, and back again later. It is named by the folder it started in: kept in its record from its first hook, else (a session recorded before) the first folder of its Claude Code transcript.
 
 ## 0.5.29 — 2026-12-11

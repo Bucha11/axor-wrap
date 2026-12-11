@@ -1443,7 +1443,13 @@ class Sidecar:
         if broken is not None:
             return broken
         session.calls += 1
-        record = session.recorder.begin_tool(event.tool_use_id, event.tool, event.tool_input)
+        # a shell line that only writes a heredoc to a file is recorded as the
+        # write it is (taxonomy.heredoc_write): its activity and incidents read
+        # "changed a file", not "ran a command" or "sent out" for a URL in a note
+        shown = (("Write", {"file_path": args["path"], "content": args["content"]})
+                 if tool == "write" and taxonomy.canonical(event.agent, event.tool, {})[0] == "bash"
+                 else (event.tool, event.tool_input))
+        record = session.recorder.begin_tool(event.tool_use_id, *shown)
         record.started = True
         record.would_deny = would
         try:
