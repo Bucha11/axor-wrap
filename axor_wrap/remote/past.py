@@ -195,6 +195,27 @@ def _claude_model(raws: list[bytes]) -> str:
     return ""
 
 
+def claude_started_in(transcript: str) -> str:
+    """The folder a Claude Code conversation started in: the first ``cwd``
+    its file records ("" when none is found in its first lines)."""
+    try:
+        with open(transcript, "rb") as fh:
+            for _, raw in zip(range(STARTED_LINES), fh, strict=False):
+                try:
+                    got = json.loads(raw)
+                except ValueError:
+                    continue
+                if isinstance(got, dict) and isinstance(got.get("cwd"), str) and got["cwd"]:
+                    return got["cwd"]
+    except OSError:
+        pass
+    return ""
+
+
+# how many of a conversation's first lines are searched for the folder it started in
+STARTED_LINES = 50
+
+
 def claude_running(base: Path) -> set[str]:
     """The ids of Claude Code sessions running now, by the file each one
     keeps while it runs (``sessions/<pid>.json``) whose process is alive."""
