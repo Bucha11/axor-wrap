@@ -33,6 +33,27 @@ def _path(args: dict) -> str:
     return ""
 
 
+# `[cd DIR;|&&] cat >|>> FILE <<'TAG' … TAG`: a quoted heredoc, which the
+# shell neither expands nor runs — the line only writes text to one file
+_HEREDOC_WRITE = re.compile(
+    r"\A\s*(?:cd\s+(?P<dir>[^\s;&|`$]+)\s*(?:;|&&)\s*)?"
+    r"cat\s*>>?\s*(?P<file>[^\s;&|<>`$*?]+)\s*<<-?\s*(?P<q>['\"])(?P<tag>\w+)(?P=q)[ \t]*\n"
+    r"(?P<body>.*?)\n(?P=tag)[ \t]*\n?\Z", re.S)
+
+
+def heredoc_write(command: str) -> tuple[str, str] | None:
+    """A shell line that only writes a quoted heredoc to a file: (the file,
+    as its folder names it, the text); None for any other line."""
+    m = _HEREDOC_WRITE.match(command)
+    if m is None or f"\n{m['tag']}\n" in f"\n{m['body']}\n":
+        return None
+    path = m["file"].strip("'\"")
+    folder = (m["dir"] or "").strip("'\"")
+    if folder and not path.startswith(("/", "~")):
+        path = f"{folder.rstrip('/')}/{path}"
+    return path, m["body"]
+
+
 def canonical(agent: str, tool: str, args: dict) -> tuple[str, dict]:
     """(tool, args) as the governor should see them. The raw call is what the
     trace records; this is only what the gates read."""
@@ -48,6 +69,10 @@ def canonical(agent: str, tool: str, args: dict) -> tuple[str, dict]:
         cmd = args.get("command") or args.get("cmd") or ""
         if isinstance(cmd, list):
             cmd = " ".join(str(c) for c in cmd)
+        # a note written with `cat >> notes.md <<'EOF'`: a file write, whatever
+        # its text says (a URL in it is no network call, nor its text a command)
+        if (wrote := heredoc_write(str(cmd))) is not None:
+            return "write", {"path": wrote[0], "content": wrote[1]}
         return "bash", {"command": str(cmd)}
     if low == "apply_patch":
         patch = str(args.get("command") or args.get("input") or args.get("patch") or "")

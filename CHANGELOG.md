@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- **A note written with `cat >> notes.md <<'EOF'` is a file write.** A quoted heredoc to one file (`[cd DIR;] cat >|>> FILE <<'TAG' … TAG`) is neither expanded nor run by the shell, yet a URL in its text read as a network call and the text as a command: every note naming a link was "sent out what came from outside text", "ran a command built from outside text" and refused under enforce. It is now checked as a write of that file and recorded as `Write`. Anything more on the line (an unquoted heredoc, a variable for the file, another command) stays a shell line.
+
 ## 0.5.29 — 2026-12-11
 
 ### Fixed
