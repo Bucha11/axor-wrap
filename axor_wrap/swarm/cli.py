@@ -202,12 +202,17 @@ def main(args: argparse.Namespace) -> int:  # noqa: PLR0911, PLR0912 - one branc
         # agents announce — PRs and reviews — and sends it to the spec's gates
         gates: tuple[str, ...] = ()
         gate_key = ""
+        swarm = args.swarm
         if args.spec:
             spec = trust.spec(_load(args.spec))
             if spec is None:
                 print("error: the spec is not signed by an --operator key", file=sys.stderr)
                 return 2
             gates, gate_key = tuple(spec.gate_pool), spec.gate_key
+            swarm = swarm or spec.swarm
+        if not swarm:
+            print("error: host --swarm <id> or --spec <signed spec>", file=sys.stderr)
+            return 2
         # what agents read, hashed with a salt the client's hosts share
         # (AXOR_SWARM_SALT, never on the plane), resource ids by axor-sentinel
         from axor_wrap.swarm import reads as reads_mod
@@ -238,7 +243,7 @@ def main(args: argparse.Namespace) -> int:  # noqa: PLR0911, PLR0912 - one branc
         else:
             print("axor swarm host: --no-meter — spend is not metered here",
                   file=sys.stderr)
-        svc = HostService(_relay(args.swarm), args.name,
+        svc = HostService(_relay(swarm), args.name,
                           Ed25519Verifier(bytes.fromhex(args.federation)), trust,
                           ProcessLauncher(command, args.dir,
                                           env_for=meter.env if meter else None),

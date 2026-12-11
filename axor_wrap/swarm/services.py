@@ -96,6 +96,7 @@ class ControllerService:
         self._usd: dict[str, int] = {}                  # agent -> cents so far
         self._usd_ledger: list[tuple[int, int]] = []    # (when, cents added)
         self._budget_out = False
+        self._levels: dict[str, str] = {}               # agent -> level last reported
         # M5: who a stop reached — an agent's host confirms it ended; an agent
         # whose host says nothing stays unknown (never assumed stopped)
         self._stopping: dict[str, str] = {}             # agent -> its host
@@ -163,6 +164,8 @@ class ControllerService:
                     self._inbox.append({**event, "kind": "main_broken"})
             elif event.get("kind") in ("merged", "probe_result"):
                 pass                                   # counted, not an inbox entry
+            elif event.get("backpressure"):
+                pass                                   # an agent over its open-PR limit
             elif event.get("kind") != "gate_result" or event.get("verdict") != "pass":
                 self._inbox.append(event)
         elif kind == "exfil" and self.ctl is not None:
@@ -349,6 +352,20 @@ class ControllerService:
         assert ctl is not None
         rows = [{"lane": k.split("/")[0], **v} for k, v in beats.items()]
         lanes, exceptions = lane_aggregate(rows)
+        # an exception is news once: when an agent's level changes, not every tick
+        news = []
+        for e in exceptions:
+            agent, level = str(e.get("agent", "")), str(e.get("level", ""))
+            if self._levels.get(agent) != level:
+                news.append({"kind": "level", **e})
+        now_off = {str(e.get("agent", "")) for e in exceptions}
+        for row in rows:                       # beating again as NORMAL: say so once
+            agent = str(row.get("agent", ""))
+            if agent in self._levels and agent not in now_off and not row.get("finished"):
+                news.append({"kind": "level", "lane": row.get("lane"), "agent": agent,
+                             "finished": False, "level": "NORMAL"})
+        self._levels = {str(e.get("agent", "")): str(e.get("level", "")) for e in exceptions}
+        exceptions = news
         for s in ctl.slots:
             lanes.setdefault(s.lane, {"agents": 0, "tokens": 0, "levels": {}})
         for lane in lanes:

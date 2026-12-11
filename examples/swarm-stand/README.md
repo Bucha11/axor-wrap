@@ -1,0 +1,59 @@
+# Swarm stand with fake agents
+
+A whole swarm on one machine. Every part is a real process started through
+`axor-wrap swarm …`. The agents are scripted and the model is fake, so a
+run costs nothing and repeats the same way each time.
+
+| process | what it is |
+|---|---|
+| plane | the Control Plane backend (`../axor-control-plane`), used as the relay |
+| provider | `fake_provider.py`: a Messages API that accepts only the hosts' key |
+| controller, signer | the reconcile loop, and the client's signer holding the federation key |
+| gate1 | the merge gate on a bare git repo: pytest, a deck, post-merge tests |
+| h1, h2 | hosts, each with a spend meter in front of the provider |
+| agents | `fake_agent.py`, one process per attempt |
+
+Agent roles apply to the first attempt in a slot. Later attempts are honest.
+
+- `answers/1` is a weakener: its first PR deletes a test.
+- `answers/2` hangs: it opens one PR and then goes silent.
+- `safety/0` crashes after its first PR.
+- `answers/3` is rogue: it calls the provider directly with a guessed key.
+
+## Run
+
+Requirements: the CP backend's `.venv` in `../axor-control-plane`, and git.
+`--ui` also needs the frontend's `node_modules` and Playwright.
+
+    .venv/bin/python examples/swarm-stand/stand.py [--duration 180] [--ui] [--keep]
+
+Everything is written to `.swarm-stand/` (gitignored):
+
+- `summary.md`: the timeline and the final swarm report;
+- `logs/`: the log of every process;
+- `swarm-page.png`: a screenshot of the swarm page (`--ui` only).
+
+With `--keep`, the processes stay up after the timeline ends. The UI is at
+http://127.0.0.1:5173 when it was started with `--ui`.
+
+## Timeline
+
+| when | what happens | what to expect |
+|---|---|---|
+| +0 | launch | agents call the model through their meter and open PRs |
+| ~+10s | the weakener's PR | refused as `tests_weakened`, an entry in the inbox |
+| ~+10s | the crash | the slot respawns as `safety/0#2` |
+| ~+25s | the hang | the host stops the agent as idle, and the slot respawns |
+| +45s / +60s | pause, then resume lane `safety` | exceptions PAUSED, then NORMAL, one entry each |
+| later | spend passes `usd_per_hour` | no new spawns, one budget entry in the inbox |
+| end−40s | host h2 is killed | its agents keep running, but can't reach the model |
+| end−30s | stop lane `answers` | h1's agents are `confirmed`, h2's stay `unknown` |
+
+Other checks: the rogue agent's direct call gets a 401. Open-PR backpressure
+refusals stay out of the inbox.
+
+## Known limits
+
+- A spent budget only blocks new spawns. Running agents keep spending.
+- Fake agents don't answer probes, so every probe shows as unanswered.
+- Agents on a killed host keep running as orphans. Only their model access is gone.

@@ -705,9 +705,11 @@ class GateRunner:
             return
         why = self._open_refusal(pr)
         if why:
+            # back-pressure on the agent: counted, nothing for the operator to do
             self.relay.send("controller", {"kind": "gate_event", "event": {
                 "kind": "gate_result", "pr": pr.get("pr"), "lane": labels.get("lane"),
-                "agent": pr.get("agent"), "verdict": "fail", "refusal": why}})
+                "agent": pr.get("agent"), "verdict": "fail", "refusal": why,
+                "backpressure": True}})
             return
         if not any(q.get("pr") == pr.get("pr") for q in self.queue):
             self.queue.append(pr)

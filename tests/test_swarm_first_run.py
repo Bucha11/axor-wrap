@@ -14,6 +14,8 @@ import json
 import subprocess
 from pathlib import Path
 
+import pytest
+
 from axor_core.federation.swarm import GATE_TAG, SWARM_COMMAND_TAG, host_doc, sign
 from axor_core.kernel.swarm import parse_spec
 
@@ -355,6 +357,8 @@ def test_agent_opening_more_prs_than_open_prs_per_agent_gets_the_extra_one_refus
         "p3": "gate: the author already holds 2 open PRs (open_prs_per_agent 2)"}
     assert [e["pr"] for e in _gate_events(world, "merged")] == ["p1", "p2", "other"]
     assert "e.flag" not in world.main()
+    # back-pressure on the agent, not news for the operator
+    assert not [e for e in world.inbox() if e.get("pr") == "p3"]
     world.pr("p4", {"e.flag": "on"})                 # its PRs merged: it may open more
     world.run()
     assert "e.flag" in world.main()
@@ -451,3 +455,36 @@ def test_agent_alive_but_writing_nothing_is_stopped_as_idle_and_its_slot_respawn
     live = sw.live()["h1"] + sw.live()["h2"]
     assert {"answers/1#1", "answers/2#1", paused} <= set(live)
     assert not any("already runs" in r for r in _signer_refusals(_sw_inbox(sw)))
+
+
+def test_paused_agent_is_reported_once_when_paused_and_once_when_resumed() -> None:
+    sw = Swarm()
+    sw.round(0)
+    _command(sw.plane, {"command": "pause", "selector": {"lane": "safety"}})
+    for t in range(1, 12):
+        sw.round(t)
+    _command(sw.plane, {"command": "resume", "selector": {"lane": "safety"}})
+    for t in range(12, 20):
+        sw.round(t)
+    sent = [(e["agent"], e["level"]) for r in sw.plane.reports for e in r.get("exceptions", [])]
+    assert sent == [("safety/0#1", "PAUSED"), ("safety/0#1", "NORMAL")]
+
+
+def test_host_cli_takes_the_swarm_id_from_its_signed_spec(tmp_path: Path, monkeypatch) -> None:
+    from axor_wrap.cli import main
+    from axor_wrap.swarm import cli as swarm_cli
+
+    spec = tmp_path / "spec.json"
+    spec.write_text(json.dumps(_spec()))
+    asked: list[str] = []
+
+    def relay(swarm: str):  # noqa: ANN202
+        asked.append(swarm)
+        raise SystemExit(0)
+
+    monkeypatch.setattr(swarm_cli, "_relay", relay)
+    with pytest.raises(SystemExit):
+        main(["swarm", "host", "--name", "h1", "--federation", "00" * 32, "--operator",
+              OP_PUB, "--spec", str(spec), "--no-meter", "--dir", str(tmp_path),
+              "--run", "true"])
+    assert asked == ["bot"]
