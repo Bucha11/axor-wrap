@@ -51,6 +51,7 @@ from axor_core.kernel.swarm import (
 from axor_core.swarm.controller import SwarmController
 
 from axor_wrap.swarm.launcher import Launcher
+from axor_wrap.swarm.runtime import Refused
 from axor_wrap.swarm.reads import ReadBook, write_snapshot
 from axor_wrap.swarm.sessions import SessionBook
 from axor_wrap.swarm.relay import Relay
@@ -115,6 +116,9 @@ class ControllerService:
                 why = self.ctl.apply_spec(msg["signed"])
                 if why:
                     self._inbox.append({"kind": "spec_refused", "reason": why})
+        elif kind == "spawn_refused":
+            self._inbox.append({"kind": "spawn_refused",
+                                **{k: msg.get(k) for k in ("agent", "lane", "host", "reason")}})
         elif kind == "heartbeats":
             host = str(msg.get("host", ""))
             self._host_seen[host] = now
@@ -792,7 +796,21 @@ class HostService:
             if agent in self.agents:
                 return
             labels = dict(order.get("labels") or {})
-            self.launcher.start(agent, labels, str(order.get("template_version")))
+            try:
+                self.launcher.start(agent, labels, str(order.get("template_version")))
+            except Refused as exc:
+                # nothing runs; the slot stays held (no respawn churn) and says
+                # why, until the operator fixes the host and recycles the lane
+                self.agents[agent] = {"labels": labels, "lease_until": until, "paused": False,
+                                      "refused": str(exc)}
+                _say(f"host {self.name}", f"{agent} not started: {exc}")
+                try:
+                    self.relay.send("controller", {"kind": "spawn_refused", "agent": agent,
+                                                   "lane": labels.get("lane"), "host": self.name,
+                                                   "reason": str(exc)[:500]})
+                except Exception:  # noqa: BLE001 - its REFUSED level says it too
+                    pass
+                return
             self.agents[agent] = {"labels": labels, "lease_until": until, "paused": False}
         elif order["order"] == "lease" and agent in self.agents:
             # issued + ttl: a replayed old lease extends nothing
@@ -859,6 +877,9 @@ class HostService:
             if now > held["lease_until"]:
                 # no lease, no effects: the agent stops here; its slot moves on
                 self._end(agent, "lease_expired")
+                continue
+            if held.get("refused"):
+                beats[agent] = {"finished": False, "level": "REFUSED"}
                 continue
             work = self.launcher.workdir(agent)
             if work is not None and self.reads is not None:

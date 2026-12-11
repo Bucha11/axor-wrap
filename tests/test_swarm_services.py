@@ -137,7 +137,7 @@ def test_the_controller_decides_the_signer_signs_and_hosts_start_agents() -> Non
     # placement spread by free capacity, labels from the controller's spawn
     assert live["h1"] and live["h2"]
     labels = sw.launchers["h1"].running[live["h1"][0]]
-    assert set(labels) == {"lane", "slot", "host", "template", "cohort"}
+    assert set(labels) == {"lane", "slot", "host", "template", "cohort", "agent", "provider", "model"}
     # leases keep them alive round after round
     for t in range(10, 200, 10):
         sw.round(t)

@@ -8,7 +8,7 @@ import subprocess
 import sys
 from collections.abc import Callable
 from pathlib import Path
-from typing import Protocol
+from typing import Any, Protocol
 
 
 class Launcher(Protocol):
@@ -28,12 +28,19 @@ class ProcessLauncher:
 
     def __init__(self, command: list[str], root: Path, env: dict | None = None, *,
                  env_for: Callable[[str], dict[str, str | None]] | None = None,
-                 leash: bool = True) -> None:
+                 leash: bool = True,
+                 planner: Callable[[str, dict], Any] | None = None,
+                 origin: str = "") -> None:
         self.command, self.root, self.env = command, root, env or {}
         # per agent (the host's spend meter): a None value removes the variable
         self.env_for = env_for
         # each agent on a leash (axor_wrap.swarm.leash): it ends with this host
         self.leash = leash
+        # what a spawn's labels say to run (axor_wrap.swarm.runtime.Runtimes.plan):
+        # the agent, its account and model; raises Refused when this host cannot
+        self.planner = planner
+        # the swarm's repository: each agent starts with its own clone in ./repo
+        self.origin = origin
         self._procs: dict[str, subprocess.Popen] = {}
 
     def workdir(self, agent: str) -> Path:
@@ -42,8 +49,17 @@ class ProcessLauncher:
     def start(self, agent: str, labels: dict, template_version: str) -> None:
         work = self.workdir(agent)
         work.mkdir(parents=True, exist_ok=True)
-        argv = [p.replace("{agent}", agent).replace("{lane}", str(labels.get("lane", "")))
-                 .replace("{template}", template_version) for p in self.command]
+        plan = self.planner(agent, labels) if self.planner is not None else None
+        if plan is not None:
+            argv = list(plan.argv)
+            for name, text in plan.files.items():
+                (work / name).write_text(text)
+        else:
+            argv = [p.replace("{agent}", agent).replace("{lane}", str(labels.get("lane", "")))
+                     .replace("{template}", template_version) for p in self.command]
+        if self.origin and not (work / "repo").exists():
+            subprocess.run(["git", "clone", "-q", self.origin, str(work / "repo")],  # noqa: S603, S607
+                           check=False, capture_output=True, timeout=600)
         env = {**os.environ, **self.env, "AXOR_SWARM_AGENT": agent,
                "AXOR_SWARM_LABELS": json.dumps(labels, sort_keys=True),
                # its hook appends what it read here (axor_wrap.swarm.reads)
@@ -55,11 +71,14 @@ class ProcessLauncher:
         if self.leash:
             argv = [sys.executable, "-I", "-m", "axor_wrap.swarm.leash", str(os.getpid()),
                     "--", *argv]
-        for key, value in (self.env_for(agent) if self.env_for else {}).items():
+        extra = plan.env if plan is not None else (self.env_for(agent) if self.env_for else {})
+        for key, value in extra.items():
             if value is None:
                 env.pop(key, None)
             else:
-                env[key] = value
+                # a file the plan wrote in the work dir, named relative to it
+                env[key] = str(work / value) if plan is not None and value in plan.files \
+                    else value
         self._procs[agent] = subprocess.Popen(  # noqa: S603 - the operator's own command
             argv, cwd=work, env=env, start_new_session=True,
             stdout=open(work / "agent.log", "ab"), stderr=subprocess.STDOUT)  # noqa: SIM115

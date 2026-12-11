@@ -7,6 +7,13 @@ proxy adds the real key, forwards the request, reads the ``usage`` the
 provider returns (whole responses and server-sent event streams) and prices
 it from a table. What an agent reports about itself is never counted.
 
+Each agent's route says where its calls go: the provider's endpoint (Anthropic,
+or a provider account's — Qwen, DeepSeek, OpenRouter, … — through its
+Anthropic-compatible endpoint, or its OpenAI-compatible one for Qwen Code),
+the key and the header it goes in, the one model the agent may call (any
+other is refused: a lane that buys a cheap model cannot call a dear one), and
+the price of that model, from the plane's catalog.
+
 Prices are USD per million tokens (input, output, cache write, cache read).
 The built-in table is the first-party API's list price; an operator whose
 account pays other rates passes their own table (``--prices``). A model the
@@ -24,6 +31,7 @@ import time
 import urllib.error
 import urllib.request
 from collections.abc import Mapping
+from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -57,6 +65,22 @@ def _say(text: str) -> None:
     print(f"[axor swarm meter] {text}", file=sys.stderr, flush=True)
 
 
+@dataclass(frozen=True)
+class Route:
+    """Where one agent's calls go, and what they may be."""
+    upstream: str
+    key: str = ""
+    auth: str = "x-api-key"         # x-api-key | bearer
+    style: str = "anthropic"        # anthropic (Messages) | openai (chat completions)
+    model: str = ""                 # the one model it may call; "" any
+    price: tuple[float, float, float, float] | None = None   # None: the meter's table
+
+
+def _bare(model: str) -> str:
+    """A model id without Claude Code's context suffix: "kimi-k3[1m]" → "kimi-k3"."""
+    return model.split("[", 1)[0].strip()
+
+
 def price(usage: Mapping, model: str, prices: Mapping[str, tuple] = PRICES) -> float:
     """USD for one response's ``usage``."""
     row = prices.get(model)
@@ -87,6 +111,7 @@ class Meter:
         self.ledger, self.timeout = ledger, timeout
         self._lock = threading.Lock()
         self._agents: dict[str, str] = {}          # token -> agent
+        self._routes: dict[str, Route] = {}        # token -> where its calls go
         self._usd: dict[str, float] = {}           # agent -> USD so far
         self._tokens: dict[str, int] = {}          # agent -> tokens so far, all kinds
         # the swarm's budget is out: no call goes upstream before this time
@@ -101,18 +126,40 @@ class Meter:
         self.url = f"http://{host}:{self.server.server_address[1]}"
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
 
-    def env(self, agent: str) -> dict[str, str | None]:
+    def env(self, agent: str, route: Route | None = None) -> dict[str, str | None]:
         """What the agent's process gets: the proxy, its own token, and no key
-        of the host's (``None`` removes a variable)."""
+        of the host's (``None`` removes a variable). ``route``: where its
+        calls go (default: this meter's upstream and key, any model)."""
         token = secrets.token_urlsafe(18)
+        route = route or Route(self.upstream, self.api_key)
         with self._lock:
             self._agents[token] = agent
-        return {"ANTHROPIC_BASE_URL": f"{self.url}/{token}",
-                "ANTHROPIC_API_KEY": PLACEHOLDER_KEY, "ANTHROPIC_AUTH_TOKEN": None}
+            self._routes[token] = route
+        base = f"{self.url}/{token}"
+        if route.style == "openai":
+            out: dict[str, str | None] = {"OPENAI_BASE_URL": f"{base}/v1",
+                                          "OPENAI_API_KEY": PLACEHOLDER_KEY}
+            if route.model:
+                out["OPENAI_MODEL"] = route.model
+            return out
+        out = {"ANTHROPIC_BASE_URL": base, "ANTHROPIC_API_KEY": PLACEHOLDER_KEY,
+               "ANTHROPIC_AUTH_TOKEN": None}
+        if route.model:
+            # every slot Claude Code fills on its own (a fast model for side
+            # tasks) is this model: any other would be refused here
+            for var in ("ANTHROPIC_MODEL", "ANTHROPIC_DEFAULT_OPUS_MODEL",
+                        "ANTHROPIC_DEFAULT_SONNET_MODEL", "ANTHROPIC_DEFAULT_HAIKU_MODEL",
+                        "ANTHROPIC_SMALL_FAST_MODEL"):
+                out[var] = route.model
+        return out
 
     def agent(self, token: str) -> str | None:
         with self._lock:
             return self._agents.get(token)
+
+    def route(self, token: str) -> Route | None:
+        with self._lock:
+            return self._routes.get(token)
 
     def add(self, agent: str, usd: float, tokens: int = 0) -> None:
         with self._lock:
@@ -155,28 +202,41 @@ def _handler(meter: Meter) -> type[BaseHTTPRequestHandler]:
 
         def _forward(self) -> None:
             token, _, rest = self.path.lstrip("/").partition("/")
-            agent = meter.agent(token)
-            if agent is None:
+            agent, route = meter.agent(token), meter.route(token)
+            if agent is None or route is None:
                 self.send_error(403, "unknown agent token")
                 return
             size = int(self.headers.get("content-length") or 0)
             body = self.rfile.read(size) if size else None
+            asked = ""
+            if body and self.command == "POST":
+                try:
+                    doc = json.loads(body)
+                except ValueError:
+                    doc = None
+                if isinstance(doc, dict):
+                    asked = str(doc.get("model") or "")
+                    if route.style == "openai" and doc.get("stream"):
+                        # the last event then carries the usage: priced, not guessed
+                        doc["stream_options"] = {**(doc.get("stream_options") or {}),
+                                                 "include_usage": True}
+                        body = json.dumps(doc).encode()
+            if route.model and asked and _bare(asked) != _bare(route.model):
+                self._refuse(403, "permission_error",
+                             f"this agent's lane runs {route.model}, not {asked}")
+                return
             if meter.held():
                 # the provider's own shape for a limit hit, so an SDK backs off
-                data = json.dumps({"type": "error", "error": {
-                    "type": "rate_limit_error",
-                    "message": "the swarm's budget is out: no model calls until "
-                               "spend falls under its limits"}}).encode()
-                self.send_response(429)
-                self.send_header("content-type", "application/json")
-                self.send_header("retry-after", "60")
-                self.send_header("content-length", str(len(data)))
-                self.end_headers()
-                self.wfile.write(data)
+                self._refuse(429, "rate_limit_error",
+                             "the swarm's budget is out: no model calls until spend falls "
+                             "under its limits", retry=True)
                 return
             headers = {k: v for k, v in self.headers.items() if k.lower() not in _HOP}
-            headers["x-api-key"] = meter.api_key
-            req = urllib.request.Request(f"{meter.upstream}/{rest}", data=body,
+            if route.auth == "bearer":
+                headers["authorization"] = f"Bearer {route.key}"
+            else:
+                headers["x-api-key"] = route.key
+            req = urllib.request.Request(f"{route.upstream.rstrip('/')}/{rest}", data=body,
                                          headers=headers, method=self.command)
             try:
                 resp = urllib.request.urlopen(req, timeout=meter.timeout)  # noqa: S310
@@ -193,10 +253,22 @@ def _handler(meter: Meter) -> type[BaseHTTPRequestHandler]:
                         self.send_header(k, v)
                 self.end_headers()
                 stream = "text/event-stream" in (resp.headers.get("content-type") or "")
+                prices = {asked or route.model: route.price} if route.price else meter.prices
                 usd, tokens = (_relay_stream if stream else _relay_whole)(
-                    resp, self.wfile, meter)
+                    resp, self.wfile, prices, route.style, asked or route.model)
             if 200 <= status < 300 and (usd or tokens):
                 meter.add(agent, usd, tokens)
+
+        def _refuse(self, status: int, kind: str, message: str, *, retry: bool = False) -> None:
+            data = json.dumps({"type": "error", "error": {"type": kind,
+                                                          "message": message}}).encode()
+            self.send_response(status)
+            self.send_header("content-type", "application/json")
+            if retry:
+                self.send_header("retry-after", "60")
+            self.send_header("content-length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
 
         do_GET = do_POST = do_PUT = do_DELETE = do_PATCH = _forward
 
@@ -209,7 +281,21 @@ def _count(usage: Mapping) -> int:
         "cache_read_input_tokens"))
 
 
-def _relay_whole(resp, out, meter: Meter) -> tuple[float, int]:
+def _from_openai(usage: Mapping) -> dict:
+    """OpenAI's ``usage`` (chat completions) as Anthropic's: cached prompt
+    tokens are cache reads, the rest of the prompt is input."""
+    cached = int((usage.get("prompt_tokens_details") or {}).get("cached_tokens") or 0)
+    return {"input_tokens": max(int(usage.get("prompt_tokens") or 0) - cached, 0),
+            "output_tokens": int(usage.get("completion_tokens") or 0),
+            "cache_read_input_tokens": cached}
+
+
+def _priced(usage: Mapping, model: str, prices: Mapping[str, tuple]) -> tuple[float, int]:
+    return price(usage, model, prices), _count(usage)
+
+
+def _relay_whole(resp, out, prices: Mapping[str, tuple], style: str = "anthropic",
+                 model: str = "") -> tuple[float, int]:
     data = resp.read()
     out.write(data)
     try:
@@ -219,13 +305,17 @@ def _relay_whole(resp, out, meter: Meter) -> tuple[float, int]:
     usage = doc.get("usage") if isinstance(doc, dict) else None
     if not isinstance(usage, dict):
         return 0.0, 0
-    return price(usage, str(doc.get("model", "")), meter.prices), _count(usage)
+    if style == "openai":
+        usage = _from_openai(usage)
+    return _priced(usage, str(doc.get("model") or model), prices)
 
 
-def _relay_stream(resp, out, meter: Meter) -> tuple[float, int]:
-    """Pass the events on as they come; message_start carries the input side
-    of ``usage``, each message_delta the output tokens so far."""
-    model, usage = "", {}
+def _relay_stream(resp, out, prices: Mapping[str, tuple], style: str = "anthropic",
+                  model: str = "") -> tuple[float, int]:
+    """Pass the events on as they come. Anthropic: message_start carries the
+    input side of ``usage``, each message_delta the output tokens so far.
+    OpenAI: the last chunk carries the whole ``usage`` (asked for by the meter)."""
+    usage: dict = {}
     for line in resp:
         out.write(line)
         out.flush()
@@ -237,14 +327,18 @@ def _relay_stream(resp, out, meter: Meter) -> tuple[float, int]:
             continue
         if not isinstance(event, dict):
             continue
-        if event.get("type") == "message_start":
+        if style == "openai":
+            model = str(event.get("model") or model)
+            if isinstance(event.get("usage"), dict):
+                usage = _from_openai(event["usage"])
+        elif event.get("type") == "message_start":
             msg = event.get("message") or {}
-            model = str(msg.get("model", ""))
+            model = str(msg.get("model") or model)
             usage.update(msg.get("usage") or {})
         elif event.get("type") == "message_delta":
             usage.update({k: v for k, v in (event.get("usage") or {}).items()
                           if v is not None})
-    return (price(usage, model, meter.prices), _count(usage)) if usage else (0.0, 0)
+    return _priced(usage, model, prices) if usage else (0.0, 0)
 
 
 def load_prices(path: Path) -> dict[str, tuple[float, float, float, float]]:
@@ -253,4 +347,4 @@ def load_prices(path: Path) -> dict[str, tuple[float, float, float, float]]:
     return {str(m): tuple(float(x) for x in row) for m, row in raw.items()}  # type: ignore[misc]
 
 
-__all__ = ["FAST", "LONG", "PLACEHOLDER_KEY", "PRICES", "Meter", "load_prices", "price"]
+__all__ = ["FAST", "LONG", "PLACEHOLDER_KEY", "PRICES", "Meter", "Route", "load_prices", "price"]

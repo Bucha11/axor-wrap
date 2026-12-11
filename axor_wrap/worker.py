@@ -80,11 +80,13 @@ AGENT_NAMES = {"claude-code": "Claude Code", "codex": "Codex", "qwen-code": "Qwe
 EVAL_AGENTS = ("claude-code", "codex")
 _INSTALL_HINT = "pip install 'axor-wrap[eval]'"
 KINDS = ("skill_eval", "tree_run", "setup_health", "skill_check", "skill_try", "skill_share",
-         "recipe_draft")
+         "recipe_draft", "swarm_host")
 # the kinds that run through axor-eval, and the module each needs
 _EVAL_KINDS = {"skill_eval": "axor_eval.skills", "setup_health": "axor_eval.setup_health"}
 # every kind that needs a module this install may not have
-_NEEDS = {**_EVAL_KINDS, "skill_share": "httpx"}
+_NEEDS = {**_EVAL_KINDS, "skill_share": "httpx",
+          # a swarm host signs what its agents hand in with its own Ed25519 key
+          "swarm_host": "cryptography"}
 SKILL_KINDS = ("skill_check", "skill_try", "skill_share")
 MAX_HEALTH_TRIALS = 10
 # a skill is a folder name under .claude/skills: no path, no ..
@@ -134,6 +136,10 @@ def in_words(exc: BaseException) -> str:
         return text[:1].upper() + text[1:]
     if isinstance(exc, TreeSpecError):
         return f"The tree could not start: {text} — change it and run it again."
+    from axor_wrap.swarm.machine import SwarmJobError
+
+    if isinstance(exc, SwarmJobError):
+        return f"The swarm host could not start: {text}."
     return (f"The job stopped on the laptop: {text or 'no reason was given'} — run it again; "
             "if it stops the same way, set the laptop up again from Connect.")
 
@@ -727,6 +733,14 @@ class Worker:
         except (ImportError, RuntimeError, OSError, ValueError):
             return ""
 
+    def swarm_key(self) -> str:
+        """This machine's swarm host key (public), when it can run a swarm host."""
+        if "swarm_host" not in self.kinds:
+            return ""
+        from axor_wrap.swarm.machine import public_key
+
+        return public_key()
+
     def _label(self, path: Path) -> str:
         from axor_wrap.agents.repo import repo_identity
 
@@ -750,6 +764,7 @@ class Worker:
             "repo": self._label(self.root.resolve()) if self.root else "",
             "agents": agents_here(), "jobs": self.kinds, "repos": self.repos(),
             "accounts": _accounts(), "seal_key": self.seal_key(),
+            **({"swarm_key": swarm_key} if (swarm_key := self.swarm_key()) else {}),
             "providers": providers.public(), **machine_traits()})
         # provider accounts held for this machine: fetched again when they changed
         providers.PLANE.on_heartbeat(answer)
@@ -804,8 +819,9 @@ class Worker:
         kind = job.get("kind") or "skill_eval"
         tree = kind == "tree_run"
         health = kind == "setup_health"
+        swarm = kind == "swarm_host"
         what = "a tree of agents" if tree else "a context health check" if health \
-            else kind.replace("_", " ")
+            else f"a host of swarm {spec.get('swarm')}" if swarm else kind.replace("_", " ")
         _say(f"\n▶ job {job_id} from {job.get('created_by') or 'you'}: {what}")
         if spec.get("repo") not in (None, "", "."):
             _say(f"  in {spec.get('repo')}")
@@ -1029,6 +1045,14 @@ class Worker:
                     result = self.run_skill(job, root, self.plane_url, self.key)
                 elif kind == "recipe_draft":
                     result = self.run_draft(job)
+                elif swarm:
+                    from axor_wrap.swarm.machine import run_swarm_host
+
+                    result = run_swarm_host(
+                        job, root, http=self.http, machine=self.machine,
+                        private=lambda: self.host_key().private(),
+                        cancelled=lambda: bool(state["cancel"]), beat=self.heartbeat,
+                        on_note=on_note)
                 else:
                     with _trial_env():
                         eval_id = self.run(job, root, on_trial, self.plane_url, self.key,

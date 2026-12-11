@@ -1,0 +1,160 @@
+"""A swarm host on a connected machine: the ``swarm_host`` job.
+
+The machine's owner queues it from the console (Swarms → run on machines),
+as any job: the plane offers a machine only what its owner put on it. The
+job names the swarm, the keys it trusts — the operators' who sign its spec,
+the client signer's who signs its orders — and, if not the repository's own
+``origin``, the repository its agents work on. The machine is then one of the
+swarm's hosts under its machine id, until the job is cancelled.
+
+Its swarm key: an Ed25519 key made on this machine (``swarm-host.key`` beside
+its other keys, never sent), the public half in the heartbeat
+(``swarm_key``). A spec that puts the machine in a pool pins that key in
+``host_keys``: what the machine's agents hand in is signed with it.
+
+What each lane runs is the machine's own: its provider accounts (DeepSeek,
+Qwen, OpenRouter, … — their keys sealed to this machine, opened in memory),
+its Anthropic API key if it has one, prices from the plane's catalog
+(axor_wrap.swarm.runtime).
+"""
+from __future__ import annotations
+
+import os
+import subprocess
+import time
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
+
+KEY_FILE = "swarm-host.key"
+STEP_S = 5.0
+
+
+class SwarmJobError(ValueError):
+    """Said to the owner as it is."""
+
+
+def _key_path() -> Path:
+    from axor_wrap.remote import registry
+
+    return registry.base_dir() / KEY_FILE
+
+
+def swarm_key(path: Path | None = None) -> tuple[Any, str]:  # noqa: ANN401 - a core signer
+    """(signer, public key hex) of this machine's swarm key, made on first use."""
+    from axor_core.federation.signing import Ed25519Signer
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+    path = path or _key_path()
+    if path.exists():
+        raw = bytes.fromhex(path.read_text().strip())
+    else:
+        raw = Ed25519PrivateKey.generate().private_bytes(
+            serialization.Encoding.Raw, serialization.PrivateFormat.Raw,
+            serialization.NoEncryption())
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "w") as fh:
+            fh.write(raw.hex())
+    pub = Ed25519PrivateKey.from_private_bytes(raw).public_key().public_bytes(
+        serialization.Encoding.Raw, serialization.PublicFormat.Raw).hex()
+    return Ed25519Signer(raw), pub
+
+
+def public_key() -> str:
+    """For the heartbeat: "" when this install cannot hold one."""
+    try:
+        return swarm_key()[1]
+    except (ImportError, OSError, ValueError):
+        return ""
+
+
+def _hex(value: Any, what: str) -> str:  # noqa: ANN401 - the job's JSON
+    if not isinstance(value, str) or len(value) != 64:
+        raise SwarmJobError(f"{what} is a 64-hex-character public key")
+    try:
+        bytes.fromhex(value)
+    except ValueError:
+        raise SwarmJobError(f"{what} is a 64-hex-character public key") from None
+    return value.lower()
+
+
+def origin_of(repo: Path) -> str:
+    """The repository the swarm's agents push to: the folder's ``origin``."""
+    got = subprocess.run(["git", "-C", str(repo), "remote", "get-url", "origin"],  # noqa: S603, S607
+                         capture_output=True, text=True, check=False)
+    url = got.stdout.strip()
+    if got.returncode != 0 or not url:
+        raise SwarmJobError(f"{repo} has no git remote 'origin' — the swarm's agents push "
+                            "their branches there; pick a folder that has one")
+    return url
+
+
+def run_swarm_host(job: dict, root: Path, *, http: Callable[[str, str, dict | None], dict],
+                   machine: str, private: Callable[[], Any],
+                   cancelled: Callable[[], bool], beat: Callable[[], None] = lambda: None,
+                   on_note: Callable[[str], None] = lambda _l: None,
+                   step_s: float = STEP_S, now: Callable[[], float] = time.time,
+                   sleep: Callable[[float], None] = time.sleep) -> dict:
+    """Serve as the swarm's host until ``cancelled()``; what it did, for the
+    job's result."""
+    from axor_wrap.remote import providers
+    from axor_wrap.swarm.hostkit import HostConfig, build_host, catalog_prices, env_salt, trust_of
+    from axor_wrap.swarm.relay import Relay
+
+    spec_in = job.get("spec") or {}
+    swarm = str(spec_in.get("swarm") or "")
+    if not swarm:
+        raise SwarmJobError("the job names no swarm")
+    federation = _hex(spec_in.get("federation"), "federation")
+    operators = [_hex(k, "an operator key") for k in spec_in.get("operators") or ()]
+    if not operators:
+        raise SwarmJobError("the job names no operator key: nothing could check the swarm's spec")
+    trust = trust_of(operators)
+    relay = Relay(http, swarm)
+    spec = trust.spec(relay.spec())
+    if spec is None:
+        raise SwarmJobError(f"swarm {swarm!r}: its spec is not signed by the operator keys "
+                            "the job names")
+    if machine not in spec.hosts():
+        raise SwarmJobError(f"this machine ({machine}) is in none of swarm {swarm!r}'s pools")
+    signer, pub = swarm_key()
+    pinned = spec.host_keys.get(machine, "")
+    if pinned and pinned != pub:
+        raise SwarmJobError(f"swarm {swarm!r} pins another key for this machine — sign a spec "
+                            "with the key its heartbeat reports")
+    origin = str(spec_in.get("origin") or "") or origin_of(root)
+    from axor_wrap.remote import registry
+
+    cfg = HostConfig(name=machine, federation=federation,
+                     dir=registry.base_dir() / "swarms" / swarm,
+                     anthropic_key=os.environ.get("ANTHROPIC_API_KEY", ""),
+                     idle=int(spec_in.get("idle") or 900), origin=origin, salt=env_salt())
+    plane = providers.PLANE
+    svc, meter = build_host(
+        relay, cfg, trust, spec, key=signer, pubkey=pub, accounts=plane.accounts,
+        open_key=lambda a: providers.open_key(a, machine, private()),
+        refuse=plane.refuse, price_of=catalog_prices(http))
+    on_note(f"host of swarm {swarm} v{spec.version} as {machine} · agents push to {origin}")
+    last_beat = 0.0
+    try:
+        while not cancelled():
+            t = now()
+            try:
+                svc.step(int(t))
+            except Exception as exc:  # noqa: BLE001 - the loop outlives a bad step
+                on_note(f"step failed: {exc}")
+            if t - last_beat >= 20:
+                beat()
+                last_beat = t
+            sleep(step_s)
+    finally:
+        for agent in svc.live():
+            svc._end(agent, "host job ended")
+        if meter is not None:
+            meter.close()
+    return {"swarm": swarm, "host": machine, "agents": len(svc.agents)}
+
+
+__all__ = ["KEY_FILE", "SwarmJobError", "origin_of", "public_key", "run_swarm_host", "swarm_key"]

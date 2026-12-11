@@ -53,6 +53,8 @@ def add_parser(sub: argparse._SubParsersAction) -> None:
     g.add_argument("--invariant", action="append", default=[], help="an invariant command")
     g.add_argument("--post-merge", dest="post_merge", help="run on main after each merge")
     g.add_argument("--held-out", dest="held_out", help="milestones; lives only on this machine")
+    p.add_argument("--origin", help="host: the swarm's repository; each agent starts with "
+                                    "its own clone of it in ./repo")
     p.add_argument("--run", dest="agent_command", default="",
                    help="host: the agent command line ({agent}, {lane}, {template} filled in)")
 
@@ -73,11 +75,9 @@ def _signer(path: Path):  # noqa: ANN202 - a core signer
 
 
 def _trust(operators: list[str]):  # noqa: ANN202
-    from axor_core.federation.signing import Ed25519Verifier
-    from axor_core.federation.swarm import SwarmTrust
+    from axor_wrap.swarm.hostkit import trust_of
 
-    return SwarmTrust(operators={k.lower(): Ed25519Verifier(bytes.fromhex(k)) for k in operators},
-                      verifier_for=lambda k: Ed25519Verifier(bytes.fromhex(k)))
+    return trust_of(operators)
 
 
 def _pub(path: Path) -> str:
@@ -147,7 +147,7 @@ def main(args: argparse.Namespace) -> int:  # noqa: PLR0911, PLR0912 - one branc
         print("error: --operator <public key> (the operator keys you trust)", file=sys.stderr)
         return 2
     trust = _trust(args.operator)
-    from axor_wrap.swarm.services import ControllerService, HostService, SignerService, run
+    from axor_wrap.swarm.services import ControllerService, SignerService, run
 
     if args.action == "controller":
         import time
@@ -187,73 +187,48 @@ def main(args: argparse.Namespace) -> int:  # noqa: PLR0911, PLR0912 - one branc
         gate.start()
         run(lambda _now: gate.step(), args.period)
     elif args.action == "host":
-        from axor_core.federation.signing import Ed25519Verifier
-
-        from axor_wrap.swarm.launcher import ProcessLauncher
-
         import shlex
 
+        from axor_wrap.swarm.hostkit import HostConfig, build_host, catalog_prices, env_salt
+
         command = shlex.split(args.agent_command)
-        if not (args.name and args.federation and command):
-            print("error: host --name <host> --federation <pub> --run '<agent command>'",
+        if not (args.name and args.federation):
+            print("error: host --name <host> --federation <pub> [--run '<agent command>']",
                   file=sys.stderr)
             return 2
         # with its key (pinned in the spec's host_keys) the host signs what its
         # agents announce — PRs and reviews — and sends it to the spec's gates
-        gates: tuple[str, ...] = ()
-        gate_key = ""
+        spec = None
         swarm = args.swarm
         if args.spec:
             spec = trust.spec(_load(args.spec))
             if spec is None:
                 print("error: the spec is not signed by an --operator key", file=sys.stderr)
                 return 2
-            gates, gate_key = tuple(spec.gate_pool), spec.gate_key
             swarm = swarm or spec.swarm
         if not swarm:
             print("error: host --swarm <id> or --spec <signed spec>", file=sys.stderr)
             return 2
-        # what agents read, hashed with a salt the client's hosts share
-        # (AXOR_SWARM_SALT, never on the plane), resource ids by axor-sentinel
-        from axor_wrap.swarm import reads as reads_mod
+        api_key = os.environ.get("ANTHROPIC_API_KEY", "")
+        if not args.no_meter and command and not api_key:
+            print("error: the spend meter needs the provider key in ANTHROPIC_API_KEY "
+                  "on the host for agents started with --run (or --no-meter, and the "
+                  "spec's usd limits are not enforced)", file=sys.stderr)
+            return 2
+        if args.no_meter:
+            print("axor swarm host: --no-meter — spend is not metered here", file=sys.stderr)
+        from axor_wrap.swarm.meter import load_prices
 
-        salt = os.environ.get(reads_mod.ENV_SALT, "")
-        book = reads_mod.ReadBook(salt.encode()) if salt and reads_mod.available() else None
-        if salt and book is None:
-            print("axor swarm host: AXOR_SWARM_SALT is set but axor-sentinel is not "
-                  "installed — reads are not reported", file=sys.stderr)
-        from axor_wrap.swarm import sessions as sessions_mod
-
-        # sentinel's exfiltration predicates over its agents' sessions, here
-        sessions = sessions_mod.SessionBook() if sessions_mod.available() else None
-        # spend: the host holds the provider key, its agents call through its meter
-        meter = None
-        if not args.no_meter:
-            from axor_wrap.swarm.meter import Meter, load_prices
-
-            api_key = os.environ.get("ANTHROPIC_API_KEY", "")
-            if not api_key:
-                print("error: the spend meter needs the provider key in ANTHROPIC_API_KEY "
-                      "on the host (or --no-meter, and the spec's usd limits are not "
-                      "enforced)", file=sys.stderr)
-                return 2
-            args.dir.mkdir(parents=True, exist_ok=True)
-            meter = Meter(args.upstream, api_key, ledger=args.dir / "meter.json",
-                          prices=load_prices(args.prices) if args.prices else None)
-        else:
-            print("axor swarm host: --no-meter — spend is not metered here",
-                  file=sys.stderr)
-        svc = HostService(_relay(swarm), args.name,
-                          Ed25519Verifier(bytes.fromhex(args.federation)), trust,
-                          ProcessLauncher(command, args.dir,
-                                          env_for=meter.env if meter else None),
-                          key=_signer(args.key) if args.key else None,
-                          pubkey=_pub(args.key) if args.key else "", gates=gates,
-                          gate_key=gate_key, reads=book, sessions=sessions,
-                          idle_limit=args.idle,
-                          spend=meter.usd_cents if meter else None,
-                          tokens=meter.tokens if meter else None,
-                          hold=meter.hold if meter else None)
+        relay = _relay(swarm)
+        cfg = HostConfig(name=args.name, federation=args.federation, dir=args.dir,
+                         command=command, meter=not args.no_meter, upstream=args.upstream,
+                         prices=load_prices(args.prices) if args.prices else None,
+                         anthropic_key=api_key, idle=args.idle, origin=args.origin or "",
+                         salt=env_salt())
+        svc, _meter = build_host(relay, cfg, trust, spec,
+                                 key=_signer(args.key) if args.key else None,
+                                 pubkey=_pub(args.key) if args.key else "",
+                                 price_of=catalog_prices(relay.http))
         run(svc.step, args.period)
     return 0
 

@@ -191,3 +191,93 @@ def test_meter_counts_tokens_and_a_hold_refuses_calls_until_it_lapses(meter, pro
     now["t"] = 131
     _call(env)
     assert len(provider.seen) == 2
+
+
+class OpenAIProvider:
+    """Answers /v1/chat/completions like an OpenAI-compatible endpoint (Qwen's)."""
+
+    def __init__(self) -> None:
+        self.seen: list[dict] = []
+        provider = self
+
+        class H(BaseHTTPRequestHandler):
+            def log_message(self, *a) -> None:
+                pass
+
+            def do_POST(self) -> None:
+                body = json.loads(self.rfile.read(int(self.headers["content-length"])))
+                provider.seen.append({"auth": self.headers.get("authorization"),
+                                      "key": self.headers.get("x-api-key"), "body": body})
+                usage = {"prompt_tokens": 1_000_000, "completion_tokens": 100_000,
+                         "prompt_tokens_details": {"cached_tokens": 400_000}}
+                if body.get("stream"):
+                    self.send_response(200)
+                    self.send_header("content-type", "text/event-stream")
+                    self.end_headers()
+                    chunks = [{"model": body["model"], "choices": [{"delta": {"content": "hi"}}]}]
+                    if (body.get("stream_options") or {}).get("include_usage"):
+                        chunks.append({"model": body["model"], "choices": [], "usage": usage})
+                    for c in chunks:
+                        self.wfile.write(f"data: {json.dumps(c)}\n\n".encode())
+                    self.wfile.write(b"data: [DONE]\n\n")
+                    return
+                out = json.dumps({"model": body["model"], "choices": [],
+                                  "usage": usage}).encode()
+                self.send_response(200)
+                self.send_header("content-type", "application/json")
+                self.send_header("content-length", str(len(out)))
+                self.end_headers()
+                self.wfile.write(out)
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), H)
+        self.url = f"http://127.0.0.1:{self.server.server_address[1]}"
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+
+def test_a_provider_route_takes_its_own_key_header_model_and_catalog_price(
+        meter, provider) -> None:
+    from axor_wrap.swarm.meter import Route
+
+    route = Route(provider.url, "sk-qwen", auth="bearer", model="qwen3.7-max[1m]",
+                  price=(1.0, 4.0, 1.25, 0.1))
+    env = meter.env("answers/0#1", route)
+    # Claude Code fills every model slot with the lane's model
+    assert env["ANTHROPIC_MODEL"] == env["ANTHROPIC_SMALL_FAST_MODEL"] == "qwen3.7-max[1m]"
+    _call(env, model="qwen3.7-max")
+    assert provider.seen[0]["auth"] == "Bearer sk-qwen" and provider.seen[0]["key"] is None
+    # 1M input at $1 + 100k output at $4/M = $1.40, from the catalog row, not the table
+    assert meter.usd_cents("answers/0#1") == 140
+    with pytest.raises(urllib.error.HTTPError) as err:
+        _call(env, model="claude-fable-5-2")         # a dearer model than its lane's
+    assert err.value.code == 403 and "qwen3.7-max" in json.loads(err.value.read())[
+        "error"]["message"]
+    assert len(provider.seen) == 1
+
+
+def test_an_openai_route_prices_whole_and_streamed_answers_and_asks_for_the_usage(
+        meter) -> None:
+    from axor_wrap.swarm.meter import Route
+
+    up = OpenAIProvider()
+    try:
+        route = Route(up.url, "sk-qwen", auth="bearer", style="openai",
+                      model="qwen3.7-plus", price=(1.0, 4.0, 1.25, 0.1))
+        env = meter.env("answers/0#1", route)
+        assert env["OPENAI_BASE_URL"].endswith("/v1") and env["OPENAI_MODEL"] == "qwen3.7-plus"
+        assert env["OPENAI_API_KEY"] == PLACEHOLDER_KEY
+        for stream in (False, True):
+            req = urllib.request.Request(
+                env["OPENAI_BASE_URL"] + "/chat/completions", method="POST",
+                data=json.dumps({"model": "qwen3.7-plus", "stream": stream,
+                                 "messages": []}).encode(),
+                headers={"content-type": "application/json",
+                         "authorization": f"Bearer {env['OPENAI_API_KEY']}"})
+            with urllib.request.urlopen(req) as resp:   # noqa: S310 - localhost
+                resp.read()
+        assert all(s["auth"] == "Bearer sk-qwen" for s in up.seen)
+        assert up.seen[1]["body"]["stream_options"] == {"include_usage": True}
+        # each: 600k input at $1 + 400k cached at $0.10 + 100k output at $4 = $1.04
+        assert meter.usd_cents("answers/0#1") == 208
+        assert meter.tokens("answers/0#1") == 2 * 1_100_000
+    finally:
+        up.server.shutdown()
