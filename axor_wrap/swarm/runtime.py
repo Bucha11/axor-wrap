@@ -1,17 +1,19 @@
-"""What a swarm host starts for one spawn: the coding agent, on the provider
-account and model its lane runs (the signed spawn's labels), behind its meter.
+"""What a swarm host starts for one spawn: the coding agent its lane runs
+(the signed spawn's labels), on the machine's own account for it, as any axor
+session starts.
 
-A lane names ``agent`` (claude-code | qwen-code), ``provider`` (anthropic, or
-a provider preset: qwen, deepseek, kimi, glm, openrouter, …) and ``model``.
-The host finds the account for that provider among its machine's — the
-provider accounts the plane holds for it, their keys sealed to this machine
-(axor_wrap.remote.providers) — and starts the agent as a tree node starts
-(axor_wrap.agents.runners.default_argv): non-interactive, the axor hooks on.
+A lane names ``agent`` (claude-code | codex | qwen-code), ``provider`` and
+``model``. With no provider — or the agent's own (anthropic for Claude Code,
+openai for Codex, qwen for Qwen Code) and no provider account of it here —
+the agent runs on the machine's sign-in: the subscription its person is
+logged in with (``axor_wrap.remote.accounts``). Another provider (qwen,
+deepseek, kimi, glm, openrouter, …) is one of the machine's provider
+accounts, its key sealed to this machine and opened as the agent starts
+(``accounts.spawn_env``), as for every session started on it.
 
-The agent never holds the provider's key. Its calls go to the host's meter,
-which adds the key, lets through only the lane's model and prices each answer
-from the plane's catalog. A model the catalog has no price for is not
-started: the swarm's budget could not count it.
+It starts as a tree node starts (``axor_wrap.agents.runners.default_argv``):
+non-interactive, the axor hooks on — the sidecar sees and governs each of its
+calls, and its transcript says what it spent (``axor_wrap.swarm.spend``).
 
 What the agent is told to do — the lane's focus, how to hand in a PR and
 answer the gate's probes — is :func:`prompt`.
@@ -21,19 +23,11 @@ from __future__ import annotations
 import json
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
-from pathlib import Path
 from typing import Any
 
-from axor_wrap.swarm.meter import Meter, Route
+from axor_wrap.swarm.spend import SIGN_IN, Prices
 
-ANTHROPIC_API = "https://api.anthropic.com"
-ANTHROPIC = "anthropic"
-OPENAI_API = "https://api.openai.com/v1"
-OPENAI = "openai"
-METERED = ("claude-code", "qwen-code", "codex")
-# Codex on the meter: a model provider of its own, by its -c flags (TOML values)
-CODEX_PROVIDER = "axor"
-PriceOf = Callable[[str, str], "tuple[float, float, float, float] | None"]
+AGENT_KINDS = ("claude-code", "codex", "qwen-code")
 
 
 class Refused(Exception):  # noqa: N818 - said to the operator as it is
@@ -44,8 +38,10 @@ class Refused(Exception):  # noqa: N818 - said to the operator as it is
 class Plan:
     argv: list[str]
     env: dict[str, str | None] = field(default_factory=dict)
-    route: Route | None = None
     files: dict[str, str] = field(default_factory=dict)   # name in the work dir -> text
+    agent: str = ""                 # claude-code | codex | qwen-code ("": the host's --run)
+    provider: str = ""              # what its tokens are priced as
+    model: str = ""
 
 
 def prompt(agent: str, lane: str, focus: str, origin: str) -> str:
@@ -94,171 +90,95 @@ def price_table(catalog: Mapping) -> dict[tuple[str, str], tuple[float, float, f
     return out
 
 
-def price_lookup(table: Mapping[tuple[str, str], tuple[float, float, float, float]]) -> PriceOf:
-    return lambda provider, model: table.get((provider, model)) or table.get(
-        (provider, bare(model)))
-
-
 def bare(model: str) -> str:
     return model.split("[", 1)[0].strip()
 
 
 class Runtimes:
-    """``accounts``: this machine's provider accounts (axor_wrap.remote.providers
-    .PLANE.accounts); ``open_key``: an account's key, opened in memory;
+    """``signins``: this machine's own agent folders (``accounts.detect``);
+    ``accounts``: its provider accounts (``providers.PLANE.accounts``);
+    ``env_of``: what a session of an account starts with
+    (``accounts.spawn_env``, which opens a provider account's key);
     ``refuse``: raises when the team's policy turned the account's provider
-    off; ``price_of``: (provider, model) -> its catalog row or None;
-    ``anthropic_key``: the machine's own Anthropic API key, for lanes on
-    Anthropic; ``command``: the host's own agent command (``--run``), for
-    lanes that name no agent."""
+    off; ``prices``: the plane's catalog; ``command``: the host's own agent
+    command (``--run``), for lanes that name no agent."""
 
-    def __init__(self, *, meter: Meter | None, price_of: PriceOf,
+    def __init__(self, *, prices: Prices,
+                 signins: Callable[[], list[dict[str, Any]]] = list,
                  accounts: Callable[[], list[dict[str, Any]]] = list,
-                 open_key: Callable[[dict[str, Any]], str] | None = None,
+                 env_of: Callable[[dict[str, Any], str], dict[str, str]] | None = None,
                  refuse: Callable[[dict[str, Any], str], None] | None = None,
-                 anthropic_key: str = "", openai_key: str = "",
                  command: list[str] | None = None,
                  focus: Callable[[str], str] = lambda lane: "", origin: str = "") -> None:
-        self.meter, self.price_of, self.accounts = meter, price_of, accounts
-        self.open_key, self.refuse = open_key, refuse
-        self.anthropic_key, self.command = anthropic_key, command or []
-        self.openai_key = openai_key
+        self.prices, self.signins, self.accounts = prices, signins, accounts
+        self.env_of, self.refuse = env_of, refuse
+        self.command = command or []
         self.focus, self.origin = focus, origin
 
     def plan(self, agent_id: str, labels: Mapping[str, Any]) -> Plan:
         agent = str(labels.get("agent") or "")
+        lane = str(labels.get("lane") or "")
         if not agent:
             if not self.command:
-                raise Refused(f"lane '{labels.get('lane')}' names no agent, and this host has "
-                              "no agent command (--run) of its own")
-            return Plan(list(self.command), self.meter.env(agent_id) if self.meter else {})
-        if agent not in METERED:
-            raise Refused(f"{agent} cannot run in a swarm: its calls cannot be metered here "
-                          f"(use one of {', '.join(METERED)})")
-        provider = str(labels.get("provider") or {"claude-code": ANTHROPIC,
-                                                  "codex": OPENAI}.get(agent, ""))
+                raise Refused(f"lane '{lane}' names no agent, and this host has no agent "
+                              "command (--run) of its own")
+            return Plan(list(self.command))
+        if agent not in AGENT_KINDS:
+            raise Refused(f"no agent {agent!r} here (one of {', '.join(AGENT_KINDS)})")
+        own = SIGN_IN[agent]
+        provider = str(labels.get("provider") or own)
         model = str(labels.get("model") or "")
-        route, extra = self._route(agent, provider, model)
-        env: dict[str, str | None] = dict(extra)
-        if self.meter is not None:
-            env.update(self.meter.env(agent_id, route))
-        else:
-            env.update(_direct(route))
-        from axor_wrap.agents.runners import default_argv
-
-        task = prompt(agent_id, str(labels.get("lane") or ""),
-                      self.focus(str(labels.get("lane") or "")), self.origin)
-        files: dict[str, str] = {}
-        argv = default_argv(agent, route.model, task, read_only=False)
-        if agent == "qwen-code":
-            from axor_wrap.agents.runners import QWEN_DEFAULTS_ENV, qwen_settings
-
-            files[".axor-qwen-defaults.json"] = json.dumps(qwen_settings({}))
-            env[QWEN_DEFAULTS_ENV] = ".axor-qwen-defaults.json"   # made absolute by the launcher
-            argv[1:1] = ["--auth-type", "openai"]
-        if agent == "codex":
-            argv[2:2] = codex_flags(str(env.pop("AXOR_METER_URL", "") or route.upstream))
-        return Plan(argv, env, route, files)
-
-    def _route(self, agent: str, provider: str, model: str) -> tuple[Route, dict[str, str]]:
-        if agent == "codex" and provider != OPENAI:
-            raise Refused(f"codex runs on OpenAI's API only (provider {OPENAI}), not {provider}")
-        if provider == OPENAI:
-            if agent == "claude-code":
-                raise Refused("claude-code does not run on OpenAI's API — for GPT, a lane "
-                              "runs claude-code on an openrouter account")
-            if not self.openai_key:
-                raise Refused("a lane on OpenAI needs OPENAI_API_KEY on this host "
-                              "(a ChatGPT sign-in cannot be metered)")
-            if not model:
-                raise Refused(f"a {agent} lane on OpenAI names its model")
-            row = self.price_of(OPENAI, model)
-            if row is None:
-                raise Refused(f"no price for {OPENAI} {model} in the plane's catalog — the "
-                              "swarm's budget could not count its calls")
-            style = "responses" if agent == "codex" else "openai"
-            return Route(OPENAI_API, self.openai_key, auth="bearer", style=style, model=model,
-                         price=row), {}
-        if provider == ANTHROPIC:
-            if agent != "claude-code":
-                raise Refused(f"{agent} does not run on Anthropic's API")
-            if not self.anthropic_key:
-                raise Refused("a lane on Anthropic needs ANTHROPIC_API_KEY on this host "
-                              "(a sign-in to Claude cannot be metered)")
-            row = self.price_of(ANTHROPIC, model) if model else None
-            return Route(ANTHROPIC_API, self.anthropic_key, model=model, price=row), {}
-        from axor_wrap.remote import accounts as accounts_mod
-        from axor_wrap.remote import providers
-
-        found = [a for a in self.accounts() if a.get("provider") == provider
-                 and accounts_mod.serves(a, agent) and a.get("state", "ready") == "ready"]
-        if not found:
-            raise Refused(f"this machine has no {providers.provider_name(provider)} account "
-                          f"{agent} can use — add one under Settings → machines")
-        account = found[0]
+        account = self._account(agent, provider, own)
         if self.refuse is not None:
             try:
                 self.refuse(account, agent)
             except ValueError as exc:
                 raise Refused(str(exc)) from None
-        preset = providers.preset(provider) or {}
-        defaults = providers.env_for(account, None, agent)
-        model = model or str(defaults.get("OPENAI_MODEL" if agent == "qwen-code"
-                                          else "ANTHROPIC_MODEL") or "")
-        if not model:
-            raise Refused(f"lane names no model, and the {providers.provider_name(provider)} "
-                          "account has none set")
-        row = self.price_of(provider, model)
-        if row is None:
-            raise Refused(f"no price for {provider} {model} in the plane's catalog — the "
-                          "swarm's budget could not count its calls")
-        key = self.open_key(account) if self.open_key is not None else ""
+        if not self.prices.has(provider):
+            raise Refused(f"the plane's catalog prices nothing of {provider}: the swarm's "
+                          "budget could not count this agent's tokens")
+        env: dict[str, str | None] = dict(self.env_of(account, agent) if self.env_of else {})
+        from axor_wrap.agents.runners import default_argv
+
+        task = prompt(agent_id, lane, self.focus(lane), self.origin)
+        files: dict[str, str] = {}
+        argv = default_argv(agent, model, task, read_only=False)
         if agent == "qwen-code":
-            url = providers.openai_url(account)
-            if not url:
-                raise Refused(f"the {providers.provider_name(provider)} account has no "
-                              "OpenAI-compatible endpoint: Qwen Code cannot use it")
-            return Route(url, key, auth="bearer", style="openai", model=model, price=row), {}
-        auth = "bearer" if preset.get("auth") == providers.AUTH_TOKEN else "x-api-key"
-        # the preset's own variables (a timeout, quiet traffic), never its key
-        extra = {k: v for k, v in (preset.get("env") or {}).items()
-                 if k not in providers.KEY_VARS}
-        return Route(providers.base_url(account), key, auth=auth, model=model, price=row), extra
+            from axor_wrap.agents.runners import QWEN_DEFAULTS_ENV, qwen_settings
+
+            files[".axor-qwen-defaults.json"] = json.dumps(qwen_settings({}))
+            env[QWEN_DEFAULTS_ENV] = ".axor-qwen-defaults.json"   # made absolute by the launcher
+            if account.get("provider"):
+                argv[1:1] = ["--auth-type", "openai"]
+        if agent == "codex":
+            # it pushes its branch to the swarm's repository from its sandbox
+            argv[2:2] = ["-c", "sandbox_workspace_write.network_access=true"]
+        return Plan(argv, env, files, agent=agent, provider=provider,
+                    model=model or str(env.get("ANTHROPIC_MODEL") or env.get("OPENAI_MODEL")
+                                       or ""))
+
+    def _account(self, agent: str, provider: str, own: str) -> dict[str, Any]:
+        from axor_wrap.remote import accounts as accounts_mod
+        from axor_wrap.remote import providers
+
+        found = [a for a in self.accounts() if a.get("provider") == provider
+                 and accounts_mod.serves(a, agent) and a.get("state", "ready") == "ready"]
+        if found:
+            return found[0]
+        if provider == own:
+            mine = [a for a in self.signins() if a.get("agent") == agent
+                    and not a.get("provider")]
+            if mine:
+                return next((a for a in mine if a.get("standard")), mine[0])
+            raise Refused(f"{agent} is not signed in on this machine — sign in to it "
+                          "there, or give the lane a provider account")
+        raise Refused(f"this machine has no {providers.provider_name(provider)} account "
+                      f"{agent} can use — add one under Settings → machines")
 
 
-def codex_flags(base_url: str) -> list[str]:
-    """Codex's -c flags for a model provider at ``base_url`` (the meter's, with
-    this agent's token) whose key is in AXOR_METER_KEY, over the Responses
-    API — whatever its own login or config says. Its sandbox lets it reach
-    the network: it pushes its branch to the swarm's repository."""
-    def toml(v: str) -> str:
-        return json.dumps(v)        # a JSON string is a TOML basic string
-    p = f"model_providers.{CODEX_PROVIDER}"
-    flags = [f"model_provider={toml(CODEX_PROVIDER)}", f"{p}.name={toml(CODEX_PROVIDER)}",
-             f"{p}.base_url={toml(base_url)}", f"{p}.env_key={toml('AXOR_METER_KEY')}",
-             f"{p}.wire_api={toml('responses')}", "sandbox_workspace_write.network_access=true"]
-    return [x for f in flags for x in ("-c", f)]
-
-
-def _direct(route: Route) -> dict[str, str | None]:
-    """Without a meter (--no-meter): the agent talks to the provider itself."""
-    if route.style == "responses":
-        return {"AXOR_METER_URL": route.upstream, "AXOR_METER_KEY": route.key}
-    if route.style == "openai":
-        return {"OPENAI_BASE_URL": route.upstream, "OPENAI_API_KEY": route.key,
-                **({"OPENAI_MODEL": route.model} if route.model else {})}
-    key_var = "ANTHROPIC_AUTH_TOKEN" if route.auth == "bearer" else "ANTHROPIC_API_KEY"
-    other = "ANTHROPIC_API_KEY" if key_var == "ANTHROPIC_AUTH_TOKEN" else "ANTHROPIC_AUTH_TOKEN"
-    out: dict[str, str | None] = {"ANTHROPIC_BASE_URL": route.upstream, key_var: route.key,
-                                  other: None}
-    if route.model:
-        out["ANTHROPIC_MODEL"] = route.model
-    return out
-
-
-def work_files(work: Path, plan: Plan) -> None:
+def work_files(work, plan: Plan) -> None:  # noqa: ANN001 - a Path
     for name, text in plan.files.items():
         (work / name).write_text(text)
 
 
-__all__ = ["Plan", "Refused", "Runtimes", "codex_flags", "price_lookup", "price_table", "prompt", "work_files"]
+__all__ = ["AGENT_KINDS", "Plan", "Refused", "Runtimes", "price_table", "prompt", "work_files"]

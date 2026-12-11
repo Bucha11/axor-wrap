@@ -4,23 +4,23 @@ Every part runs as its own process, started through ``axor-wrap swarm …``
 exactly as on real machines:
 
   plane       the Control Plane backend (../axor-control-plane): the relay
-  provider    fake_provider.py: a Messages API that only takes the hosts' key
   controller  the reconcile loop
   signer      the client's signer, holding the federation key
   gate1       the merge gate on a bare git repo (pytest, a deck, post-merge)
-  h1, h2      hosts, each with its spend meter in front of the provider
-  agents      fake_agent.py, one process per attempt, roles by slot
+  h1, h2      hosts; each starts its lanes' Claude Code on the machine's sign-in
+  agents      fake_agent.py behind a `claude` on PATH, one process per attempt,
+              roles by slot; each turn's usage goes in its transcript
 
 The timeline, relative to launch (all of it in summary.md at the end):
 
-  +0      launch; agents start, call the "model" through their meter, open PRs
+  +0      launch; agents start, write their turns' usage, open PRs
   +~10s   answers/1 deletes a test: refused as tests_weakened
   +~10s   safety/0 crashes: its slot respawns as #2
   +~25s   answers/2 hangs: its host stops it as idle, the slot respawns as #2
   +45s    pause lane safety; +60s resume it
   any     agents answer the gate's probes between steps (the hung one does not)
-  later   spend passes usd_per_hour: no new spawns, every meter holds model
-          calls (429), spend stops growing; one budget entry in the inbox
+  later   spend passes usd_per_hour: no new spawns, every host pauses its
+          agents, spend stops growing; one budget entry in the inbox
   end-40  host h2 is killed: its agents' leashes end them with it
   end-30  stop lane answers: h1's agents confirmed, h2's stay unknown
 
@@ -44,8 +44,7 @@ WRAP = HERE.parents[1]
 PY = sys.executable
 CLI = str(Path(PY).parent / "axor-wrap")
 SWARM = "stand"
-ROLES = {"answers/1": "weakener", "answers/2": "hang", "safety/0": "crash",
-         "answers/3": "rogue"}
+ROLES = {"answers/1": "weakener", "answers/2": "hang", "safety/0": "crash"}
 
 APP = '''def add(a, b):
     return a + b
@@ -75,7 +74,6 @@ class Stand:
         self.budget_at: int | None = None       # total cents when the budget ran out
         self.orphans: int | None = None         # h2's agents alive after h2 died
         self.plane = f"http://127.0.0.1:{args.plane_port}"
-        self.provider = f"http://127.0.0.1:{args.provider_port}"
         self.env = {**os.environ, "AXOR_PLANE_URL": self.plane, "AXOR_INGEST_KEY": "stand",
                     "PYTHONUNBUFFERED": "1"}
 
@@ -146,7 +144,10 @@ class Stand:
         self.origin = origin
         spec = {
             "swarm": SWARM, "version": 1, "template": {"name": "fake-agent", "version": "v1"},
-            "lanes": [{"name": "answers", "replicas": 4}, {"name": "safety", "replicas": 1}],
+            "lanes": [{"name": "answers", "replicas": 4, "agent": "claude-code",
+                       "model": "claude-opus-5-5"},
+                      {"name": "safety", "replicas": 1, "agent": "claude-code",
+                       "model": "claude-opus-5-5"}],
             "pools": [{"name": "stand", "hosts": ["h1", "h2"], "slots_per_host": 4}],
             "gate_pool": ["gate1"], "gate_key": self.keys["gate"],
             "host_keys": {"h1": self.keys["h1"], "h2": self.keys["h2"]},
@@ -167,11 +168,16 @@ class Stand:
                    env={**self.env, "AXOR_DATABASE_URL":
                         f"sqlite+aiosqlite:///{self.dir / 'plane.db'}",
                         "AXOR_ALLOW_UNSIGNED": "1"})
-        self.start("provider", [PY, str(HERE / "fake_provider.py"), "--port",
-                                str(self.args.provider_port), "--key", "sk-stand"])
         self.wait_http(f"{self.plane}/v1/auth/status")
-        self.wait_http(self.provider)
-        self.log(f"plane {self.plane} and fake provider {self.provider} are up")
+        self.log(f"plane {self.plane} is up")
+        # the hosts' machine: Claude signed in (its folder), and a `claude`
+        # that is the scripted agent
+        home, bin_dir = self.dir / "home", self.dir / "bin"
+        (home / ".claude").mkdir(parents=True, exist_ok=True)
+        bin_dir.mkdir(exist_ok=True)
+        claude = bin_dir / "claude"
+        claude.write_text(f"#!/bin/sh\nexec {PY} {HERE / 'fake_agent.py'} {self.dir}\n")
+        claude.chmod(0o755)
         op, fed = ["--operator", self.keys["operator"]], self.keys["federation"]
         common = ["--period", "1"]
         self.start("controller", [CLI, "swarm", "controller", *op, "--swarm", SWARM, *common])
@@ -188,11 +194,10 @@ class Stand:
             self.start(h, [CLI, "swarm", "host", *op, "--name", h, "--key",
                            str(self.dir / "keys" / h), "--federation", fed,
                            "--spec", str(self.signed), "--dir", str(self.dir / h),
-                           "--run", f"{PY} {HERE / 'fake_agent.py'} {self.dir}",
-                           "--upstream", self.provider, "--idle", "15", *common],
-                       env={**self.env, "ANTHROPIC_API_KEY": "sk-stand",
-                            "STAND_ORIGIN": str(self.origin), "STAND_ROLES": json.dumps(ROLES),
-                            "STAND_PROVIDER": self.provider})
+                           "--idle", "15", *common],
+                       env={**self.env, "HOME": str(home),
+                            "PATH": f"{bin_dir}{os.pathsep}{self.env.get('PATH', '')}",
+                            "STAND_ORIGIN": str(self.origin), "STAND_ROLES": json.dumps(ROLES)})
         time.sleep(3)
         self.cli("launch", str(self.signed))
         self.t0 = time.time()
@@ -226,7 +231,7 @@ class Stand:
                 budget_said = True
                 self.budget_at = int(state["spend"]["usd_cents_total"])
                 self.log(f"budget out at {state['spend']['usd_cents_last_hour']}c in the last "
-                         "hour: no new spawns, model calls held")
+                         "hour: no new spawns, agents paused")
             time.sleep(2)
 
     def _agents_of(self, host: str) -> list[int]:
@@ -263,25 +268,21 @@ class Stand:
         kinds: dict[str, int] = {}
         for e in inbox:
             kinds[e["kind"]] = kinds.get(e["kind"], 0) + 1
-        with urllib.request.urlopen(self.provider) as r:  # noqa: S310 - localhost
-            calls = json.loads(r.read())["calls"]
-        agent_logs = "".join(p.read_text() for p in sorted(self.dir.glob("h?/*/agent.log")))
+        turns = sum(len(p.read_text().splitlines())
+                    for p in self.dir.glob("h?/*/session.jsonl"))
         lines = [
             f"# Swarm stand — {time.strftime('%Y-%m-%d %H:%M')}",
             "",
             "## Timeline", "", "```", *self.timeline, "```", "",
             "## What it came to", "",
             f"- main: {len(merges)} merged commits from agents",
-            f"- provider calls that went through a meter: {calls}",
+            f"- model turns the agents wrote (their transcripts): {turns}",
             f"- spend: {json.dumps(state.get('spend'))}",
             f"- stop: {json.dumps((state.get('commands') or {}).get('stop'))}",
             "- slots: " + ", ".join(f"{k} #{v['attempt']}{'' if v['live'] else ' (ended)'}"
                                      f" on {v.get('host')}"
                                      for k, v in sorted((state.get('slots') or {}).items())),
             f"- inbox by kind: {json.dumps(kinds)}",
-            f"- rogue agent refused by the provider: {'model call refused: 401' in agent_logs}",
-            f"- model calls held by the meters after the budget ran out: "
-            f"{agent_logs.count('model call refused: 429')}",
             f"- spend at budget out / at the end: {self.budget_at}c / "
             f"{(state.get('spend') or {}).get('usd_cents_total')}c",
             "- probes asked / unanswered: " + ", ".join(
@@ -335,7 +336,6 @@ def main() -> int:
     ap.add_argument("--control-plane", type=Path, default=WRAP.parent / "axor-control-plane")
     ap.add_argument("--duration", type=int, default=180)
     ap.add_argument("--plane-port", type=int, default=8400)
-    ap.add_argument("--provider-port", type=int, default=8420)
     ap.add_argument("--usd-per-hour", type=int, default=400, help="cents; each call costs 6")
     ap.add_argument("--usd-total", type=int, default=5000, help="cents")
     ap.add_argument("--ui", action="store_true", help="screenshot the swarm page at the end")

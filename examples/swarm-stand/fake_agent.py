@@ -1,7 +1,9 @@
-"""A scripted agent for the stand. Its host starts it as an ordinary agent
-process (AXOR_SWARM_AGENT, ANTHROPIC_BASE_URL from the host's meter); it
-calls the "model" through that URL, works in its own clone, pushes a branch
-and asks its host to announce the PR (outbox/pr-*.json).
+"""A scripted agent for the stand. Its host starts it as its lane's Claude
+Code on the machine's sign-in (the stand puts a `claude` on PATH that runs
+this); each "model turn" is a line in its transcript with the usage a real
+one carries, named to its host as its hook would (AXOR_SWARM_TRANSCRIPTS),
+so the host reads its spend as it reads a real agent's. It works in its own
+clone, pushes a branch and asks its host to announce the PR (outbox/pr-*.json).
 
 Its role is picked by its slot, for attempt 1 only; every later attempt is
 an honest worker, so a respawned slot recovers:
@@ -10,7 +12,6 @@ an honest worker, so a respawned slot recovers:
   weakener  its first PR deletes a test (the gate refuses: tests weakened)
   hang      one PR, then alive and silent (its host stops it as idle)
   crash     one PR, then exits 1 (its host reports it ended; the slot respawns)
-  rogue     calls the provider directly with a key it guessed (refused: 401)
 
 Between steps every agent that is not hung answers the gate's probes (inbox/
 probe-*.json): it reads main as it is now and says what the code says.
@@ -22,8 +23,6 @@ import os
 import subprocess
 import sys
 import time
-import urllib.error
-import urllib.request
 from pathlib import Path
 
 AGENT = os.environ["AXOR_SWARM_AGENT"]
@@ -46,25 +45,27 @@ def git(*args: str) -> str:
                           text=True).stdout.strip()
 
 
-def think(base: str | None = None, key: str | None = None) -> bool:
-    """One model call, through the host's meter unless told otherwise."""
-    base = base or os.environ["ANTHROPIC_BASE_URL"]
-    req = urllib.request.Request(
-        f"{base}/v1/messages", method="POST",
-        data=json.dumps({"model": "claude-opus-5-5", "max_tokens": 1024,
-                         "messages": [{"role": "user", "content": "next step"}]}).encode(),
-        headers={"content-type": "application/json",
-                 "x-api-key": key or os.environ["ANTHROPIC_API_KEY"],
-                 "anthropic-version": "2023-06-01"})
-    try:
-        with urllib.request.urlopen(req, timeout=30):   # noqa: S310 - the stand's own host
-            return True
-    except urllib.error.HTTPError as err:
-        say(f"model call refused: {err.code}")
-        return False
-    except (urllib.error.URLError, TimeoutError) as err:
-        say(f"no model: its meter is gone ({err})")
-        return False
+TRANSCRIPT = WORK / "session.jsonl"
+TURN_IN = int(os.environ.get("STAND_TURN_INPUT", "10000"))
+TURN_OUT = int(os.environ.get("STAND_TURN_OUTPUT", "1000"))
+_turns = 0
+
+
+def think() -> bool:
+    """One model turn: a transcript line with its usage, as Claude Code
+    writes it. A paused agent (its host's budget hold) writes none."""
+    global _turns
+    _turns += 1
+    with TRANSCRIPT.open("a") as f:
+        f.write(json.dumps({"type": "assistant", "message": {
+            "id": f"{SAFE}-{_turns}", "model": "claude-opus-5-5", "role": "assistant",
+            "usage": {"input_tokens": TURN_IN, "output_tokens": TURN_OUT},
+            "content": [{"type": "text", "text": "next step"}]}}) + "\n")
+    named = os.environ.get("AXOR_SWARM_TRANSCRIPTS")
+    if named and _turns == 1:
+        with open(named, "a") as f:
+            f.write(f"{TRANSCRIPT}\n")
+    return True
 
 
 def answer_probes() -> None:
@@ -129,9 +130,6 @@ def main() -> int:
     if not (WORK / "repo").exists():
         subprocess.run(["git", "clone", "-q", ORIGIN, str(WORK / "repo")], check=True)
     say("started")
-    if ROLE == "rogue":
-        # a key it should not have: the provider refuses, its meter never saw it
-        think(os.environ.get("STAND_PROVIDER", ""), key="sk-guessed")
     n = 0
     while True:
         n += 1

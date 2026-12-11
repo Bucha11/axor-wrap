@@ -35,7 +35,7 @@ class ProcessLauncher:
         # what each agent's environment starts from: a machine's host runs
         # beside its other jobs, which set their own variables on os.environ
         self.base_env = base_env
-        # per agent (the host's spend meter): a None value removes the variable
+        # per agent: a None value removes the variable
         self.env_for = env_for
         # each agent on a leash (axor_wrap.swarm.leash): it ends with this host
         self.leash = leash
@@ -71,7 +71,9 @@ class ProcessLauncher:
                # where its host keeps the gate's P5 levels, a sentinel snapshot
                "AXOR_SWARM_REPUTATION": str(work / "reputation"),
                # each call its hook saw, for sentinel's exfiltration predicates
-               "AXOR_SWARM_SESSIONS": str(work / "sessions.jsonl")}
+               "AXOR_SWARM_SESSIONS": str(work / "sessions.jsonl"),
+               # its hook names its transcript here: what it spent (axor_wrap.swarm.spend)
+               "AXOR_SWARM_TRANSCRIPTS": str(work / "transcripts.txt")}
         if self.leash:
             argv = [sys.executable, "-I", "-m", "axor_wrap.swarm.leash", str(os.getpid()),
                     "--", *argv]
@@ -112,6 +114,13 @@ class ProcessLauncher:
 
     def pause(self, agent: str) -> None:
         self._signal(agent, signal.SIGSTOP)
+        p = self._procs.get(agent)
+        if self.leash and p is not None and p.poll() is None:
+            # the leash itself keeps watching: a paused agent still ends with its host
+            try:
+                os.kill(p.pid, signal.SIGCONT)
+            except ProcessLookupError:
+                pass
 
     def resume(self, agent: str) -> None:
         self._signal(agent, signal.SIGCONT)

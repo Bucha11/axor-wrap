@@ -12,7 +12,6 @@ from __future__ import annotations
 
 import json
 import subprocess
-import urllib.error
 from pathlib import Path
 
 import pytest
@@ -365,50 +364,56 @@ def test_agent_opening_more_prs_than_open_prs_per_agent_gets_the_extra_one_refus
     assert "e.flag" in world.main()
 
 
-def test_spend_metered_over_usd_per_hour_stops_new_spawns_and_tells_the_operator(
+def _transcript(path: Path, model: str, usage: dict, msg_id: str = "m1") -> None:
+    """One assistant message in a Claude Code transcript, as it writes them."""
+    with path.open("a") as f:
+        f.write(json.dumps({"type": "assistant", "message": {
+            "id": msg_id, "model": model, "role": "assistant", "usage": usage,
+            "content": [{"type": "text", "text": "ok"}]}}) + "\n")
+
+
+def test_spend_read_from_transcripts_over_usd_per_hour_stops_spawns_and_pauses_agents(
         tmp_path: Path) -> None:
-    # the source: the host's meter, a proxy holding the provider key, prices
-    # what the provider returns; the agent only gets the proxy's URL
-    from axor_wrap.swarm.meter import Meter
+    # the source: each agent's own transcript (its hook names it), priced from
+    # the plane's catalog — on a subscription, at the API's list price
+    from axor_wrap.swarm.spend import Prices, SpendBook, note_transcript
 
-    from tests.test_swarm_meter import Provider, _call
-
-    provider = Provider()                    # 1M in + 100k out on Opus 5.5: 600 cents a call
-    meter = Meter(provider.url, "sk-host-only")
-    try:
-        sw = Swarm(usd_per_hour=500)
-        clock = {"now": 0}
-        meter.clock = lambda: clock["now"]
-        for host in sw.hosts.values():
-            host.spend, host.tokens, host.hold = meter.usd_cents, meter.tokens, meter.hold
-        sw.round(0)
-        env = meter.env("answers/0#1")
-        _call(env)                           # the fake agent's one model call
-        sw.round(5)
-        _command(sw.plane, {"command": "recycle", "selector": {"slot": "safety/0"}})
-        for t in (6, 7, 8):
-            sw.round(t)
-        assert [e["slot"] for e in _slot_events(sw, "slot_recycle")] == [0]
-        assert not [e for e in _slot_events(sw, "slot_spawn") if e["attempt"] == 2]
-        [budget] = [e for e in _sw_inbox(sw) if e["kind"] == "budget"]
-        assert budget["spent_last_hour"] == 600 and budget["usd_per_hour"] == 500
-        assert sw.plane.reports[-1]["spend"]["budget_out"] is True
-        assert sw.plane.reports[-1]["lanes"]["answers"]["tokens"] == 1_100_000
-        # agents already running cannot spend on: every meter holds model calls
-        clock["now"] = 9
-        with pytest.raises(urllib.error.HTTPError) as err:
-            _call(env)
-        assert err.value.code == 429 and len(provider.seen) == 1
-        assert meter.usd_cents("answers/0#1") == 600
-        for t in range(3700, 3720, 5):       # an hour on, the rate is under again
-            sw.round(t)
-        assert [e for e in _slot_events(sw, "slot_spawn") if e["attempt"] == 2]
-        clock["now"] = 3800                  # the holds were not renewed: they lapsed
-        _call(env)
-        assert len(provider.seen) == 2
-    finally:
-        meter.close()
-        provider.server.shutdown()
+    book = SpendBook(Prices({("anthropic", "claude-opus-5-5"): (4.0, 20.0, 5.0, 0.2)}))
+    sw = Swarm(usd_per_hour=500)
+    for host in sw.hosts.values():
+        host.spend, host.tokens = book.cents, book.tokens
+    sw.round(0)
+    work = tmp_path / "answers_0-1"
+    work.mkdir()
+    book.track("answers/0#1", work, "claude-code", "anthropic")
+    transcript = tmp_path / "session.jsonl"
+    # 1M in + 100k out on Opus 5.5: 600 cents
+    _transcript(transcript, "claude-opus-5-5", {"input_tokens": 1_000_000,
+                                                "output_tokens": 100_000})
+    env = {"AXOR_SWARM_TRANSCRIPTS": str(work / "transcripts.txt")}
+    note_transcript(str(transcript), env)
+    note_transcript(str(transcript), env)                  # named once
+    assert (work / "transcripts.txt").read_text().splitlines() == [str(transcript)]
+    sw.round(5)
+    _command(sw.plane, {"command": "recycle", "selector": {"slot": "safety/0"}})
+    for t in (6, 7, 8):
+        sw.round(t)
+    assert [e["slot"] for e in _slot_events(sw, "slot_recycle")] == [0]
+    assert not [e for e in _slot_events(sw, "slot_spawn") if e["attempt"] == 2]
+    [budget] = [e for e in _sw_inbox(sw) if e["kind"] == "budget"]
+    assert budget["spent_last_hour"] == 600 and budget["usd_per_hour"] == 500
+    assert "paused" in budget["action"]
+    assert sw.plane.reports[-1]["spend"]["budget_out"] is True
+    assert sw.plane.reports[-1]["lanes"]["answers"]["tokens"] == 1_100_000
+    # agents already running spend no more: every host pauses its own
+    running = {a for host in sw.hosts.values() for a in host.launcher.running}
+    paused = {a for host in sw.hosts.values() for a in host.launcher.paused}
+    assert running and running <= paused
+    for t in range(3700, 3720, 5):       # an hour on, the rate is under again
+        sw.round(t)
+    assert [e for e in _slot_events(sw, "slot_spawn") if e["attempt"] == 2]
+    sw.round(3800)                       # the holds were not renewed: they lapsed
+    assert not {a for host in sw.hosts.values() for a in host.launcher.paused}
 
 
 def test_resume_lifting_quarantine_of_a_paused_agent_lets_it_open_prs_again(
@@ -499,6 +504,6 @@ def test_host_cli_takes_the_swarm_id_from_its_signed_spec(tmp_path: Path, monkey
     monkeypatch.setattr(swarm_cli, "_relay", relay)
     with pytest.raises(SystemExit):
         main(["swarm", "host", "--name", "h1", "--federation", "00" * 32, "--operator",
-              OP_PUB, "--spec", str(spec), "--no-meter", "--dir", str(tmp_path),
+              OP_PUB, "--spec", str(spec), "--dir", str(tmp_path),
               "--run", "true"])
     assert asked == ["bot"]

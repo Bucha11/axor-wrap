@@ -36,14 +36,6 @@ def add_parser(sub: argparse._SubParsersAction) -> None:
     p.add_argument("--name", help="host: this machine's name in the spec's pools")
     p.add_argument("--dir", type=Path, default=Path.cwd() / ".axor-swarm")
     p.add_argument("--period", type=float, default=10.0)
-    p.add_argument("--upstream", default="https://api.anthropic.com",
-                   help="host: the provider its spend meter forwards agents' calls to")
-    p.add_argument("--prices", type=Path,
-                   help="host: the meter's price table, {model: [in, out, cache write, "
-                        "cache read]} in USD per 1M tokens (default: list prices)")
-    p.add_argument("--no-meter", action="store_true",
-                   help="host: run without the spend meter — the spec's usd limits are "
-                        "then not enforced for this host's agents")
     p.add_argument("--idle", type=int, default=900,
                    help="host: stop an agent that wrote nothing for this many seconds (0: off)")
     g = p.add_argument_group("gate")
@@ -209,27 +201,23 @@ def main(args: argparse.Namespace) -> int:  # noqa: PLR0911, PLR0912 - one branc
         if not swarm:
             print("error: host --swarm <id> or --spec <signed spec>", file=sys.stderr)
             return 2
-        api_key = os.environ.get("ANTHROPIC_API_KEY", "")
-        if not args.no_meter and command and not api_key:
-            print("error: the spend meter needs the provider key in ANTHROPIC_API_KEY "
-                  "on the host for agents started with --run (or --no-meter, and the "
-                  "spec's usd limits are not enforced)", file=sys.stderr)
-            return 2
-        if args.no_meter:
-            print("axor swarm host: --no-meter — spend is not metered here", file=sys.stderr)
-        from axor_wrap.swarm.meter import load_prices
+        if command:
+            print("axor swarm host: agents started with --run report no spend here — "
+                  "the spec's usd limits count only lanes that name their agent",
+                  file=sys.stderr)
+        from axor_wrap.remote import accounts as accounts_mod
 
         relay = _relay(swarm)
         cfg = HostConfig(name=args.name, federation=args.federation, dir=args.dir,
-                         command=command, meter=not args.no_meter, upstream=args.upstream,
-                         prices=load_prices(args.prices) if args.prices else None,
-                         anthropic_key=api_key,
-                         openai_key=os.environ.get("OPENAI_API_KEY", ""), idle=args.idle, origin=args.origin or "",
+                         command=command, idle=args.idle, origin=args.origin or "",
                          salt=env_salt())
-        svc, _meter = build_host(relay, cfg, trust, spec,
+        # this machine's own sign-ins: each lane's agent runs on its subscription
+        svc, _spent = build_host(relay, cfg, trust, spec,
                                  key=_signer(args.key) if args.key else None,
                                  pubkey=_pub(args.key) if args.key else "",
-                                 price_of=catalog_prices(relay.http))
+                                 prices=catalog_prices(relay.http),
+                                 signins=accounts_mod.detect,
+                                 env_of=accounts_mod.spawn_env)
         run(svc.step, args.period)
     return 0
 

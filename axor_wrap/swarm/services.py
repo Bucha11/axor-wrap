@@ -92,12 +92,12 @@ class ControllerService:
         self._tokens: dict[str, list] = {}   # agent -> [lane, template, tokens]
         self._lane_merges: dict[str, int] = {}
         self._lane_stats: dict[str, dict] = {}
-        # spend (M9/M13): each host meters its agents and reports cumulative
-        # cents per agent; the controller keeps the deltas for the last hour
+        # spend (M9/M13): each host reads its agents' transcripts and reports
+        # cumulative cents per agent; the controller keeps the deltas for the last hour
         self._usd: dict[str, int] = {}                  # agent -> cents so far
         self._usd_ledger: list[tuple[int, int]] = []    # (when, cents added)
         self._budget_out = False
-        self.budget_hold = 30           # seconds a hold lasts on a host's meter, renewed
+        self.budget_hold = 30           # seconds a host keeps its agents paused, renewed
         self._levels: dict[str, str] = {}               # agent -> level last reported
         # M5: who a stop reached — an agent's host confirms it ended; an agent
         # whose host says nothing stays unknown (never assumed stopped)
@@ -348,11 +348,11 @@ class ControllerService:
             self._inbox.append({"kind": "budget", "spent_total": total,
                                 "usd_total": spec.usd_total, "spent_last_hour": last_hour,
                                 "usd_per_hour": per_hour,
-                                "action": "no new spawns and no model calls until spend "
+                                "action": "no new spawns, and every agent paused until spend "
                                           "falls under the limits"})
         if out:
-            # every host's meter refuses model calls a while; renewed each tick,
-            # so it lapses by itself once spend falls (or a host misses one)
+            # every host pauses its agents a while; renewed each tick, so it
+            # lapses by itself once spend falls (or a host misses one)
             for host in spec.hosts():
                 try:
                     self.relay.send(f"host.{host}", {"kind": "budget_hold",
@@ -580,16 +580,16 @@ class HostService:
                  reads: ReadBook | None = None, sessions: SessionBook | None = None,
                  exfil_every: int = 10, idle_limit: int = 900,
                  spend: Callable[[str], int | None] | None = None,
-                 tokens: Callable[[str], int | None] | None = None,
-                 hold: Callable[[float], None] | None = None) -> None:
+                 tokens: Callable[[str], int | None] | None = None) -> None:
         self.relay, self.name, self.federation = relay, name, federation
         # an agent alive but writing nothing for this long is hung: stopped (0: off)
         self.idle_limit = idle_limit
-        # cents each agent spent at the provider, as the host's meter priced it
+        # cents each agent spent, read from its transcript (axor_wrap.swarm.spend)
         self.spend = spend
         self.tokens = tokens                 # and the tokens its calls used
-        # the meter's hold: while the swarm's budget is out, no model calls
-        self.hold = hold
+        # while the swarm's budget is out its agents are paused (kept, not
+        # stopped): the controller renews the hold each tick, so it lapses
+        self.hold_until = 0
         self.trust, self.launcher = trust, launcher
         # this host's key (pinned in the spec's host_keys): it signs what its
         # agents announce — a PR, a review — with the labels it spawned them with
@@ -777,9 +777,8 @@ class HostService:
             return
         if kind == "budget_hold":
             # narrowing, like stop_agent: anyone may ask that nothing be spent
-            if self.hold is not None:
-                seconds = min(max(int(msg.get("seconds") or 0), 0), 600)
-                self.hold(now + seconds)
+            seconds = min(max(int(msg.get("seconds") or 0), 0), 600)
+            self.hold_until = max(self.hold_until, now + seconds)
             return
         if kind == "stop_agent":
             self._end(str(msg.get("agent")), str(msg.get("reason", "stopped")))
@@ -824,7 +823,7 @@ class HostService:
         if not self.idle_limit:
             return False
         mark = _progress(work)
-        if held["paused"] or mark != held.get("progress"):
+        if held["paused"] or held.get("held") or mark != held.get("progress"):
             held["progress"], held["progress_at"] = mark, now
             return False
         return now - held.get("progress_at", now) > self.idle_limit
@@ -850,7 +849,8 @@ class HostService:
                 # pause stays until a plain resume
                 held["quarantined"] = False
             elif name == "resume" and held["paused"]:
-                self.launcher.resume(agent)
+                if not held.get("held"):          # the budget's hold outlasts it
+                    self.launcher.resume(agent)
                 held["paused"] = False
             elif name in ("stop", "recycle", "drain"):
                 self._end(agent, str(name))
@@ -870,6 +870,7 @@ class HostService:
             self._take(msg, now)
         for msg in commands:
             self._command(msg.get("signed") or {})
+        self._hold(now)
         beats = {}
         for agent, held in self.agents.items():
             if held.get("ended"):
@@ -893,7 +894,8 @@ class HostService:
             elif not self.launcher.alive(agent):
                 held["ended"] = "exited"
             beats[agent] = {"finished": bool(held.get("ended")),
-                            "level": "PAUSED" if held["paused"] else "NORMAL"}
+                            "level": "PAUSED" if held["paused"] or held.get("held")
+                            else "NORMAL"}
             cents = self.spend(agent) if self.spend is not None else None
             if cents is not None:
                 beats[agent]["usd_cents"] = cents
@@ -908,6 +910,22 @@ class HostService:
                                            "agents": beats})
         except Exception:  # noqa: BLE001 - the next beat carries the same
             pass
+
+    def _hold(self, now: int) -> None:
+        """Pause every agent while the budget is out; resume the ones it
+        paused once the hold lapses (an operator's own pause stays)."""
+        out = now < self.hold_until
+        for agent, held in self.agents.items():
+            if held.get("ended") or held.get("refused"):
+                continue
+            if out and not held.get("held"):
+                if not held["paused"]:
+                    self.launcher.pause(agent)
+                held["held"] = True
+            elif not out and held.get("held"):
+                held["held"] = False
+                if not held["paused"]:
+                    self.launcher.resume(agent)
 
     def _exfil(self) -> None:
         """Fold its agents' sessions; when the non-clean picture changed, sign

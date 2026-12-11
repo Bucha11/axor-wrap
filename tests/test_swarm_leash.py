@@ -9,6 +9,8 @@ import textwrap
 import time
 from pathlib import Path
 
+import pytest
+
 HOST = textwrap.dedent("""
     import sys, time
     from pathlib import Path
@@ -19,6 +21,12 @@ HOST = textwrap.dedent("""
              "open('pids', 'w').write(f'{os.getpid()} {c.pid}'); time.sleep(600)")
     lau = ProcessLauncher([sys.executable, "-c", agent], Path(sys.argv[1]))
     lau.start("answers/0#1", {"lane": "answers"}, "v1")
+    if len(sys.argv) > 2:
+        # paused (an operator's pause, the budget's hold) before its host dies
+        while not (Path(sys.argv[1]) / "answers_0-1" / "pids").exists():
+            time.sleep(0.05)
+        time.sleep(0.2)
+        lau.pause("answers/0#1")
     print("started", flush=True)
     time.sleep(600)
 """)
@@ -46,8 +54,11 @@ def _wait(cond, timeout: float = 15.0) -> bool:
     return False
 
 
-def test_a_killed_host_takes_its_agents_and_their_children_with_it(tmp_path: Path) -> None:
-    host = subprocess.Popen([sys.executable, "-c", HOST, str(tmp_path)],
+@pytest.mark.parametrize("paused", [False, True])
+def test_a_killed_host_takes_its_agents_and_their_children_with_it(
+        tmp_path: Path, paused: bool) -> None:
+    host = subprocess.Popen([sys.executable, "-c", HOST, str(tmp_path),
+                             *(["paused"] if paused else [])],
                             stdout=subprocess.PIPE, text=True)
     try:
         assert host.stdout is not None and host.stdout.readline().strip() == "started"

@@ -94,6 +94,19 @@ def origin_of(repo: Path) -> str:
     return url
 
 
+def _env_of(account: dict, agent: str, machine: str, private: Callable[[], Any]) -> dict:
+    """What a session of ``account`` starts with (``accounts.spawn_env``): a
+    provider account's key opened with this machine's key, in memory."""
+    if account.get("provider"):
+        from axor_wrap.remote import providers
+
+        key = providers.open_key(account, machine, private())
+        return providers.env_for(account, key, agent)
+    from axor_wrap.remote import accounts
+
+    return accounts.spawn_env(account, agent)
+
+
 def run_swarm_host(job: dict, root: Path, *, http: Callable[[str, str, dict | None], dict],
                    machine: str, private: Callable[[], Any],
                    cancelled: Callable[[], bool], beat: Callable[[str], Any] = lambda _s: None,
@@ -140,15 +153,17 @@ def run_swarm_host(job: dict, root: Path, *, http: Callable[[str, str, dict | No
 
     cfg = HostConfig(name=machine, federation=federation,
                      dir=registry.base_dir() / "swarms" / swarm,
-                     anthropic_key=env.get("ANTHROPIC_API_KEY", ""),
-                     openai_key=env.get("OPENAI_API_KEY", ""),
                      idle=int(spec_in.get("idle") or 900), origin=origin,
                      salt=env_salt(env), base_env=env)
+    from axor_wrap.remote import accounts as accounts_mod
+
     plane = providers.PLANE
-    svc, meter = build_host(
-        relay, cfg, trust, spec, key=signer, pubkey=pub, accounts=plane.accounts,
-        open_key=lambda a: providers.open_key(a, machine, private()),
-        refuse=plane.refuse, price_of=catalog_prices(http))
+    # the machine's own sign-ins (the agents' folders, as its sessions start)
+    # and its provider accounts, each key opened as its agent starts
+    svc, spent = build_host(
+        relay, cfg, trust, spec, key=signer, pubkey=pub, prices=catalog_prices(http),
+        signins=lambda: accounts_mod.detect(env=env), accounts=plane.accounts,
+        env_of=lambda a, agent: _env_of(a, agent, machine, private), refuse=plane.refuse)
     on_note(f"host of swarm {swarm} v{spec.version} as {machine} · agents push to {origin}")
     last_beat = 0.0
     try:
@@ -166,9 +181,10 @@ def run_swarm_host(job: dict, root: Path, *, http: Callable[[str, str, dict | No
     finally:
         for agent in svc.live():
             svc._end(agent, "host job ended")
-        if meter is not None:
-            meter.close()
-    return {"swarm": swarm, "host": machine, "agents": len(svc.agents)}
+    cents = [spent.cents(a) or 0 for a in svc.agents]
+    tokens = [spent.tokens(a) or 0 for a in svc.agents]
+    return {"swarm": swarm, "host": machine, "agents": len(svc.agents),
+            "usd_cents": sum(cents), "tokens": sum(tokens)}
 
 
 __all__ = ["KEY_FILE", "SwarmJobError", "origin_of", "public_key", "run_swarm_host", "swarm_key"]

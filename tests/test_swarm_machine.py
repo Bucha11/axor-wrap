@@ -11,114 +11,98 @@ from pathlib import Path
 
 import pytest
 
-from axor_wrap.swarm.meter import Meter
 from axor_wrap.swarm.runtime import Refused, Runtimes, price_table, prompt
+from axor_wrap.swarm.spend import Prices
 
 from tests.test_swarm_services import FED_PUB, OP_PUB, Swarm, _spec
 
 QWEN = {"id": "claude-code:provider-qwen-ab12", "agent": "claude-code",
         "agents": ["claude-code", "qwen-code"], "provider": "qwen", "endpoint": "coding",
         "state": "ready", "name": "qwen work"}
+CLAUDE = {"id": "claude-code:.claude", "agent": "claude-code", "name": "personal",
+          "standard": True, "dir": "/home/u/.claude"}
+CLAUDE_WORK = {"id": "claude-code:.claude-work", "agent": "claude-code", "name": "work",
+               "standard": False, "dir": "/home/u/.claude-work"}
+CODEX = {"id": "codex:.codex", "agent": "codex", "name": "personal", "standard": True,
+         "dir": "/home/u/.codex"}
 ROW = (1.0, 4.0, 1.25, 0.1)
+PRICES = Prices({("qwen", "qwen3.7-plus"): ROW, ("anthropic", "claude-opus-5-5"): ROW,
+                 ("openai", "gpt-6-codex"): ROW})
 
 
-@pytest.fixture
-def meter():
-    m = Meter("http://127.0.0.1:9", "")
-    yield m
-    m.close()
+def _env_of(account: dict, agent: str) -> dict:
+    if account.get("provider"):          # the key opened in memory, as spawn_env does
+        return {"ANTHROPIC_BASE_URL": "https://qwen.example/apps/anthropic",
+                "ANTHROPIC_AUTH_TOKEN": "sk-qwen-opened", "ANTHROPIC_MODEL": "qwen3.7-plus"}
+    return {} if account.get("standard") else {"CLAUDE_CONFIG_DIR": account["dir"]}
 
 
-def _runtimes(meter: Meter, **over) -> Runtimes:
-    kw = dict(meter=meter, accounts=lambda: [QWEN], open_key=lambda _a: "sk-qwen-secret",
-              price_of=lambda p, m: ROW if (p, m) in (("qwen", "qwen3.7-plus"),
-                                                       ("anthropic", "claude-opus-5-5")) else None,
+def _runtimes(**over) -> Runtimes:
+    kw = dict(prices=PRICES, signins=lambda: [CLAUDE_WORK, CLAUDE, CODEX],
+              accounts=lambda: [QWEN], env_of=_env_of,
               focus=lambda lane: f"focus of {lane}", origin="git@example:repo.git")
     kw.update(over)
     return Runtimes(**kw)
 
 
-def test_a_lane_on_a_provider_account_runs_claude_code_behind_the_meter(meter) -> None:
-    plan = _runtimes(meter).plan("answers/0#1", {"lane": "answers", "agent": "claude-code",
-                                                 "provider": "qwen", "model": "qwen3.7-plus"})
+def test_a_lane_with_no_provider_runs_on_the_machines_own_sign_in() -> None:
+    plan = _runtimes().plan("answers/0#1", {"lane": "answers", "agent": "claude-code",
+                                            "model": "claude-opus-5-5"})
     assert plan.argv[:2] == ["claude", "-p"]
-    assert plan.argv[plan.argv.index("--model") + 1] == "qwen3.7-plus"
+    assert plan.argv[plan.argv.index("--model") + 1] == "claude-opus-5-5"
+    assert "--settings" in plan.argv                      # the axor hooks: the sidecar sees it
     assert "focus of answers" in plan.argv[2] and "outbox/pr-answers-0-1-<n>.json" in plan.argv[2]
-    assert plan.env["ANTHROPIC_BASE_URL"].startswith(meter.url + "/")
-    assert plan.env["ANTHROPIC_SMALL_FAST_MODEL"] == "qwen3.7-plus"
-    # the key never reaches the agent: only the meter's route holds it
-    assert "sk-qwen-secret" not in json.dumps(plan.env) + " ".join(plan.argv)
-    assert plan.route is not None and plan.route.key == "sk-qwen-secret"
-    assert plan.route.upstream == "https://coding-intl.dashscope.aliyuncs.com/apps/anthropic"
-    assert plan.route.auth == "bearer" and plan.route.price == ROW
+    # its own folder: the subscription its person signed in with, nothing set
+    assert plan.env == {}
+    assert (plan.agent, plan.provider, plan.model) == ("claude-code", "anthropic",
+                                                       "claude-opus-5-5")
+    # anthropic named: the same sign-in
+    named = _runtimes().plan("answers/0#1", {"lane": "answers", "agent": "claude-code",
+                                             "provider": "anthropic"})
+    assert named.env == {} and named.provider == "anthropic"
 
 
-def test_qwen_code_runs_on_the_accounts_openai_endpoint(meter) -> None:
-    plan = _runtimes(meter).plan("answers/0#1", {"lane": "answers", "agent": "qwen-code",
-                                                 "provider": "qwen", "model": "qwen3.7-plus"})
-    assert plan.argv[0] == "qwen" and plan.argv[1:3] == ["--auth-type", "openai"]
-    assert plan.env["OPENAI_BASE_URL"].startswith(meter.url + "/")
-    assert plan.env["OPENAI_MODEL"] == "qwen3.7-plus"
-    assert plan.route is not None and plan.route.style == "openai"
-    assert plan.route.upstream == "https://coding-intl.dashscope.aliyuncs.com/v1"
-    assert ".axor-qwen-defaults.json" in plan.files
+def test_a_lane_on_a_provider_runs_on_the_machines_account_for_it() -> None:
+    plan = _runtimes().plan("answers/0#1", {"lane": "answers", "agent": "claude-code",
+                                            "provider": "qwen"})
+    assert plan.env["ANTHROPIC_BASE_URL"] == "https://qwen.example/apps/anthropic"
+    assert (plan.provider, plan.model) == ("qwen", "qwen3.7-plus")   # the account's default
+    q = _runtimes().plan("answers/0#1", {"lane": "answers", "agent": "qwen-code",
+                                         "provider": "qwen", "model": "qwen3.7-plus"})
+    assert q.argv[0] == "qwen" and q.argv[1:3] == ["--auth-type", "openai"]
+    assert ".axor-qwen-defaults.json" in q.files
+
+
+def test_a_codex_lane_runs_on_its_chatgpt_sign_in_and_may_push() -> None:
+    plan = _runtimes().plan("answers/0#1", {"lane": "answers", "agent": "codex",
+                                            "model": "gpt-6-codex"})
+    assert plan.argv[:2] == ["codex", "exec"] and plan.env == {}
+    assert plan.argv[2:4] == ["-c", "sandbox_workspace_write.network_access=true"]
+    assert (plan.provider, plan.model) == ("openai", "gpt-6-codex")
 
 
 @pytest.mark.parametrize("labels, over, why", [
-    ({"agent": "claude-code", "provider": "deepseek", "model": "deepseek-flash"}, {},
-     "no DeepSeek account"),
-    ({"agent": "claude-code", "provider": "qwen", "model": "qwen9-ultra"}, {}, "no price"),
-    ({"agent": "codex", "model": "luna"}, {}, "OPENAI_API_KEY"),
-    ({"agent": "codex", "provider": "qwen", "model": "luna"}, {}, "OpenAI's API only"),
-    ({"agent": "codex"}, {"openai_key": "sk-o"}, "names its model"),
-    ({"agent": "codex", "model": "luna"}, {"openai_key": "sk-o"}, "no price for openai luna"),
-    ({"agent": "claude-code", "provider": "openai", "model": "gpt-6"}, {"openai_key": "sk-o"},
-     "openrouter account"),
-    ({"agent": "aider"}, {}, "cannot be metered"),
-    ({"agent": "claude-code", "provider": "anthropic", "model": "claude-opus-5-5"}, {},
-     "ANTHROPIC_API_KEY"),
+    ({"agent": "claude-code", "provider": "deepseek"}, {}, "no DeepSeek account"),
+    ({"agent": "qwen-code"}, {"accounts": list}, "qwen-code is not signed in"),
+    ({"agent": "codex"}, {"signins": lambda: [CLAUDE]}, "codex is not signed in"),
+    ({"agent": "claude-code"}, {"prices": Prices({})}, "prices nothing of anthropic"),
+    ({"agent": "aider"}, {}, "no agent 'aider'"),
     ({"agent": ""}, {}, "no agent command"),
 ])
 def test_what_a_host_cannot_run_as_its_lane_says_is_refused_in_words(
-        meter, labels: dict, over: dict, why: str) -> None:
+        labels: dict, over: dict, why: str) -> None:
     with pytest.raises(Refused, match=why):
-        _runtimes(meter, **over).plan("answers/0#1", {"lane": "answers", **labels})
+        _runtimes(**over).plan("answers/0#1", {"lane": "answers", **labels})
 
 
-def test_a_codex_lane_runs_on_openai_behind_the_meter_as_a_provider_of_its_own(meter) -> None:
-    from axor_wrap.swarm.meter import PLACEHOLDER_KEY
+def test_a_provider_the_team_turned_off_is_refused() -> None:
+    def refuse(account: dict, agent: str) -> None:
+        if account.get("provider") == "qwen":
+            raise ValueError("the team turned Qwen off")
 
-    rt = _runtimes(meter, openai_key="sk-openai-secret",
-                   price_of=lambda p, m: ROW if (p, m) == ("openai", "gpt-6-codex") else None)
-    plan = rt.plan("answers/0#1", {"lane": "answers", "agent": "codex", "model": "gpt-6-codex"})
-    assert plan.argv[:2] == ["codex", "exec"]
-    assert plan.argv[plan.argv.index("-m") + 1] == "gpt-6-codex"
-    flags = [plan.argv[i + 1] for i, a in enumerate(plan.argv) if a == "-c"]
-    assert 'model_provider="axor"' in flags and 'model_providers.axor.wire_api="responses"' in flags
-    assert 'model_providers.axor.env_key="AXOR_METER_KEY"' in flags
-    assert "sandbox_workspace_write.network_access=true" in flags     # it pushes its branch
-    url = json.loads(next(f for f in flags if f.startswith("model_providers.axor.base_url="))
-                     .split("=", 1)[1])
-    assert url.startswith(meter.url + "/") and not url.endswith("/v1")   # the upstream's is
-    assert plan.env["AXOR_METER_KEY"] == PLACEHOLDER_KEY and "AXOR_METER_URL" not in plan.env
-    assert plan.env["OPENAI_API_KEY"] is None and plan.env["CODEX_API_KEY"] is None
-    assert "sk-openai-secret" not in json.dumps(plan.env) + " ".join(plan.argv)
-    assert plan.route is not None and plan.route.style == "responses"
-    assert (plan.route.upstream, plan.route.key) == ("https://api.openai.com/v1",
-                                                     "sk-openai-secret")
-    # without a meter it talks to OpenAI itself, still by those flags
-    plan = _runtimes(None, openai_key="sk-o", price_of=lambda p, m: ROW).plan(
-        "answers/0#1", {"lane": "answers", "agent": "codex", "model": "gpt-6-codex"})
-    assert 'model_providers.axor.base_url="https://api.openai.com/v1"' in plan.argv
-    assert plan.env == {"AXOR_METER_KEY": "sk-o"}
-
-
-def test_an_anthropic_lane_uses_the_hosts_own_key_and_the_catalog_price(meter) -> None:
-    plan = _runtimes(meter, anthropic_key="sk-ant-host").plan(
-        "answers/0#1", {"lane": "answers", "agent": "claude-code", "provider": "anthropic",
-                        "model": "claude-opus-5-5"})
-    assert plan.route is not None and plan.route.key == "sk-ant-host"
-    assert plan.route.auth == "x-api-key" and plan.route.price == ROW
+    with pytest.raises(Refused, match="turned Qwen off"):
+        _runtimes(refuse=refuse).plan("a/0#1", {"lane": "a", "agent": "claude-code",
+                                                "provider": "qwen"})
 
 
 def test_the_catalog_is_read_as_prices_and_a_model_without_one_has_none() -> None:
@@ -166,8 +150,15 @@ def _fake_claude(bin_dir: Path) -> None:
     """`claude` that records how it was started and waits to be stopped."""
     bin_dir.mkdir()
     exe = bin_dir / "claude"
+    # what its hook would do: name its transcript, where its usage is written
+    line = json.dumps({"type": "assistant", "message": {
+        "id": "m1", "model": "claude-opus-5-5", "role": "assistant",
+        "usage": {"input_tokens": 1_000_000, "output_tokens": 100_000}}})
     exe.write_text("#!/bin/sh\n"
-                   "env | grep -E '^(ANTHROPIC_|AXOR_SWARM_AGENT)' | sort > started.env\n"
+                   "env | grep -E '^(ANTHROPIC_|AXOR_SWARM_AGENT|CLAUDE_CONFIG_DIR)' "
+                   "| sort > started.env\n"
+                   f"echo '{line}' > session.jsonl\n"
+                   "echo \"$PWD/session.jsonl\" >> \"$AXOR_SWARM_TRANSCRIPTS\"\n"
                    "echo \"$@\" > started.args\n"
                    "exec sleep 600\n")
     exe.chmod(exe.stat().st_mode | stat.S_IEXEC)
@@ -178,7 +169,10 @@ def test_a_machine_job_serves_as_the_swarms_host_until_it_is_cancelled(
     from axor_wrap.swarm.machine import SwarmJobError, run_swarm_host, swarm_key
 
     monkeypatch.setenv("AXOR_HOST_DIR", str(tmp_path / "host"))
-    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-machine")
+    # the machine's own Claude sign-in: its agents run on that subscription
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
+    (tmp_path / "home" / ".claude").mkdir(parents=True)
     _fake_claude(tmp_path / "bin")
     monkeypatch.setenv("PATH", f"{tmp_path / 'bin'}{os.pathsep}{os.environ['PATH']}")
     origin = tmp_path / "origin.git"
@@ -218,10 +212,13 @@ def test_a_machine_job_serves_as_the_swarms_host_until_it_is_cancelled(
 
     result = run_swarm_host(job, tmp_path, http=http, machine="h1", private=lambda: None,
                             cancelled=cancelled, now=lambda: clock["t"], sleep=sleep)
-    assert result == {"swarm": "bot", "host": "h1", "agents": 1}
+    # what it spent, from its transcript: 1M in at $4 + 100k out at $20 = $6
+    assert result == {"swarm": "bot", "host": "h1", "agents": 1, "usd_cents": 600,
+                      "tokens": 1_100_000}
     started = (work / "started.env").read_text()
-    assert "ANTHROPIC_BASE_URL=http://127.0.0.1:" in started
-    assert "sk-ant-machine" not in started and "AXOR_SWARM_AGENT=answers/0#1" in started
+    # straight to its provider on the machine's own sign-in: no proxy, no key set
+    assert "127.0.0.1" not in started and "CLAUDE_CONFIG_DIR" not in started
+    assert "AXOR_SWARM_AGENT=answers/0#1" in started
     assert "make the answers right" in (work / "started.args").read_text()
     assert (work / "repo" / ".git").is_dir()          # its own clone of the swarm's repo
 

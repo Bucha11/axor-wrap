@@ -294,6 +294,11 @@ def hook_main(agent: str) -> int:
     if event.kind == "notification":
         return 0        # nothing to govern: it only tells the phone
     decision = decide(event)
+    if event.transcript_path:
+        # a swarm agent: its transcript says what it spent (axor_wrap.swarm.spend)
+        from axor_wrap.swarm.spend import note_transcript
+
+        note_transcript(event.transcript_path)
     if event.kind in ("pre_tool", "post_tool"):
         # a swarm agent: each call, for sentinel's exfiltration predicates on its host
         from axor_wrap.swarm.sessions import record_call
