@@ -1404,7 +1404,8 @@ class Sidecar:
         if not decision.allowed and _refetch_ok(decision, tool, args, trusted,
                                                 self.fetched, session.sources):
             decision = _Allowed(decision)
-        if not decision.allowed and tool == "write" and rules.memory_file(str(args.get("path") or ""), memory):
+        if not decision.allowed and tool == "write" and args.get("path") \
+                and rules.memory_file(rules.resolve(str(args["path"]), self.root), memory):
             # a note in Claude Code's own auto-memory: its path is the agent's
             # convention, not something outside text chose — a path the kernel
             # saw in a tool's answer (the Edit of the note beside it) drove

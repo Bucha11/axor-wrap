@@ -424,6 +424,12 @@ def memory_file(path: str, memory: tuple[str, ...]) -> bool:
     return False
 
 
+def resolve(path: str, root: str) -> str:
+    """A path a call names, as the rules read it (absolute, with forward
+    slashes on Windows)."""
+    return _resolve(path, root)
+
+
 def _writes_outside(tool: str, args: dict, root: str, memory: tuple[str, ...] = ()) -> bool:
     if tool == "write":
         raw = args.get("path", "")
