@@ -59,6 +59,7 @@ def main(argv: list[str] | None = None) -> int:
         "host": _cmd_host,
         "session": _cmd_session,
         "provider-exec": _cmd_provider_exec,
+        "mcp-gate": _cmd_mcp_gate,
     }[args.command]
     return handler(args)
 
@@ -129,6 +130,13 @@ def _build_parser() -> argparse.ArgumentParser:
     p_pexec.add_argument("agent", choices=list(AGENT_CHOICES))
     p_pexec.add_argument("args", nargs=argparse.REMAINDER, help="passed to the agent unchanged")
 
+    p_gate = sub.add_parser("mcp-gate", help="run a stdio MCP server through Axor: a tool that "
+                                             "changed since it was approved waits for approval "
+                                             "(install / uninstall: in Claude Code's config)")
+    p_gate.add_argument("--name", default=None, help="the server's name in the agent's config")
+    p_gate.add_argument("rest", nargs=argparse.REMAINDER,
+                        help="install | uninstall | -- CMD [ARGS...]")
+
     # coding-agent CLIs (axor_wrap.agents)
     p_hook = sub.add_parser("hook", help="hook command run by a coding-agent CLI (reads stdin)")
     p_hook.add_argument("agent", choices=list(AGENT_CHOICES))
@@ -182,6 +190,11 @@ def _cmd_agents(args: argparse.Namespace) -> int:
         mcp = uninstall_mcp(args.agent, args.project, user=args.user)
         if mcp:
             print(f"removed the axor_pair MCP server from {mcp}")
+        if args.agent == "claude-code" and args.user:
+            from axor_wrap import mcp_gate
+
+            for where, name in mcp_gate.uninstall():
+                print(f"{name} ({where}): no longer gated")
         if args.shim:
             from axor_wrap.remote import shim
 
@@ -397,9 +410,25 @@ def _install_hooks() -> None:
             print(f"{agent}: axor hooks in {other}")
         if agent == "codex":
             print("Codex runs new hooks only after you review and trust them: run /hooks in codex.")
+        if agent == "claude-code":
+            _gate_mcp_servers(others)
     _install_windows_shims(found)
     if not found:
         print("none of claude, codex, qwen is on PATH: install one, then run this again")
+
+
+def _gate_mcp_servers(others: list[dict]) -> None:
+    """Claude Code's stdio MCP servers behind the gate (axor_wrap.mcp_gate),
+    in its own config and each other account's: a tool that changes after it
+    was trusted waits for the developer. Connecting never fails on it."""
+    from axor_wrap import mcp_gate
+
+    for folder in [None, *[Path(a["dir"]) for a in others]]:
+        try:
+            _print_gated(mcp_gate.install(folder))
+        except (OSError, ValueError) as exc:
+            print(f"claude-code: MCP servers not gated in "
+                  f"{mcp_gate.claude_json(folder)}: {exc}")
 
 
 def _install_windows_shims(agents: list[str]) -> None:
@@ -456,6 +485,33 @@ def _print_skill_report(report: dict) -> None:
         print(f"     {f['axor']}")
     if not report["findings"]:
         print("nothing here asks the agent to run, fetch, send or change anything")
+
+
+def _cmd_mcp_gate(args: argparse.Namespace) -> int:
+    from axor_wrap import mcp_gate
+
+    rest = args.rest[1:] if args.rest[:1] == ["--"] else args.rest
+    if args.name is None and rest in (["install"], ["uninstall"]):
+        if rest == ["uninstall"]:
+            done = mcp_gate.uninstall()
+            for where, name in done:
+                print(f"{name} ({where}): no longer gated")
+            print(f"{len(done)} MCP server(s) restored in {mcp_gate.claude_json()}")
+            return EXIT_OK
+        _print_gated(mcp_gate.install())
+        return EXIT_OK
+    if not args.name or not rest:
+        print("usage: axor-wrap mcp-gate --name NAME -- CMD [ARGS...] | install | uninstall",
+              file=sys.stderr)
+        return EXIT_EMPTY
+    return mcp_gate.run(args.name, rest)
+
+
+def _print_gated(report: list[tuple[str, str, str]]) -> None:
+    for where, name, what in report:
+        print(f"{name} ({where}): {what}")
+    if any(what == "gated" for _, _, what in report):
+        print("restart Claude Code sessions for the gate to take effect")
 
 
 def _cmd_provider_exec(args: argparse.Namespace) -> int:

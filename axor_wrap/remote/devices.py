@@ -115,7 +115,9 @@ class Device:
                        "rename", "delete",
                        # a session's agent itself: allow a refused call once, pause,
                        # resume, stop, a calls limit (host.py's _govern)
-                       "allow_once", "hold", "cap"):
+                       "allow_once", "hold", "cap",
+                       # a changed MCP tool approved (axor_wrap.mcp_pins)
+                       "mcp_approve"):
             return self.rights == "control"
         if command in ("spawn", "resume", "folder_sessions"):  # start an agent here
             return self.rights == "control" and self.allow_spawn

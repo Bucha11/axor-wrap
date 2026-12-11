@@ -29,6 +29,7 @@ from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
 
+from axor_wrap import mcp_pins
 from axor_wrap.machine import machine_id  # noqa: F401 - this machine's one id, kept
 from axor_wrap.remote import accounts as accounts_mod
 from axor_wrap.remote import devices as devices_mod
@@ -77,6 +78,10 @@ HOLDER_S = 60.0
 # laptop trusts the device it paired, so no operator key is needed — the plane
 # only learns the outcome (a `control` frame), for its Inbox, Agents and audit
 GOVERN_KINDS = ("allow_once", "hold", "cap")
+# the MCP gates' snapshots (axor_wrap.mcp_pins) go to the plane this often, and
+# the team's mode for a changed tool is read back this often
+MCP_OUTBOX_S = 10.0
+MCP_SETTINGS_S = 60.0
 GIT_KINDS = {"changes": "", "commit": "Commit", "pr": "Pull request",
              "git_identity": "Git identity", "branch": "New branch", "pull": "Pull"}
 
@@ -167,6 +172,8 @@ class Host:
         self._sleep: Callable[[float], None] = time.sleep
         self._local_minutes: Callable[[], int] = lambda: (
             time.localtime().tm_hour * 60 + time.localtime().tm_min)
+        self._mcp_outbox_at: float | None = None
+        self._mcp_settings_at: float | None = None
         # provider accounts (DeepSeek, Kimi, …): the plane holds them sealed to this machine
         providers.PLANE.configure(http, self.machine, self.host_key.private)
 
@@ -644,6 +651,9 @@ class Host:
         kind = command.get("type")
         if kind == "spawn":
             self._spawn(command)
+            return
+        if kind == "mcp_approve":
+            self._mcp_approve(command)
             return
         if kind == "resume":
             self._resume(command)
@@ -1292,6 +1302,56 @@ class Host:
                 pass
         return out
 
+    # ── the MCP gates (axor_wrap.mcp_gate) ───────────────────────────────────
+    def _mcp_approve(self, command: dict[str, Any]) -> None:
+        """The developer approved a server's changed tools, as the plane showed
+        them (its hash): the gates read the pin store and let them through."""
+        server, wanted = str(command.get("server") or ""), str(command.get("hash") or "")
+        got = mcp_pins.approve(server, wanted)
+        if got == "changed":
+            raise ValueError("this server's tools changed again — look at the new change")
+        if got == "unknown":
+            raise ValueError(f"no MCP server {server[:200]!r} ran through Axor on this laptop")
+        _say(f"MCP server {server}: its tools approved ({wanted[:12]})")
+
+    def mcp_round(self) -> None:
+        """Post the gates' snapshots (each kept until the plane takes it) and
+        read the team's mode for a changed tool, each at its own pace."""
+        now = self._clock()
+        if self._mcp_outbox_at is None or now - self._mcp_outbox_at >= MCP_OUTBOX_S:
+            self._mcp_outbox_at = now
+            self.post_mcp_snapshots()
+        if self._mcp_settings_at is None or now - self._mcp_settings_at >= MCP_SETTINGS_S:
+            self._mcp_settings_at = now
+            try:
+                got = self.http("GET", "/v1/mcp/settings", None)
+            except Exception:  # noqa: BLE001 - a plane without it: the mode stays as it is
+                return
+            mcp_pins.set_mode(str((got or {}).get("changed_tools") or ""))
+
+    def post_mcp_snapshots(self) -> None:
+        for path in sorted(mcp_pins.outbox_dir().glob("*.json")):
+            try:
+                raw = path.read_bytes()
+                snap = json.loads(raw)
+            except (OSError, ValueError):
+                continue
+            try:
+                self.http("POST", "/v1/mcp/snapshots",
+                          {**snap, "node": f"mcp-gate.{self.machine}"})
+            except Exception as exc:  # noqa: BLE001 - kept, sent again next round
+                if getattr(exc, "status", None) not in (400, 413, 422):
+                    _say(f"MCP snapshot of {snap.get('server')}: {exc}")
+                    continue
+                # the plane will never take this one: said once, not sent again
+                _say(f"MCP snapshot of {snap.get('server')} refused: {exc}")
+            try:
+                # a gate may have written a newer one meanwhile: that one stays
+                if path.read_bytes() == raw:
+                    path.unlink()
+            except OSError:
+                pass
+
     # ── the loop ─────────────────────────────────────────────────────────────
     def run(self, stop: threading.Event | None = None) -> None:
         stop = stop or threading.Event()
@@ -1315,6 +1375,10 @@ class Host:
                     # (a first heartbeat refused once took the daemon down with it)
                     _say(f"heartbeat: {exc}")
                     beat = self._clock() - HEARTBEAT_S + HEARTBEAT_RETRY_S
+            try:
+                self.mcp_round()
+            except Exception as exc:  # noqa: BLE001 - never fatal: said, tried again
+                _say(f"mcp: {exc}")
             try:
                 self.tick()
                 backoff = 1.0
