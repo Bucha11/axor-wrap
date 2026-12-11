@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Added
+
+- **Pictures in a session's chat reach the phone.** A picture pasted into Claude Code is an event that says its kind and size (`image`), and a paired device (view rights are enough) asks for the picture itself with an `image` command, a piece at a time (512 KiB, sealed); a file sent with a message is served the same way, from the uploads folder only and only of a picture's kind.
+
 ### Fixed
 
 - **A note written with `cat >> notes.md <<'EOF'` is a file write.** A quoted heredoc to one file (`[cd DIR;] cat >|>> FILE <<'TAG' … TAG`) is neither expanded nor run by the shell, yet a URL in its text read as a network call and the text as a command: every note naming a link was "sent out what came from outside text", "ran a command built from outside text" and refused under enforce. It is now checked as a write of that file and recorded as `Write`. Anything more on the line (an unquoted heredoc, a variable for the file, another command) stays a shell line.

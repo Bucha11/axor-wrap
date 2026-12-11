@@ -158,6 +158,15 @@ def claude_events(line: dict[str, Any]) -> list[dict[str, Any]]:
                 out.append(_event(eid, kind, text, ts))
             elif note:
                 out.append(_event(eid, "tool", note, ts, "notification"))
+        elif btype == "image" and kind == "user":
+            # a picture the person pasted: its kind and size only — the phone
+            # asks for the picture itself when it shows it (host.py's "image")
+            src = block.get("source") if isinstance(block.get("source"), dict) else {}
+            data = src.get("data") if src.get("type") == "base64" else None
+            if isinstance(data, str) and data:
+                out.append({**_event(eid, "user", "", ts),
+                            "image": {"type": str(src.get("media_type") or "image/png")[:40],
+                                      "size": len(data) * 3 // 4}})
         elif btype == "tool_use":
             name = str(block.get("name") or "tool")
             out.append(_event(eid, "tool", _tool_summary(name, block.get("input")), ts, name))
@@ -166,6 +175,32 @@ def claude_events(line: dict[str, Any]) -> list[dict[str, Any]]:
             out.append(_event(eid, "tool_result", text, ts,
                               is_error=bool(block.get("is_error"))))
     return out
+
+
+def claude_image(path: str, eid: str) -> tuple[str, bytes] | None:
+    """The picture of a Claude Code transcript's event ``<uuid>:<block>``:
+    (its media type, its bytes); None when that event has none."""
+    import base64
+
+    uid, _, n = eid.rpartition(":")
+    if not uid or not n.isdigit():
+        return None
+    needle = f'"uuid":"{uid}"'.encode()
+    try:
+        with open(path, "rb") as fh:
+            for raw in fh:
+                if needle not in raw.replace(b'": "', b'":"'):
+                    continue
+                line = json.loads(raw)
+                content = (line.get("message") or {}).get("content")
+                block = content[int(n)] if isinstance(content, list) and int(n) < len(content) else None
+                src = block.get("source") if isinstance(block, dict) else None
+                if isinstance(src, dict) and src.get("type") == "base64":
+                    return str(src.get("media_type") or "image/png"), base64.b64decode(src["data"])
+                return None
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+    return None
 
 
 def codex_events(line: dict[str, Any], at: int) -> list[dict[str, Any]]:

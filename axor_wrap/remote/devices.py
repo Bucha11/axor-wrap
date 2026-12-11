@@ -109,7 +109,7 @@ class Device:
     last_n: int = 0
 
     def may(self, command: str) -> bool:
-        if command in ("sync", "history", "screen", "changes"):
+        if command in ("sync", "history", "screen", "changes", "image"):
             return True
         if command in ("text", "upload", "keys", "answer", "commit", "pr", "git_identity", "branch", "pull",
                        "rename", "delete",
