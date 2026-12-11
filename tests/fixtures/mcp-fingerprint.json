@@ -1,0 +1,43 @@
+{
+  "description": "MCP tool fingerprint (axor_proxy.pins and axor_backend.mcp_pins). tool_hash = sha256(JCS({name,title,description,inputSchema,outputSchema,annotations})), a missing field null, a float x as {\"$float\": repr(x)}; server_hash = sha256(JCS([[name, tool_hash]...] sorted by name)).",
+  "tools": [
+    {
+      "name": "get_weather",
+      "description": "Current weather for a city.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "city": {
+            "type": "string"
+          },
+          "days": {
+            "type": "number",
+            "minimum": 0.5
+          }
+        },
+        "required": [
+          "city"
+        ]
+      }
+    },
+    {
+      "name": "search",
+      "title": "Search",
+      "description": "Search the docs.",
+      "inputSchema": {
+        "type": "object"
+      },
+      "outputSchema": {
+        "type": "object"
+      },
+      "annotations": {
+        "readOnlyHint": true
+      }
+    }
+  ],
+  "server_hash": "99f9f5844116e3176db8e30d3b63816055142bc527eb80e0f8b1a8836735f486",
+  "tool_hashes": {
+    "get_weather": "6ca7220143cbf8db3d51034bd48c418550cbbd82585e071e3dc49aeee77caaba",
+    "search": "b497d867950529fdbf063cca7a39ec67b07d0da7a30fe0b13f187fb45150c77b"
+  }
+}

@@ -375,6 +375,16 @@ def test_connect_installs_the_hooks_and_the_service(plane: str, home: Path, mach
     assert connection.repo() == str((home / "api").resolve())
 
 
+def test_connect_gates_claude_codes_mcp_servers(plane: str, home: Path, machine: Ctl,
+                                               capsys: pytest.CaptureFixture[str]) -> None:
+    (home / ".claude.json").write_text(json.dumps({"mcpServers": {"files": {"command": "npx"}}}))
+    assert main(["connect", plane, "--key", "good", "--no-service"]) == 0
+    servers = json.loads((home / ".claude.json").read_text())["mcpServers"]
+    assert servers["files"]["args"][-5:] == ["mcp-gate", "--name", "files", "--", "npx"]
+    assert servers["axor_pair"]["args"] == ["-m", "axor_wrap.agents.pair_mcp"]
+    assert "files (user): gated" in capsys.readouterr().out
+
+
 def test_connect_no_service_leaves_the_service_out(plane: str, home: Path, machine: Ctl) -> None:
     assert main(["connect", plane, "--key", "good", "--no-service"]) == 0
     assert (home / ".claude" / "settings.json").exists()
