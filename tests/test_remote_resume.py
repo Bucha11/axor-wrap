@@ -324,3 +324,87 @@ def test_a_pane_just_opened_is_found_again_by_its_anchors() -> None:
             (ITerm2(_Runner()), Pane("iterm2", "0F6B3E4A-1C2D-4E5F-8A9B-0C1D2E3F4A5B"))):
         assert backend.detect(anchors_of(pane)) == pane
     assert anchors_of(Pane("pty", "/run/s.sock")) == {}
+
+
+# ── its pane did not answer, yet its agent still runs there ──────────────────
+def _quiet_pane_agent_alive(monkeypatch: pytest.MonkeyPatch) -> _Runner:
+    """WSL driving the Windows WezTerm: the hook named the agent's process,
+    which still runs; ``wezterm cli list`` did not answer this once."""
+    from axor_wrap import windows
+    from axor_wrap.remote import host as host_mod
+
+    monkeypatch.setattr(registry, "in_wsl", lambda: True)
+    monkeypatch.setattr(registry, "agent_process", lambda: "5689:27593:claude")
+    monkeypatch.setattr(windows, "process_running", lambda tag: "claude" if tag.startswith("5689:") else "")
+    monkeypatch.setattr(host_mod, "_agent_gone", lambda anchors: False)
+    run = _Runner()
+    run.answers["list"] = ""            # no pane listed: it did not answer
+    return run
+
+
+def test_a_done_session_whose_pane_did_not_answer_but_whose_agent_runs_is_not_resumed(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    run = _quiet_pane_agent_alive(monkeypatch)
+    _hook("Stop", ENV)
+    plane = _Plane()
+    host = _host(plane, run)
+    (s,) = host.snapshot()
+    # said as running there, so the phone offers no Resume
+    assert s["controllable"] is False and s["runs_there"] is True
+    result = _resume(host, plane)
+    assert not result["ok"] and "still runs in a terminal on this machine" in result["error"]
+    assert run.spawned() == []
+
+
+def test_once_its_agent_is_gone_it_resumes(monkeypatch: pytest.MonkeyPatch) -> None:
+    from axor_wrap import windows
+
+    run = _quiet_pane_agent_alive(monkeypatch)
+    _hook("Stop", ENV)
+    monkeypatch.setattr(windows, "process_running", lambda tag: "")
+    plane = _Plane()
+    host = _host(plane, run)
+    (s,) = host.snapshot()
+    assert "runs_there" not in s
+    assert _resume(host, plane)["ok"]
+
+
+def test_a_claude_conversation_running_anywhere_on_this_machine_is_not_resumed(
+        tmp_path: Path) -> None:
+    """Claude Code's own running-session file names it: never a second agent
+    on one conversation, whatever Axor's record says of its pane."""
+    config = tmp_path / ".claude"
+    (config / "sessions").mkdir(parents=True)
+    (config / "sessions" / f"{os.getpid()}.json").write_text(
+        json.dumps({"pid": os.getpid(), "sessionId": "s1"}))
+    transcript = config / "projects" / "-home-ada-api" / "s1.jsonl"
+    transcript.parent.mkdir(parents=True)
+    transcript.write_text("")
+    registry.record(parse_event("claude-code", {"hook_event_name": "Stop", "session_id": "s1",
+                                                "cwd": "/home/ada/api",
+                                                "transcript_path": str(transcript)}), VSCODE)
+    plane, spawner = _Plane(), _Spawner()
+    host = _host(plane, spawner=spawner)
+    result = _resume(host, plane)
+    assert not result["ok"] and "still runs in a terminal on this machine" in result["error"]
+    assert spawner.spawned == []
+
+
+def test_it_resumes_in_the_folder_its_conversation_started_in(tmp_path: Path) -> None:
+    """Its hooks saw it last in a subfolder it went to: the conversation is
+    kept under the folder it started in, and resumes there."""
+    transcript = tmp_path / ".claude" / "projects" / "-home-ada-api" / "s1.jsonl"
+    transcript.parent.mkdir(parents=True)
+    transcript.write_text("\n".join(json.dumps(x) for x in [
+        {"type": "summary"}, {"type": "user", "cwd": "/home/ada/api"},
+        {"type": "user", "cwd": "/home/ada/api/infra"}]) + "\n")
+    registry.record(parse_event("claude-code", {"hook_event_name": "Stop", "session_id": "s1",
+                                                "cwd": "/home/ada/api/infra",
+                                                "transcript_path": str(transcript)}), VSCODE)
+    plane, spawner = _Plane(), _Spawner()
+    host = Host(plane, machine=MACHINE, backends=[_Wez(_Runner())], plaintext=True,
+                load_profiles=lambda: None, load_accounts=lambda: [],
+                isdir=lambda p: p in ("/home/ada/api", "/home/ada/api/infra"), spawner=spawner)
+    assert _resume(host, plane)["ok"]
+    ((_, cwd, argv, _),) = spawner.spawned
+    assert cwd == "/home/ada/api" and argv[-2:] == ["--resume", "s1"]

@@ -242,6 +242,9 @@ class Host:
             # read only for want of a channel (WSL interop broken): said why
             why = self._unreachable(anchors) if pane is None and rec.get("status") != "ended" \
                 else ""
+            # its pane did not answer, yet its agent still runs there: never
+            # offered as one to resume (a second agent would write one history)
+            runs_there = pane is None and rec.get("status") != "ended" and _agent_runs(anchors)
             sid = rec["id"]
             recent.append((pane, anchors))
             if pane is not None:
@@ -277,6 +280,7 @@ class Host:
                 "terminal": pane.backend if pane else "",
                 "controllable": pane is not None and prof is not None,
                 **({"unreachable": why} if why else {}),
+                **({"runs_there": True} if runs_there else {}),
                 # content: an unrecognised profile's session passes none
                 "topic": self._topic(sid, agent, pane, rec.get("transcript_path", ""))
                 if prof is not None else "",
@@ -834,11 +838,15 @@ class Host:
                              "type into — close it there first, then resume")
         if busy:
             raise ValueError("it is being resumed already — its pane opens in a moment")
-        if moved and session_id in past.claude_running(
-                Path(str(rec.get("transcript_path") or "")).parents[2]):
-            # <config>/projects/<folder>/<id>.jsonl: its agent's running-session files
-            raise ValueError("it still runs in a terminal on this machine — close it there "
-                             "first, then resume")
+        # its agent still runs, in a pane that did not answer (a WezTerm a
+        # moment too slow) whatever its status says: its own process, or
+        # <config>/projects/<folder>/<id>.jsonl's running-session files
+        transcript = str(rec.get("transcript_path") or "")
+        if (rec.get("status") != "ended" and _agent_runs(rec.get("terminal") or {})) \
+                or (agent == "claude-code" and transcript
+                    and session_id in past.claude_running(Path(transcript).parents[2])):
+            raise ValueError("it still runs in a terminal on this machine — type into it "
+                             "there, or close it there first, then resume")
         ins = rec.get("profile_inputs") or {}
         prof = profiles.resolve(agent, ins, self._load_profiles())
         if prof is None:
@@ -850,7 +858,10 @@ class Host:
         # profile's environment, in the folder its hooks saw
         env = self._account_env(account_id, agent) if account_id \
             else {**accounts_mod.folder_env(agent, ins), **self._profile_env(prof, agent)}
-        cwd = str(rec.get("cwd") or "")
+        # where it started: the folder its agent keeps the conversation under
+        # (the record's is the last one its hooks saw, wherever it went since)
+        cwd = (past.claude_started_in(transcript) if agent == "claude-code" else "") \
+            or str(rec.get("cwd") or "")
         if not cwd or not self._isdir(cwd):
             raise ValueError(f"its folder is gone from this machine: {cwd or 'none'}")
         argv = [binary, "resume", session_id] if agent == "codex" \
@@ -1261,6 +1272,14 @@ class Host:
                 _say(f"inbox: {exc}")
                 stop.wait(backoff)
                 backoff = min(backoff * 2, 30.0)
+
+
+def _agent_runs(anchors: dict[str, str]) -> bool:
+    """The agent's own process the hook named (Windows, WSL) still runs."""
+    from axor_wrap.windows import process_running
+
+    tag = anchors.get(terminal.AGENT_ANCHOR, "")
+    return bool(tag) and bool(process_running(tag))
 
 
 def _agent_gone(anchors: dict[str, str]) -> bool:

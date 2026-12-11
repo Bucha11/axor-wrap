@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- **A session still open in its terminal is never resumed a second time.** When WezTerm did not answer the daemon once (WSL driving the Windows WezTerm), a session whose turn was over read as one in a terminal Axor cannot type into, and Resume opened a second agent on the same conversation. Its row now says `runs_there` while the agent's own process (or Claude Code's running-session file) still runs, and resume is refused then, whatever the status.
+- **Resume opens in the folder the conversation started in.** The record keeps the last folder the hooks saw (wherever the agent went with `cd`); Claude Code keeps the conversation under the folder it started in, now read from the transcript.
+
 ## 0.5.27 — 2026-12-11
 
 ### Fixed
