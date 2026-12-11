@@ -9,7 +9,8 @@ it from a table. What an agent reports about itself is never counted.
 
 Each agent's route says where its calls go: the provider's endpoint (Anthropic,
 or a provider account's — Qwen, DeepSeek, OpenRouter, … — through its
-Anthropic-compatible endpoint, or its OpenAI-compatible one for Qwen Code),
+Anthropic-compatible endpoint, or its OpenAI-compatible one for Qwen Code;
+OpenAI's Responses API for Codex),
 the key and the header it goes in, the one model the agent may call (any
 other is refused: a lane that buys a cheap model cannot call a dear one), and
 the price of that model, from the plane's catalog.
@@ -72,6 +73,7 @@ class Route:
     key: str = ""
     auth: str = "x-api-key"         # x-api-key | bearer
     style: str = "anthropic"        # anthropic (Messages) | openai (chat completions)
+    #                                 | responses (OpenAI's Responses API: Codex)
     model: str = ""                 # the one model it may call; "" any
     price: tuple[float, float, float, float] | None = None   # None: the meter's table
 
@@ -136,8 +138,15 @@ class Meter:
             self._agents[token] = agent
             self._routes[token] = route
         base = f"{self.url}/{token}"
+        if route.style == "responses":
+            # Codex reads no base URL from its environment for a provider of
+            # its own: the runtime puts these in its -c model_providers flags
+            # an OpenAI-style base URL ends where the upstream's does ("…/v1"):
+            # the client's own path after it goes on as is
+            return {"AXOR_METER_URL": base, "AXOR_METER_KEY": PLACEHOLDER_KEY,
+                    "OPENAI_API_KEY": None, "CODEX_API_KEY": None}
         if route.style == "openai":
-            out: dict[str, str | None] = {"OPENAI_BASE_URL": f"{base}/v1",
+            out: dict[str, str | None] = {"OPENAI_BASE_URL": base,
                                           "OPENAI_API_KEY": PLACEHOLDER_KEY}
             if route.model:
                 out["OPENAI_MODEL"] = route.model
@@ -290,6 +299,15 @@ def _from_openai(usage: Mapping) -> dict:
             "cache_read_input_tokens": cached}
 
 
+def _from_responses(usage: Mapping) -> dict:
+    """The Responses API's ``usage`` as Anthropic's: cached input tokens are
+    cache reads, the rest of the input is input (reasoning is in output)."""
+    cached = int((usage.get("input_tokens_details") or {}).get("cached_tokens") or 0)
+    return {"input_tokens": max(int(usage.get("input_tokens") or 0) - cached, 0),
+            "output_tokens": int(usage.get("output_tokens") or 0),
+            "cache_read_input_tokens": cached}
+
+
 def _priced(usage: Mapping, model: str, prices: Mapping[str, tuple]) -> tuple[float, int]:
     return price(usage, model, prices), _count(usage)
 
@@ -307,6 +325,8 @@ def _relay_whole(resp, out, prices: Mapping[str, tuple], style: str = "anthropic
         return 0.0, 0
     if style == "openai":
         usage = _from_openai(usage)
+    elif style == "responses":
+        usage = _from_responses(usage)
     return _priced(usage, str(doc.get("model") or model), prices)
 
 
@@ -314,7 +334,8 @@ def _relay_stream(resp, out, prices: Mapping[str, tuple], style: str = "anthropi
                   model: str = "") -> tuple[float, int]:
     """Pass the events on as they come. Anthropic: message_start carries the
     input side of ``usage``, each message_delta the output tokens so far.
-    OpenAI: the last chunk carries the whole ``usage`` (asked for by the meter)."""
+    OpenAI: the last chunk carries the whole ``usage`` (asked for by the meter).
+    Responses: the response's last event (completed, or cut short) carries it."""
     usage: dict = {}
     for line in resp:
         out.write(line)
@@ -327,7 +348,12 @@ def _relay_stream(resp, out, prices: Mapping[str, tuple], style: str = "anthropi
             continue
         if not isinstance(event, dict):
             continue
-        if style == "openai":
+        if style == "responses":
+            resp_doc = event.get("response")
+            if isinstance(resp_doc, dict) and isinstance(resp_doc.get("usage"), dict):
+                model = str(resp_doc.get("model") or model)
+                usage = _from_responses(resp_doc["usage"])
+        elif style == "openai":
             model = str(event.get("model") or model)
             if isinstance(event.get("usage"), dict):
                 usage = _from_openai(event["usage"])

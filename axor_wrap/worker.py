@@ -717,6 +717,10 @@ class Worker:
         providers.PLANE.configure(http, self.machine, lambda: self.host_key().private())
         # how a job is stopped when the plane refuses this machine's key
         self.stop_processes = stop_processes
+        # swarm hosts, each in a thread of its own beside the jobs run one at
+        # a time; set when the worker stops, so each ends its agents and says so
+        self._hosts: dict[str, threading.Thread] = {}
+        self._closing = threading.Event()
 
     def host_key(self) -> Any:  # noqa: ANN401
         if self._host_key is None:
@@ -812,8 +816,9 @@ class Worker:
     def _path(self, job_id: str, what: str) -> str:
         return f"/v1/machines/{self.machine}/jobs/{job_id}/{what}"
 
-    def run_job(self, job: dict) -> str:
-        """Claim and run one job; its end state."""
+    def run_job(self, job: dict, *, environ: dict[str, str] | None = None) -> str:
+        """Claim and run one job; its end state. ``environ``: a swarm host's
+        agents start from it (taken before it ran beside other jobs)."""
         job_id = job["job_id"]
         spec = job.get("spec") or {}
         kind = job.get("kind") or "skill_eval"
@@ -1014,7 +1019,8 @@ class Worker:
                 nonlocal result
                 result = found
 
-            env = job_env(job, root)
+            # a swarm host's agents get their accounts from its own planner
+            env = {} if swarm else job_env(job, root)
             if job_key:
                 # the job's key, in place of this machine's: issued like a
                 # secret, so the sidecar (which outlives the job) never holds it
@@ -1033,7 +1039,9 @@ class Worker:
             del secrets
             if state.get("revoked"):
                 raise Cancelled
-            with job_environ(env, clean=runner):
+            # a swarm host runs beside other jobs: it never sets variables on
+            # this process (they would reach theirs); its agents get their own
+            with contextlib.nullcontext() if swarm else job_environ(env, clean=runner):
                 if tree:
                     self.run_tree(job, root, self.plane_url, self.key, on_start=on_tree,
                                   ask=ask, on_note=on_note, on_result=on_result)
@@ -1051,8 +1059,14 @@ class Worker:
                     result = run_swarm_host(
                         job, root, http=self.http, machine=self.machine,
                         private=lambda: self.host_key().private(),
-                        cancelled=lambda: bool(state["cancel"]), beat=self.heartbeat,
-                        on_note=on_note)
+                        cancelled=lambda: bool(state["cancel"]) or self._closing.is_set(),
+                        beat=send, on_note=on_note,
+                        environ=environ if environ is not None else dict(os.environ))
+                    if state["cancel"]:
+                        raise Cancelled
+                    if self._closing.is_set() and not state["cancel"]:
+                        raise Said("the worker on this machine was stopped — start the "
+                                   "host again from the swarm's page")
                 else:
                     with _trial_env():
                         eval_id = self.run(job, root, on_trial, self.plane_url, self.key,
@@ -1088,15 +1102,45 @@ class Worker:
                  + (f" · report {eval_id}" if eval_id else ""))
         return end
 
+    def host(self, job: dict) -> threading.Thread | None:
+        """Start a swarm host job in a thread of its own: it runs until
+        stopped, and the machine's other jobs go on beside it."""
+        job_id = str(job.get("job_id"))
+        for done in [j for j, t in self._hosts.items() if not t.is_alive()]:
+            del self._hosts[done]
+        if job_id in self._hosts:
+            return None
+        # this process's variables now, while no other job has set its own
+        thread = threading.Thread(target=self.run_job, args=(job,),
+                                  kwargs={"environ": dict(os.environ)},
+                                  name=f"axor-swarm-host-{job_id}", daemon=True)
+        self._hosts[job_id] = thread
+        thread.start()
+        return thread
+
+    def close(self, wait: float = 30.0) -> None:
+        """Stop the swarm hosts: each ends its agents and reports its job."""
+        self._closing.set()
+        deadline = time.monotonic() + wait
+        for thread in list(self._hosts.values()):
+            thread.join(max(0.0, deadline - time.monotonic()))
+
     def loop(self, *, once: bool = False) -> None:
-        while True:
-            self.heartbeat()
-            for job in self.jobs():
-                self.run_job(job)
+        try:
+            while True:
                 self.heartbeat()
-            if once:
-                return
-            self.sleep(HEARTBEAT_S)
+                for job in self.jobs():
+                    if (job.get("kind") or "") == "swarm_host":
+                        self.host(job)
+                        continue
+                    self.run_job(job)
+                    self.heartbeat()
+                if once:
+                    return
+                self.sleep(HEARTBEAT_S)
+        except BaseException:
+            self.close()
+            raise
 
 
 def main(root: Path) -> int:

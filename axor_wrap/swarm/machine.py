@@ -22,12 +22,15 @@ from __future__ import annotations
 import os
 import subprocess
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
 
 KEY_FILE = "swarm-host.key"
 STEP_S = 5.0
+# how often the job says it is alive — and so how soon a stop from the
+# console reaches it (the plane answers each progress with cancel_requested)
+BEAT_S = 10.0
 
 
 class SwarmJobError(ValueError):
@@ -93,12 +96,18 @@ def origin_of(repo: Path) -> str:
 
 def run_swarm_host(job: dict, root: Path, *, http: Callable[[str, str, dict | None], dict],
                    machine: str, private: Callable[[], Any],
-                   cancelled: Callable[[], bool], beat: Callable[[], None] = lambda: None,
+                   cancelled: Callable[[], bool], beat: Callable[[str], Any] = lambda _s: None,
                    on_note: Callable[[str], None] = lambda _l: None,
-                   step_s: float = STEP_S, now: Callable[[], float] = time.time,
-                   sleep: Callable[[float], None] = time.sleep) -> dict:
+                   step_s: float = STEP_S, beat_s: float = BEAT_S,
+                   now: Callable[[], float] = time.time,
+                   sleep: Callable[[float], None] = time.sleep,
+                   environ: Mapping[str, str] | None = None) -> dict:
     """Serve as the swarm's host until ``cancelled()``; what it did, for the
-    job's result."""
+    job's result. ``beat(words)`` every ``beat_s``: the job's progress (its
+    answer is how a stop arrives). ``environ``: what its agents start from —
+    the worker's own, taken before any other job set its variables, since the
+    host runs beside the machine's other jobs."""
+    env = dict(os.environ if environ is None else environ)
     from axor_wrap.remote import providers
     from axor_wrap.swarm.hostkit import HostConfig, build_host, catalog_prices, env_salt, trust_of
     from axor_wrap.swarm.relay import Relay
@@ -131,8 +140,10 @@ def run_swarm_host(job: dict, root: Path, *, http: Callable[[str, str, dict | No
 
     cfg = HostConfig(name=machine, federation=federation,
                      dir=registry.base_dir() / "swarms" / swarm,
-                     anthropic_key=os.environ.get("ANTHROPIC_API_KEY", ""),
-                     idle=int(spec_in.get("idle") or 900), origin=origin, salt=env_salt())
+                     anthropic_key=env.get("ANTHROPIC_API_KEY", ""),
+                     openai_key=env.get("OPENAI_API_KEY", ""),
+                     idle=int(spec_in.get("idle") or 900), origin=origin,
+                     salt=env_salt(env), base_env=env)
     plane = providers.PLANE
     svc, meter = build_host(
         relay, cfg, trust, spec, key=signer, pubkey=pub, accounts=plane.accounts,
@@ -147,8 +158,9 @@ def run_swarm_host(job: dict, root: Path, *, http: Callable[[str, str, dict | No
                 svc.step(int(t))
             except Exception as exc:  # noqa: BLE001 - the loop outlives a bad step
                 on_note(f"step failed: {exc}")
-            if t - last_beat >= 20:
-                beat()
+            if t - last_beat >= beat_s:
+                live = len(svc.live())
+                beat(f"swarm {swarm}: {live} agent{'' if live == 1 else 's'} running here")
                 last_beat = t
             sleep(step_s)
     finally:

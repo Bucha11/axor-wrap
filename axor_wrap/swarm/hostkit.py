@@ -6,7 +6,7 @@ from __future__ import annotations
 
 import os
 import sys
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -24,9 +24,11 @@ class HostConfig:
     upstream: str = "https://api.anthropic.com"
     prices: dict | None = None          # the meter's own table (lanes on --run)
     anthropic_key: str = ""             # this host's Anthropic API key, if any
+    openai_key: str = ""                # this host's OpenAI API key (Codex lanes), if any
     idle: int = 900
     origin: str = ""                    # the swarm's repository: each agent's ./repo
     salt: str = ""                      # AXOR_SWARM_SALT: reads hashed, shared by the client's hosts
+    base_env: dict | None = None        # what agents start from (None: this process's own)
 
 
 def build_host(relay: Relay, cfg: HostConfig, trust: Any, spec: Any = None, *,  # noqa: ANN401
@@ -60,10 +62,12 @@ def build_host(relay: Relay, cfg: HostConfig, trust: Any, spec: Any = None, *,  
     lanes = {ln.name: ln for ln in spec.lanes} if spec is not None else {}
     runtimes = Runtimes(meter=meter, price_of=price_of or (lambda _p, _m: None),
                         accounts=accounts, open_key=open_key, refuse=refuse,
-                        anthropic_key=cfg.anthropic_key, command=cfg.command,
+                        anthropic_key=cfg.anthropic_key, openai_key=cfg.openai_key,
+                        command=cfg.command,
                         focus=lambda lane: getattr(lanes.get(lane), "focus", ""),
                         origin=cfg.origin)
-    launcher = ProcessLauncher(cfg.command, cfg.dir, planner=runtimes.plan, origin=cfg.origin)
+    launcher = ProcessLauncher(cfg.command, cfg.dir, planner=runtimes.plan, origin=cfg.origin,
+                               base_env=cfg.base_env)
     svc = HostService(relay, cfg.name, Ed25519Verifier(bytes.fromhex(cfg.federation)), trust,
                       launcher, key=key, pubkey=pubkey,
                       gates=tuple(spec.gate_pool) if spec is not None else (),
@@ -97,10 +101,10 @@ def trust_of(operators: list[str]) -> Any:  # noqa: ANN401 - core SwarmTrust
                       verifier_for=lambda k: Ed25519Verifier(bytes.fromhex(k)))
 
 
-def env_salt() -> str:
+def env_salt(environ: Mapping[str, str] | None = None) -> str:
     from axor_wrap.swarm.reads import ENV_SALT
 
-    return os.environ.get(ENV_SALT, "")
+    return (os.environ if environ is None else environ).get(ENV_SALT, "")
 
 
 __all__ = ["HostConfig", "build_host", "catalog_prices", "env_salt", "trust_of"]

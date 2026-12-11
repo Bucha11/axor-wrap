@@ -68,7 +68,13 @@ def test_qwen_code_runs_on_the_accounts_openai_endpoint(meter) -> None:
     ({"agent": "claude-code", "provider": "deepseek", "model": "deepseek-flash"}, {},
      "no DeepSeek account"),
     ({"agent": "claude-code", "provider": "qwen", "model": "qwen9-ultra"}, {}, "no price"),
-    ({"agent": "codex", "model": "luna"}, {}, "cannot be metered"),
+    ({"agent": "codex", "model": "luna"}, {}, "OPENAI_API_KEY"),
+    ({"agent": "codex", "provider": "qwen", "model": "luna"}, {}, "OpenAI's API only"),
+    ({"agent": "codex"}, {"openai_key": "sk-o"}, "names its model"),
+    ({"agent": "codex", "model": "luna"}, {"openai_key": "sk-o"}, "no price for openai luna"),
+    ({"agent": "claude-code", "provider": "openai", "model": "gpt-6"}, {"openai_key": "sk-o"},
+     "openrouter account"),
+    ({"agent": "aider"}, {}, "cannot be metered"),
     ({"agent": "claude-code", "provider": "anthropic", "model": "claude-opus-5-5"}, {},
      "ANTHROPIC_API_KEY"),
     ({"agent": ""}, {}, "no agent command"),
@@ -77,6 +83,34 @@ def test_what_a_host_cannot_run_as_its_lane_says_is_refused_in_words(
         meter, labels: dict, over: dict, why: str) -> None:
     with pytest.raises(Refused, match=why):
         _runtimes(meter, **over).plan("answers/0#1", {"lane": "answers", **labels})
+
+
+def test_a_codex_lane_runs_on_openai_behind_the_meter_as_a_provider_of_its_own(meter) -> None:
+    from axor_wrap.swarm.meter import PLACEHOLDER_KEY
+
+    rt = _runtimes(meter, openai_key="sk-openai-secret",
+                   price_of=lambda p, m: ROW if (p, m) == ("openai", "gpt-6-codex") else None)
+    plan = rt.plan("answers/0#1", {"lane": "answers", "agent": "codex", "model": "gpt-6-codex"})
+    assert plan.argv[:2] == ["codex", "exec"]
+    assert plan.argv[plan.argv.index("-m") + 1] == "gpt-6-codex"
+    flags = [plan.argv[i + 1] for i, a in enumerate(plan.argv) if a == "-c"]
+    assert 'model_provider="axor"' in flags and 'model_providers.axor.wire_api="responses"' in flags
+    assert 'model_providers.axor.env_key="AXOR_METER_KEY"' in flags
+    assert "sandbox_workspace_write.network_access=true" in flags     # it pushes its branch
+    url = json.loads(next(f for f in flags if f.startswith("model_providers.axor.base_url="))
+                     .split("=", 1)[1])
+    assert url.startswith(meter.url + "/") and not url.endswith("/v1")   # the upstream's is
+    assert plan.env["AXOR_METER_KEY"] == PLACEHOLDER_KEY and "AXOR_METER_URL" not in plan.env
+    assert plan.env["OPENAI_API_KEY"] is None and plan.env["CODEX_API_KEY"] is None
+    assert "sk-openai-secret" not in json.dumps(plan.env) + " ".join(plan.argv)
+    assert plan.route is not None and plan.route.style == "responses"
+    assert (plan.route.upstream, plan.route.key) == ("https://api.openai.com/v1",
+                                                     "sk-openai-secret")
+    # without a meter it talks to OpenAI itself, still by those flags
+    plan = _runtimes(None, openai_key="sk-o", price_of=lambda p, m: ROW).plan(
+        "answers/0#1", {"lane": "answers", "agent": "codex", "model": "gpt-6-codex"})
+    assert 'model_providers.axor.base_url="https://api.openai.com/v1"' in plan.argv
+    assert plan.env == {"AXOR_METER_KEY": "sk-o"}
 
 
 def test_an_anthropic_lane_uses_the_hosts_own_key_and_the_catalog_price(meter) -> None:

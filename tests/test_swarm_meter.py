@@ -207,7 +207,8 @@ class OpenAIProvider:
             def do_POST(self) -> None:
                 body = json.loads(self.rfile.read(int(self.headers["content-length"])))
                 provider.seen.append({"auth": self.headers.get("authorization"),
-                                      "key": self.headers.get("x-api-key"), "body": body})
+                                      "key": self.headers.get("x-api-key"), "body": body,
+                                      "path": self.path})
                 usage = {"prompt_tokens": 1_000_000, "completion_tokens": 100_000,
                          "prompt_tokens_details": {"cached_tokens": 400_000}}
                 if body.get("stream"):
@@ -260,10 +261,10 @@ def test_an_openai_route_prices_whole_and_streamed_answers_and_asks_for_the_usag
 
     up = OpenAIProvider()
     try:
-        route = Route(up.url, "sk-qwen", auth="bearer", style="openai",
+        route = Route(up.url + "/v1", "sk-qwen", auth="bearer", style="openai",
                       model="qwen3.7-plus", price=(1.0, 4.0, 1.25, 0.1))
         env = meter.env("answers/0#1", route)
-        assert env["OPENAI_BASE_URL"].endswith("/v1") and env["OPENAI_MODEL"] == "qwen3.7-plus"
+        assert env["OPENAI_MODEL"] == "qwen3.7-plus"
         assert env["OPENAI_API_KEY"] == PLACEHOLDER_KEY
         for stream in (False, True):
             req = urllib.request.Request(
@@ -275,9 +276,85 @@ def test_an_openai_route_prices_whole_and_streamed_answers_and_asks_for_the_usag
             with urllib.request.urlopen(req) as resp:   # noqa: S310 - localhost
                 resp.read()
         assert all(s["auth"] == "Bearer sk-qwen" for s in up.seen)
+        # the upstream's own base ("…/v1") and the client's path after it, once
+        assert [s["path"] for s in up.seen] == ["/v1/chat/completions"] * 2
         assert up.seen[1]["body"]["stream_options"] == {"include_usage": True}
         # each: 600k input at $1 + 400k cached at $0.10 + 100k output at $4 = $1.04
         assert meter.usd_cents("answers/0#1") == 208
         assert meter.tokens("answers/0#1") == 2 * 1_100_000
+    finally:
+        up.server.shutdown()
+
+
+class ResponsesProvider:
+    """Answers /v1/responses like OpenAI's Responses API (what Codex calls)."""
+
+    def __init__(self) -> None:
+        self.seen: list[dict] = []
+        provider = self
+
+        class H(BaseHTTPRequestHandler):
+            def log_message(self, *a) -> None:
+                pass
+
+            def do_POST(self) -> None:
+                body = json.loads(self.rfile.read(int(self.headers["content-length"])))
+                provider.seen.append({"auth": self.headers.get("authorization"),
+                                      "path": self.path, "body": body})
+                usage = {"input_tokens": 1_000_000, "output_tokens": 100_000,
+                         "input_tokens_details": {"cached_tokens": 400_000},
+                         "output_tokens_details": {"reasoning_tokens": 60_000}}
+                done = {"model": body["model"] + "-2026-05-01", "usage": usage}
+                if body.get("stream"):
+                    self.send_response(200)
+                    self.send_header("content-type", "text/event-stream")
+                    self.end_headers()
+                    for e in ({"type": "response.created", "response": {"model": body["model"]}},
+                              {"type": "response.output_text.delta", "delta": "hi"},
+                              {"type": "response.completed", "response": done}):
+                        self.wfile.write(f"event: {e['type']}\ndata: {json.dumps(e)}\n\n".encode())
+                    return
+                out = json.dumps(done).encode()
+                self.send_response(200)
+                self.send_header("content-type", "application/json")
+                self.send_header("content-length", str(len(out)))
+                self.end_headers()
+                self.wfile.write(out)
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), H)
+        self.url = f"http://127.0.0.1:{self.server.server_address[1]}"
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+
+def test_a_codex_route_prices_the_responses_api_whole_and_streamed(meter) -> None:
+    from axor_wrap.swarm.meter import Route
+
+    up = ResponsesProvider()
+    try:
+        route = Route(up.url + "/v1", "sk-openai", auth="bearer", style="responses",
+                      model="gpt-6-codex", price=(1.0, 4.0, 1.25, 0.1))
+        env = meter.env("answers/0#1", route)
+        assert env["AXOR_METER_KEY"] == PLACEHOLDER_KEY and env["OPENAI_API_KEY"] is None
+        for stream in (False, True):
+            req = urllib.request.Request(
+                env["AXOR_METER_URL"] + "/responses", method="POST",
+                data=json.dumps({"model": "gpt-6-codex", "stream": stream,
+                                 "input": "hi"}).encode(),
+                headers={"content-type": "application/json",
+                         "authorization": f"Bearer {env['AXOR_METER_KEY']}"})
+            with urllib.request.urlopen(req) as resp:   # noqa: S310 - localhost
+                resp.read()
+        assert [s["path"] for s in up.seen] == ["/v1/responses"] * 2
+        assert all(s["auth"] == "Bearer sk-openai" for s in up.seen)
+        assert "stream_options" not in up.seen[1]["body"]       # not the Responses API's
+        # each: 600k input at $1 + 400k cached at $0.10 + 100k output at $4 = $1.04
+        assert meter.usd_cents("answers/0#1") == 208
+        assert meter.tokens("answers/0#1") == 2 * 1_100_000
+        with pytest.raises(urllib.error.HTTPError) as err:
+            urllib.request.urlopen(urllib.request.Request(  # noqa: S310 - localhost
+                env["AXOR_METER_URL"] + "/responses", method="POST",
+                data=json.dumps({"model": "gpt-6-pro", "input": "hi"}).encode(),
+                headers={"content-type": "application/json"}))
+        assert err.value.code == 403 and len(up.seen) == 2
     finally:
         up.server.shutdown()

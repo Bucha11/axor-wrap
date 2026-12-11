@@ -30,8 +30,11 @@ class ProcessLauncher:
                  env_for: Callable[[str], dict[str, str | None]] | None = None,
                  leash: bool = True,
                  planner: Callable[[str, dict], Any] | None = None,
-                 origin: str = "") -> None:
+                 origin: str = "", base_env: dict | None = None) -> None:
         self.command, self.root, self.env = command, root, env or {}
+        # what each agent's environment starts from: a machine's host runs
+        # beside its other jobs, which set their own variables on os.environ
+        self.base_env = base_env
         # per agent (the host's spend meter): a None value removes the variable
         self.env_for = env_for
         # each agent on a leash (axor_wrap.swarm.leash): it ends with this host
@@ -57,10 +60,11 @@ class ProcessLauncher:
         else:
             argv = [p.replace("{agent}", agent).replace("{lane}", str(labels.get("lane", "")))
                      .replace("{template}", template_version) for p in self.command]
+        base = dict(os.environ if self.base_env is None else self.base_env)
         if self.origin and not (work / "repo").exists():
             subprocess.run(["git", "clone", "-q", "--", self.origin, str(work / "repo")],  # noqa: S603, S607
-                           check=False, capture_output=True, timeout=600)
-        env = {**os.environ, **self.env, "AXOR_SWARM_AGENT": agent,
+                           check=False, capture_output=True, timeout=600, env=base)
+        env = {**base, **self.env, "AXOR_SWARM_AGENT": agent,
                "AXOR_SWARM_LABELS": json.dumps(labels, sort_keys=True),
                # its hook appends what it read here (axor_wrap.swarm.reads)
                "AXOR_SWARM_READS": str(work / "reads.jsonl"),

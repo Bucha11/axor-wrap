@@ -28,7 +28,11 @@ from axor_wrap.swarm.meter import Meter, Route
 
 ANTHROPIC_API = "https://api.anthropic.com"
 ANTHROPIC = "anthropic"
-METERED = ("claude-code", "qwen-code")
+OPENAI_API = "https://api.openai.com/v1"
+OPENAI = "openai"
+METERED = ("claude-code", "qwen-code", "codex")
+# Codex on the meter: a model provider of its own, by its -c flags (TOML values)
+CODEX_PROVIDER = "axor"
 PriceOf = Callable[[str, str], "tuple[float, float, float, float] | None"]
 
 
@@ -112,11 +116,13 @@ class Runtimes:
                  accounts: Callable[[], list[dict[str, Any]]] = list,
                  open_key: Callable[[dict[str, Any]], str] | None = None,
                  refuse: Callable[[dict[str, Any], str], None] | None = None,
-                 anthropic_key: str = "", command: list[str] | None = None,
+                 anthropic_key: str = "", openai_key: str = "",
+                 command: list[str] | None = None,
                  focus: Callable[[str], str] = lambda lane: "", origin: str = "") -> None:
         self.meter, self.price_of, self.accounts = meter, price_of, accounts
         self.open_key, self.refuse = open_key, refuse
         self.anthropic_key, self.command = anthropic_key, command or []
+        self.openai_key = openai_key
         self.focus, self.origin = focus, origin
 
     def plan(self, agent_id: str, labels: Mapping[str, Any]) -> Plan:
@@ -127,9 +133,10 @@ class Runtimes:
                               "no agent command (--run) of its own")
             return Plan(list(self.command), self.meter.env(agent_id) if self.meter else {})
         if agent not in METERED:
-            raise Refused(f"{agent} cannot run in a swarm yet: its calls cannot be metered "
-                          "here (use claude-code or qwen-code)")
-        provider = str(labels.get("provider") or (ANTHROPIC if agent == "claude-code" else ""))
+            raise Refused(f"{agent} cannot run in a swarm: its calls cannot be metered here "
+                          f"(use one of {', '.join(METERED)})")
+        provider = str(labels.get("provider") or {"claude-code": ANTHROPIC,
+                                                  "codex": OPENAI}.get(agent, ""))
         model = str(labels.get("model") or "")
         route, extra = self._route(agent, provider, model)
         env: dict[str, str | None] = dict(extra)
@@ -149,9 +156,29 @@ class Runtimes:
             files[".axor-qwen-defaults.json"] = json.dumps(qwen_settings({}))
             env[QWEN_DEFAULTS_ENV] = ".axor-qwen-defaults.json"   # made absolute by the launcher
             argv[1:1] = ["--auth-type", "openai"]
+        if agent == "codex":
+            argv[2:2] = codex_flags(str(env.pop("AXOR_METER_URL", "") or route.upstream))
         return Plan(argv, env, route, files)
 
     def _route(self, agent: str, provider: str, model: str) -> tuple[Route, dict[str, str]]:
+        if agent == "codex" and provider != OPENAI:
+            raise Refused(f"codex runs on OpenAI's API only (provider {OPENAI}), not {provider}")
+        if provider == OPENAI:
+            if agent == "claude-code":
+                raise Refused("claude-code does not run on OpenAI's API — for GPT, a lane "
+                              "runs claude-code on an openrouter account")
+            if not self.openai_key:
+                raise Refused("a lane on OpenAI needs OPENAI_API_KEY on this host "
+                              "(a ChatGPT sign-in cannot be metered)")
+            if not model:
+                raise Refused(f"a {agent} lane on OpenAI names its model")
+            row = self.price_of(OPENAI, model)
+            if row is None:
+                raise Refused(f"no price for {OPENAI} {model} in the plane's catalog — the "
+                              "swarm's budget could not count its calls")
+            style = "responses" if agent == "codex" else "openai"
+            return Route(OPENAI_API, self.openai_key, auth="bearer", style=style, model=model,
+                         price=row), {}
         if provider == ANTHROPIC:
             if agent != "claude-code":
                 raise Refused(f"{agent} does not run on Anthropic's API")
@@ -199,8 +226,24 @@ class Runtimes:
         return Route(providers.base_url(account), key, auth=auth, model=model, price=row), extra
 
 
+def codex_flags(base_url: str) -> list[str]:
+    """Codex's -c flags for a model provider at ``base_url`` (the meter's, with
+    this agent's token) whose key is in AXOR_METER_KEY, over the Responses
+    API — whatever its own login or config says. Its sandbox lets it reach
+    the network: it pushes its branch to the swarm's repository."""
+    def toml(v: str) -> str:
+        return json.dumps(v)        # a JSON string is a TOML basic string
+    p = f"model_providers.{CODEX_PROVIDER}"
+    flags = [f"model_provider={toml(CODEX_PROVIDER)}", f"{p}.name={toml(CODEX_PROVIDER)}",
+             f"{p}.base_url={toml(base_url)}", f"{p}.env_key={toml('AXOR_METER_KEY')}",
+             f"{p}.wire_api={toml('responses')}", "sandbox_workspace_write.network_access=true"]
+    return [x for f in flags for x in ("-c", f)]
+
+
 def _direct(route: Route) -> dict[str, str | None]:
     """Without a meter (--no-meter): the agent talks to the provider itself."""
+    if route.style == "responses":
+        return {"AXOR_METER_URL": route.upstream, "AXOR_METER_KEY": route.key}
     if route.style == "openai":
         return {"OPENAI_BASE_URL": route.upstream, "OPENAI_API_KEY": route.key,
                 **({"OPENAI_MODEL": route.model} if route.model else {})}
@@ -218,4 +261,4 @@ def work_files(work: Path, plan: Plan) -> None:
         (work / name).write_text(text)
 
 
-__all__ = ["Plan", "Refused", "Runtimes", "price_lookup", "price_table", "prompt", "work_files"]
+__all__ = ["Plan", "Refused", "Runtimes", "codex_flags", "price_lookup", "price_table", "prompt", "work_files"]

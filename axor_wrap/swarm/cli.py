@@ -223,7 +223,8 @@ def main(args: argparse.Namespace) -> int:  # noqa: PLR0911, PLR0912 - one branc
         cfg = HostConfig(name=args.name, federation=args.federation, dir=args.dir,
                          command=command, meter=not args.no_meter, upstream=args.upstream,
                          prices=load_prices(args.prices) if args.prices else None,
-                         anthropic_key=api_key, idle=args.idle, origin=args.origin or "",
+                         anthropic_key=api_key,
+                         openai_key=os.environ.get("OPENAI_API_KEY", ""), idle=args.idle, origin=args.origin or "",
                          salt=env_salt())
         svc, _meter = build_host(relay, cfg, trust, spec,
                                  key=_signer(args.key) if args.key else None,

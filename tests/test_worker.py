@@ -914,3 +914,86 @@ def test_a_tree_waiting_on_its_person_hears_their_words_for_that_wait_alone(
     assert "plan" not in question
     assert plan["waiting"] == "plan" and plan["plan"] == "1. add a limiter" and "question" not in plan
     assert question["wait"] != plan["wait"]
+
+
+def test_a_swarm_host_runs_beside_the_machines_other_jobs_and_stops_within_seconds(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import threading
+    import time
+
+    from axor_wrap.remote.registry import ENV_JOB
+    from axor_wrap.swarm import machine as sm
+
+    host_job = {"job_id": "job-h", "kind": "swarm_host",
+                "spec": {"swarm": "bot", "federation": "ab" * 32, "operators": ["cd" * 32]}}
+
+    class Plane(FakePlane):
+        stop = False
+        host_beats: list[dict] = []
+
+        def __call__(self, method: str, path: str, body: dict | None = None) -> dict:
+            if path.endswith("/job-h/progress"):
+                self.host_beats.append(body["progress"])
+                return {"cancel_requested": self.stop}
+            return super().__call__(method, path, body)
+
+    plane = Plane([host_job, JOB])
+    seen: dict = {}
+    started = threading.Event()
+
+    def fake_host(job, root, *, cancelled, beat, environ, **_kw):  # noqa: ANN001, ANN202
+        seen["environ"] = environ
+        started.set()
+        while not cancelled():
+            beat("swarm bot: 1 agent running here")
+            time.sleep(0.01)
+        return {"swarm": "bot", "host": "m", "agents": 1}
+
+    monkeypatch.setattr(sm, "run_swarm_host", fake_host)
+
+    def run(job, root, on_trial, url, key, *, on_start):  # noqa: ANN001, ANN202
+        assert started.wait(5)                     # the host already runs beside it
+        seen["job_env"] = os.environ.get(ENV_JOB)
+        on_start(1)
+        on_trial(Trial(True))
+        return "se-1"
+
+    worker = _worker(plane, run, tmp_path)
+    worker.loop(once=True)
+    assert plane.completed == [{"state": "done", "error": "", "eval_id": "se-1"}]
+    host = worker._hosts["job-h"]  # noqa: SLF001
+    assert host.is_alive()
+    # the other job's variables never reached the host's agents
+    assert seen["job_env"] == "job-1" and ENV_JOB not in seen["environ"]
+    assert Plane.host_beats[-1]["current"] == "swarm bot: 1 agent running here"
+    plane.stop = True                              # "stop host" in the console
+    host.join(5)
+    assert not host.is_alive()
+    assert plane.completed[-1]["state"] == "cancelled"
+    assert plane.completed[-1]["result"] == {"swarm": "bot", "host": "m", "agents": 1}
+
+
+def test_stopping_the_worker_ends_its_swarm_hosts(tmp_path: Path,
+                                                  monkeypatch: pytest.MonkeyPatch) -> None:
+    import threading
+    import time
+
+    from axor_wrap.swarm import machine as sm
+
+    plane = FakePlane([{"job_id": "job-h", "kind": "swarm_host", "spec": {"swarm": "bot"}}])
+    up = threading.Event()
+
+    def fake_host(job, root, *, cancelled, **_kw):  # noqa: ANN001, ANN202
+        up.set()
+        while not cancelled():
+            time.sleep(0.01)
+        return {"swarm": "bot", "host": "m", "agents": 0}
+
+    monkeypatch.setattr(sm, "run_swarm_host", fake_host)
+    worker = _worker(plane, None, tmp_path)
+    worker.loop(once=True)
+    assert up.wait(5)
+    worker.close(wait=5)
+    assert not worker._hosts["job-h"].is_alive()  # noqa: SLF001
+    assert plane.completed[-1]["state"] == "failed"
+    assert "worker on this machine was stopped" in plane.completed[-1]["error"]
