@@ -151,6 +151,8 @@ class Host:
         self._git_busy: set[str] = set()
         # sessions resumed a moment ago (id -> when): one tap opens one pane
         self._resuming: dict[str, float] = {}
+        # a Claude Code transcript's first folder, read once (_home)
+        self._homes: dict[str, str] = {}
         # sessions whose run was looked for in another file (id -> when)
         self._holders: dict[str, float] = {}
         # what each session's pane asks its person now (prompts.build), as sent
@@ -256,8 +258,9 @@ class Host:
                 # the id its agent resumes it by: the conversation it went on in
                 "session_id": rec.get("resume_id") or rec.get("session_id", ""),
                 "cwd": rec.get("cwd", ""),
-                "title": rec.get("name") or os.path.basename((rec.get("cwd") or "").rstrip("/"))
-                or sid,
+                # its folder: where it started, not where its agent went with cd —
+                # a name that stays the same from one look to the next
+                "title": rec.get("name") or os.path.basename(self._home(rec).rstrip("/\\")) or sid,
                 # no folder for New session: a spawn there is refused (_spawn)
                 "home_folder": bool(rec.get("cwd")) and accounts_mod.is_home_or_root(rec["cwd"]),
                 "profile": prof["name"] if prof else None,
@@ -356,6 +359,20 @@ class Host:
         found = named or (transcript_mod.topic(transcript, agent) if transcript else "")
         self._topics[sid] = (now, found)
         return found
+
+    def _home(self, rec: dict[str, Any]) -> str:
+        """The folder a session started in: its hooks' first folder (the
+        record keeps it), else, for a Claude Code session recorded before
+        that, its transcript's first; else the folder its hooks saw last."""
+        if rec.get("home"):
+            return str(rec["home"])
+        transcript = str(rec.get("transcript_path") or "")
+        if rec.get("agent", "claude-code") == "claude-code" and transcript:
+            if transcript not in self._homes:
+                self._homes[transcript] = past.claude_started_in(transcript)
+            if self._homes[transcript]:
+                return self._homes[transcript]
+        return str(rec.get("cwd") or "")
 
     def _live_pane(self, anchors: dict[str, str]) -> terminal.Pane | None:
         """The best channel that still answers (docs/mobile-app-v0.2.md
