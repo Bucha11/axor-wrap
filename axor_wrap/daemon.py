@@ -24,6 +24,7 @@ from pathlib import Path
 from typing import Any
 
 from axor_wrap.remote import registry
+from axor_wrap.windows import IS_WINDOWS
 
 RETRY_FIRST_S = 5.0
 RETRY_MAX_S = 60.0
@@ -33,14 +34,65 @@ def _say(text: str) -> None:
     print(f"[axor daemon] {text}", file=sys.stderr, flush=True)
 
 
+class Stamped:
+    """The daemon's stderr (its log, ``~/.axor/daemon.log``) with the local
+    time ahead of each line: without it, a run of failures could not be laid
+    beside what an agent's transcript says happened when."""
+
+    def __init__(self, out: Any, clock: Callable[[], str] | None = None) -> None:  # noqa: ANN401
+        import time
+
+        self._out = out
+        self._clock = clock or (lambda: time.strftime("%Y-%m-%d %H:%M:%S"))
+        self._fresh = True
+
+    def write(self, text: str) -> int:
+        stamped = []
+        for part in text.splitlines(keepends=True):
+            if self._fresh:
+                stamped.append(f"{self._clock()} ")
+            stamped.append(part)
+            self._fresh = part.endswith("\n")
+        self._out.write("".join(stamped))
+        return len(text)
+
+    def __getattr__(self, name: str) -> Any:  # noqa: ANN401 - flush, fileno, encoding, …
+        return getattr(self._out, name)
+
+
 def _toplevel(folder: str) -> str:
     from axor_wrap.agents.repo import _git
 
     return _git(folder, "rev-parse", "--show-toplevel") if os.path.isdir(folder) else ""
 
 
+def _native(path: str) -> str:
+    """A folder as this system writes it: git answers ``C:/x`` on Windows."""
+    return os.path.normpath(path) if IS_WINDOWS and path else path
+
+
+def _under(path: str, root: str) -> bool:
+    if IS_WINDOWS:
+        path, root = (os.path.normcase(os.path.normpath(p)) for p in (path, root))
+    return path == root or path.startswith(root.rstrip(os.sep) + os.sep)
+
+
 def repos_path() -> Path:
     return registry.base_dir() / "repos.json"
+
+
+def _temp_root() -> str:
+    import tempfile
+
+    return tempfile.gettempdir()
+
+
+def _temporary(folder: str) -> bool:
+    """A folder in the system's temporary one (a job's scratch repository,
+    an eval's copy): never a repository this machine serves."""
+    tmp = os.path.normcase(os.path.realpath(_temp_root()))
+    here = os.path.normcase(os.path.realpath(folder))
+    return here == tmp or here.startswith(tmp + os.sep)
 
 
 def known_repos(*, sessions: Callable[[], list[dict[str, Any]]] = registry.load_all,
@@ -54,17 +106,17 @@ def known_repos(*, sessions: Callable[[], list[dict[str, Any]]] = registry.load_
     except (OSError, ValueError, KeyError, TypeError):
         seen = []
     found = list(seen)
-    home = connection.repo()
+    home = _native(connection.repo() or "")
     if home and home not in found:
         found.insert(0, home)
     for rec in sessions():
         cwd = str(rec.get("cwd") or "")
-        if not cwd or any(cwd == r or cwd.startswith(r.rstrip("/") + "/") for r in found):
+        if not cwd or any(_under(cwd, r) for r in found):
             continue
-        top = toplevel(cwd)
+        top = _native(toplevel(cwd))
         if top and top not in found:
             found.append(top)
-    out = [r for r in found if os.path.isabs(r) and os.path.isdir(r)]
+    out = [r for r in found if os.path.isabs(r) and os.path.isdir(r) and not _temporary(r)]
     if out != seen:
         # the host's heartbeat and the worker's both get here: a whole file or none
         with contextlib.suppress(OSError):
@@ -102,9 +154,14 @@ def _work(worker: Any, stop: threading.Event) -> None:  # noqa: ANN401
 
 def main() -> int:
     from axor_wrap import connection
-    from axor_wrap.remote.host import Host, machine_id
+    from axor_wrap.machine import machine_id
+    from axor_wrap.remote.host import Host
     from axor_wrap.worker import http_client
 
+    sys.stderr = Stamped(sys.stderr)
+    from axor_wrap.windows import ensure_wsl_interop
+
+    ensure_wsl_interop()
     url, key = connection.plane_url(), connection.ingest_key()
     if not url or not key:
         _say("not connected — run `axor-wrap connect <plane url> --key <key>` first")
@@ -116,12 +173,29 @@ def main() -> int:
     host = Host(http, machine=machine, beat=worker.heartbeat)
     _say(f"machine {machine} on {url} · jobs: {', '.join(worker.kinds)} · repositories: "
          f"{', '.join(r['label'] for r in worker.repos()) or 'none yet'}")
+    if connection.is_runner(url, key):
+        from axor_wrap.issued import seal_fingerprint
+
+        fp = seal_fingerprint(worker.seal_key())
+        _say(f"team runner · seal key {fp or 'none (install axor-wrap[plane])'} — "
+             f"compare with Settings → runners before accepting a new key there")
     stop = threading.Event()
     threading.Thread(target=_work, args=(worker, stop), name="axor-jobs", daemon=True).start()
+    # the console's "Pair a phone", for the browser on this machine only
+    from axor_wrap.remote import local
+
+    api = local.start(http, machine, url)
+    if IS_WINDOWS:
+        # this user's WSL daemon drives the Windows WezTerm through this one
+        from axor_wrap.remote import wsl_bridge
+
+        wsl_bridge.start(stop)
     try:
         host.run(stop)
     except KeyboardInterrupt:
         pass
     finally:
         stop.set()
+        if api is not None:
+            api.close()
     return 0

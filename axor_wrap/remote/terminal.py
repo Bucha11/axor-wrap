@@ -2,9 +2,9 @@
 
 A backend finds "its" pane from the anchors a hook recorded (``WEZTERM_PANE``
 …), types text and keys into it, reads its screen, and opens new panes. Phase
-1.0 ships WezTerm (``wezterm cli``); tmux, kitty, iTerm2 and the PTY wrapper
-for every other terminal follow the same interface (docs/mobile-app-v0.2.md
-§3.7).
+1.0 ships WezTerm (``wezterm cli``, on Windows too); tmux, kitty, iTerm2 and
+the PTY wrapper for every other terminal follow the same interface
+(docs/mobile-app-v0.2.md §3.7).
 
 Every external call goes through ``run`` (argv list, no shell), so tests drive
 a backend without the terminal installed.
@@ -23,8 +23,10 @@ Runner = Callable[[Sequence[str], dict[str, str] | None], str]
 KEY_BYTES = {
     "esc": "\x1b", "enter": "\r", "tab": "\t", "shift_tab": "\x1b[Z",
     "up": "\x1b[A", "down": "\x1b[B", "right": "\x1b[C", "left": "\x1b[D",
-    "ctrl_c": "\x03", "backspace": "\x7f", "y": "y", "n": "n",
+    "ctrl_c": "\x03", "backspace": "\x7f",
     **{str(i): str(i) for i in range(1, 10)},
+    # a dialog's own shortcut: Codex's approval takes y, a, p, n
+    **{c: c for c in "abcdefghijklmnopqrstuvwxyz"},
 }
 
 
@@ -33,8 +35,45 @@ SHELLS = frozenset({"sh", "bash", "zsh", "fish", "dash", "ksh", "mksh", "tcsh", 
                     "nu", "xonsh", "elvish", "pwsh", "login"})
 
 
+# the record's anchor for the agent's own process (axor_wrap.windows.agent_process)
+AGENT_ANCHOR = "AXOR_AGENT_PROCESS"
+
+
 class TerminalError(RuntimeError):
     """The terminal refused or is not reachable."""
+
+
+# a session's `unreachable`: WSL cannot run Windows programs (wezterm.exe)
+# and the Windows daemon does not answer for it — `wsl --shutdown` mends it
+INTEROP = "wsl_interop"
+INTEROP_RETRY_S = 60.0
+# `wezterm cli` with no WezTerm running: what it prints, and what Axor says
+_WEZTERM_DOWN_SIGNS = ("failed to connect to", "no running wezterm")
+WEZTERM_DOWN = "WezTerm is not running on this computer"
+# what a Windows program run from WSL says (or does) when interop is broken
+_INTEROP_SIGNS = ("UtilAcceptVsock", "WSL ERROR", "timed out", "Exec format error")
+
+
+def interop_broken(error: str) -> bool:
+    return any(sign in error for sign in _INTEROP_SIGNS)
+
+
+def _unanswered() -> type[Exception]:
+    from axor_wrap.remote.wsl_bridge import Unanswered
+
+    return Unanswered
+
+
+def _bridge_op(args: Sequence[str]) -> tuple[str, dict[str, Any]]:
+    """``wezterm cli`` arguments (as WezTerm builds them) as a bridge op."""
+    if args[0] == "list":
+        return "list", {}
+    pane = args[args.index("--pane-id") + 1]
+    if args[0] == "get-text":
+        return "get-text", {"pane": pane}
+    if args[0] == "send-text":
+        return "send-text", {"pane": pane, "text": args[-1], "paste": "--no-paste" not in args}
+    raise TerminalError(f"wezterm cli {args[0]} is not done for WSL")
 
 
 def is_shell(command: str) -> bool:
@@ -59,6 +98,7 @@ class Pane:
     backend: str
     ref: str                       # the backend's own id for the pane
     env: tuple[tuple[str, str], ...] = ()   # what its CLI needs to reach it
+    agent: str = ""                # Windows: the agent's process (windows.agent_process)
 
 
 class Backend(Protocol):
@@ -73,45 +113,136 @@ class Backend(Protocol):
               via: Pane | None = None) -> Pane: ...
 
 
-def default_runner(argv: Sequence[str], env: dict[str, str] | None = None) -> str:
-    import os
+def anchors_of(pane: Pane) -> dict[str, str]:
+    """What a hook in ``pane`` would report of it (the anchors each backend's
+    ``detect`` reads), so a pane just opened is found before its agent's first
+    hook. ``{}`` for a backend whose pane is not named that way."""
+    env = dict(pane.env)
+    if pane.backend == "wezterm":
+        sock = env.get("WEZTERM_UNIX_SOCKET", "")
+        return {"WEZTERM_PANE": pane.ref, **({"WEZTERM_UNIX_SOCKET": sock} if sock else {})}
+    if pane.backend == "tmux":
+        sock = env.get("TMUX_SOCKET", "")
+        return {"TMUX_PANE": pane.ref, **({"TMUX": f"{sock},0,0"} if sock else {})}
+    if pane.backend == "kitty":
+        return {"KITTY_WINDOW_ID": pane.ref, "KITTY_LISTEN_ON": env.get("KITTY_LISTEN_ON", "")}
+    if pane.backend == "iterm2":
+        return {"ITERM_SESSION_ID": f"w0t0p0:{pane.ref}"}
+    return {}
 
-    full = {**os.environ, **(env or {})}
+
+def default_runner(argv: Sequence[str], env: dict[str, str] | None = None) -> str:
+    from axor_wrap.remote.accounts import own_environ
+    from axor_wrap.windows import CREATE_NO_WINDOW, IS_WINDOWS
+
+    full = {**own_environ(), **(env or {})}
+    wezterm = argv[0].replace("\\", "/").rsplit("/", 1)[-1].lower().startswith("wezterm")
+    if wezterm and list(argv[1:2]) == ["cli"] and "--no-auto-start" not in argv:
+        # a socket whose WezTerm is gone (it was restarted) makes `wezterm cli`
+        # start a mux server of its own, which keeps our pipes open: the call
+        # then never returns, the timeout neither (Windows), and the host stops
+        # answering. Without the server, it fails at once
+        argv = [argv[0], "cli", "--no-auto-start", *argv[2:]]
+    if IS_WINDOWS and not full.get("WEZTERM_UNIX_SOCKET") and wezterm:
+        from axor_wrap.windows import wezterm_socket
+
+        sock = wezterm_socket()           # outside a pane, wezterm.exe cannot find it itself
+        if sock:
+            full["WEZTERM_UNIX_SOCKET"] = sock
+    # Windows: what the CLI prints is UTF-8 whatever the console's code page,
+    # and a host with no console of its own opens no window for it
+    extra: dict[str, Any] = {"encoding": "utf-8", "errors": "replace",
+                             "creationflags": CREATE_NO_WINDOW} if IS_WINDOWS else {}
     try:
         out = subprocess.run(list(argv), capture_output=True, text=True, timeout=10,
-                             env=full, check=False)
+                             env=full, check=False, **extra)
     except (OSError, subprocess.SubprocessError) as exc:
         raise TerminalError(f"{argv[0]}: {exc}") from exc
     if out.returncode != 0:
+        if wezterm and any(s in out.stderr.lower() for s in _WEZTERM_DOWN_SIGNS):
+            raise TerminalError(f"{WEZTERM_DOWN} — open it, then try again")
         raise TerminalError(f"{' '.join(argv[:3])}: {out.stderr.strip()[:300] or out.returncode}")
     return out.stdout
+
+
+def wezterm_down(exc: BaseException) -> bool:
+    """A ``wezterm cli`` call that failed because no WezTerm runs."""
+    return str(exc).startswith(WEZTERM_DOWN)
 
 
 class WezTerm:
     """``wezterm cli`` talks to the running WezTerm (its mux) over a unix
     socket: found by ``WEZTERM_UNIX_SOCKET`` — which a pane's own processes
-    inherit and the hook records — or, outside WezTerm, the running GUI."""
+    inherit and the hook records — or, outside WezTerm, the running GUI.
+    Windows too: there ``wezterm.exe`` is run as is (no cmd.exe), and since a
+    pane has no tty to ask ``ps`` about, what runs in it is the agent's
+    process the hook named (``AGENT_ANCHOR``)."""
 
     name = "wezterm"
 
     def __init__(self, run: Runner = default_runner, binary: str = "wezterm",
-                 spawn_where: str = "tab") -> None:
+                 spawn_where: str = "tab", windows_gui: bool = False,
+                 bridge: Any = None) -> None:  # noqa: ANN401 - a wsl_bridge.Client
         self._run = run
         self._bin = binary
         self._where = spawn_where
+        # WSL driving the Windows WezTerm: through the Windows daemon
+        # (axor_wrap.remote.wsl_bridge) while it answers, else wezterm.exe
+        # itself — WSL interop, which can break until `wsl --shutdown`
+        self.windows_gui = windows_gui
+        self.bridge = bridge
+        # why its panes cannot be reached now ("" when they can, or when it is
+        # not for want of a channel): INTEROP
+        self.unreachable = ""
+        self._exe_down_until = 0.0
+
+    @property
+    def opens(self) -> bool:
+        """A new pane from WSL opens on Windows: only the Windows daemon can
+        start it in this distro, and only while it answers."""
+        return not self.windows_gui or (self.bridge is not None and self.bridge.up())
 
     def available(self) -> bool:
+        if self.windows_gui:
+            # the Windows daemon may come up after this one
+            return True
         return shutil.which(self._bin) is not None
 
     def detect(self, anchors: dict[str, str]) -> Pane | None:
         pane = anchors.get("WEZTERM_PANE", "")
         if not pane.isdigit():
             return None
-        sock = anchors.get("WEZTERM_UNIX_SOCKET", "")
-        return Pane(self.name, pane, (("WEZTERM_UNIX_SOCKET", sock),) if sock else ())
+        # a WSL path to a socket means nothing to wezterm.exe: it finds the GUI
+        sock = "" if self.windows_gui else anchors.get("WEZTERM_UNIX_SOCKET", "")
+        return Pane(self.name, pane, (("WEZTERM_UNIX_SOCKET", sock),) if sock else (),
+                    agent=anchors.get(AGENT_ANCHOR, ""))
 
     def _cli(self, pane: Pane | None, *args: str) -> str:
-        return self._run([self._bin, "cli", *args], dict(pane.env) if pane else None)
+        if not self.windows_gui:
+            return self._run([self._bin, "cli", *args], dict(pane.env) if pane else None)
+        if self.bridge is not None and self.bridge.up():
+            op, kw = _bridge_op(args)
+            try:
+                out = self.bridge.call(op, **kw)
+            except _unanswered():
+                pass        # the Windows daemon went quiet: wezterm.exe itself
+            else:
+                self.unreachable = ""
+                return out
+        import time
+
+        if time.monotonic() < self._exe_down_until:
+            raise TerminalError(f"{INTEROP}: WSL cannot start Windows programs now")
+        try:
+            out = self._run([self._bin, "cli", *args], None)
+        except TerminalError as exc:
+            if interop_broken(str(exc)):
+                # every .exe hangs the same way: not tried again for a while
+                self.unreachable = INTEROP
+                self._exe_down_until = time.monotonic() + INTEROP_RETRY_S
+            raise
+        self.unreachable = ""
+        return out
 
     def send_text(self, pane: Pane, text: str) -> None:
         # without --no-paste the text goes in as a bracketed paste: a
@@ -134,9 +265,24 @@ class WezTerm:
             return False
         return any(str(p.get("pane_id")) == pane.ref for p in panes if isinstance(p, dict))
 
+    def title(self, pane: Pane) -> str:
+        """The pane's title: Claude Code sets it to the session's topic."""
+        import json
+
+        try:
+            panes = json.loads(self._cli(pane, "list", "--format", "json") or "[]")
+        except (TerminalError, ValueError):
+            return ""
+        return next((str(p.get("title") or "") for p in panes
+                     if isinstance(p, dict) and str(p.get("pane_id")) == pane.ref), "")
+
     def foreground(self, pane: Pane) -> str:
         import json
 
+        from axor_wrap.windows import IS_WINDOWS, process_running
+
+        if IS_WINDOWS or self.windows_gui:
+            return process_running(pane.agent)
         try:
             panes = json.loads(self._cli(pane, "list", "--format", "json") or "[]")
         except ValueError as exc:
@@ -147,9 +293,29 @@ class WezTerm:
 
     def spawn(self, cwd: str, argv: Sequence[str], env: dict[str, str],
               via: Pane | None = None) -> Pane:
+        from axor_wrap.windows import IS_WINDOWS, cli_argv, with_env, wsl_distro
+
+        if self.windows_gui:
+            # WSL: a tab of the Windows WezTerm, opened by the Windows daemon
+            # in this distro (wsl.exe there), with this daemon's PATH
+            if self.bridge is None or not self.bridge.up():
+                raise TerminalError("a new tab for WSL is opened by axor-wrap on Windows, "
+                                    "and it does not answer — is its daemon running?")
+            import os
+
+            out = self.bridge.spawn(wsl_distro(), cwd, list(argv),
+                                    {"PATH": os.environ.get("PATH", ""), **env},
+                                    window=self._where == "window").strip()
+            if not out.isdigit():
+                raise TerminalError(f"the Windows daemon answered {out[:80]!r}, not a pane id")
+            return Pane(self.name, out)
         # `wezterm cli spawn` takes no environment of its own: the program is
         # started through env(1) so a profile's CLAUDE_CONFIG_DIR reaches it
-        prog = ["env", *(f"{k}={v}" for k, v in env.items()), *argv] if env else list(argv)
+        # (Windows: through Python, and npm's claude.cmd as its node script)
+        if IS_WINDOWS:
+            prog = with_env(cli_argv(list(argv)), env) if env else cli_argv(list(argv))
+        else:
+            prog = ["env", *(f"{k}={v}" for k, v in env.items()), *argv] if env else list(argv)
         where = ["--new-window"] if self._where == "window" else []
         # through a known pane's socket: a host started outside WezTerm
         # (launchd, another terminal) has none of its own to find the GUI by
@@ -158,12 +324,32 @@ class WezTerm:
             raise TerminalError(f"wezterm cli spawn answered {out[:80]!r}, not a pane id")
         return Pane(self.name, out, via.env if via else ())
 
+    def start(self, cwd: str, argv: Sequence[str], env: dict[str, str],
+              popen: Callable[..., Any] = subprocess.Popen) -> None:
+        """No WezTerm runs: start it, with ``argv`` in its first window (the
+        program gets the environment of the process WezTerm starts with)."""
+        from axor_wrap.remote.accounts import own_environ
+        from axor_wrap.windows import CREATE_NEW_PROCESS_GROUP, IS_WINDOWS
+
+        extra: dict[str, Any] = {}
+        if IS_WINDOWS:
+            extra["creationflags"] = CREATE_NEW_PROCESS_GROUP | 0x00000008  # DETACHED_PROCESS
+        else:
+            extra["start_new_session"] = True
+        try:
+            popen([self._bin, "start", "--cwd", cwd, "--", *argv], cwd=cwd,
+                  env={**own_environ(), **env}, stdin=subprocess.DEVNULL,
+                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, **extra)
+        except OSError as exc:
+            raise TerminalError(f"{WEZTERM_DOWN}, and it did not start: {exc}") from exc
+
 
 class Pty:
     """A session started through ``axor-wrap session`` (axor_wrap.remote.session):
-    its wrapper listens on the unix socket the agent got as ``AXOR_SESSION``.
-    The most direct channel there is — the bytes go straight into the pty — so
-    it is tried before any multiplexer or terminal."""
+    its wrapper listens on the unix socket the agent got as ``AXOR_SESSION``
+    (on Windows, that path names a 127.0.0.1 port and its token, as the
+    sidecar's does). The most direct channel there is — the bytes go straight
+    into the pty — so it is tried before any multiplexer or terminal."""
 
     name = "pty"
 
@@ -173,6 +359,13 @@ class Pty:
 
     def _unix(self, path: str) -> Any:  # noqa: ANN401 - a socket
         import socket
+
+        from axor_wrap.windows import IS_WINDOWS
+
+        if IS_WINDOWS:
+            from axor_wrap.agents.sidecar import dial
+
+            return dial(path, self._timeout)
 
         conn = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         conn.settimeout(self._timeout)
@@ -243,12 +436,26 @@ def backends(run: Runner = default_runner, settings: dict[str, Any] | None = Non
     from axor_wrap.remote.term_kitty import Kitty
     from axor_wrap.remote.term_tmux import Tmux
 
+    from axor_wrap.windows import IS_WINDOWS, wezterm_binary
+
     settings = settings or {}
     where = str(settings.get("where") or "tab")
+    if IS_WINDOWS:
+        # the wrapper's ConPTY, then WezTerm: the one terminal API there
+        return [Pty(), WezTerm(run, binary=wezterm_binary(), spawn_where=where)]
     # priority: the wrapper's own socket, then a multiplexer (tmux inside
     # WezTerm is addressed as tmux), then the terminal itself
-    return [Pty(), Tmux(run), WezTerm(run, spawn_where=where), Kitty(run, spawn_where=where),
-            ITerm2(run)]
+    from axor_wrap.windows import in_wsl, wsl_wezterm
+
+    if in_wsl() and not shutil.which("wezterm"):
+        # the Windows WezTerm: through the Windows daemon, else wezterm.exe
+        from axor_wrap.remote.wsl_bridge import Client
+
+        wez = WezTerm(run, binary=wsl_wezterm() or "wezterm.exe", spawn_where=where,
+                      windows_gui=True, bridge=Client())
+    else:
+        wez = WezTerm(run, spawn_where=where)
+    return [Pty(), Tmux(run), wez, Kitty(run, spawn_where=where), ITerm2(run)]
 
 
 def find_pane(anchors: dict[str, str], available: Sequence[Any]) -> Pane | None:

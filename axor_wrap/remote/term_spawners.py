@@ -17,7 +17,14 @@ import subprocess
 import sys
 from collections.abc import Callable, Sequence
 
+from axor_wrap.remote.accounts import own_environ
 from axor_wrap.remote.terminal import Runner, TerminalError, default_runner
+from axor_wrap.windows import (
+    CREATE_BREAKAWAY_FROM_JOB,
+    CREATE_NEW_CONSOLE,
+    CREATE_NEW_PROCESS_GROUP,
+    IS_WINDOWS,
+)
 
 Popen = Callable[[Sequence[str], dict[str, str] | None], None]
 
@@ -25,7 +32,7 @@ Popen = Callable[[Sequence[str], dict[str, str] | None], None]
 def default_popen(argv: Sequence[str], env: dict[str, str] | None = None) -> None:
     """Start ``argv`` detached from the host: own session, no stdio."""
     try:
-        subprocess.Popen(list(argv), env={**os.environ, **(env or {})},
+        subprocess.Popen(list(argv), env={**own_environ(), **(env or {})},
                          stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                          stderr=subprocess.DEVNULL, start_new_session=True)
     except OSError as exc:
@@ -150,3 +157,31 @@ class CustomCommand:
 
     def open(self, cwd: str, argv: Sequence[str], env: dict[str, str]) -> None:
         self._popen(self.argv(cwd, argv, env), None)
+
+
+class WindowsConsole:
+    """Windows: a console window of its own (conhost, or Windows Terminal
+    where it is the default terminal). The argv goes to CreateProcess as it
+    is — no cmd.exe, no env(1): the environment is the process's own. Out of
+    the daemon's job where that job allows it, so the session outlives a
+    restart of the service."""
+
+    name = "console"
+
+    def __init__(self, popen: Callable[..., object] = subprocess.Popen) -> None:
+        self._popen = popen
+
+    def available(self) -> bool:
+        return IS_WINDOWS
+
+    def open(self, cwd: str, argv: Sequence[str], env: dict[str, str]) -> None:
+        flags = CREATE_NEW_CONSOLE | CREATE_NEW_PROCESS_GROUP
+        try:
+            try:
+                self._popen(list(argv), cwd=cwd, env={**own_environ(), **env},
+                            creationflags=flags | CREATE_BREAKAWAY_FROM_JOB)
+            except OSError:
+                self._popen(list(argv), cwd=cwd, env={**own_environ(), **env},
+                            creationflags=flags)
+        except OSError as exc:
+            raise TerminalError(f"{argv[0]}: {exc}") from exc

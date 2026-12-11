@@ -12,14 +12,15 @@ import contextlib
 import hashlib
 import json
 import os
-import socket
 import subprocess
 import sys
 import time
 from pathlib import Path
 
+from axor_wrap import issued
 from axor_wrap.agents.events import HookEvent, parse_event, render_decision
-from axor_wrap.agents.sidecar import Sidecar, socket_path
+from axor_wrap.agents.sidecar import ENV_SOCKET, Sidecar, dial, socket_path
+from axor_wrap.windows import spawn_detached
 
 ENV_FAIL_CLOSED = "AXOR_FAIL_CLOSED"
 
@@ -59,15 +60,18 @@ def _start_sidecar(root: str, path: str) -> None:
     # the sidecar imports THIS axor_wrap, wherever it was loaded from — it runs
     # with the workspace as cwd, where the package is usually not importable
     package_parent = str(Path(__file__).resolve().parents[2])
-    env = dict(os.environ)
+    # it outlives the job that started it: never with a secret issued to one
+    # (the job's own key to the plane among them), nor the job's mark — it is
+    # not the job's, and stopping the job's processes must not stop it
+    env = issued.without(dict(os.environ))
+    env.pop("AXOR_JOB", None)
     env["PYTHONPATH"] = os.pathsep.join(
         p for p in (package_parent, env.get("PYTHONPATH", "")) if p)
     with open(log, "ab") as out:
-        subprocess.Popen(
+        spawn_detached(
             [sys.executable, "-m", "axor_wrap.agents.sidecar", "--root", root,
              "--socket", path],
-            stdin=subprocess.DEVNULL, stdout=out, stderr=out,
-            start_new_session=True, cwd=root, env=env,
+            stdin=subprocess.DEVNULL, stdout=out, stderr=out, cwd=root, env=env,
         )
 
 
@@ -94,9 +98,7 @@ def _ping(path: str) -> bool:
 
 
 def _request(path: str, message: dict, timeout: float) -> dict:
-    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
-        conn.settimeout(timeout)
-        conn.connect(path)
+    with dial(path, timeout) as conn:
         conn.sendall((json.dumps(message) + "\n").encode())
         buf = b""
         while not buf.endswith(b"\n"):
@@ -177,6 +179,27 @@ def accepted(root: str, tree_run: str, record: dict, key: bytes) -> bool:
             "mac": sign_accepted(key, record)}, 10.0).get("ok"))
     except (OSError, ValueError):
         return False
+def device(cwd: str, message: dict) -> dict:
+    """What a device paired with this laptop asked of a session in ``cwd``,
+    for its workspace's sidecar (see Sidecar.device). Raises OSError when no
+    sidecar answers there: the session's agent made no call through Axor yet.
+
+    The laptop's daemon may not see the runtime folder the agent's terminal
+    does (a service without XDG_RUNTIME_DIR, or the other way round): the
+    other usual place is tried too."""
+    root = workspace_root(cwd)
+    paths = [socket_path(root)]
+    if not os.environ.get(ENV_SOCKET) and os.name != "nt":
+        import tempfile
+
+        name = Path(paths[0]).name
+        folder = Path(paths[0]).parent.name
+        paths += [str(Path(base) / folder / name)
+                  for base in (f"/run/user/{os.getuid()}", tempfile.gettempdir())]
+    for path in dict.fromkeys(paths):
+        if os.path.exists(path):
+            return _request(path, {"op": "device", **message}, 10.0)
+    raise FileNotFoundError(paths[0])
 
 
 def decide(event: HookEvent, *, autostart: bool = True, timeout: float = 30.0) -> dict:
@@ -257,7 +280,9 @@ def _first_run(event: HookEvent, raw: str, *, now: float | None = None) -> bool:
 
 
 def hook_main(agent: str) -> int:
-    raw = sys.stdin.read()
+    # a secret issued to this job (axor_wrap.issued) never reaches the sidecar
+    # in what the agent called or got back: the sidecar outlives the job
+    raw = issued.redact_text(sys.stdin.read())
     try:
         event = parse_event(agent, raw, dict(os.environ))
     except (ValueError, TypeError) as exc:

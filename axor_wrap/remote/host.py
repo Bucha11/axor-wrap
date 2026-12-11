@@ -18,35 +18,66 @@ Phase 1.0 — what it is and is not yet:
 from __future__ import annotations
 
 import hashlib
+import json
 from urllib.parse import quote
 import os
-import socket
+import re
 import sys
 import threading
 import time
 from collections.abc import Callable, Sequence
+from pathlib import Path
 from typing import Any
 
+from axor_wrap.machine import machine_id  # noqa: F401 - this machine's one id, kept
+from axor_wrap.remote import accounts as accounts_mod
 from axor_wrap.remote import devices as devices_mod
-from axor_wrap.remote import e2e, profiles, registry, spawn, terminal
+from axor_wrap.remote import changes as changes_mod
+from axor_wrap.remote import e2e, past, profiles, prompts, providers, registry, spawn, terminal
+from axor_wrap.remote import transcript as transcript_mod
+from axor_wrap.remote import uploads as uploads_mod
 from axor_wrap.remote.transcript import Reader
+from axor_wrap.windows import host_name, machine_traits
 
 HEARTBEAT_S = 15.0
+HEARTBEAT_RETRY_S = 5.0     # after a heartbeat the plane did not take
 ALIVE_TTL_S = 10.0     # how long "this pane still answers" is trusted
+ACCOUNTS_S = 30.0      # how long the accounts found on disk are trusted
+NAME_MAX = 80          # a session's name, as its owner gives it
+TOPIC_TTL_S = 10.0     # how long a session's topic (its pane's title, its transcript) is trusted
 TICK_S = 1.0
 INBOX_WAIT_S = 20
 MAX_FRAMES = 200
+# one request to the plane, as sent (JSON): under the 1 MB nginx takes in front
+# of it, which cuts a bigger body off mid-upload (the laptop sees only an EOF)
+BATCH_BYTES = 512_000
+# a chat frame's events, before sealing (base64 adds a third): the newest that fit
+CHAT_BYTES = 300_000
 # the plane keeps who is paired in memory: say it again now and then, so a
 # plane that restarted learns it without waiting for the set to change
 DEVICES_EVERY_S = 300.0
-AGENT_BINARIES = {"claude-code": "claude", "codex": "codex"}
+AGENT_BINARIES = {"claude-code": "claude", "codex": "codex", "qwen-code": "qwen"}
+# a session's git from the phone (remote/changes.py): each act as its chat line
+# names it; `changes` only reads
+# an agent's session id, as it goes on a resume's command line
+_SESSION_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
+# how long an ended session's chat still goes out with each tick (the phone
+# keeps it in the main list as long; after that, under "Ended — last 24 h")
+ENDED_LIVE_S = 600.0
+# how long a resumed session waits for its pane before it may be resumed again
+RESUME_WAIT_S = 60.0
+# how often an ended Claude Code session whose transcript was never written is
+# looked for in its folder's other files (past.claude_holder)
+HOLDER_S = 60.0
+# what a paired device with control asks of a session's agent itself, carried
+# to the workspace's sidecar (axor_wrap.agents.sidecar.Sidecar.device): the
+# laptop trusts the device it paired, so no operator key is needed — the plane
+# only learns the outcome (a `control` frame), for its Inbox, Agents and audit
+GOVERN_KINDS = ("allow_once", "hold", "cap")
+GIT_KINDS = {"changes": "", "commit": "Commit", "pr": "Pull request",
+             "git_identity": "Git identity", "branch": "New branch", "pull": "Pull"}
 
 Http = Callable[[str, str, dict | None], dict]
-
-
-def machine_id() -> str:
-    """This laptop — one id per host name, whatever folder it starts in."""
-    return "h-" + hashlib.sha256(socket.gethostname().encode()).hexdigest()[:16]
 
 
 def _say(text: str) -> None:
@@ -58,6 +89,7 @@ class Host:
                  backends: Sequence[Any] | None = None,
                  load_profiles: Callable[[], list[dict[str, Any]] | None] = profiles.load,
                  load_sessions: Callable[[], list[dict[str, Any]]] = registry.load_all,
+                 load_accounts: Callable[[], list[dict[str, Any]]] = accounts_mod.detect,
                  isdir: Callable[[str], bool] = os.path.isdir,
                  clock: Callable[[], float] = time.time,
                  spawner: spawn.Spawner | None = None,
@@ -72,6 +104,8 @@ class Host:
             b for b in terminal.backends() if b.available()]
         self._load_profiles = load_profiles
         self._load_sessions = load_sessions
+        self._load_accounts = load_accounts
+        self._accounts: tuple[float, list[dict[str, Any]]] | None = None
         self._isdir = isdir
         self._clock = clock
         self._lock = threading.Lock()
@@ -84,6 +118,8 @@ class Host:
         self._last_snapshot: tuple[list[dict[str, Any]], list[str]] | None = None
         self.inbox_after = 0
         self._alive: dict[terminal.Pane, tuple[float, bool]] = {}
+        self._topics: dict[str, tuple[float, str]] = {}     # session id -> (when, topic)
+        self._models: dict[str, tuple[float, str]] = {}     # session id -> (when, model)
         self.spawner = spawner or spawn.Spawner(self.backends)
         # (pane, anchors) of the sessions here, most recently used first
         self.recent: list[tuple[terminal.Pane | None, dict[str, str]]] = []
@@ -96,41 +132,119 @@ class Host:
             else plaintext
         self._keys: dict[tuple[str, str], bytes] = {}     # (device id, pub) -> pair key
         self._counter = e2e.Counter()
+        # the tick and the inbox thread both send: a frame sealed later must
+        # not reach the plane first, or the phone drops the earlier one as a
+        # replay (its counter `n` only goes up) — a history answer, typically
+        self._send_lock = threading.Lock()
         self._last_devices: tuple[bool, list[dict[str, Any]]] | None = None
         self._devices_at = 0.0
         self._seen_devices: set[str] = set()
+        # the plane keeps what it was told in memory: when it restarted (a new
+        # `boot` in its answer) or a post did not go through, everything goes
+        # out again at the next tick
+        self._boot: str | None = None
+        self._stale = False
         # the status each session had at the last tick: a push goes out when
-        # one turns to waiting / permission, not while it stays there
+        # one turns to asks / permission, or from working to done; not while it stays
         self._statuses: dict[str, str] | None = None
+        # sessions with a commit or a pull request under way (one at a time each)
+        self._git_busy: set[str] = set()
+        # sessions resumed a moment ago (id -> when): one tap opens one pane
+        self._resuming: dict[str, float] = {}
+        # sessions whose run was looked for in another file (id -> when)
+        self._holders: dict[str, float] = {}
+        # what each session's pane asks its person now (prompts.build), as sent
+        self.prompts: dict[str, dict[str, Any]] = {}
+        # files a paired device attaches to a message, as their pieces arrive
+        self.uploads = uploads_mod.Uploads(clock)
+        self._sleep: Callable[[float], None] = time.sleep
         self._local_minutes: Callable[[], int] = lambda: (
             time.localtime().tm_hour * 60 + time.localtime().tm_min)
+        # provider accounts (DeepSeek, Kimi, …): the plane holds them sealed to this machine
+        providers.PLANE.configure(http, self.machine, self.host_key.private)
 
     # ── the plane ────────────────────────────────────────────────────────────
+    def running(self) -> int:
+        """Sessions working at the last tick: what stops if this laptop goes quiet."""
+        return sum(1 for s in (self._statuses or {}).values() if s == "working")
+
     def heartbeat(self) -> None:
         if self._beat is not None:
-            self._beat()        # axor-wrap daemon: the worker's, which names its jobs
+            self._beat(sessions=self.running())   # the daemon: the worker's, naming its jobs
             return
-        self.http("POST", "/v1/machines/heartbeat", {
-            "machine_id": self.machine, "host": socket.gethostname()[:120], "repo": "",
-            "agents": [a for a, b in AGENT_BINARIES.items() if _which(b)]})
+        try:
+            seal_key = self.host_key.public_b64()
+        except (ImportError, RuntimeError, OSError, ValueError):
+            seal_key = ""
+        answer = self.http("POST", "/v1/machines/heartbeat", {
+            "machine_id": self.machine, "host": host_name()[:120], "repo": "",
+            "sessions": self.running(),
+            "agents": [a for a, b in AGENT_BINARIES.items() if _which(b)],
+            "accounts": accounts_mod.report(), "seal_key": seal_key,
+            "providers": providers.public(), **machine_traits()})
+        providers.PLANE.on_heartbeat(answer)
 
     def post(self, frames: list[dict[str, Any]]) -> None:
-        for i in range(0, len(frames), MAX_FRAMES):
-            self.http("POST", f"/v1/remote/hosts/{self.machine}/up",
-                      {"frames": frames[i:i + MAX_FRAMES]})
+        """In requests of at most MAX_FRAMES frames and BATCH_BYTES bytes."""
+        batch: list[dict[str, Any]] = []
+        size = 0
+        for frame in frames:
+            n = len(json.dumps(frame)) + 2
+            if batch and (len(batch) == MAX_FRAMES or size + n > BATCH_BYTES):
+                self._up(batch)
+                batch, size = [], 0
+            batch.append(frame)
+            size += n
+        if batch:
+            self._up(batch)
+
+    def _up(self, frames: list[dict[str, Any]]) -> None:
+        got = self.http("POST", f"/v1/remote/hosts/{self.machine}/up", {"frames": frames})
+        self._note_boot(got)
+
+    def _note_boot(self, got: Any) -> None:  # noqa: ANN401 - the plane's JSON
+        boot = got.get("boot") if isinstance(got, dict) else None
+        if not isinstance(boot, str) or not boot or boot == self._boot:
+            return
+        if self._boot is not None:
+            _say("the plane restarted: sending everything again")
+            self._mark_stale()
+        self._boot = boot
+
+    def _mark_stale(self) -> None:
+        with self._lock:
+            self._stale = True
 
     # ── what is running here ─────────────────────────────────────────────────
     def snapshot(self) -> list[dict[str, Any]]:
         configured = self._load_profiles()
+        accounts = self.accounts()
         out = []
         panes: dict[str, terminal.Pane] = {}
         envs: dict[str, dict[str, str]] = {}
         recent: list[tuple[terminal.Pane | None, dict[str, str]]] = []
-        for rec in self._load_sessions():
+        recs = [self._holder(rec) for rec in self._load_sessions()]
+        known = {rec.get("id") for rec in recs}
+        for rec in recs:
             agent = rec.get("agent") or "claude-code"
-            prof = profiles.resolve(agent, rec.get("profile_inputs") or {}, configured)
+            if rec.get("resume_id") and registry.record_id(agent, rec["resume_id"]) in known:
+                continue        # its conversation has its own row: one row for one conversation
+            ins = rec.get("profile_inputs") or {}
+            prof = profiles.resolve(agent, ins, configured)
             anchors = rec.get("terminal") or {}
             pane = self._live_pane(anchors) if rec.get("status") != "ended" else None
+            if pane is None and rec.get("status") in ("working", "asks", "permission") \
+                    and _agent_gone(anchors):
+                # its agent died with no SessionEnd hook (`wsl --shutdown`, a
+                # killed terminal): ended, so it can be resumed
+                registry.end(agent, str(rec.get("session_id") or ""), now=self._clock())
+                rec = {**rec, "status": "ended", "updated": self._clock()}
+            # read only for want of a channel (WSL interop broken): said why
+            why = self._unreachable(anchors) if pane is None and rec.get("status") != "ended" \
+                else ""
+            # its pane did not answer, yet its agent still runs there: never
+            # offered as one to resume (a second agent would write one history)
+            runs_there = pane is None and rec.get("status") != "ended" and _agent_runs(anchors)
             sid = rec["id"]
             recent.append((pane, anchors))
             if pane is not None:
@@ -138,23 +252,110 @@ class Host:
             if prof is not None:
                 envs[sid] = prof["env"]
             out.append({
-                "id": sid, "agent": agent, "session_id": rec.get("session_id", ""),
+                "id": sid, "agent": agent,
+                # the id its agent resumes it by: the conversation it went on in
+                "session_id": rec.get("resume_id") or rec.get("session_id", ""),
                 "cwd": rec.get("cwd", ""),
-                "title": os.path.basename((rec.get("cwd") or "").rstrip("/")) or sid,
+                "title": rec.get("name") or os.path.basename((rec.get("cwd") or "").rstrip("/"))
+                or sid,
+                # no folder for New session: a spawn there is refused (_spawn)
+                "home_folder": bool(rec.get("cwd")) and accounts_mod.is_home_or_root(rec["cwd"]),
                 "profile": prof["name"] if prof else None,
                 "profile_color": prof["color"] if prof else None,
+                "account": accounts_mod.of_session(agent, ins, accounts),
+                # the backend it really talks to: a provider's name (its base
+                # URL is a preset's), and the model its transcript says
+                "provider": providers.name_of(ins.get("base_url", "")) if agent == "claude-code"
+                else providers.name_of(ins.get("openai_base_url", "")) if agent == "qwen-code"
+                else "",
+                # its provider's id and region: the data-residency label
+                **(dict(zip(("provider_id", "region"), providers.of_base(
+                    ins.get("openai_base_url" if agent == "qwen-code" else "base_url", ""),
+                    str(agent)), strict=True)) if agent in ("claude-code", "qwen-code") else {}),
+                "model": self._model(sid, rec.get("transcript_path", ""), ins, agent)
+                if prof is not None else "",
                 "_notify": prof.get("notify") if prof else None,
                 "status": rec.get("status") or "unknown",
                 "last_tool": rec.get("last_tool", ""),
                 "terminal": pane.backend if pane else "",
                 "controllable": pane is not None and prof is not None,
+                **({"unreachable": why} if why else {}),
+                **({"runs_there": True} if runs_there else {}),
+                # content: an unrecognised profile's session passes none
+                "topic": self._topic(sid, agent, pane, rec.get("transcript_path", ""))
+                if prof is not None else "",
+                "started": _iso(float(rec.get("started") or 0)),
                 "updated": _iso(float(rec.get("updated") or 0)),
+                "finished": _iso(float(rec.get("finished") or 0)),
                 "_transcript": rec.get("transcript_path", ""),
+                # ended a while ago: its chat no longer changes, so none goes out
+                # with each tick (a phone that opens it asks for its history)
+                "_quiet": rec.get("status") == "ended"
+                and self._clock() - float(rec.get("updated") or 0) > ENDED_LIVE_S,
+                "_calls": rec.get("calls") or [],
+                "_asked": rec.get("asked_tool", ""),
             })
         with self._lock:
             self.panes, self.spawn_env, self.recent = panes, envs, recent
             self.sessions = {s["id"]: s for s in out}
         return out
+
+    def _holder(self, rec: dict[str, Any]) -> dict[str, Any]:
+        """An ended Claude Code session whose transcript was never written
+        (``/resume`` inside it went on in another conversation): the file that
+        holds its run, looked for every HOLDER_S until found, then kept in its
+        record (``transcript_path``, and ``resume_id``, that file's own id)."""
+        path = str(rec.get("transcript_path") or "")
+        if rec.get("agent") != "claude-code" or rec.get("status") != "ended" or not path \
+                or rec.get("resume_id"):
+            return rec
+        now, rid = self._clock(), str(rec.get("id") or "")
+        if now - self._holders.get(rid, -HOLDER_S) < HOLDER_S:
+            return rec
+        self._holders[rid] = now
+        sid = str(rec.get("session_id") or "")
+        # its lines are written after it started (a clock's second of slack)
+        found = past.claude_holder(path, sid, float(rec.get("started") or 0) - 1)
+        if found is None:
+            return rec
+        registry.moved("claude-code", sid, str(found), found.stem)
+        return {**rec, "transcript_path": str(found), "resume_id": found.stem}
+
+    def accounts(self) -> list[dict[str, Any]]:
+        """This machine's accounts, looked for again every ACCOUNTS_S."""
+        now = self._clock()
+        if self._accounts is None or now - self._accounts[0] > ACCOUNTS_S:
+            self._accounts = (now, self._load_accounts())
+        return self._accounts[1] + providers.PLANE.accounts()
+
+    def _model(self, sid: str, transcript: str, ins: dict[str, str],
+               agent: str = "claude-code") -> str:
+        """The model a session talks to: the last its transcript names
+        (``message.model``), else the one its environment asked for."""
+        now = self._clock()
+        seen = self._models.get(sid)
+        if seen is not None and now - seen[0] <= TOPIC_TTL_S:
+            return seen[1]
+        found = (transcript_mod.model(transcript) if transcript else "") or ins.get(
+            "openai_model" if agent == "qwen-code" else "model", "")
+        self._models[sid] = (now, found)
+        return found
+
+    def _topic(self, sid: str, agent: str, pane: terminal.Pane | None, transcript: str) -> str:
+        """What tells a session from another in the same folder: its pane's
+        title (Claude Code's topic), else its transcript's summary or first
+        prompt. Looked for again every TOPIC_TTL_S."""
+        now = self._clock()
+        seen = self._topics.get(sid)
+        if seen is not None and now - seen[0] <= TOPIC_TTL_S:
+            return seen[1]
+        named = ""
+        backend = self._backend(pane) if pane is not None else None
+        if backend is not None and hasattr(backend, "title"):
+            named = transcript_mod.pane_topic(backend.title(pane))
+        found = named or (transcript_mod.topic(transcript, agent) if transcript else "")
+        self._topics[sid] = (now, found)
+        return found
 
     def _live_pane(self, anchors: dict[str, str]) -> terminal.Pane | None:
         """The best channel that still answers (docs/mobile-app-v0.2.md
@@ -176,6 +377,12 @@ class Host:
                 return pane
         return None
 
+    def _unreachable(self, anchors: dict[str, str]) -> str:
+        """Why the pane ``anchors`` name cannot be reached, when its backend
+        knows (terminal.INTEROP); "" otherwise."""
+        return next((b.unreachable for b in self.backends
+                     if getattr(b, "unreachable", "") and b.detect(anchors) is not None), "")
+
     def terminals(self) -> list[str]:
         """What a new session can open in, for the phone to offer (every 30 s)."""
         now = self._clock()
@@ -191,13 +398,20 @@ class Host:
         sessions = self.snapshot()
         frames: list[dict[str, Any]] = []
         paired = set(self._paired())
-        if paired - self._seen_devices:
-            # a device just paired: everything goes out again, so it starts
-            # with the whole picture (sessions, each chat from the top)
+        with self._lock:
+            stale, self._stale = self._stale, False
+        if stale or paired - self._seen_devices:
+            # a device just paired, the plane restarted or did not take the
+            # last post: everything goes out again, so the phone has the whole
+            # picture (devices, sessions, each chat from the top)
             self._last_snapshot = None
+            self._last_devices = None
             self.readers.clear()
+            self.screens.clear()
+            self.prompts.clear()
         self._seen_devices = paired
         self._notify_turns(sessions)
+        asked, seen = self._look_for_prompts(sessions)
         wire = [{k: v for k, v in s.items() if not k.startswith("_")} for s in sessions]
         terminals = self.terminals()
         if (wire, terminals) != self._last_snapshot:
@@ -206,7 +420,7 @@ class Host:
         live = set()
         for s in sessions:
             live.add(s["id"])
-            if s["profile"] is None or not s["_transcript"]:
+            if s["profile"] is None or not s["_transcript"] or s["_quiet"]:
                 continue        # an unnamed account's content goes nowhere
             reader = self.readers.get(s["id"])
             first = reader is None or reader.path != s["_transcript"]
@@ -214,16 +428,21 @@ class Host:
                 reader = self.readers[s["id"]] = Reader(s["_transcript"], s["agent"])
             events = reader.read()
             if events or first:
-                frames.append({"type": "chat", "session": s["id"], "events": events[-1000:],
-                               "reset": first})
+                fit = _fit(events)
+                # cut short: the phone starts over from these, with no gap
+                frames.append({"type": "chat", "session": s["id"], "events": fit,
+                               "reset": first or len(fit) < len(events),
+                               "cursor": reader.cursor()})
         for gone in [k for k in self.readers if k not in live]:
             del self.readers[gone]
         with self._lock:
             watching = [w for w in self.watching if w in self.panes
                         and self.sessions.get(w, {}).get("profile") is not None]
+        frames += asked
         for sid in watching:
             try:
-                text = self._backend(self.panes[sid]).screen(self.panes[sid])
+                text = seen[sid] if sid in seen else \
+                    self._backend(self.panes[sid]).screen(self.panes[sid])
             except terminal.TerminalError:
                 continue
             if text != self.screens.get(sid):
@@ -231,9 +450,74 @@ class Host:
                 frames.append({"type": "screen", "session": sid, "text": text})
         return self.emit(frames)
 
-    # ── push: a session turned to wait for its person ────────────────────────
-    _NOTICE = {"waiting": ("session_waiting", "Waits for you"),
-               "permission": ("session_permission", "Asks for permission")}
+    # ── a dialog on a session's screen, as buttons ──────────────────────────
+    def _look_for_prompts(self, sessions: list[dict[str, Any]]
+                          ) -> tuple[list[dict[str, Any]], dict[str, str]]:
+        """Read the screen of each session that may be asking (a question,
+        a permission; Codex has no hook that says so, so while it works too)
+        and of each that was: a ``prompt`` frame when what it asks changed,
+        ``prompt_gone`` when it no longer asks. Each wire session names its
+        prompt's id (``prompt``), so a phone that missed a frame still drops
+        a card that is gone. Sealed only: the clear protocol has no prompt.
+        Returns the frames and the screens read, for the watched ones."""
+        frames: list[dict[str, Any]] = []
+        seen: dict[str, str] = {}
+        if self.plaintext:
+            return frames, seen
+        with self._lock:
+            panes = dict(self.panes)
+        for s in sessions:
+            sid, pane = s["id"], panes.get(s["id"])
+            may_ask = s["status"] in ("asks", "permission") or (
+                s["agent"] == "codex" and s["status"] == "working")
+            found = None
+            if pane is not None and s["profile"] is not None and (may_ask or sid in self.prompts):
+                try:
+                    seen[sid] = self._backend(pane).screen(pane)
+                except terminal.TerminalError:
+                    s["prompt"] = self.prompts.get(sid, {}).get("id", "")
+                    continue                    # not read: what was asked stays
+                found = prompts.build(sid, s["agent"], seen[sid], s["_calls"], s["_asked"])
+            old = self.prompts.get(sid)
+            if found != old:
+                if found is None:
+                    del self.prompts[sid]
+                    frames.append({"type": "prompt_gone", "session": sid, "id": old["id"]})
+                else:
+                    self.prompts[sid] = found
+                    frames.append({"type": "prompt", "session": sid, **found})
+            s["prompt"] = found["id"] if found else ""
+        live = {s["id"] for s in sessions}
+        for sid in [k for k in self.prompts if k not in live]:
+            frames.append({"type": "prompt_gone", "session": sid, "id": self.prompts.pop(sid)["id"]})
+        return frames, seen
+
+    def _answer(self, backend: Any, pane: terminal.Pane,  # noqa: ANN401
+                session: dict[str, Any], command: dict[str, Any]) -> None:
+        """Pick an option of the dialog on the pane: only while the pane
+        still shows the very dialog the phone answers (its id), read now."""
+        found = prompts.build(session["id"], session["agent"], backend.screen(pane),
+                              session.get("_calls") or [], session.get("_asked", ""))
+        if found is None or found["id"] != command.get("prompt_id"):
+            raise ValueError("the question changed — look again")
+        choice = str(command.get("choice") or "")
+        option = next((o for o in found["options"] if o["key"] == choice), None)
+        if option is None or choice not in terminal.KEY_BYTES:
+            raise ValueError("that is not one of the question's options")
+        text = str(command.get("text") or "")
+        if text and not option.get("text"):
+            raise ValueError("that option takes no text")
+        backend.send_keys(pane, [choice])
+        if text:
+            self._sleep(0.3)        # the option opens its text field first
+            backend.send_text(pane, text)
+            backend.send_keys(pane, ["enter"])
+
+    # ── push: a session turned to ask its person something ───────────────────
+    # (a turn that ended — `done` — pushes nothing: no category for it yet)
+    _NOTICE = {"asks": ("session_waiting", "Waits for you"),
+               "permission": ("session_permission", "Asks for permission"),
+               "done": ("session_done", "Done")}
 
     def _notify_turns(self, sessions: list[dict[str, Any]]) -> None:
         now = {s["id"]: s["status"] for s in sessions}
@@ -245,6 +529,8 @@ class Host:
             if status not in self._NOTICE or before.get(s["id"]) == status \
                     or s["profile"] is None:
                 continue
+            if status == "done" and before.get(s["id"]) != "working":
+                continue                    # a task finished, not a start or an answered ask
             if not profiles.notify_now(s.get("_notify"), self._local_minutes()):
                 continue                    # the profile's quiet hours
             self.notify(s, status)
@@ -294,20 +580,29 @@ class Host:
              only: devices_mod.Device | None = None) -> list[dict[str, Any]]:
         """Post frames: in the clear in dev mode, else sealed for each paired
         device (or ``only`` one); with none paired, no content at all."""
-        out: list[dict[str, Any]] = []
-        if self.plaintext:
-            out = list(frames)
-        else:
-            paired = self._paired()
-            state = (True, sorted((d.public() for d in paired.values()), key=lambda d: d["id"]))
-            if state != self._last_devices or time.monotonic() - self._devices_at > DEVICES_EVERY_S:
-                out.append({"type": "devices", "sealed": True, "devices": state[1]})
-                self._last_devices, self._devices_at = state, time.monotonic()
-            targets = [only] if only is not None else list(paired.values())
-            out += [self.seal_for(d, f) for d in targets for f in frames]
-        if out:
-            self.post(out)
-        return out
+        with self._send_lock:
+            # devices and sessions go in a request of their own, ahead of any chat
+            parts: list[list[dict[str, Any]]] = [[], []]
+            for f in frames:
+                parts[f["type"] != "sessions"].append(f)
+            if self.plaintext:
+                sent = parts
+            else:
+                paired = self._paired()
+                state = (True, sorted((d.public() for d in paired.values()), key=lambda d: d["id"]))
+                targets = [only] if only is not None else list(paired.values())
+                sent = [[self.seal_for(d, f) for d in targets for f in part] for part in parts]
+                if state != self._last_devices or time.monotonic() - self._devices_at > DEVICES_EVERY_S:
+                    sent[0].insert(0, {"type": "devices", "sealed": True, "devices": state[1]})
+                    self._last_devices, self._devices_at = state, time.monotonic()
+            try:
+                for part in sent:
+                    if part:
+                        self.post(part)
+            except Exception:
+                self._mark_stale()      # the next tick sends the whole picture again
+                raise
+        return sent[0] + sent[1]
 
     # ── what the owner typed ─────────────────────────────────────────────────
     def _backend(self, pane: terminal.Pane) -> Any:  # noqa: ANN401
@@ -317,15 +612,22 @@ class Host:
         """Carry out one command; the result frame for the plane."""
         seq = command.get("seq", 0)
         try:
-            self._do(command)
+            more = self._do(command)
         except (terminal.TerminalError, ValueError, KeyError, StopIteration) as exc:
             return {"type": "result", "ref": seq, "ok": False, "error": str(exc)[:500]}
-        return {"type": "result", "ref": seq, "ok": True, "error": None}
+        return {"type": "result", "ref": seq, "ok": True, "error": None, **(more or {})}
 
-    def _do(self, command: dict[str, Any]) -> None:
+    def _do(self, command: dict[str, Any]) -> dict[str, Any] | None:
+        """Carry out one command; for a message with files, what was typed."""
         kind = command.get("type")
         if kind == "spawn":
             self._spawn(command)
+            return
+        if kind == "resume":
+            self._resume(command)
+            return
+        if kind in ("rename", "delete"):
+            self._rename_or_delete(kind, command)
             return
         sid = str(command.get("session") or "")
         with self._lock:
@@ -338,8 +640,11 @@ class Host:
             return
         if pane is None or session is None or session["profile"] is None:
             raise ValueError("this session cannot be typed into from here")
+        if kind == "upload":
+            self.uploads.piece(sid, command)
+            return None
         backend = self._backend(pane)
-        if kind in ("text", "keys") and not self._agent_runs(backend, pane):
+        if kind in ("text", "keys", "answer") and not self._agent_runs(backend, pane):
             # the agent died without a SessionEnd hook, or the pane id went to
             # another program: typing now would land in whatever runs there
             registry.end(session["agent"], session["session_id"])
@@ -347,16 +652,48 @@ class Host:
                 self.panes.pop(sid, None)
             raise ValueError("the agent no longer runs in that terminal — nothing was typed")
         if kind == "text":
-            backend.send_text(pane, str(command.get("text") or ""))
+            text = str(command.get("text") or "")
+            files = command.get("files")
+            if files:
+                # the files' paths after the text: the agent reads them from there
+                text = uploads_mod.typed(text, self.uploads.take(sid, files))
+            backend.send_text(pane, text)
             if command.get("submit", True):
                 backend.send_keys(pane, ["enter"])
+            # what the transcript will show, so the phone knows its message there
+            return {"typed": text} if files else None
         elif kind == "keys":
             keys = [k for k in command.get("keys") or [] if k in terminal.KEY_BYTES]
             if not keys:
                 raise ValueError("no keys this host knows")
             backend.send_keys(pane, keys)
+        elif kind == "answer":
+            self._answer(backend, pane, session, command)
         else:
             raise ValueError(f"unknown command {kind!r}")
+
+    def _rename_or_delete(self, kind: str, command: dict[str, Any]) -> None:
+        """A name for a session (its record's, shown instead of its folder's),
+        or an ended session taken off the list (its record goes; its agent's
+        transcript stays, and "Continue in this folder" still finds it)."""
+        sid = str(command.get("session") or "")
+        rec = registry.load(sid, now=self._clock())
+        if rec is None:
+            raise ValueError("no such session on this machine")
+        agent, session_id = str(rec["agent"]), str(rec.get("session_id") or "")
+        if kind == "rename":
+            name = " ".join(str(command.get("name") or "").split())
+            if len(name) > NAME_MAX:
+                raise ValueError(f"a session's name is at most {NAME_MAX} characters")
+            if not registry.rename(agent, session_id, name):
+                raise ValueError("the session's record could not be written")
+            return
+        if rec.get("status") != "ended":
+            raise ValueError("the session still runs — end it in its terminal first")
+        registry.forget(agent, session_id)
+        with self._lock:
+            self.sessions.pop(sid, None)
+            self.panes.pop(sid, None)
 
     @staticmethod
     def _agent_runs(backend: Any, pane: terminal.Pane) -> bool:  # noqa: ANN401
@@ -376,29 +713,260 @@ class Host:
         binary = AGENT_BINARIES.get(str(agent))
         if binary is None:
             raise ValueError(f"unknown agent {agent!r}")
-        cwd = os.path.expanduser(str(command.get("cwd") or ""))
-        if not self._isdir(cwd):
-            raise ValueError(f"no such folder on this machine: {cwd}")
-        prof = profiles.by_name(command.get("profile"), self._load_profiles())
-        if prof is None:
-            raise ValueError(f"no profile named {command.get('profile')!r} on this machine")
+        if command.get("account") not in (None, ""):
+            # the account chosen in New session: its own folder, by id
+            env = self._account_env(str(command["account"]), str(agent))
+        else:
+            prof = profiles.by_name(command.get("profile"), self._load_profiles())
+            if prof is None:
+                raise ValueError(f"no profile named {command.get('profile')!r} on this machine")
+            env = self._profile_env(prof, str(agent))
         prompt = str(command.get("prompt") or "")
         if prompt.lstrip().startswith("-"):
             # it goes to the agent as an argument: no flags from the phone
             raise ValueError("a prompt may not start with '-' (it would be read as a flag)")
         argv = [binary] + ([prompt] if prompt else [])
+        if agent == "qwen-code" and prompt:
+            # Qwen Code runs a bare prompt once and exits; -i keeps it open
+            argv = [binary, "-i", prompt]
         with self._lock:
-            recent, panes = list(self.recent), list(self.panes.values())
+            recent = list(self.recent)
         asked = command.get("terminal") if isinstance(command.get("terminal"), str) else None
         name = self.spawner.choose(asked, recent)
+        if command.get("new_folder") not in (None, ""):
+            # a folder by its name, made here as a tree run's new folder is:
+            # no path comes from the phone
+            from axor_wrap.folders import FolderError, new_folder
+
+            try:
+                cwd = str(new_folder(command["new_folder"]))
+            except FolderError as exc:
+                raise ValueError(str(exc)) from None
+        else:
+            cwd = os.path.expanduser(str(command.get("cwd") or ""))
+            if not self._isdir(cwd):
+                raise ValueError(f"no such folder on this machine: {cwd}")
+        self._open(name, str(agent), cwd, argv, env)
+
+    def _account_env(self, account_id: str, agent: str) -> dict[str, str]:
+        """A new agent's environment as the machine's account ``account_id``
+        has it, when the team's policy allows its provider."""
+        self._accounts = None           # one made a moment ago counts
+        account = accounts_mod.by_id(account_id, agent, self.accounts())
+        # a provider's key rides to the terminal still sealed: opened by
+        # the process that becomes the agent, never in a command line
+        env = providers.launch_env(account, self.machine, agent) \
+            if account.get("provider") else accounts_mod.spawn_env(account, agent)
+        if agent in ("claude-code", "qwen-code"):
+            found = providers.of_account(account, agent) if account.get("provider") \
+                else providers.of_env(env, agent)
+            self._allowed(found)
+        return env
+
+    def _profile_env(self, prof: dict[str, Any], agent: str) -> dict[str, str]:
+        """A new agent's environment as a profile has it, when the team's
+        policy allows the provider it talks to."""
+        env = dict(prof.get("env") or {})
+        if agent in ("claude-code", "qwen-code"):
+            self._allowed(providers.of_env(env, agent))
+        return env
+
+    @staticmethod
+    def _allowed(found: tuple[str, str] | None) -> None:
+        """The provider it would talk to, as the team's policy allows it."""
+        why = providers.refusal(providers.PLANE.policy(), *found) if found else None
+        if why:
+            raise ValueError(f"{why} — pick another account")
+
+    def _open(self, name: str, agent: str, cwd: str, argv: list[str],
+              env: dict[str, str]) -> terminal.Pane | None:
+        """Start ``argv`` in a new pane of terminal ``name``, in ``cwd``."""
+        if accounts_mod.is_home_or_root(cwd):
+            raise ValueError(f"{cwd} is not a project folder: pick a project folder — "
+                             "Claude Code asks again for the home folder every time")
+        if agent == "qwen-code" and providers.OPENAI_URL in env:
+            # a provider account: its OpenAI-compatible endpoint, whatever
+            # sign-in the person's own Qwen Code settings chose
+            argv = [argv[0], "--auth-type", "openai", *argv[1:]]
         from axor_wrap.agents.sidecar import ENV_EVAL_TRIAL
 
-        env = dict(prof["env"])
+        env = dict(env)
+        # the folder picked on the phone is its owner's "Yes, I trust this folder"
+        accounts_mod.trust_folder(agent, cwd, env)
         if os.environ.get(ENV_EVAL_TRIAL):
             # a skill eval runs in this process (axor-wrap daemon): a session
             # opened meanwhile is real work, and reports to the plane
             env[ENV_EVAL_TRIAL] = "0"
-        self.spawner.spawn(name, str(agent), cwd, argv, env, panes)
+        with self._lock:
+            panes = list(self.panes.values())
+        return self.spawner.spawn(name, agent, cwd, argv, env, panes)
+
+    def _resume(self, command: dict[str, Any]) -> None:
+        """Continue a session that ended, or that runs nowhere Axor can type,
+        in a new pane: its agent's own resume (same session id, same
+        transcript), in its folder, with its account. Never while its agent
+        still runs in its pane: two agents would write one history. One
+        Axor has no record of is named by agent, id, folder and account."""
+        if command.get("session") in (None, ""):
+            self._resume_found(command)
+            return
+        sid = str(command.get("session") or "")
+        rec = registry.load(sid, now=self._clock())
+        if rec is None:
+            raise ValueError("this machine no longer has that session — start a new one "
+                             "with New session")
+        agent, session_id = str(rec.get("agent") or ""), str(rec.get("session_id") or "")
+        moved = str(rec.get("resume_id") or "")
+        if moved:
+            # it went on in another conversation (_holder): that one resumes,
+            # from its own record when Axor has one
+            if registry.load(registry.record_id(agent, moved), now=self._clock()) is not None:
+                self._resume({"session": registry.record_id(agent, moved)})
+                return
+            session_id = moved
+        binary = AGENT_BINARIES.get(agent)
+        if binary is None or not _SESSION_ID.fullmatch(session_id):
+            raise ValueError("this session cannot be resumed from here")
+        with self._lock:
+            pane = self.panes.get(sid)
+            busy = self._clock() - self._resuming.get(sid, -RESUME_WAIT_S) < RESUME_WAIT_S
+        if pane is not None and self._agent_runs(self._backend(pane), pane):
+            raise ValueError(f"it still runs in its {pane.backend} pane on this machine — "
+                             "type into it from its screen")
+        if rec.get("status") in ("working", "asks", "permission") and pane is None:
+            raise ValueError("it still runs in a terminal on this machine that Axor cannot "
+                             "type into — close it there first, then resume")
+        if busy:
+            raise ValueError("it is being resumed already — its pane opens in a moment")
+        # its agent still runs, in a pane that did not answer (a WezTerm a
+        # moment too slow) whatever its status says: its own process, or
+        # <config>/projects/<folder>/<id>.jsonl's running-session files
+        transcript = str(rec.get("transcript_path") or "")
+        if (rec.get("status") != "ended" and _agent_runs(rec.get("terminal") or {})) \
+                or (agent == "claude-code" and transcript
+                    and session_id in past.claude_running(Path(transcript).parents[2])):
+            raise ValueError("it still runs in a terminal on this machine — type into it "
+                             "there, or close it there first, then resume")
+        ins = rec.get("profile_inputs") or {}
+        prof = profiles.resolve(agent, ins, self._load_profiles())
+        if prof is None:
+            raise ValueError("its profile is not recognized on this machine, so it is not "
+                             "resumed from here")
+        self._accounts = None
+        account_id = accounts_mod.of_session(agent, ins, self.accounts())
+        # its account (a provider's key opened as New session does), else its
+        # profile's environment, in the folder its hooks saw
+        env = self._account_env(account_id, agent) if account_id \
+            else {**accounts_mod.folder_env(agent, ins), **self._profile_env(prof, agent)}
+        # where it started: the folder its agent keeps the conversation under
+        # (the record's is the last one its hooks saw, wherever it went since)
+        cwd = (past.claude_started_in(transcript) if agent == "claude-code" else "") \
+            or str(rec.get("cwd") or "")
+        if not cwd or not self._isdir(cwd):
+            raise ValueError(f"its folder is gone from this machine: {cwd or 'none'}")
+        argv = [binary, "resume", session_id] if agent == "codex" \
+            else [binary, "--resume", session_id]
+        anchors = rec.get("terminal") or {}
+        # the terminal it ran in, when that can open a pane again; else as New session picks
+        old = next((p for b in self.backends if b.name != "kitty"
+                    for p in [b.detect(anchors)] if p is not None), None)
+        with self._lock:
+            recent = [(old, anchors), *self.recent]
+        name = self.spawner.choose(None, recent)
+        opened = self._open(name, agent, cwd, argv, env)
+        with self._lock:
+            self._resuming[sid] = self._clock()
+        anchors = terminal.anchors_of(opened) if opened else None
+        if moved:
+            # the conversation's own record from now on: this one's row gives way to it
+            registry.adopt(agent, session_id, cwd=cwd, transcript_path=str(
+                rec.get("transcript_path") or ""), anchors=anchors, inputs=ins,
+                now=self._clock())
+        else:
+            registry.reopen(agent, session_id, anchors)
+
+    def _found_where(self, command: dict[str, Any]) -> tuple[str, str, Path, dict[str, str],
+                                                             dict[str, str]]:
+        """A folder's history as New session names it (agent, folder,
+        account): the agent, the folder, where the agent keeps its history,
+        the environment its sessions start with and what the hooks will see
+        of it. Refused as New session is: an account the team's policy
+        turned off, a profile not recognized here."""
+        agent = str(command.get("agent") or "")
+        if agent not in AGENT_BINARIES:
+            raise ValueError(f"unknown agent {agent!r}")
+        folder = os.path.expanduser(str(command.get("folder") or ""))
+        if not folder or not self._isdir(folder):
+            raise ValueError(f"no such folder on this machine: {folder or 'none'}")
+        if command.get("account") not in (None, ""):
+            self._accounts = None
+            account = accounts_mod.by_id(str(command["account"]), agent, self.accounts())
+            env = self._account_env(account["id"], agent)
+        else:
+            account, env = None, self._profile_env({}, agent)
+        ins = profiles.inputs({**accounts_mod.own_environ(), **env})
+        if profiles.resolve(agent, ins, self._load_profiles()) is None:
+            raise ValueError("this account's profile is not recognized on this machine, so its "
+                             "sessions are not listed or resumed from here")
+        return agent, folder, past.base_of(agent, account), env, ins
+
+    def _folder_sessions(self, command: dict[str, Any]) -> dict[str, Any]:
+        """The folder's earlier sessions of the agent, from its own history
+        (any age, ones Axor never saw too), newest first: titles, never what
+        was said. One running now is said so (``running``), and ``session``
+        names its row when Axor lists it, to open it instead."""
+        agent, folder, base, _, _ = self._found_where(command)
+        running = past.claude_running(base) if agent == "claude-code" else set()
+        with self._lock:
+            known = dict(self.sessions)
+        # a row by the id its agent resumes it by: a session that went on in
+        # another conversation (_holder) is that conversation's row
+        rows = {(r["agent"], r["session_id"]): r for r in known.values()}
+        out = []
+        for s in past.sessions(agent, folder, base):
+            row = rows.get((agent, s["session_id"]))
+            live = row is not None and row.get("status") != "ended" and (
+                row.get("controllable") or row.get("status") in ("working", "asks", "permission"))
+            out.append({**{k: v for k, v in s.items() if not k.startswith("_")},
+                        "running": bool(live) or s["session_id"] in running,
+                        "session": row["id"] if row is not None else None})
+        return {"sessions": out}
+
+    def _resume_found(self, command: dict[str, Any]) -> None:
+        """Resume one of a folder's earlier sessions (``folder_sessions``):
+        Axor's own record when it has one; else the record is made as its
+        pane opens, so its row shows and turns live like any other."""
+        agent = str(command.get("agent") or "")
+        session_id = str(command.get("session_id") or "")
+        if agent not in AGENT_BINARIES or not _SESSION_ID.fullmatch(session_id):
+            raise ValueError("this session cannot be resumed from here")
+        rid = registry.record_id(agent, session_id)
+        if registry.load(rid, now=self._clock()) is not None:
+            self._resume({"session": rid})
+            return
+        agent, folder, base, env, ins = self._found_where(command)
+        found = past.find(agent, folder, base, session_id)
+        if found is None:
+            raise ValueError("this folder has no such session of that account on this machine")
+        if agent == "claude-code" and session_id in past.claude_running(base):
+            raise ValueError("it still runs in a terminal on this machine — close it there "
+                             "first, then resume")
+        with self._lock:
+            busy = self._clock() - self._resuming.get(rid, -RESUME_WAIT_S) < RESUME_WAIT_S
+        if busy:
+            raise ValueError("it is being resumed already — its pane opens in a moment")
+        binary = AGENT_BINARIES[agent]
+        argv = [binary, "resume", session_id] if agent == "codex" \
+            else [binary, "--resume", session_id]
+        asked = command.get("terminal") if isinstance(command.get("terminal"), str) else None
+        with self._lock:
+            recent = list(self.recent)
+        opened = self._open(self.spawner.choose(asked, recent), agent, folder, argv, env)
+        with self._lock:
+            self._resuming[rid] = self._clock()
+        registry.adopt(agent, session_id, cwd=folder, transcript_path=found["_path"],
+                       anchors=terminal.anchors_of(opened) if opened else None, inputs=ins,
+                       now=self._clock())
 
     def poll_inbox(self) -> list[dict[str, Any]]:
         got = self.http("GET", f"/v1/remote/hosts/{self.machine}/inbox"
@@ -411,6 +979,7 @@ class Host:
                 results.append(self.handle(command))
             # else: a clear command while encrypting — the plane should not
             # have relayed it; it is not carried out
+        self._note_boot(got)
         self.inbox_after = int(got.get("next") or 0)
         if results and self.plaintext:
             self.post(results)
@@ -442,23 +1011,173 @@ class Host:
             # any paired device may ask, of itself or another: it only lowers
             return self.emit([{**self._rights(command, seq), **echo}], only=device)
         if not device.may(kind):
-            grant = "control --allow-spawn" if kind == "spawn" else "control"
             frames = [{"type": "result", "ref": seq, **echo, "ok": False,
-                       "error": f"this device may not {kind} here — on the laptop: "
-                                f"axor-wrap host devices grant {device.id} {grant}"}]
+                       "error": f"this device may not {kind} here — for full rights, pair it "
+                                "again: on the laptop, open Sessions and press Pair a phone"}]
             return self.emit(frames, only=device)
         if kind == "sync":
             self._last_devices = None
             frames = [{"type": "sessions", "terminals": self.terminals(),
                        "sessions": [{k: v for k, v in s.items() if not k.startswith("_")}
                                     for s in self.snapshot()]},
+                      *[{"type": "prompt", "session": sid, **p} for sid, p in list(self.prompts.items())],
                       {"type": "result", "ref": seq, **echo, "ok": True, "error": None}]
         elif kind == "history":
-            frames = self._history(str(command.get("session") or ""))
+            # the chat answering it names the command too: the phone tells it
+            # from the tick's chat frames, which it holds until the answer is in
+            frames = [{**f, **echo} if f["type"] == "chat" else f
+                      for f in self._history(str(command.get("session") or ""),
+                                             command.get("after"))]
             frames.append({"type": "result", "ref": seq, **echo, "ok": True, "error": None})
+        elif kind == "folder_sessions":
+            try:
+                found = {"ok": True, "error": None, **self._folder_sessions(command)}
+            except ValueError as exc:
+                found = {"ok": False, "error": str(exc)[:500], "sessions": []}
+            frames = [{"type": "folder_sessions", **echo, "agent": command.get("agent"),
+                       "folder": command.get("folder"), **found}]
+        elif kind in GOVERN_KINDS:
+            return self._govern(command, envelope, device, seq, echo)
+        elif kind in GIT_KINDS:
+            # git and gh can take a while (a push): never on this thread, which
+            # types into the sessions; the answer goes out when they are done
+            sid = str(command.get("session") or "")
+            if kind != "changes":
+                with self._lock:
+                    busy = sid in self._git_busy
+                    self._git_busy.add(sid)
+                if busy:
+                    return self.emit([{"type": "act", "act": kind, "session": sid, **echo,
+                                       "ok": False, "text": "still working on the last one — "
+                                                            "wait for its answer"}], only=device)
+            threading.Thread(target=self._git_job, args=(kind, command, device, echo),
+                             name=f"axor-git-{kind}", daemon=True).start()
+            return []
         else:
             frames = [{**self.handle({**command, "seq": seq}), **echo}]
         return self.emit(frames, only=device)
+
+    def _govern(self, command: dict[str, Any], envelope: dict[str, Any],
+                device: devices_mod.Device, seq: int,
+                echo: dict[str, Any]) -> list[dict[str, Any]]:
+        """Allow once, pause / resume / stop, a calls limit — from a device
+        paired here with control: the sealed frame itself goes to the session's
+        sidecar, which opens it with this laptop's key and checks it again (so
+        nothing else on this machine can speak for the device there), and
+        carries it out as an operator's command. The outcome goes to the plane
+        (never what the call was: that stays sealed), then the answer to the
+        device."""
+        from axor_wrap.agents import client
+
+        label = devices_mod.printable(device.label)[:60] or device.id
+        rec = registry.load(str(command.get("session") or ""), now=self._clock())
+        if rec is None:
+            got: dict[str, Any] = {"ok": False, "error": "no such session on this machine"}
+        else:
+            try:
+                got = client.device(str(rec.get("cwd") or ""), {
+                    "machine": self.machine,
+                    "sealed": {k: envelope.get(k) for k in ("from", "n", "nonce", "ct")}})
+            except (OSError, ValueError):
+                got = {"ok": False, "error": "Axor does not run for this session on the laptop "
+                                             "— its agent made no call through Axor yet"}
+        ok = got.get("ok") is True
+        node, act = got.get("node_id"), got.get("act")
+        if ok and isinstance(node, str) and isinstance(act, str):
+            frame = {"type": "control", "act": act, "node": node, "device": device.id,
+                     "label": label, **({"ask": got["ask"]} if "ask" in got else {}),
+                     **({"cap": got.get("cap")} if act in ("cap", "uncap") else {})}
+            try:
+                with self._send_lock:
+                    self.post([frame])
+            except Exception as exc:  # noqa: BLE001 - done on the laptop; its record is said
+                _say(f"the plane's record of {act}: {exc}")
+        _say(f"{act or command.get('type')} from {label}: "
+             + ("done" if ok else str(got.get("error"))))
+        # after the plane's record: the phone that reads the plane on its
+        # answer finds it there
+        return self.emit([{"type": "result", "ref": seq, **echo, "ok": ok,
+                           "error": None if ok else str(got.get("error") or "refused")[:500]}],
+                         only=device)
+
+    def _git_job(self, kind: str, command: dict[str, Any], device: devices_mod.Device,
+                 echo: dict[str, Any]) -> None:
+        try:
+            self._git(kind, command, device, echo)
+        except Exception as exc:  # noqa: BLE001 - a worker thread: said, never raised
+            # the phone waits for an answer: it gets the failure, not silence
+            _say(f"{kind}: {type(exc).__name__}: {exc}")
+            sid = str(command.get("session") or "")
+            text = f"{kind} failed on the laptop: {type(exc).__name__}: {exc}"[:500]
+            frame = ({"type": "changes", "session": sid, **echo, "ok": False, "error": text}
+                     if kind == "changes" else
+                     {"type": "act", "act": kind, "session": sid, **echo, "ok": False,
+                      "text": text})
+            try:
+                self.emit([frame], only=device)
+            except Exception as again:  # noqa: BLE001 - the plane is out of reach: said
+                _say(f"{kind}: the answer could not be sent either: {again}")
+        finally:
+            if kind != "changes":
+                with self._lock:
+                    self._git_busy.discard(str(command.get("session") or ""))
+
+    def _git(self, kind: str, command: dict[str, Any], device: devices_mod.Device,
+             echo: dict[str, Any]) -> list[dict[str, Any]]:
+        """The session's changes (its folder's git), for the device that asked;
+        a commit or a pull request also goes into the session's chat on every
+        paired device, and its name and outcome — never its content — to the
+        plane's audit log."""
+        sid = str(command.get("session") or "")
+        with self._lock:
+            session = self.sessions.get(sid)
+        if session is None or session["profile"] is None:
+            # an unrecognised profile's session passes no content, its diff neither
+            error = "this session's changes are not shown here"
+            if kind == "changes":
+                return self.emit([{"type": "changes", "session": sid, **echo, "ok": False,
+                                   "error": error}], only=device)
+            return self.emit([{"type": "act", "act": kind, "session": sid, **echo, "ok": False,
+                               "text": error}], only=device)
+        cwd = session.get("cwd") or ""
+        if kind == "changes":
+            try:
+                found = {"ok": True, "error": None, **changes_mod.collect(cwd)}
+            except changes_mod.GitError as exc:
+                found = {"ok": False, "error": str(exc)}
+            return self.emit([{"type": "changes", "session": sid, **echo, **found}], only=device)
+        try:
+            if kind == "commit":
+                paths = command.get("paths")
+                done = changes_mod.commit(cwd, command.get("message") or "",
+                                          paths if paths not in (None, []) else None)
+            elif kind == "git_identity":
+                done = changes_mod.git_identity(cwd, command.get("name") or "",
+                                                command.get("email") or "")
+            elif kind == "branch":
+                done = changes_mod.branch(cwd, command.get("name") or "")
+            elif kind == "pull":
+                done = changes_mod.pull(cwd)
+            else:
+                done = changes_mod.pr(cwd, command.get("title") or "", command.get("body") or "")
+            ok = True
+        except changes_mod.GitError as exc:
+            ok, done = False, exc.frame()
+        sent = self.emit([{"type": "act", "act": kind, "session": sid, **echo, "ok": ok, **done}],
+                         only=device)
+        who = devices_mod.printable(device.label) or device.id
+        what = GIT_KINDS[kind]
+        sent += self.emit([{"type": "chat", "session": sid, "events": [{
+            "id": f"axor-{kind}-{time.time_ns()}", "role": "tool", "tool": "git",
+            "text": f"{what} from {who}: {done['text']}" if ok
+            else f"{what} from {who} refused: {done['text']}",
+            "is_error": not ok, "ts": _iso(time.time())}]}])
+        try:
+            with self._send_lock:
+                self.post([{"type": "audit", "act": kind, "ok": ok, "device": device.id}])
+        except Exception as exc:  # noqa: BLE001 - the act is done; its record is said, not fatal
+            _say(f"audit of {kind}: {exc}")
+        return sent
 
     def _rights(self, command: dict[str, Any], seq: int) -> dict[str, Any]:
         target = str(command.get("device") or "")
@@ -477,7 +1196,10 @@ class Host:
             return {"type": "result", "ref": seq, "ok": True, "error": None}
         return {"type": "result", "ref": seq, "ok": False, "error": error}
 
-    def _history(self, sid: str) -> list[dict[str, Any]]:
+    def _history(self, sid: str, after: Any = None) -> list[dict[str, Any]]:  # noqa: ANN401
+        """The chat after the phone's cursor (what it has cached), read from
+        there; with none, or one that no longer fits the transcript, the
+        newest events from its tail, with reset."""
         with self._lock:
             session = self.sessions.get(sid)
             pane = self.panes.get(sid)
@@ -486,9 +1208,19 @@ class Host:
         out: list[dict[str, Any]] = []
         # always a chat frame, empty when there is no transcript yet: it is
         # how the phone knows the history it asked for has come
-        events = Reader(session["_transcript"], session["agent"]).read() \
-            if session.get("_transcript") else []
-        out.append({"type": "chat", "session": sid, "events": events[-1000:], "reset": True})
+        path = session.get("_transcript") or ""
+        if not path:
+            out.append({"type": "chat", "session": sid, "events": [], "reset": True,
+                        "cursor": None})
+        else:
+            reader = Reader.after(path, session["agent"], after) if after else None
+            reset = reader is None
+            if reader is None:
+                reader = Reader(path, session["agent"])
+            events = reader.read()
+            fit = _fit(events)
+            out.append({"type": "chat", "session": sid, "events": fit,
+                        "reset": reset or len(fit) < len(events), "cursor": reader.cursor()})
         if pane is not None:
             try:
                 out.append({"type": "screen", "session": sid,
@@ -500,7 +1232,6 @@ class Host:
     # ── the loop ─────────────────────────────────────────────────────────────
     def run(self, stop: threading.Event | None = None) -> None:
         stop = stop or threading.Event()
-        self.heartbeat()
         _say(f"machine {self.machine}: watching {registry.sessions_dir()}; terminals: "
              f"{', '.join(b.name for b in self.backends) or 'none (read-only)'}")
         if self._load_profiles() is None:
@@ -510,13 +1241,18 @@ class Host:
                  "and every command the plane relays is carried out with no device's rights "
                  "checked. A development mode only: never on a machine you care about.")
         threading.Thread(target=self._inbox_loop, args=(stop,), daemon=True).start()
-        beat = self._clock()
+        beat: float | None = None
         backoff = 1.0
         while not stop.is_set():
-            try:
-                if self._clock() - beat >= HEARTBEAT_S:
+            if beat is None or self._clock() - beat >= HEARTBEAT_S:
+                try:
                     self.heartbeat()
                     beat = self._clock()
+                except Exception as exc:  # noqa: BLE001 - never fatal: said, tried again
+                    # (a first heartbeat refused once took the daemon down with it)
+                    _say(f"heartbeat: {exc}")
+                    beat = self._clock() - HEARTBEAT_S + HEARTBEAT_RETRY_S
+            try:
                 self.tick()
                 backoff = 1.0
             except Exception as exc:  # noqa: BLE001 - keep running, say why
@@ -536,6 +1272,34 @@ class Host:
                 _say(f"inbox: {exc}")
                 stop.wait(backoff)
                 backoff = min(backoff * 2, 30.0)
+
+
+def _agent_runs(anchors: dict[str, str]) -> bool:
+    """The agent's own process the hook named (Windows, WSL) still runs."""
+    from axor_wrap.windows import process_running
+
+    tag = anchors.get(terminal.AGENT_ANCHOR, "")
+    return bool(tag) and bool(process_running(tag))
+
+
+def _agent_gone(anchors: dict[str, str]) -> bool:
+    """The agent's own process the hook named (Windows, WSL) no longer runs."""
+    from axor_wrap.windows import process_running
+
+    tag = anchors.get(terminal.AGENT_ANCHOR, "")
+    return bool(tag) and not process_running(tag)
+
+
+def _fit(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """The newest of the last 1000 events that fit in CHAT_BYTES (an event's
+    text is already cut to transcript.MAX_TEXT, so one always fits)."""
+    kept, size = 0, 0
+    for event in reversed(events[-1000:]):
+        size += len(json.dumps(event)) + 1
+        if size > CHAT_BYTES:
+            break
+        kept += 1
+    return events[len(events) - kept:]
 
 
 def _which(binary: str) -> bool:
@@ -564,10 +1328,16 @@ def main(argv: Sequence[str] = ()) -> int:
     # the daemon's heartbeat, run here or not: one without the jobs would
     # take them off the console while the daemon runs beside this
     host = Host(http, machine=machine, beat=machine_worker(http, url, key, machine).heartbeat)
+    from axor_wrap.remote import local
+
+    api = local.start(http, machine, url)
     try:
         host.run()
     except KeyboardInterrupt:
         return 0
+    finally:
+        if api is not None:
+            api.close()
     return 0
 
 
@@ -653,9 +1423,21 @@ def doctor() -> int:
     on_path = str(bin_dir) in os.environ.get("PATH", "").split(os.pathsep)
     print(f"shim       {', '.join(shims) or 'none'}"
           + ("" if not shims or on_path else "  — not on PATH in this shell yet: open a new one"))
+    found = accounts_mod.detect()
+    words = [f"{a['name']} ({a['id']})" for a in found]
+    print(f"accounts   {', '.join(words) or 'none found'}")
     configured = profiles.load()
     print(f"profiles   {profiles.config_path()}: "
           f"{'none (every session is default)' if configured is None else len(configured)}")
+    from axor_wrap import service
+
+    unit = service.manager()
+    if isinstance(unit, service.Systemd):
+        on, what = unit.linger()
+        print(f"service    {unit.name}: " + (f"lingering {what}" if on else
+              f"lingering off — after a reboot or a WSL restart the daemon waits for "
+              f"a login; run: {what}"))
+        ok &= on
     seen = registry.load_all()
     print(f"sessions   {len(seen)} recorded in {registry.sessions_dir()}"
           + ("" if seen else " — run an agent once with axor hooks installed "

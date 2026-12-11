@@ -358,15 +358,17 @@ class PlaneConnector:
         return await self._client.post_ingest(events, run_id, scenario)
 
     async def post_profile(self, kind: str, agent: str = "", developer: str = "",
-                           repo: str = "", repo_label: str = "", parent: str = "") -> bool:
+                           repo: str = "", repo_label: str = "", parent: str = "",
+                           job: str = "", backend: str = "", provider: str = "",
+                           region: str = "") -> bool:
         """What this node is (axor_wrap.plane.client.PlaneClient.post_profile)."""
         if self._client is None:
             self.connect()
         assert self._client is not None
-        if parent:
-            return await self._client.post_profile(kind, agent, developer, repo, repo_label,
-                                                   parent=parent)
-        return await self._client.post_profile(kind, agent, developer, repo, repo_label)
+        more = {**({"parent": parent} if parent else {}), **({"job": job} if job else {}),
+                **({"backend": backend} if backend else {}),
+                **({"provider": provider, "region": region} if provider else {})}
+        return await self._client.post_profile(kind, agent, developer, repo, repo_label, **more)
 
     async def post_title(self, title: str) -> bool:
         """Name this coding session (PlaneClient.post_title)."""
@@ -444,6 +446,13 @@ class PlaneConnector:
             self.connect()
         assert self._client is not None
         return await self._client.get_agent_thread(peer)
+
+    async def post_ask(self, ask: dict) -> bool:
+        """(PlaneClient.post_ask)."""
+        if self._client is None:
+            self.connect()
+        assert self._client is not None
+        return await self._client.post_ask(ask)
 
     async def post_notes_delivered(self, ids: list[int], at: str) -> bool:
         """(PlaneClient.post_notes_delivered)."""

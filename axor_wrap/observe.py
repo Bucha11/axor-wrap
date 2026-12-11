@@ -35,7 +35,17 @@ from typing import Any
 _log = logging.getLogger("axor.wrap.observe")
 
 _MIN_QUOTE = 8          # shortest argument string that counts as quoting a result
-_PREVIEW = 2000         # tool-result text kept for quoting / probing
+# tool-result text kept for quoting and shipped to the plane as the step's
+# answer: the first 16 KB (UTF-8). A batch is a call and its result, far under
+# the plane's 1 MB request limit.
+_PREVIEW_BYTES = 16 * 1024
+
+
+def _cut(text: str) -> tuple[str, int]:
+    """The first ``_PREVIEW_BYTES`` of ``text`` (whole characters) and its full
+    size in UTF-8 bytes."""
+    raw = text.encode("utf-8", "replace")
+    return raw[:_PREVIEW_BYTES].decode("utf-8", "ignore"), len(raw)
 
 
 def _text(content: Any) -> str:
@@ -72,6 +82,7 @@ class ToolRecord:
     executed: bool = False
     status: str = "ok"            # ok | error | denied
     result: str = ""
+    result_bytes: int = 0      # the whole result's size; > the shipped preview when cut
     arg_refs: dict = field(default_factory=dict)
     finished: bool = False
     started: bool = False      # admitted and executing: its call can ship now
@@ -97,6 +108,8 @@ class ToolRecord:
     allowed_by: dict | None = None
     # a call held by a control (paused / stopped / budget), not refused by a rule
     control: str = ""
+    # refused, and its developer asked to allow it once (the plane's ask)
+    asked: bool = False
 
 
 @dataclass
@@ -140,7 +153,7 @@ class RunRecorder:
         rec.status = status
         rec.finished = True
         content = getattr(result, "content", result)
-        rec.result = _text(content)[:_PREVIEW]
+        rec.result, rec.result_bytes = _cut(_text(content))
 
     def _quoted_refs(self, args: dict) -> dict:
         refs = {}
@@ -178,6 +191,8 @@ class RunRecorder:
                 line: dict = {"kind": "tool_call", "payload": call}
                 if rec.control:
                     call["control"] = rec.control
+                if rec.asked:
+                    call["asked"] = True
                 if rec.status == "denied":
                     line.update(verdict="deny", gate=rec.gate or "budget")
                     if rec.reason:
@@ -200,7 +215,10 @@ class RunRecorder:
                     "root": {"sources": [] if (rec.fault or {}).get("mode") in _NOTHING_BACK
                              else rec.sources if rec.sources is not None
                              else [taint_source(rec.args)], "sensitive": False},
-                    "preview": rec.result[:120],
+                    "preview": rec.result,
+                    # the preview is cut: how big the whole answer was (bytes)
+                    **({"preview_of": rec.result_bytes}
+                       if rec.result_bytes > _PREVIEW_BYTES else {}),
                     **({"check": dict(rec.check)} if rec.check else {}),
                     **({"carries": list(rec.carries)} if rec.carries else {}),
                 },

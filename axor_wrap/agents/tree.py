@@ -20,6 +20,8 @@ they may do, what they hand on::
         agent: claude-code
         model: claude-opus-5-5
         after: [read]             # default: the node before it
+        fallback: codex           # when Claude Code cannot work at all (quota,
+                                  # rate limit, not logged in, not installed)
 
 Nothing here is a second orchestration engine. The tree runs as ONE governed
 session whose root is a deterministic executor: for each stage it issues the
@@ -48,6 +50,8 @@ from axor_wrap.agents.events import AGENTS
 
 OUTS = ("text", "plan", "findings")
 MAX_COUNT = 8
+# how many times one run of a step may ask its person before it is given up
+MAX_ASKS = 3
 
 
 # how axor-core hands a parent a child whose acceptance check failed
@@ -74,12 +78,29 @@ class NodeSpec:
     context_tokens: int = 8000     # how much of its ancestors' output is pushed
     accept: Any = None             # AcceptConfig: the parent's own check of each child
     swarm: str = "governed"        # none | opaque | governed: its agent's own subagents
+    fallback: str = ""             # the other agent, when this one cannot work at all
+    fallback_model: str = ""
+    # ...or Claude Code on another account of this machine — a provider's
+    # (DeepSeek, Kimi, …: axor_wrap.remote.providers): "Claude → Kimi"
+    fallback_account: str = ""
+
+    @property
+    def side_by_side(self) -> bool:
+        """Run several times with write access: in a queued tree, each run
+        works in a git worktree of its own."""
+        return self.count > 1 and self.access == "write"
 
 
 @dataclass
 class TreeSpec:
     task: str
     nodes: list[NodeSpec]
+    # the node after whose stage the tree waits for its owner's go (a queued
+    # tree's "ask me after the plan"); "" never waits
+    pause_after: str = ""
+    # the owner's own test command, run in each side-by-side run's worktree
+    # (``pnpm test``); "" runs none
+    check: str = ""
 
     def node(self, name: str) -> NodeSpec:
         return next(n for n in self.nodes if n.name == name)
@@ -94,6 +115,17 @@ class TreeSpec:
         for node in self.nodes:
             out[level[node.name]].append(node)
         return out
+
+    def keeper(self, name: str) -> NodeSpec | None:
+        """The node that keeps one of ``name``'s side-by-side runs: the first
+        single run that waits for it."""
+        return next((n for n in self.nodes if name in n.after and n.count == 1), None)
+
+    def kept(self, name: str) -> NodeSpec | None:
+        """The side-by-side node ``name`` keeps one run of, if it is its keeper."""
+        return next((n for n in self.nodes if n.side_by_side
+                     and self.keeper(n.name) is not None
+                     and self.keeper(n.name).name == name), None)
 
     def ancestors(self, name: str) -> list[str]:
         seen: list[str] = []
@@ -131,11 +163,30 @@ def parse_tree(data: dict) -> TreeSpec:
             context_tokens=int(raw.get("context_tokens", 8000)),
             accept=_accept(raw.get("accept"), str(name)),
             swarm=str(raw.get("swarm", "governed")),
+            fallback=str(raw.get("fallback") or ("claude-code" if raw.get("fallback_account")
+                                                  else "")),
+            fallback_model=str(raw.get("fallback_model") or ""),
+            fallback_account=str(raw.get("fallback_account") or ""),
         )
         _check(node, [n.name for n in nodes], nodes)
         nodes.append(node)
         previous = node.name
-    return TreeSpec(task=data["task"], nodes=nodes)
+    pause_after = data.get("pause_after") or ""
+    if pause_after and pause_after not in [n.name for n in nodes]:
+        raise TreeSpecError(f"pause_after names {str(pause_after)[:40]!r}, which is not a node")
+    check = data.get("check") or ""
+    if not isinstance(check, str) or len(check) > 500:
+        raise TreeSpecError("check is a command line (text, at most 500 characters)")
+    if check:
+        from axor_wrap.agents.worktrees import check_argv
+
+        try:
+            if not check_argv(check):
+                raise ValueError("it is empty")
+        except ValueError as exc:
+            raise TreeSpecError(f"check {check[:60]!r} could not be read: {exc}") from None
+    return TreeSpec(task=data["task"], nodes=nodes, pause_after=str(pause_after),
+                    check=check.strip())
 
 
 def _accept(raw: object, name: str):  # noqa: ANN202 - AcceptConfig | None
@@ -165,12 +216,25 @@ def _check(node: NodeSpec, earlier: list[str], nodes: list[NodeSpec]) -> None:
         raise TreeSpecError(f"node {node.name!r}: access is read or write")
     if node.swarm not in ("none", "opaque", "governed"):
         raise TreeSpecError(f"node {node.name!r}: swarm is none, opaque or governed")
+    if node.fallback_account and node.fallback != "claude-code":
+        raise TreeSpecError(f"node {node.name!r}: a fallback account is a Claude Code account")
+    if node.fallback and (node.fallback not in AGENTS
+                          or (node.fallback == node.agent and not node.fallback_account)):
+        raise TreeSpecError(f"node {node.name!r}: a fallback is the other agent "
+                            f"({', '.join(a for a in AGENTS if a != node.agent)}) or another "
+                            "Claude Code account")
+    if node.fallback_model and not node.fallback:
+        raise TreeSpecError(f"node {node.name!r}: fallback_model needs a fallback")
     if node.out not in OUTS:
         raise TreeSpecError(f"node {node.name!r}: out is one of {', '.join(OUTS)}")
     for a in node.after:
         if a not in earlier:
             raise TreeSpecError(f"node {node.name!r} waits for {a!r}, which is not "
                                 "declared before it")
+    side = [a for a in node.after if next(n for n in nodes if n.name == a).side_by_side]
+    if node.count == 1 and len(side) > 1:
+        raise TreeSpecError(f"node {node.name!r} waits for {', '.join(side)}, each run side by "
+                            "side: it can keep one run of one of them only")
     if node.shard:
         source, _, key = node.shard.partition(".")
         if key != "questions" or source not in earlier or \
@@ -210,14 +274,20 @@ _FINDINGS_ASK = (
     'one JSON object: {"findings": [{"claim": "…", "file": "path", "line": 0}]}. '
     "Only claim what you saw in a file you opened, and name that file — a finding "
     "naming a file you did not open is marked unverified.")
+_ASK = (
+    "If you cannot do this step without an answer from the person who started this "
+    "tree, call the axor_context tool ask(question) once and end your turn: the tree "
+    "waits for their answer and runs this step again with it.")
 
 
 def node_prompt(spec: TreeSpec, node: NodeSpec, index: int, store: Any,
-                failures: dict | None = None) -> tuple[str, dict]:
+                failures: dict | None = None,
+                told: dict | None = None) -> tuple[str, dict]:
     """(prompt, flow) for one run of ``node``: its task, the context its
     ancestors left — ranked for its part, within its budget, untrusted withheld
     — and what it must answer with. ``flow`` says what was pushed, pointed to
-    and withheld, and the answers the pushed items were cut from."""
+    and withheld, and the answers the pushed items were cut from. ``told``:
+    what the person said to change in a plan they read (by the plan's node)."""
     ancestors = spec.ancestors(node.name)
     mine: list[str] = []
     if node.shard:
@@ -231,9 +301,18 @@ def node_prompt(spec: TreeSpec, node: NodeSpec, index: int, store: Any,
     pushed = flow["pushed"]
     plans = [i for i in pushed if i.kind == "plan"]
     findings = [i for i in pushed if i.kind == "finding"]
-    texts = [i for i in pushed if i.kind == "text"]
+    texts = [i for i in pushed if i.kind in ("text", "diff")]
+    attempts = [i for i in pushed if i.kind == "attempt"]
     for item in plans:
         parts.append(f"Plan ({item.ref}):\n{item.text}")
+    for name in ancestors:
+        change = (told or {}).get(name)
+        if change:
+            parts.append(f"The person who started this tree read {name}'s plan and asked "
+                         f"for this change — where it differs from the plan, follow it:\n{change}")
+    if attempts:
+        parts.append("Attempts — each ran in a git worktree of its own; its changes are "
+                     "on its branch:\n" + "\n\n".join(i.text for i in attempts))
     if findings:
         parts.append("Findings (verified = the reader opened that file; check an "
                      "unverified one before relying on it):\n"
@@ -262,7 +341,17 @@ def node_prompt(spec: TreeSpec, node: NodeSpec, index: int, store: Any,
         parts.append(_PLAN_ASK)
     elif node.out == "findings":
         parts.append(_FINDINGS_ASK)
+    parts.append(_ASK)
     return "\n\n".join(parts), flow
+
+
+def with_answer(prompt: str, question: str, answer: str) -> str:
+    """A step's prompt again, for the run after one that asked its person."""
+    return (f"{prompt}\n\nAn earlier run of this step asked the person who started this "
+            f"tree:\n{question}\n\nTheir answer:\n"
+            f"{answer or '(none: they said go on — decide yourself)'}\n\n"
+            "Go on with the step with that answer; what the earlier run changed is "
+            "already in the workspace.")
 
 
 # ── the root: issues the spawns ───────────────────────────────────────────────
@@ -301,17 +390,73 @@ class TreeExecutor(Invokable):
         self._sent = 0
         self._latest: dict | None = None
         self._send_lock: Any = None
+        # "ask me after the plan", and a step's question to its person:
+        # async (what to show) -> "continue" | "stop" | ("continue", their words)
+        self.ask: Any = None
+        # what the person said to change in a plan they read, by its node
+        self.told: dict[str, str] = {}
+        # (node, index) -> the prompt and flow its run was issued with: a run
+        # that asked its person runs again on them, with the answer
+        self._issued: dict[tuple[str, int], tuple[str, dict]] = {}
+        # the person stopped the tree while a step waited for their answer
+        self._halted = False
+        # a line for the run as a whole ("codex was out of quota → …")
+        self.on_note: Any = None
+        self.notes: list[str] = []
+        # a queued tree's branch and worktrees (worktrees.TreeGit); None: every
+        # run works in the one workspace
+        self.git: Any = None
+        # (node, index) -> the worktree a side-by-side run works in
+        self._where: dict[tuple[str, int], str] = {}
 
     # ── the Control-Plane view ───────────────────────────────────────────────
 
-    def note_start(self, node_id: str, task: str) -> None:
-        """A child started (its executor says so, with the kernel's node id)."""
+    def note_start(self, node_id: str, task: str) -> str | None:
+        """A child started (its executor says so, with the kernel's node id);
+        where it works, when that is a worktree of its own."""
         queue = self._asked.get(task)
         if not queue:
-            return
+            return None
         name, i = queue.pop(0)
-        self.runs[name][i] = {"index": i, "node_id": node_id, "status": "running"}
-        self.publish()
+        # a run again after its question keeps the earlier runs' questions and answers
+        rounds = (self.runs[name].get(i) or {}).get("rounds")
+        self.runs[name][i] = {"index": i, "node_id": node_id, "status": "running",
+                              **({"rounds": rounds} if rounds else {})}
+        try:
+            self.publish()
+        except Exception:  # noqa: BLE001 - a view, never where the run works
+            pass
+        return self._where.get((name, i))
+
+    def _say(self, line: str) -> None:
+        """A line for the run's result and its owner."""
+        if self.git is not None:
+            self.git.notes.append(line)
+        if self.on_note is not None:
+            try:
+                self.on_note(line)
+            except Exception:  # noqa: BLE001 - a view, never the run
+                pass
+
+    def note_fallback(self, node_id: str, said: str, fell: str) -> None:
+        """A run's agent could not work, and its fallback took the node over."""
+        for name, runs in self.runs.items():
+            for run in runs.values():
+                if run.get("node_id") != node_id:
+                    continue
+                node = self.spec.node(name)
+                verb = {"plan": "planned by", "findings": "read by"}.get(
+                    node.out, "reviewed by" if node.access == "read" else "done by")
+                run["fallback"] = f"{said} → {verb} {fell}"
+                line = f"{name}: {run['fallback']}"
+                self.notes.append(line)
+                if self.on_note is not None:
+                    try:
+                        self.on_note(line)
+                    except Exception:  # noqa: BLE001 - a view, never the run
+                        pass
+                self.publish()
+                return
 
     def note_exit(self, node_id: str, exit_: dict) -> None:
         """Plan L5: a child's process ended under this runner — the one
@@ -328,12 +473,16 @@ class TreeExecutor(Invokable):
         nodes = {}
         for n in self.spec.nodes:
             # copies: a snapshot already handed to the plane must not change
-            runs = {i: dict(r) for i, r in self.runs.get(n.name, {}).items()}
+            runs = {i: {**r, **({"rounds": [dict(x) for x in r["rounds"]]}
+                                if r.get("rounds") else {})}
+                    for i, r in self.runs.get(n.name, {}).items()}
             for out in self.outputs.get(n.name, []):
                 entry = runs.setdefault(out["index"], {"index": out["index"]})
                 entry["status"] = out.get("status", "ok")
                 if out.get("reason"):
                     entry["reason"] = str(out["reason"])[:300]
+                if out.get("question"):
+                    entry["question"] = out["question"]
                 if n.out == "findings" and out.get("status") == "ok":
                     try:
                         checked = json.loads(out["output"])
@@ -343,7 +492,8 @@ class TreeExecutor(Invokable):
                         pass
             nodes[n.name] = {"agent": n.agent, "model": n.model, "count": n.count,
                              "access": n.access, "out": n.out, "after": n.after,
-                             "runs": [runs[i] for i in sorted(runs)]}
+                             "runs": [runs[i] for i in sorted(runs)],
+                             **({"told": self.told[n.name]} if n.name in self.told else {})}
         items = [{"ref": i.ref, "node": i.node, "kind": i.kind,
                   "headline": i.headline()[:300], "file": i.file, "line": i.line,
                   "verified": i.verified, "untrusted": i.untrusted, "excised": i.excised}
@@ -447,6 +597,83 @@ class TreeExecutor(Invokable):
                     self.publish()
             await asyncio.sleep(self.poll)
 
+    async def _wait(self, what: dict) -> tuple[bool, str]:
+        """The tree waits, paused, until its owner says continue (True, with
+        what they wrote, "" if nothing) or stop (False) — from the console or
+        the tree's own stop."""
+        import asyncio
+
+        self.status = "paused"
+        self.publish()
+        ask = asyncio.ensure_future(self.ask(what))
+        while not ask.done():
+            if self._posture() == "stopped":
+                ask.cancel()
+                return False, ""
+            await asyncio.wait({ask}, timeout=self.poll)
+        said = ask.result()
+        go, text = (said, "") if isinstance(said, str) else said
+        if go == "continue":
+            self.status = "running"
+            self.publish()
+        return go == "continue", str(text or "").strip()
+
+    async def _wait_for_go(self, name: str) -> bool:
+        """"Ask me after the plan": the plan shown, the tree waits for its
+        owner. What they wrote to change in it goes to every step after."""
+        plan = "\n\n".join(i.text for i in self.store.items.values()
+                            if i.node == name and i.kind in ("plan", "text"))
+        go, change = await self._wait({"node": name, "plan": plan[:4000]})
+        if go and change:
+            self.told[name] = change
+            self.publish()
+        return go
+
+    async def _answer_questions(self, k: int, stage: list[NodeSpec],
+                                envelope: Any) -> AsyncIterator[ExecutorEvent]:  # noqa: ANN401
+        """A run of this stage asked its person: the tree waits for their
+        answer, and the run goes again with it — up to MAX_ASKS times. Stop
+        halts the tree (``_halted``)."""
+        for round_ in range(MAX_ASKS):
+            if self.ask is None or self._posture() == "stopped":
+                return
+            waiting = [(node, o) for node in stage for o in self.outputs.get(node.name, [])
+                       if o.get("status") == "needs_you"]
+            if not waiting:
+                return
+            asked: list[tuple[NodeSpec, int]] = []
+            children: list[dict] = []
+            for node, out in waiting:
+                i = out["index"]
+                go, answer = await self._wait({"node": node.name, "run": i,
+                                               "question": out["question"]})
+                if not go:
+                    for _, o in waiting:
+                        if o.get("status") == "needs_you":
+                            o.update(status="stopped",
+                                     reason="stopped while it waited for your answer")
+                    self._halted = True
+                    return
+                run = self.runs[node.name].setdefault(i, {"index": i})
+                run.setdefault("rounds", []).append({"node_id": run.get("node_id", ""),
+                                                     "question": out["question"],
+                                                     "answer": answer})
+                self.outputs[node.name].remove(out)
+                prompt, flow = self._issued[(node.name, i)]
+                asked.append((node, i))
+                self._ask(node, i, with_answer(prompt, out["question"], answer), flow, children)
+            self.publish()
+            tid = f"answer-{k}-{round_}"
+            async for event in self._spawn(tid, children, envelope):
+                yield event
+            stopped = self._posture() == "stopped"
+            for (node, i), outcome in zip(asked, self._outcomes(tid, len(children))):
+                self._record(node, i, outcome, stopped)
+        for node in stage:
+            for o in self.outputs.get(node.name, []):
+                if o.get("status") == "needs_you":
+                    o["reason"] = f"asked {MAX_ASKS} times — {o['reason']}"
+
     def _stop_rest(self, stages: list) -> None:
         """Stopped: what was not run is said so, not left looking pending."""
         for stage in stages:
@@ -460,11 +687,70 @@ class TreeExecutor(Invokable):
         self.status = "stopped"
         self.publish()
 
-    async def stream(self, envelope: Any) -> AsyncIterator[ExecutorEvent]:
+    def _ask(self, node: NodeSpec, i: int, prompt: str, flow: dict,
+             children: list[dict]) -> None:
+        self.flow[f"{node.name}#{i}"] = {
+            "pushed": [x.ref for x in flow["pushed"]],
+            "pointers": [x.ref for x in flow["pointers"]],
+            "withheld": [x.ref for x in flow["withheld"]],
+            "tokens": flow["tokens"],
+        }
+        self._asked.setdefault(prompt, []).append((node.name, i))
+        self._issued[(node.name, i)] = (prompt, flow)
+        children.append({
+            "task": prompt,
+            "role": node.name,
+            # The task is REWRITTEN from what came before (a plan
+            # parsed, findings ranked and cut), and a rewrite is not
+            # substring-faithful: the per-value ledger would lose the
+            # provenance. The answers its pushed items were cut from
+            # ride along verbatim, so the spawn gate judges the task
+            # by what it was made of.
+            "derived_from": flow["derived_from"],
+        })
+
+    async def _spawn(self, tid: str, children: list[dict],
+                     envelope: Any) -> AsyncIterator[ExecutorEvent]:  # noqa: ANN401
         import asyncio
 
-        from axor_wrap.agents.runners import STOPPED
+        args = children[0] if len(children) == 1 else {"children": children}
+        watcher = asyncio.ensure_future(self._watch())
+        try:
+            yield ExecutorEvent(kind=ExecutorEventKind.TOOL_USE,
+                                payload={"tool": "spawn_child", "args": args,
+                                         "tool_use_id": tid},
+                                node_id=envelope.node_id)
+        finally:
+            watcher.cancel()
 
+    def _record(self, node: NodeSpec, i: int, outcome: dict, stopped: bool) -> None:
+        from axor_wrap.agents.runners import ASKED, EXITED, STOPPED, UNAVAILABLE
+
+        if str(outcome.get("output", "")).startswith(STOPPED) or (
+                stopped and outcome.get("status") == "ok"):
+            # its answer is not the work: it was stopped mid-way
+            outcome = {"status": "stopped",
+                       "reason": "stopped from the Control Plane"}
+        elif str(outcome.get("output", "")).startswith((UNAVAILABLE, EXITED)):
+            # no agent could work on it (or its agent never ran): nothing it
+            # says is an answer
+            said = str(outcome["output"])
+            marker = UNAVAILABLE if said.startswith(UNAVAILABLE) else EXITED
+            outcome = {"status": "failed", "reason": said[len(marker):].strip(" —]")}
+        elif str(outcome.get("output", "")).startswith(REJECTED):
+            # the parent's own check failed: the answer is not the work
+            outcome = {"status": "rejected", "reason": outcome["output"]}
+        elif str(outcome.get("output", "")).startswith(ASKED):
+            # it asked its person and ended its turn: not an answer — the
+            # tree waits for theirs (_answer_questions)
+            question = str(outcome["output"]).partition("\n")[2].strip()
+            outcome = {"status": "needs_you", "question": question,
+                       "reason": f"asks you: {' '.join(question.split())[:200]}"}
+        self.outputs.setdefault(node.name, []).append({"index": i, **outcome})
+        if outcome.get("status") == "ok":
+            self.store.add_answer(node.name, i, node.out, outcome["output"])
+
+    async def stream(self, envelope: Any) -> AsyncIterator[ExecutorEvent]:
         stages = self.spec.stages()
         for k, stage in enumerate(stages):
             if not await self._gate():
@@ -474,63 +760,165 @@ class TreeExecutor(Invokable):
             asked: list[tuple[NodeSpec, int]] = []
             children: list[dict] = []
             for node in stage:
+                attempts = self.git.start_attempts(node.name, node.count) \
+                    if self.git is not None and node.side_by_side else None
                 for i in range(node.count):
                     prompt, flow = node_prompt(self.spec, node, i, self.store,
-                                               self._failures())
-                    self.flow[f"{node.name}#{i}"] = {
-                        "pushed": [x.ref for x in flow["pushed"]],
-                        "pointers": [x.ref for x in flow["pointers"]],
-                        "withheld": [x.ref for x in flow["withheld"]],
-                        "tokens": flow["tokens"],
-                    }
+                                               self._failures(), self.told)
+                    if attempts:
+                        a = attempts[i]
+                        self._where[(node.name, i)] = str(a.workdir)
+                        prompt += (f"\n\nYou are run {i + 1} of {node.count} of {node.name}, "
+                                   "side by side with the others, each in a git worktree "
+                                   f"of its own (branch {a.branch}). Make your change "
+                                   "there: the others cannot see it, nor you theirs. "
+                                   "Another node compares the runs and keeps one.")
                     asked.append((node, i))
-                    self._asked.setdefault(prompt, []).append((node.name, i))
-                    children.append({
-                        "task": prompt,
-                        "role": node.name,
-                        # The task is REWRITTEN from what came before (a plan
-                        # parsed, findings ranked and cut), and a rewrite is not
-                        # substring-faithful: the per-value ledger would lose the
-                        # provenance. The answers its pushed items were cut from
-                        # ride along verbatim, so the spawn gate judges the task
-                        # by what it was made of.
-                        "derived_from": flow["derived_from"],
-                    })
+                    self._ask(node, i, prompt, flow, children)
             self.publish()
             tid = f"stage-{k}"
-            args = children[0] if len(children) == 1 else {"children": children}
-            watcher = asyncio.ensure_future(self._watch())
-            try:
-                yield ExecutorEvent(kind=ExecutorEventKind.TOOL_USE,
-                                    payload={"tool": "spawn_child", "args": args,
-                                             "tool_use_id": tid},
-                                    node_id=envelope.node_id)
-            finally:
-                watcher.cancel()
+            async for event in self._spawn(tid, children, envelope):
+                yield event
             stopped = self._posture() == "stopped"
             for (node, i), outcome in zip(asked, self._outcomes(tid, len(children))):
-                if str(outcome.get("output", "")).startswith(STOPPED) or (
-                        stopped and outcome.get("status") == "ok"):
-                    # its answer is not the work: it was stopped mid-way
-                    outcome = {"status": "stopped",
-                               "reason": "stopped from the Control Plane"}
-                elif str(outcome.get("output", "")).startswith(REJECTED):
-                    # the parent's own check failed: the answer is not the work
-                    outcome = {"status": "rejected", "reason": outcome["output"]}
-                self.outputs.setdefault(node.name, []).append({"index": i, **outcome})
-                if outcome.get("status") == "ok":
-                    self.store.add_answer(node.name, i, node.out, outcome["output"])
+                self._record(node, i, outcome, stopped)
             if self.on_stage_done is not None:
                 try:
-                    self.on_stage_done()
+                    self.on_stage_done()      # plan W3: acceptances before the stage commits
                 except Exception:  # noqa: BLE001 - a notice, never the run
                     pass
+            if not stopped:
+                async for event in self._answer_questions(k, stage, envelope):
+                    yield event
+                stopped = self._posture() == "stopped" or self._halted
+            if self.git is not None:
+                self.git.commit_stage([n.name for n in stage])
+                for node in stage:
+                    if node.side_by_side:
+                        await self._collect(node)
+                for node in stage:
+                    kept = self.spec.kept(node.name)
+                    if kept is not None and kept.name in self.git.attempts and not stopped:
+                        async for event in self._keep(node, kept, envelope):
+                            yield event
             self.publish()
+            if self._halted:
+                self._stop_rest(stages[k + 1:])
+                break
+            if self.spec.pause_after in [n.name for n in stage] and k + 1 < len(stages) \
+                    and self.ask is not None and not stopped:
+                if not await self._wait_for_go(self.spec.pause_after):
+                    self._stop_rest(stages[k + 1:])
+                    break
         yield ExecutorEvent(kind=ExecutorEventKind.TEXT,
                             payload={"text": json.dumps(self.report())},
                             node_id=envelope.node_id)
         yield ExecutorEvent(kind=ExecutorEventKind.STOP, payload={"usage": {}},
                             node_id=envelope.node_id)
+
+    # ── side-by-side runs, each in a worktree; one kept ──────────────────────
+
+    async def _collect(self, node: NodeSpec) -> None:
+        """Each run's changes committed on its branch and checked; what each
+        changed goes to the store for the node that keeps one."""
+        outcomes = {o["index"]: o for o in self.outputs.get(node.name, [])}
+        for a in await self.git.collect(node.name):
+            i = a.run - 1
+            t = a.view()["stat_total"]
+            head = (f"Attempt {a.run} of {node.count} ({node.name}#{i}) — branch {a.branch}: "
+                    f"{t['files']} files changed, +{t['added']} −{t['removed']}")
+            ran = outcomes.get(i, {})
+            if ran.get("status") != "ok":
+                head += f"; its run did not finish ({str(ran.get('reason', ''))[:200]})"
+            if a.check is not None:
+                head += (f"; check `{self.spec.check}`: "
+                         + ("passed" if a.check["ok"] else
+                            "FAILED — it drops out: it is never merged"))
+            lines = [head, *(f"  {s['path']} +{s['added']} −{s['removed']}"
+                             for s in a.stat[:30])]
+            if len(a.stat) > 30:
+                lines.append(f"  … and {len(a.stat) - 30} more files")
+            if a.check is not None and not a.check["ok"]:
+                lines.append("  check output (its end):\n" + a.check["tail"][-800:])
+            diff = self.git.diff(a) if a.stat else ""
+            self.store.add_change(
+                node.name, i, "\n".join(lines),
+                f"Attempt {a.run}'s diff (git diff {a.fork[:12]} {a.branch}):\n{diff}"
+                if diff else f"Attempt {a.run} changed nothing.")
+
+    async def _keep(self, keeper: NodeSpec, kept: NodeSpec,
+                    envelope: Any) -> AsyncIterator[ExecutorEvent]:  # noqa: ANN401
+        """The keeper named one attempt on its last line (``KEEP: <n>``): that
+        branch is merged into the tree's — here, not by an agent. On a
+        conflict the keeper applies it by hand, as before worktrees."""
+        from axor_wrap.agents.worktrees import keep_choice
+
+        attempts = self.git.attempts[kept.name]
+        # with a check, an attempt that failed it drops out; one that alone
+        # passed is kept whatever the keeper said; else the keeper picks
+        passing = [a for a in attempts if a.check is None or a.check["ok"]]
+        said = next((o for o in self.outputs.get(keeper.name, []) if o["index"] == 0), {})
+        n = keep_choice(said.get("output", "")) if said.get("status") == "ok" else None
+        why = ""
+        if not passing:
+            why = "every attempt failed its check"
+        elif self.spec.check and len(passing) == 1:
+            n = passing[0].run
+            self._say(f"only {kept.name} {n} passed the check: it is kept")
+        elif n is None or not 1 <= n <= len(attempts):
+            why = f"{keeper.name} " + ("did not finish" if said.get("status") != "ok" else
+                                       "named no attempt on its last line (KEEP: <n>)")
+        elif attempts[n - 1] not in passing:
+            why = f"{keeper.name} named {kept.name} {n}, which failed the check"
+        if why:
+            self._say(f"{why}: no attempt of {kept.name} was merged — each stays on its "
+                      "branch")
+            self.git.remove(kept.name)
+            return
+        a = attempts[n - 1]
+        a.chosen = True
+        if not a.stat:
+            self._say(f"{keeper.name} kept {kept.name} {n}, which changed nothing")
+        elif self.git.merge(a):
+            self._say(f"{keeper.name} kept {kept.name} {n}: {a.branch} merged into "
+                      f"{self.git.branch}")
+        else:
+            self._say(f"{keeper.name} kept {kept.name} {n}, but merging {a.branch} conflicted "
+                      f"with the tree's changes: {keeper.name} applied it by hand")
+            async for event in self._by_hand(keeper, kept, a, envelope):
+                yield event
+            self.git.commit_stage([f"{keeper.name}: {kept.name} {n} by hand"])
+        self.git.remove(kept.name)
+
+    async def _by_hand(self, keeper: NodeSpec, kept: NodeSpec, a: Any,  # noqa: ANN401
+                       envelope: Any) -> AsyncIterator[ExecutorEvent]:  # noqa: ANN401
+        i = len(self.outputs.get(keeper.name, []))
+        item = self.store.items.get(f"{kept.name}#{a.run - 1}/diff")
+        budget = max(keeper.context_tokens, 0) * 4
+        parts = [f"Task: {self.spec.task}",
+                 f"You chose attempt {a.run} of {kept.name}. Merging its branch {a.branch} "
+                 "into this tree's branch conflicted with changes already here, so it was "
+                 "not merged. Apply attempt "
+                 f"{a.run}'s change here by hand, keeping what is already here that it does "
+                 f"not replace. Its files are in {a.workdir}."]
+        pushed = item is not None and not item.untrusted and len(item.text) <= budget
+        if pushed:
+            parts.append(item.text)
+        elif item is not None:
+            parts.append(f"Its diff is {item.ref}: pull it with the axor_context tool "
+                         "(get(ref)).")
+        prompt = "\n\n".join(parts)
+        flow = {"pushed": [item] if pushed else [], "pointers": [] if pushed or item is None
+                else [item], "withheld": [], "tokens": len(item.text) // 4 if pushed else 0,
+                "derived_from": [item.raw] if pushed else []}
+        children: list[dict] = []
+        self._ask(keeper, i, prompt, flow, children)
+        self.publish()
+        tid = f"keep-{keeper.name}"
+        async for event in self._spawn(tid, children, envelope):
+            yield event
+        stopped = self._posture() == "stopped"
+        self._record(keeper, i, self._outcomes(tid, 1)[0], stopped)
 
     def _outcomes(self, tid: str, n: int) -> list[dict]:
         result = self._bus.results.get(tid)
@@ -685,14 +1073,46 @@ async def _pin_evals(spec: TreeSpec, root_dir: str) -> dict | None:
             for n in nodes if n.accept.paths}
 
 
+def fallback_account_env(account_id: str) -> tuple[dict[str, str], str]:
+    """A fallback account's environment (its key opened in memory, named as
+    issued so all the run sends is redacted) and its name in words."""
+    import os
+
+    from axor_wrap import issued
+    from axor_wrap.remote import accounts, providers
+
+    found = accounts.detect() + providers.PLANE.accounts()
+    try:
+        account = accounts.by_id(account_id, "claude-code", found)
+        # a provider the team's policy turned off: the tree does not start
+        providers.PLANE.refuse(account)
+    except ValueError as exc:
+        raise TreeSpecError(str(exc)) from None
+    env = accounts.spawn_env(account)
+    if account.get("provider"):
+        named = [n for n in os.environ.get(issued.ENV_ISSUED, "").split(",") if n]
+        env[issued.ENV_ISSUED] = ",".join(
+            sorted({*named, providers.preset(account["provider"])["auth"]}))
+    return env, providers.label(account) if account.get("provider") else account["name"]
+
+
 async def run_tree(spec: TreeSpec, workspace: str, *, report: Any = None,
                    start_sidecar: bool = True, plane: Any = None,
                    plane_url: str | None = None, env: dict | None = None,
-                   tree_run: str | None = None) -> TreeRun:
+                   tree_run: str | None = None, ask: Any = None,
+                   on_note: Any = None, git: Any = None,
+                   account_env: Any = None) -> TreeRun:
     """Run ``spec`` in ``workspace``. ``report(node_id) -> dict`` is how the
     executors learn what each node did (default: ask the workspace sidecar).
     With ``plane_url`` the tree run is a Control-Plane node of its own, named
-    for the run (``tree_run``, or a fresh id), and its spawns draw the tree there."""
+    for the run (``tree_run``, or a fresh id), and its spawns draw the tree there.
+    ``ask`` is how the tree waits after ``spec.pause_after`` (none: it does not);
+    ``on_note(line)`` hears what the run as a whole should say, such as a node
+    run on its fallback. ``account_env(id) -> (env, name)`` is how a node's
+    fallback account starts (default: this machine's accounts,
+    axor_wrap.remote.accounts). With ``git`` (a worktrees.TreeGit) the tree works in
+    its worktree, a side-by-side node's runs each in one of their own, and the
+    node that keeps one of them has its choice merged."""
     from axor_core import ChildRole, GovernedSession, presets
     from axor_core.capability.executor import CapabilityExecutor
     from axor_core.contracts.policy import ToolPolicy
@@ -703,9 +1123,11 @@ async def run_tree(spec: TreeSpec, workspace: str, *, report: Any = None,
     from axor_wrap.agents.runners import CliAgent
 
     root_dir = client.workspace_root(workspace)
+    # where the agents work: the tree's worktree, else the repository, as before
+    work_dir = str(git.workdir) if git is not None else root_dir
     if start_sidecar:
         client.ensure_sidecar(root_dir)
-    if any(n.agent == "codex" and not n.command for n in spec.nodes):
+    if any((n.agent == "codex" and not n.command) or n.fallback == "codex" for n in spec.nodes):
         from axor_wrap.agents.install import config_path, install
 
         if not config_path("codex", Path(root_dir), user=False).exists():
@@ -737,13 +1159,24 @@ async def run_tree(spec: TreeSpec, workspace: str, *, report: Any = None,
     write_policy = dataclasses.replace(
         root_policy, name="tree:write",
         tool_policy=dataclasses.replace(root_policy.tool_policy, allow_spawn=False))
+    if account_env is None:
+        account_env = fallback_account_env
+    # each fallback account's environment, opened once, before anything runs:
+    # an account this machine does not have stops the tree now, in words
+    fell = {n.fallback_account: account_env(n.fallback_account)
+            for n in spec.nodes if n.fallback_account}
     roles = [
         ChildRole(
             node.name,
-            executor=CliAgent(node.agent, node.model, workspace=root_dir, tree_run=tree_run,
+            executor=CliAgent(node.agent, node.model, workspace=work_dir, tree_run=tree_run,
                               role=node.name, read_only=node.access == "read",
                               command=node.command, timeout=node.timeout, report=report,
-                              env=env, swarm=node.swarm),
+                              env=env, swarm=node.swarm, fallback=node.fallback,
+                              fallback_model=node.fallback_model,
+                              fallback_env=fell[node.fallback_account][0]
+                              if node.fallback_account else None,
+                              fallback_label=fell[node.fallback_account][1]
+                              if node.fallback_account else ""),
             label=f"{node.agent}/{node.model}" if node.model else node.agent,
             policy=read_policy if node.access == "read" else write_policy,
             output="findings" if node.out == "findings" else "text",
@@ -770,6 +1203,9 @@ async def run_tree(spec: TreeSpec, workspace: str, *, report: Any = None,
     for role in roles:
         role.executor.context_store = store_path
     executor = TreeExecutor(spec, store, plane)
+    executor.ask, executor.on_note, executor.git = ask, on_note, git
+    for role in roles:
+        role.executor.on_fallback = executor.note_fallback
     if start_sidecar:
         # plan W3: the sidecar lets a node's commits be merged only once the
         # parent's check accepted them; this run's acceptances are signed with

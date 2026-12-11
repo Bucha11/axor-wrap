@@ -7,13 +7,14 @@ from __future__ import annotations
 
 import io
 import json
+import os
 import sys
 from pathlib import Path
 
 import pytest
 
 from axor_wrap.agents.events import parse_event
-from axor_wrap.remote import profiles, registry, terminal
+from axor_wrap.remote import profiles, registry, terminal, transcript
 from axor_wrap.remote.host import Host
 from axor_wrap.remote.transcript import Reader
 
@@ -23,6 +24,15 @@ def _dirs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     monkeypatch.setenv(registry.ENV_DIR, str(tmp_path / "host"))
     monkeypatch.setenv(profiles.ENV_FILE, str(tmp_path / "profiles.json"))
     return tmp_path
+
+
+@pytest.fixture
+def posix_wezterm(monkeypatch: pytest.MonkeyPatch) -> None:
+    """WezTerm as on macOS and Linux (ps, env(1)) whatever runs the test;
+    on Windows: tests/test_windows_wezterm_shim.py."""
+    from axor_wrap import windows
+
+    monkeypatch.setattr(windows, "IS_WINDOWS", False)
 
 
 def _event(kind: str = "UserPromptSubmit", session: str = "s1", **extra: object) -> object:
@@ -38,6 +48,7 @@ ENV = {"HOME": "/home/ada", "WEZTERM_PANE": "7", "WEZTERM_UNIX_SOCKET": "/run/we
 
 
 # ── the registry the hooks keep ──────────────────────────────────────────────
+@pytest.mark.skipif(os.name == "nt", reason="POSIX profile paths in the test data")
 def test_a_hook_leaves_word_of_its_session_without_the_secret() -> None:
     path = registry.record(_event(), ENV, now=100.0)
     assert path is not None
@@ -58,10 +69,60 @@ def test_status_follows_the_session() -> None:
     assert registry.load_all(now=4.0)[0]["status"] == "permission"
     registry.record(_event("Stop"), ENV, now=5.0)
     rec = registry.load_all(now=6.0)[0]
-    assert (rec["status"], rec["last_tool"]) == ("waiting", "")
+    assert (rec["status"], rec["last_tool"]) == ("done", "")
     registry.record(_event("SessionEnd"), ENV, now=7.0)
     assert registry.load_all(now=8.0)[0]["status"] == "ended"
-    assert registry.load_all(now=7.0 + 601) == []        # ended long ago: gone
+    # ended long ago: still listed for a day (to resume), then gone
+    assert registry.load_all(now=7.0 + 601)[0]["status"] == "ended"
+    assert registry.load_all(now=7.0 + 24 * 3600 + 1) == []
+
+
+# real Notification payloads: Claude Code sends `notification_type` and `message`
+@pytest.mark.parametrize(("ntype", "message", "status"), [
+    ("permission_prompt", "Claude needs your permission to use Bash", "permission"),
+    ("permission_prompt", "Claude needs your permission to use AskUserQuestion", "asks"),
+    ("permission_prompt", "Claude needs your permission to use ExitPlanMode", "asks"),
+    ("elicitation_dialog", "Claude Code needs your input", "asks"),
+    ("elicitation_url_dialog", "An MCP server needs your input", "asks"),
+    ("idle_prompt", "Claude is waiting for your input", "done"),
+    ("auth_success", "Signed in", "working"),          # not a question: the status stays
+])
+def test_only_an_explicit_prompt_asks(ntype: str, message: str, status: str) -> None:
+    registry.record(_event("UserPromptSubmit"), ENV, now=1.0)
+    registry.record(_event("Notification"), ENV, message=f"{ntype} {message}", now=2.0)
+    assert registry.load_all(now=3.0)[0]["status"] == status
+
+
+def test_a_turn_that_ended_or_started_is_done_not_asking() -> None:
+    registry.record(_event("SessionStart"), ENV, now=1.0)
+    assert registry.load_all(now=2.0)[0]["status"] == "done"
+    registry.record(_event("UserPromptSubmit"), ENV, now=3.0)
+    # the last message ends in a question: still only a turn that ended
+    registry.record(_event("Stop", last_assistant_message="Shall I go on?"), ENV, now=4.0)
+    assert registry.load_all(now=5.0)[0]["status"] == "done"
+
+
+def test_finished_is_when_a_turn_of_work_ended() -> None:
+    registry.record(_event("SessionStart"), ENV, now=1.0)
+    assert registry.load_all(now=2.0)[0]["finished"] == 0         # a start finished nothing
+    registry.record(_event("UserPromptSubmit"), ENV, now=3.0)
+    registry.record(_event("Stop"), ENV, now=4.0)
+    assert registry.load_all(now=5.0)[0]["finished"] == 4.0
+    registry.record(_event("Notification"), ENV, message="idle_prompt Claude is waiting "
+                    "for your input", now=6.0)
+    rec = registry.load_all(now=7.0)[0]
+    assert (rec["updated"], rec["finished"]) == (6.0, 4.0)        # the reminder is no new task
+    registry.record(_event("Notification"), ENV, message="permission_prompt Claude needs "
+                    "your permission to use Bash", now=8.0)
+    registry.record(_event("Stop"), ENV, now=9.0)                 # refused: nothing more done
+    assert registry.load_all(now=10.0)[0]["finished"] == 4.0
+
+
+def test_a_question_tool_asks_until_it_is_answered() -> None:
+    registry.record(_event("PreToolUse", tool_name="AskUserQuestion"), ENV, now=1.0)
+    assert registry.load_all(now=2.0)[0]["status"] == "asks"
+    registry.record(_event("PostToolUse", tool_name="AskUserQuestion"), ENV, now=3.0)
+    assert registry.load_all(now=4.0)[0]["status"] == "working"
 
 
 def test_subagents_and_opt_out_record_nothing() -> None:
@@ -79,6 +140,7 @@ def test_a_notification_is_recorded_but_never_reaches_the_sidecar(
     monkeypatch.setattr(client, "decide", no_sidecar)
     monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps({
         "hook_event_name": "Notification", "session_id": "s9", "cwd": "/x",
+        "notification_type": "permission_prompt",
         "message": "Claude needs your permission to use Bash"})))
     assert client.hook_main("claude-code") == 0
     assert capsys.readouterr().out == ""
@@ -115,6 +177,7 @@ def test_profiles_name_accounts_and_unknown_ones_fail_closed(_dirs: Path) -> Non
     assert other is None
 
 
+@pytest.mark.skipif(os.name == "nt", reason="POSIX profile paths in the test data")
 def test_the_strongest_input_names_the_account() -> None:
     ins = profiles.inputs(ENV)
     assert profiles.fingerprint("claude-code", ins).startswith("anthropic_key_fp:")
@@ -207,7 +270,7 @@ def test_wezterm_types_into_the_pane_the_hook_named() -> None:
                     "\x1b\x1b[Z\r"]
 
 
-def test_wezterm_opens_a_session_with_its_profiles_environment() -> None:
+def test_wezterm_opens_a_session_with_its_profiles_environment(posix_wezterm: None) -> None:
     run = _Runner({"spawn": "12\n"})
     pane = terminal.WezTerm(run).spawn("/home/ada/api", ["claude", "add a test"],
                                        {"CLAUDE_CONFIG_DIR": "/home/ada/.claude-work"})
@@ -245,6 +308,51 @@ def _host(plane: _Plane, run: _Runner, profiles_list: list | None = None) -> Hos
                 load_profiles=lambda: profiles_list, isdir=lambda p: p == "/home/ada/api")
 
 
+# ── what tells two sessions in one folder apart ─────────────────────────────
+def test_a_sessions_topic_is_its_panes_title_without_the_glyph(tmp_path: Path) -> None:
+    t = tmp_path / "s.jsonl"
+    _jsonl(t, [{"type": "user", "uuid": "u1", "message": {"role": "user", "content": "hi"}}])
+    registry.record(_event(transcript=str(t)), ENV)
+    run = _Runner({"list": '[{"pane_id": 7, "tty_name": "/dev/pts/7", '
+                           '"title": "\u2733 \u041c\u0430\u0441\u0441\u043e\u0432\u044b\u0435 '
+                           '\u043e\u0442\u043a\u043b\u0438\u043a\u0438"}]'})
+    (s,) = _host(_Plane(), run).snapshot()
+    assert s["topic"] == "Массовые отклики"
+    assert s["started"] and s["updated"] and s["finished"] == ""
+    for title, topic in (("◐ WSS-5372", "WSS-5372"), ("⠂ fix the tests", "fix the tests"),
+                         ("✳ Claude Code", ""), ("claude", "")):
+        assert transcript.pane_topic(title) == topic
+
+
+def test_without_a_pane_title_the_topic_is_the_summary_else_the_first_prompt(
+        tmp_path: Path) -> None:
+    first = tmp_path / "a.jsonl"
+    _jsonl(first, [
+        {"type": "user", "uuid": "u0", "isMeta": True, "message": {"role": "user", "content": "meta"}},
+        {"type": "user", "uuid": "u1", "message": {"role": "user", "content":
+            "add rate limiting to the login endpoint and cover it with a test, please, "
+            "then run the whole suite"}},
+        {"type": "user", "uuid": "u2", "message": {"role": "user", "content": "and the docs"}}])
+    summed = tmp_path / "b.jsonl"
+    _jsonl(summed, [{"type": "summary", "summary": "Old work"},
+                    {"type": "user", "uuid": "u1", "message": {"role": "user", "content": "hi"}},
+                    {"type": "summary", "summary": "Rate limiter for login"}])
+    registry.record(_event(transcript=str(first)), ENV)
+    registry.record(_event(session="s2", transcript=str(summed)), ENV)
+    run = _Runner({"list": '[{"pane_id": 7, "tty_name": "/dev/pts/7", "title": "claude"}]'})
+    topics = {s["session_id"]: s["topic"] for s in _host(_Plane(), run).snapshot()}
+    assert topics["s1"].startswith("add rate limiting to the login endpoint")
+    assert len(topics["s1"]) <= 80
+    assert topics["s2"] == "Rate limiter for login"
+
+
+def test_a_pasted_first_prompt_is_a_topic_without_its_markup(tmp_path: Path) -> None:
+    t = tmp_path / "p.jsonl"
+    _jsonl(t, [{"type": "user", "uuid": "u1", "message": {"role": "user", "content":
+                '<pasted_content id="1" lines="40">Apply to the jobs below</pasted_content> please'}}])
+    assert transcript.topic(str(t), "claude-code") == "Apply to the jobs below please"
+
+
 def test_the_host_reports_sessions_and_their_chat(tmp_path: Path) -> None:
     t = tmp_path / "s.jsonl"
     _jsonl(t, [{"type": "user", "uuid": "u1", "message": {"role": "user", "content": "hi"}}])
@@ -271,6 +379,20 @@ def test_the_host_reports_sessions_and_their_chat(tmp_path: Path) -> None:
     host.tick()
     (frame,) = plane.posted
     assert (frame["reset"], [e["text"] for e in frame["events"]]) == (False, ["hello"])
+
+
+def test_a_jobs_own_runs_are_never_sessions(tmp_path: Path) -> None:
+    """Every agent a job starts (a health check's runs, an eval's trials)
+    carries the job's mark: none is recorded, so none is reported; a
+    session of the owner's own beside them is."""
+    for n in range(3):
+        assert registry.record(_event(session=f"trial-{n}"),
+                               {**ENV, "AXOR_JOB": "job-h"}) is None
+    registry.record(_event(session="mine"), ENV)
+    plane = _Plane()
+    _host(plane, _Runner()).tick()
+    sessions = next(f for f in plane.posted if f["type"] == "sessions")["sessions"]
+    assert [s["id"] for s in sessions] == ["claude-code:mine"]
 
 
 def test_an_unnamed_accounts_content_goes_nowhere(tmp_path: Path) -> None:
@@ -378,7 +500,7 @@ def test_the_record_kinds_a_real_claude_transcript_holds_are_skipped(tmp_path: P
         ("user", "давай дальше"), ("tool", "Read: /repo/a.py"), ("tool_result", "print(1)")]
 
 
-def test_a_spawn_prompt_cannot_pass_flags_to_the_agent() -> None:
+def test_a_spawn_prompt_cannot_pass_flags_to_the_agent(posix_wezterm: None) -> None:
     registry.record(_event(), ENV)
     run = _Runner({"spawn": "9"})
     host = _host(_Plane([
@@ -394,6 +516,30 @@ def test_a_spawn_prompt_cannot_pass_flags_to_the_agent() -> None:
     assert argv[-2:] == ["claude", "fix the -v flag"]
 
 
+def test_a_spawn_in_a_new_folder_makes_it_by_name(posix_wezterm: None, tmp_path: Path,
+                                                  monkeypatch: pytest.MonkeyPatch) -> None:
+    """The phone names the folder; the laptop makes it under its projects
+    folder, as a tree run's new folder, and starts the agent there."""
+    from axor_wrap import folders
+
+    monkeypatch.setenv(folders.ENV_PROJECTS, str(tmp_path / "projects"))
+    registry.record(_event(), ENV)
+    run = _Runner({"spawn": "9"})
+    host = _host(_Plane([
+        {"seq": 1, "type": "spawn", "agent": "codex", "new_folder": "../escape",
+         "prompt": "", "profile": None},
+        {"seq": 2, "type": "spawn", "agent": "codex", "new_folder": "my-app",
+         "prompt": "", "profile": None}]), run)
+    host.snapshot()
+    refused, done = host.poll_inbox()
+    assert not refused["ok"] and "not a folder name" in refused["error"]
+    assert done["ok"], done
+    made = tmp_path / "projects" / "my-app"
+    assert made.is_dir() and not (tmp_path / "escape").exists()
+    (argv, _env), = [c for c in run.calls if c[0][2] == "spawn"]
+    assert argv[argv.index("--cwd") + 1] == str(made)
+
+
 def test_the_plaintext_mode_says_so_loudly(capsys: pytest.CaptureFixture[str]) -> None:
     import threading
 
@@ -406,7 +552,7 @@ def test_the_plaintext_mode_says_so_loudly(capsys: pytest.CaptureFixture[str]) -
     assert "WARNING" not in capsys.readouterr().err
 
 
-def test_typing_waits_for_proof_the_agent_still_runs_in_the_pane() -> None:
+def test_typing_waits_for_proof_the_agent_still_runs_in_the_pane(posix_wezterm: None) -> None:
     """The agent died without a SessionEnd hook (or the pane id went to a new
     program): what the phone typed must not land in the shell left behind."""
     registry.record(_event(), ENV)
@@ -423,7 +569,7 @@ def test_typing_waits_for_proof_the_agent_still_runs_in_the_pane() -> None:
     assert (s["status"], s["controllable"]) == ("ended", False)
 
 
-def test_a_pane_the_terminal_cannot_vouch_for_is_not_typed_into() -> None:
+def test_a_pane_the_terminal_cannot_vouch_for_is_not_typed_into(posix_wezterm: None) -> None:
     from axor_wrap.remote.terminal import Pane
 
     run = _Runner({"list": '[{"pane_id": 7}]'})               # no tty to look at
@@ -473,3 +619,73 @@ def test_an_event_without_a_call_id_is_one_only_for_a_moment(
     assert client._first_run(event, raw) and not client._first_run(event, raw)
     # the same prompt typed again later is a new event
     assert client._first_run(event, raw, now=time.time() + client.SEEN_OTHER_S + 1)
+
+
+def test_a_failed_heartbeat_is_said_and_tried_again_never_fatal(
+        monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    """Found in a daemon.log: the plane refused the first heartbeat (an HTTP
+    500 while two first heartbeats raced) and the exception ended the daemon."""
+    import itertools
+    import threading
+
+    from axor_wrap.remote import host as host_mod
+    from axor_wrap.worker import WorkerError
+
+    monkeypatch.setattr(host_mod, "TICK_S", 0.001)
+    monkeypatch.setattr(host_mod, "INBOX_WAIT_S", 0)
+    stop = threading.Event()
+    beats: list[int] = []
+    ticks = itertools.count()
+
+    def beat(sessions: int = 0) -> None:
+        beats.append(1)
+        if len(beats) == 1:
+            raise WorkerError("POST /v1/machines/heartbeat: HTTP 500 Internal Server Error")
+        stop.set()
+
+    clock = itertools.count(0, 2)       # two seconds a look: the retry comes in a few
+    plane = _Plane()
+    host = Host(plane, machine="h-test", backends=[], plaintext=True, load_profiles=lambda: None,
+                clock=lambda: float(next(clock)), beat=beat)
+    monkeypatch.setattr(host, "tick", lambda: next(ticks) and [])
+    host.run(stop)                       # returns: it did not raise
+    assert len(beats) == 2 and next(ticks) >= 1
+    assert "heartbeat: POST /v1/machines/heartbeat: HTTP 500" in capsys.readouterr().err
+
+
+# ── a name for a session, and one taken off the list ────────────────────────
+def test_a_session_renamed_from_the_phone_wears_the_name_until_taken_off() -> None:
+    registry.record(_event(), ENV)
+    host = _host(_Plane(), _Runner({"list": "[]"}))
+    out = host.handle({"type": "rename", "session": "claude-code:s1", "name": "  rate   limiter ", "seq": 1})
+    assert out["ok"], out
+    (s,) = host.snapshot()
+    assert s["title"] == "rate limiter"
+    assert not host.handle({"type": "rename", "session": "claude-code:s1", "name": "x" * 81})["ok"]
+    assert host.handle({"type": "rename", "session": "claude-code:s1", "name": ""})["ok"]
+    (s,) = host.snapshot()
+    assert s["title"] == "api"
+    assert not host.handle({"type": "rename", "session": "claude-code:nope", "name": "a"})["ok"]
+
+
+def test_only_an_ended_session_is_taken_off_the_list_and_its_transcript_stays(tmp_path: Path) -> None:
+    t = tmp_path / "s.jsonl"
+    _jsonl(t, [{"type": "user", "uuid": "u1", "message": {"role": "user", "content": "hi"}}])
+    registry.record(_event(transcript=str(t)), ENV)
+    host = _host(_Plane(), _Runner({"list": "[]"}))
+    out = host.handle({"type": "delete", "session": "claude-code:s1", "seq": 1})
+    assert not out["ok"] and "still runs" in out["error"]
+    registry.record(_event("SessionEnd", transcript=str(t)), ENV)
+    assert host.handle({"type": "delete", "session": "claude-code:s1", "seq": 2})["ok"]
+    assert host.snapshot() == []
+    assert t.exists()
+
+
+def test_a_device_that_only_watches_may_neither_rename_nor_delete() -> None:
+    from axor_wrap.remote.devices import Device
+
+    watch = Device(id="d", label="phone", pub="", rights="view", allow_spawn=False)
+    control = Device(id="d", label="phone", pub="", rights="control", allow_spawn=False)
+    for kind in ("rename", "delete"):
+        assert not watch.may(kind)
+        assert control.may(kind)

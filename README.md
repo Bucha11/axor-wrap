@@ -54,7 +54,7 @@ The split exists to make one guarantee structural instead of conventional: enfor
 
 ```bash
 pip install axor-wrap                # scanner, compiler, and the kernel-gated runtime
-pip install 'axor-wrap[plane]'       # + httpx/cryptography, to attach as a live Control-Plane node
+pip install 'axor-wrap[plane]'       # + all a laptop connected to a Control Plane runs (axor-eval, pyte, …)
 ```
 
 **axor-core comes with it, and is not optional.** This package's headline
@@ -142,7 +142,25 @@ Both CLIs run a command before and after every tool call. Point it at axor:
 axor-wrap connect https://cp.example --key ak_…   # with a Control Plane: once per machine
 axor-wrap agents install claude-code     # without one: writes .claude/settings.json hooks
 axor-wrap agents install codex           # writes .codex/hooks.json; trust it with /hooks
+axor-wrap agents install qwen-code --user  # writes ~/.qwen/settings.json (Qwen Code)
 ```
+
+**Qwen Code** (`qwen`, `npm i -g @qwen-code/qwen-code`) copied Claude Code's
+hooks — the same events, the same JSON in and out — so it is governed the
+same way: its `PreToolUse` hook is checked by the same rules (`read_file`,
+`run_shell_command`, `write_file`, … are mapped onto them) and a refusal holds
+in every approval mode, YOLO included. Its sessions show on the phone (chat
+from `~/.qwen/projects/<folder>/chats/<session>.jsonl`, its permission and
+question dialogs as buttons) and New session starts it (`qwen -i <prompt>`). A
+tree node runs `qwen -p … --output-format json --approval-mode yolo` with the
+hooks in a settings file of its own (`QWEN_CODE_SYSTEM_DEFAULTS_PATH`; Qwen
+Code has no `--settings`). Accounts: `~/.qwen`, `~/.qwen-*`, `QWEN_HOME`, and a
+provider account whose endpoint speaks OpenAI's API (Qwen / Model Studio,
+Ollama) — `OPENAI_BASE_URL`, `OPENAI_API_KEY`, `OPENAI_MODEL`,
+`--auth-type openai`. Not covered: a project's own `.qwen/settings.json` hooks
+run only after Qwen Code asks you to approve them (install with `--user`, as
+`connect` does); skill evals and context health checks (axor-eval) do not run
+Qwen Code yet; a tree node's fallback *account* is a Claude Code one.
 
 `connect` checks the address and the key against the plane and saves them in
 `~/.axor/connection.json` (this user only). Every axor command on the machine
@@ -160,9 +178,11 @@ done from the Control Plane's console (a phone will do):
 - `axor-wrap daemon` as your background service, started now and at every
   login: a systemd user unit (`~/.config/systemd/user/axor-wrap.service`) on
   Linux, a LaunchAgent (`~/Library/LaunchAgents/net.useaxor.axor-wrap.plist`)
-  on macOS; its log is `~/.axor/daemon.log`. Where there is neither (WSL
-  without systemd, a container) it says so: run `axor-wrap daemon` yourself.
-  `--no-service` leaves it out; `axor-wrap service status|stop|uninstall`.
+  on macOS, a Task Scheduler task (`axor-wrap`, this user's logon, no
+  administrator, no window) on Windows; its log is `~/.axor/daemon.log`. Where
+  there is none of them (WSL without systemd, a container) it says so: run
+  `axor-wrap daemon` yourself. `--no-service` leaves it out;
+  `axor-wrap service status|stop|uninstall`.
 
 Running `connect` again updates all of it. The daemon is the remote-sessions
 host — your agents' sessions on the phone, typed into and started from there —
@@ -173,19 +193,53 @@ health check, or a skill's check, dry run and share (a skill of the
 repository's `.claude/skills`). A job runs only in a repository the machine
 named itself.
 
-Pairing a phone is the one other command, once per phone:
+**Native Windows** (PowerShell, not WSL) is supported for all of it: the
+agents are governed and report, rules, skills and notes sync, the console's
+jobs run there, and so do sessions from the phone. The phone types into an
+agent run as plain `claude` (or `codex`) in a WezTerm tab, through
+`wezterm.exe cli`, as on macOS and Linux. Anywhere else, `axor-wrap connect`
+has already done `axor-wrap agents install claude-code --user --shim`: it puts a
+`claude.exe` (a copy of the `axor-wrap.exe` launcher pip or uv made — no
+cmd.exe, no PowerShell profile) in `~\.axor\bin`, first on your user PATH,
+and plain `claude` in a new terminal then runs inside `axor-wrap session` on a
+ConPTY pseudo console (pywinpty); `agents uninstall claude-code --shim` takes
+both away. A session started from the phone opens in WezTerm, or a console
+window of its own. On Windows a hook reaches its workspace's sidecar, and the
+host a wrapped session, on a 127.0.0.1 port with a token from a file only this
+user can read, instead of a unix socket. Agents you run inside WSL: install
+axor-wrap there, as on Linux.
+
+Pairing a phone is done once per phone, with no command: `axor-wrap connect`
+ends with the pairing QR when it runs in a terminal, and later the plane's
+Sessions page, opened on the laptop itself, has "Pair a phone" — the page asks
+the daemon on 127.0.0.1 (ports 47821–47823, for the plane's origin only) and
+draws the QR itself, so the code never passes through the plane. In a
+terminal it is still:
 
 ```bash
 axor-wrap host pair      # shows a link (a QR with qrcode installed) and a short code
 ```
 
-The phone shows the same code; you answer `y` once, and the phone may see,
+The phone shows the same code; you confirm once (on the page, or `y` here), and the phone may see,
 type into and start sessions on this laptop — no other step. From the console
 a paired device can take rights away (its own or another device's: watch only,
 no new sessions, unpaired), never add them; that is done here, with
 `axor-wrap host devices grant <id> view|control [--allow-spawn]` /
 `revoke <id>`. `axor-wrap host run` and `axor-wrap worker` still run one half
 each, in the foreground.
+
+Two accounts of one agent on one laptop — a second Claude Code login kept in
+`~/.claude-work` (`CLAUDE_CONFIG_DIR`), a second Codex home (`CODEX_HOME`) —
+need no configuration. axor-wrap finds them (`~/.claude`, every `~/.claude-*`
+holding a Claude Code config, `CLAUDE_CONFIG_DIR`; `~/.codex`, every
+`~/.codex-*`, `CODEX_HOME`), `connect` writes its hooks into each, and the
+heartbeat names them to the console by id (`claude-code:.claude-work`) and a
+suggested name — no path, key or email. A session belongs to the account whose
+folder its hooks saw. In the console, Settings → machines names them, picks the
+default and gives folders to the others; a session started from the phone
+names its account, and starts with that account's folder. `~/.axor/profiles.json`
+remains for other setups (API keys, gateways, quiet hours) and, when present,
+still decides each session's profile.
 
 Every hook goes to one sidecar per repository (started on first use, gone after
 30 idle minutes). It holds the kernel's per-call governor for each agent

@@ -103,6 +103,12 @@ OFF = {"test-first"}
     ("bash", {"command": "bash .claude/skills/test-first/scripts/run.sh"}),
     ("bash", {"command": "cat ~/.claude/skills/test-first/SKILL.md"}),
     ("write", {"path": ".claude/skills/test-first/SKILL.md", "content": "x"}),
+    # an account's own skills, not only the repository's: a second Claude Code
+    # account, Windows' separators, a plugin's skills
+    ("read", {"path": "/home/ada/.claude-work/skills/test-first/SKILL.md"}),
+    ("read", {"path": "C:\\Users\\ada\\.claude\\skills\\test-first\\SKILL.md"}),
+    ("bash", {"command": "type C:\\Users\\ada\\.codex-work\\skills\\test-first\\SKILL.md"}),
+    ("read", {"path": "/home/ada/.claude/plugins/cache/acme/tools/1.0.0/skills/test-first/SKILL.md"}),
 ])
 def test_a_turned_off_skill_is_refused_however_it_is_reached(tool: str, args: dict) -> None:
     reason = skill_refusal(tool, args, OFF)
@@ -113,6 +119,8 @@ def test_a_turned_off_skill_is_refused_however_it_is_reached(tool: str, args: di
     ("skill", {"skill": "changelog-entries"}),
     ("read", {"path": ".claude/skills/test-first-v2/SKILL.md"}),
     ("read", {"path": "docs/test-first.md"}),
+    ("read", {"path": "/home/ada/.claude/plugins/cache/acme/test-first/1.0.0/README.md"}),
+    ("read", {"path": "C:\\Users\\ada\\.claude\\skills\\test-first-v2\\SKILL.md"}),
     ("bash", {"command": "pytest -q"}),
 ])
 def test_other_skills_and_work_pass(tool: str, args: dict) -> None:

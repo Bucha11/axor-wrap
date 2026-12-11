@@ -70,6 +70,15 @@ class Tmux:
     def screen(self, pane: Pane) -> str:
         return self._tmux(self.socket(pane), "capture-pane", "-p", "-t", pane.ref)
 
+    def seen(self, pane: Pane | None = None) -> bool:
+        """Whether a terminal shows the server ``pane`` is in (the default one
+        without a pane): a client attached. A window opened in a server no
+        one is attached to runs where nobody at the computer sees it."""
+        try:
+            return bool(self._tmux(self.socket(pane), "list-clients", "-F", "#{client_name}").strip())
+        except TerminalError:
+            return False
+
     def alive(self, pane: Pane) -> bool:
         try:
             out = self._tmux(self.socket(pane), "display-message", "-p", "-t", pane.ref,
@@ -77,6 +86,14 @@ class Tmux:
         except TerminalError:
             return False
         return out.strip() == pane.ref
+
+    def title(self, pane: Pane) -> str:
+        """The pane's title: Claude Code sets it to the session's topic."""
+        try:
+            return self._tmux(self.socket(pane), "display-message", "-p", "-t", pane.ref,
+                              "#{pane_title}").strip()
+        except TerminalError:
+            return ""
 
     def foreground(self, pane: Pane) -> str:
         return self._tmux(self.socket(pane), "display-message", "-p", "-t", pane.ref,

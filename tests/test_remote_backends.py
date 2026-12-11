@@ -6,6 +6,7 @@ installed). tmux also gets a real contract test against a private server.
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import subprocess
 import time
@@ -202,6 +203,7 @@ def test_iterm_spawn_quotes_everything_into_one_command() -> None:
         ITerm2(_Runner("missing value")).spawn("/w", ["claude"], {})
 
 
+@pytest.mark.skipif(os.name == "nt", reason="/bin/sh")
 def test_iterm_cd_exec_wrapper_really_runs_in_cwd(tmp_path: Path) -> None:
     import shlex
     d = tmp_path / "a dir; echo pwned"

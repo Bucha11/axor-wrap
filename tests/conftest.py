@@ -14,6 +14,28 @@ def _isolated_connection(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Non
 
 
 @pytest.fixture(autouse=True)
+def _isolated_machine_id(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """No test reads or writes the real machine's kept id."""
+    from axor_wrap import machine
+
+    monkeypatch.setattr(machine, "path", lambda: tmp_path / ".axor" / "host" / "machine.json")
+
+
+@pytest.fixture(autouse=True)
+def _isolated_host_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """No test, nor a hook it runs in a subprocess, writes the real machine's
+    session records (~/.axor/host): a run without a scratch HOME once left
+    hundreds of test sessions in the laptop's list."""
+    monkeypatch.setenv("AXOR_HOST_DIR", str(tmp_path / ".axor" / "host"))
+
+
+@pytest.fixture(autouse=True)
+def _isolated_uploads(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """No test writes a phone's attachments under the real ~/.axor/uploads."""
+    monkeypatch.setattr("axor_wrap.remote.uploads.root", lambda: tmp_path / ".axor" / "uploads")
+
+
+@pytest.fixture(autouse=True)
 def _no_hold(monkeypatch: pytest.MonkeyPatch) -> None:
     """A paused call is refused at once in tests (test_session_controls waits)."""
     monkeypatch.setattr("axor_wrap.agents.sidecar.HOLD_SECONDS", 0.0)
@@ -24,3 +46,98 @@ def _no_service(monkeypatch: pytest.MonkeyPatch) -> None:
     """No test talks to the real systemctl / launchctl: with nothing to answer,
     `axor-wrap connect` finds no service manager and installs none."""
     monkeypatch.setattr("axor_wrap.service._run", lambda argv: (127, "not in tests"))
+
+
+@pytest.fixture(autouse=True)
+def _no_fixed_ports(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The daemon's loopback API (axor_wrap.remote.local) listens on a port
+    the system picks in tests, never on the real daemon's fixed ones."""
+    monkeypatch.setattr("axor_wrap.remote.local.local_ports", lambda: (0,))
+
+
+@pytest.fixture(autouse=True)
+def _home_from_home(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Windows reads the home folder from USERPROFILE, never HOME: there, a
+    test's HOME is made what ``~`` means too, as it is elsewhere."""
+    import os
+
+    if os.name != "nt":
+        return
+    real = os.path.expanduser
+
+    def expanduser(path):  # noqa: ANN001, ANN202
+        text, home = os.fspath(path), os.environ.get("HOME")
+        if home and (text == "~" or text.startswith(("~/", "~\\"))):
+            return home + text[1:]
+        return real(path)
+
+    monkeypatch.setattr(os.path, "expanduser", expanduser)
+
+
+@pytest.fixture(autouse=True)
+def _no_accounts_written(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A heartbeat writes hooks into an account folder that has none: in
+    tests it reports no accounts (tests/test_remote_accounts.py calls the
+    real one, in a temporary home)."""
+    monkeypatch.setattr("axor_wrap.remote.accounts.report", lambda: [])
+
+
+@pytest.fixture(autouse=True)
+def _no_trust_written(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A spawn marks its folder trusted in the agent's config: in tests it
+    writes nothing (tests/test_remote_accounts.py calls the real one, in a
+    temporary home)."""
+    monkeypatch.setattr("axor_wrap.remote.accounts.trust_folder", lambda *a: None)
+
+
+@pytest.fixture
+def stop_sidecar():  # noqa: ANN201
+    """Ends the sidecar a test started at ``sock``: by its command line
+    (pkill), or on Windows by the pid in its endpoint file."""
+    import json
+    import os
+    import subprocess
+
+    def stop(sock: str) -> None:
+        if os.name != "nt":
+            subprocess.run(["pkill", "-f", "--", f"--socket {sock}"], check=False)
+            return
+        try:
+            pid = json.loads(Path(sock).read_text(encoding="utf-8"))["pid"]
+        except (OSError, ValueError, KeyError):
+            return
+        subprocess.run(["taskkill", "/PID", str(pid), "/F"], capture_output=True, check=False)
+
+    return stop
+
+
+@pytest.fixture(autouse=True)
+def _no_shim_on_connect(monkeypatch: pytest.MonkeyPatch) -> None:
+    """No `connect` in a test installs the Windows shim: it would write the
+    real user PATH (test_connect_windows_shim calls the real one)."""
+    monkeypatch.setattr("axor_wrap.cli._install_windows_shims", lambda agents: None)
+
+
+@pytest.fixture(autouse=True)
+def _tests_folders_are_not_temporary(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Every test's folders live in the system's temporary one, which the
+    daemon never serves (a job's scratch copy): point it elsewhere."""
+    from axor_wrap import daemon
+
+    monkeypatch.setattr(daemon, "_temp_root", lambda: str(tmp_path / "system-temp"))
+
+
+@pytest.fixture(autouse=True)
+def _no_provider_accounts(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The provider accounts the plane holds for this machine are a process's:
+    each test starts with none (axor_wrap.remote.providers.PLANE)."""
+    from axor_wrap.remote import providers
+
+    monkeypatch.setattr(providers, "PLANE", providers.Accounts())
+
+
+@pytest.fixture(autouse=True)
+def _no_windows_profiles(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """In WSL no test finds the real Windows daemon's bridge folder
+    (/mnt/c/Users/<user>/.axor/wsl-bridge): only a test's own."""
+    monkeypatch.setattr("axor_wrap.remote.wsl_bridge.USERS_ROOT", tmp_path / "windows-users")

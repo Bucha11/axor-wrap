@@ -3,6 +3,9 @@ reported after every run, and finished — and a cancel stops it between runs.""
 from __future__ import annotations
 
 import json
+import os
+import shutil
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -10,6 +13,8 @@ import pytest
 
 from axor_wrap import worker as w
 from axor_wrap.agents.tree import parse_tree
+
+REAL_WHICH = shutil.which
 
 JOB = {"job_id": "job-1", "created_by": "ada@acme.io", "kind": "skill_eval",
        "spec": {"skills": ["./skills/changelog"], "agent": "claude-code", "trials": 2,
@@ -186,7 +191,7 @@ def test_a_tree_job_runs_the_tree_and_says_which_run_it_is(tmp_path: Path) -> No
     plane = FakePlane([TREE_JOB])
     ran = []
 
-    def run_tree(job, root, url, key, *, on_start):  # noqa: ANN001, ANN202
+    def run_tree(job, root, url, key, *, on_start, **_):  # noqa: ANN001, ANN202
         ran.append((job["spec"], root, url, key))
         on_start("tree-abc12345", 7)
         return "tree-abc12345"
@@ -207,7 +212,7 @@ def test_a_tree_job_runs_as_tree_run_does(tmp_path: Path, monkeypatch: pytest.Mo
     monkeypatch.setattr(tree, "_fetch_entitlements", lambda url, key: {"agent_families": None})
     seen = {}
 
-    async def run_tree(spec, workspace, *, plane_url=None, tree_run=None):  # noqa: ANN001, ANN202
+    async def run_tree(spec, workspace, *, plane_url=None, tree_run=None, **_):  # noqa: ANN001, ANN202
         seen.update(nodes=[n.name for n in spec.nodes], workspace=workspace, plane_url=plane_url,
                     tree_run=tree_run)
         return tree.TreeRun(tree_run, {"nodes": {"plan": [{"status": "ok"}]}}, [])
@@ -216,7 +221,10 @@ def test_a_tree_job_runs_as_tree_run_does(tmp_path: Path, monkeypatch: pytest.Mo
     started = []
     got = w.run_tree_job(TREE_JOB, tmp_path, "https://plane.test", "k",
                          on_start=lambda i, n: started.append((i, n)))
-    assert seen == {"nodes": ["plan", "read", "impl"], "workspace": str(tmp_path),
+    # in the tree's own worktree, never the folder's checkout
+    workspace = Path(seen.pop("workspace"))
+    assert workspace.resolve() == (tmp_path / ".axor" / "worktrees" / got).resolve()
+    assert seen == {"nodes": ["plan", "read", "impl"],
                     "plane_url": "https://plane.test", "tree_run": got}
     assert started == [(got, 7)] and got.startswith("tree-")
 
@@ -245,19 +253,56 @@ def test_a_tree_job_the_worker_would_not_run_fails_said_so(tmp_path: Path, nodes
     assert done["state"] == "failed" and why in done["error"]
 
 
-def test_a_tree_failing_a_node_ends_the_job_failed(tmp_path: Path,
-                                                    monkeypatch: pytest.MonkeyPatch) -> None:
+ONE_FAMILY = {"task": "t", "nodes": {"plan": {"agent": "claude-code", "out": "plan"},
+                                     "impl": {"agent": "claude-code"}}}
+ROOT = ("claude-code exited 1: Error: --dangerously-skip-permissions cannot be used with "
+        "root/sudo privileges for security reasons")
+
+
+def test_a_tree_some_of_whose_steps_failed_ends_failed_saying_which(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     from axor_wrap.agents import tree
 
     async def run_tree(spec, workspace, **_):  # noqa: ANN001, ANN202
         return tree.TreeRun("t", {"nodes": {"plan": [{"status": "ok"}],
-                                            "impl": [{"status": "error"}]}}, [])
+                                            "impl": [{"status": "failed", "reason": ROOT}]}}, [])
 
     monkeypatch.setattr(tree, "run_tree", run_tree)
-    one_family = {"task": "t", "nodes": {"plan": {"agent": "claude-code", "out": "plan"},
-                                         "impl": {"agent": "claude-code"}}}
-    with pytest.raises(RuntimeError, match="impl"):
-        w.run_tree_job({"spec": one_family}, tmp_path, "https://plane.test", "k")
+    notes: list[str] = []
+    results: list[dict] = []
+    with pytest.raises(w.Said, match="Not every step finished: impl: "):
+        w.run_tree_job({"spec": ONE_FAMILY}, tmp_path, "https://plane.test", "k",
+                       on_note=notes.append, on_result=results.append)
+    # what the tree did is still kept, and the note says which step failed
+    line = f"not every step finished — impl: {ROOT}"
+    assert notes == [line] and line in results[0]["notes"]
+
+
+def test_a_tree_where_no_agent_did_any_work_ends_failed_with_what_it_said(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Every node's Claude Code exited 1 at once (as root): the job is not
+    done — its error names the agent and what it said last."""
+    from axor_wrap.agents import tree
+
+    async def run_tree(spec, workspace, **_):  # noqa: ANN001, ANN202
+        return tree.TreeRun("t", {"nodes": {
+            "plan": [{"status": "failed", "reason": ROOT}],
+            "impl": [{"status": "denied", "reason": "carrier gate: untrusted"}]}}, [])
+
+    monkeypatch.setattr(tree, "run_tree", run_tree)
+    monkeypatch.setattr(tree, "_fetch_entitlements", lambda url, key: {"agent_families": None})
+    notes: list[str] = []
+    results: list[dict] = []
+    with pytest.raises(w.Said, match="No step of the tree did any work") as said:
+        w.run_tree_job({"spec": ONE_FAMILY}, tmp_path, "https://plane.test", "k",
+                       on_note=notes.append, on_result=results.append)
+    assert ROOT in str(said.value) and not notes and results
+    plane = FakePlane([{**TREE_JOB, "spec": ONE_FAMILY}])
+    worker = _worker(plane, None, tmp_path)
+    worker.loop(once=True)
+    (done,) = plane.completed
+    assert done["state"] == "failed" and "claude-code exited 1" in done["error"]
+    assert "root/sudo privileges" in done["error"]
 
 
 def test_a_job_of_a_kind_it_does_not_run_is_left_queued(tmp_path: Path) -> None:
@@ -403,11 +448,11 @@ def test_without_the_teams_memory_the_check_still_runs(
 
 
 @pytest.mark.parametrize("has,kinds", [
-    (set(), ["tree_run", "skill_check", "skill_try"]),
-    ({"axor_eval.skills"}, ["skill_eval", "tree_run", "skill_check", "skill_try"]),
+    (set(), ["tree_run", "skill_check", "skill_try", "recipe_draft"]),
+    ({"axor_eval.skills"}, ["skill_eval", "tree_run", "skill_check", "skill_try", "recipe_draft"]),
     ({"axor_eval.skills", "axor_eval.setup_health"},
-     ["skill_eval", "tree_run", "setup_health", "skill_check", "skill_try"]),
-    ({"httpx"}, ["tree_run", "skill_check", "skill_try", "skill_share"]),
+     ["skill_eval", "tree_run", "setup_health", "skill_check", "skill_try", "recipe_draft"]),
+    ({"httpx"}, ["tree_run", "skill_check", "skill_try", "skill_share", "recipe_draft"]),
 ])
 def test_it_says_it_runs_health_checks_only_with_axor_eval_that_has_them(
         monkeypatch: pytest.MonkeyPatch, has: set, kinds: list) -> None:
@@ -475,7 +520,7 @@ def test_a_job_runs_in_the_repository_it_names(tmp_path: Path) -> None:
     ran = []
     plane = FakePlane([{**TREE_JOB, "spec": {**PRESET, "repo": str(web)}}, TREE_JOB])
     worker = _machine(plane, tmp_path, [api, web], api)
-    worker.run_tree = lambda job, root, url, key, *, on_start: ran.append((job["spec"], root))
+    worker.run_tree = lambda job, root, url, key, **_: ran.append((job["spec"], root))
     worker.loop(once=True)
     # named: there, and the path is not part of the tree; not named: the default one
     assert ran == [(PRESET, web), (PRESET, api)]
@@ -499,7 +544,11 @@ def test_without_a_default_repository_a_job_must_name_one(tmp_path: Path) -> Non
     worker.run_tree = lambda *a, **k: pytest.fail("ran")
     worker.loop(once=True)
     (done,) = plane.completed
-    assert done["state"] == "failed" and "names no repository" in done["error"]
+    # said as what to do, never as the exception it was (it reached the owner as
+    # "ValueError: the job names no repository …")
+    assert done["state"] == "failed" and "Error" not in done["error"]
+    assert done["error"] == ("The job named no folder, and this laptop has no default one — "
+                             "pick a folder under Where (or New folder) and run it again")
 
 
 def test_a_skill_eval_named_elsewhere_runs_its_spec_there(tmp_path: Path) -> None:
@@ -551,7 +600,10 @@ def test_a_skill_linked_from_outside_the_repository_is_refused(tmp_path: Path) -
     api = tmp_path / "api"
     outside = _skill(tmp_path / "elsewhere", "secret")
     (api / ".claude" / "skills").mkdir(parents=True)
-    (api / ".claude" / "skills" / "secret").symlink_to(outside)
+    try:
+        (api / ".claude" / "skills" / "secret").symlink_to(outside)
+    except OSError:
+        pytest.skip("this Windows account may not make symlinks (no Developer Mode)")
     with pytest.raises(ValueError, match="no skill"):
         w.skill_folder(api, "secret")
 
@@ -577,7 +629,7 @@ def test_a_skill_try_job_runs_the_dry_run_and_posts_what_it_did(
     ok, failed = plane.completed
     assert ok["state"] == "done" and ok["result"]["node_id"] == "skill-try.x"
     assert ok["result"]["answer"] == "did it" and "summary" in ok["result"]["check"]
-    assert failed["state"] == "failed" and failed["error"] == "the agent exited 1"
+    assert failed["state"] == "failed" and failed["error"] == "Claude Code exited 1: did it"
     assert failed["result"]["returncode"] == 1
 
 
@@ -650,3 +702,215 @@ def test_a_check_where_no_run_reached_the_agent_is_not_posted(
     monkeypatch.setattr(cli, "post_to_plane", lambda *a: pytest.fail("posted"))
     with pytest.raises(RuntimeError, match="no run reached the agent.*Not logged in"):
         w.run_setup_health(HEALTH_JOB, tmp_path, lambda r: None, "https://plane.test", "k")
+
+
+def test_a_skill_eval_where_no_run_reached_the_agent_is_not_posted(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Every trial's agent exited at once: posted, the report would say the
+    skill does not help. The job fails, naming the agent and what it said."""
+    pytest.importorskip("axor_eval.skills")
+    from types import SimpleNamespace
+
+    from axor_eval.skills import __main__ as cli
+    from axor_eval.skills import report, runner, spec
+
+    monkeypatch.setattr(spec, "load_spec", lambda path: SimpleNamespace(
+        tasks=["t"], trials=2, arms=["with", "without"]))
+    error = "agent exited 1: --dangerously-skip-permissions cannot be used with root/sudo"
+
+    def run_eval(spec, *, on_trial):  # noqa: ANN001, ANN202
+        trials = [SimpleNamespace(solved=False, task="t", arm=a, error=error)
+                  for a in ("with", "without")]
+        for t in trials:
+            on_trial(t)
+        return trials
+
+    monkeypatch.setattr(runner, "run_eval", run_eval)
+    monkeypatch.setattr(report, "to_json", lambda spec, results: {})
+    monkeypatch.setattr(cli, "post_to_plane", lambda *a: pytest.fail("posted"))
+    seen: list = []
+    with pytest.raises(RuntimeError, match="no run reached the agent.*Claude Code: agent exited 1"):
+        w.run_skill_eval(JOB, tmp_path, seen.append, "https://plane.test", "k")
+    assert len(seen) == 2
+
+
+# ── whose account a job's agents run under ───────────────────────────────────
+
+WORK = "claude-code:.claude-work"
+
+
+@pytest.fixture
+def two_accounts(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """A home with the personal Claude Code account and a work one
+    (``~/.claude-work``); no account named in this process's environment;
+    the hooks' session records under tmp_path."""
+    from axor_wrap.remote import registry
+
+    home = tmp_path / "home"
+    (home / ".claude").mkdir(parents=True)
+    (home / ".claude-work").mkdir()
+    (home / ".claude-work" / "settings.json").write_text("{}")
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: home))
+    for var in ("CLAUDE_CONFIG_DIR", "CODEX_HOME", "AXOR_JOB"):
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.setenv(registry.ENV_DIR, str(tmp_path / "host"))
+    return home
+
+
+# the agent: what a hook of its session does (it records the session for the
+# host, with the agent's environment), and the account it was started with
+FAKE_CLAUDE = """\
+import json, os, sys, uuid
+from axor_wrap.agents.client import _remember
+from axor_wrap.agents.events import HookEvent
+_remember(HookEvent("claude-code", "session_start", uuid.uuid4().hex, cwd=os.getcwd()), "{{}}")
+with open({log!r}, "a") as f:
+    f.write(json.dumps({{k: os.environ.get(k) for k in ("CLAUDE_CONFIG_DIR", "AXOR_JOB")}}) + "\\n")
+"""
+
+
+@pytest.mark.skipif(os.name == "nt", reason="the fake agent is a POSIX script")
+@pytest.mark.parametrize("rules,config_dir", [
+    # C:\work → work: a repository under it runs under the work account
+    ({"folders": [{"path": "{tmp}/work", "account": WORK}]}, "{home}/.claude-work"),
+    # the closest folder wins over a default
+    ({"defaults": {"claude-code": WORK},
+      "folders": [{"path": "{tmp}/work/api", "account": "claude-code:.claude"}]}, None),
+    ({"defaults": {"claude-code": WORK}}, "{home}/.claude-work"),
+    # nothing set: the agent's own folder, as before
+    ({}, None),
+])
+def test_a_health_checks_runs_go_under_the_account_its_folder_has(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, two_accounts: Path,
+        rules: dict, config_dir: str | None) -> None:
+    """Every run of a real check (each probe, two trials each) starts the
+    agent with the account the owner's settings pick for the repository, and
+    carries the job's mark: none of them is left as a session for the host."""
+    pytest.importorskip("axor_eval.setup_health")
+    from axor_eval.setup_health import __main__ as cli
+    from axor_eval.setup_health import setup
+    from axor_eval.setup_health.probes import PROBES
+
+    from axor_wrap.remote import registry
+
+    repo = tmp_path / "work" / "api"
+    repo.mkdir(parents=True)
+    log = tmp_path / "seen.jsonl"
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    fake = bin_dir / "claude"
+    fake.write_text(f"#!{sys.executable}\n" + FAKE_CLAUDE.format(log=str(log)))
+    fake.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
+    monkeypatch.setattr(w.shutil, "which", lambda b, *a, **k: str(fake) if b == "claude"
+                        else None if b == "codex" else REAL_WHICH(b, *a, **k))
+    monkeypatch.setattr(cli, "_baseline_from_plane", lambda url, key: None)
+    monkeypatch.setattr(setup, "memory_from_plane", lambda repo, url, key: [])
+    monkeypatch.setattr(cli, "post_to_plane", lambda report, url, key: "sh-1")
+    fill = {"tmp": str(tmp_path), "home": str(two_accounts)}
+    rules = json.loads(json.dumps(rules).replace("{tmp}", fill["tmp"]))
+    job = {**HEALTH_JOB, "spec": {"agent": "claude-code", "trials": 2}, "account_rules": rules}
+
+    plane = FakePlane([job])
+    worker = w.Worker(plane, repo, plane_url="https://plane.test", key="k",
+                      kinds=list(w.KINDS), sleep=lambda _s: None)
+    worker.heartbeat = lambda: None
+    worker.loop(once=True)
+
+    assert plane.completed == [{"state": "done", "error": "", "eval_id": "sh-1"}]
+    seen = [json.loads(line) for line in log.read_text().splitlines()]
+    want = config_dir.format(**fill) if config_dir else None
+    assert len(seen) == len(PROBES) * 2
+    assert seen == [{"CLAUDE_CONFIG_DIR": want, "AXOR_JOB": "job-h"}] * len(seen)
+    assert registry.load_all() == []                       # no run is a session
+    assert "CLAUDE_CONFIG_DIR" not in w.os.environ and "AXOR_JOB" not in w.os.environ
+
+
+@pytest.mark.parametrize("folder,config_dir", [("work/web", ".claude-work"),
+                                                ("personal/notes", None)])
+def test_a_skill_evals_trials_go_under_the_account_its_folder_has(
+        tmp_path: Path, two_accounts: Path, folder: str, config_dir: str | None) -> None:
+    import subprocess
+
+    repo = tmp_path / folder
+    repo.mkdir(parents=True)
+    rules = {"folders": [{"path": str(tmp_path / "work"), "account": WORK}]}
+    seen: list[dict] = []
+
+    def run(job, root, on_trial, url, key, *, on_start):  # noqa: ANN001, ANN202
+        for _ in range(3):                                  # each trial: an agent of its own
+            out = subprocess.run([sys.executable, "-c", "import json, os; print(json.dumps("
+                                  "[os.environ.get('CLAUDE_CONFIG_DIR'), "
+                                  "os.environ.get('AXOR_JOB')]))"],
+                                 capture_output=True, text=True, check=True).stdout
+            seen.append(json.loads(out))
+        return "se-1"
+
+    worker = w.Worker(FakePlane([{**JOB, "account_rules": rules}]), repo,
+                      plane_url="https://plane.test", key="k", run=run,
+                      kinds=list(w.KINDS), sleep=lambda _s: None)
+    worker.heartbeat = lambda: None
+    worker.loop(once=True)
+    want = str(two_accounts / config_dir) if config_dir else None
+    assert seen == [[want, "job-1"]] * 3
+
+
+def test_a_session_opened_while_a_job_runs_is_not_the_jobs(two_accounts: Path) -> None:
+    """The daemon's host runs beside the worker: a session from the phone
+    gets neither the job's account nor its mark."""
+    from axor_wrap.remote import accounts, term_spawners
+    from axor_wrap.remote.registry import ENV_JOB
+
+    opened: list[dict] = []
+    console = term_spawners.WindowsConsole(
+        popen=lambda argv, **kw: opened.append(kw["env"]))
+    with accounts.job_environ({ENV_JOB: "job-1",
+                               "CLAUDE_CONFIG_DIR": str(two_accounts / ".claude-work")}):
+        assert w.os.environ[ENV_JOB] == "job-1"
+        console.open(str(two_accounts), ["claude"], {})
+    assert ENV_JOB not in opened[0] and "CLAUDE_CONFIG_DIR" not in opened[0]
+    assert ENV_JOB not in w.os.environ
+
+
+def test_a_tree_waiting_on_its_person_hears_their_words_for_that_wait_alone(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A step's question, then the plan: each wait goes to the plane with an
+    id of its own, and the answer — the person's words with it — is heard
+    only for that wait."""
+    import asyncio
+
+    monkeypatch.setattr(w, "ASK_POLL_S", 0)
+
+    class Answers(FakePlane):
+        def __call__(self, method, path, body=None):  # noqa: ANN001, ANN204
+            if path.endswith("/progress") and body["progress"].get("wait"):
+                self.calls.append((method, path, body))
+                self.progress.append(body["progress"])
+                p = body["progress"]
+                said = "Redis" if p.get("question") else "per user, not per IP"
+                return {"cancel_requested": False, "continue_requested": True, "answer": said}
+            return super().__call__(method, path, body)
+
+    plane = Answers([TREE_JOB])
+    heard: list[tuple[str, str]] = []
+
+    def run_tree(job, root, url, key, *, on_start, ask, on_note, on_result):  # noqa: ANN001, ANN202
+        on_start("tree-abc12345", 2)
+
+        async def both():
+            heard.append(await ask({"node": "impl", "run": 0, "question": "Redis or memory?"}))
+            heard.append(await ask({"node": "plan", "plan": "1. add a limiter"}))
+        asyncio.run(both())
+        return "tree-abc12345"
+
+    worker = _worker(plane, None, tmp_path)
+    worker.run_tree = run_tree
+    worker.loop(once=True)
+    assert heard == [("continue", "Redis"), ("continue", "per user, not per IP")]
+    waits = [p for p in plane.progress if p.get("wait")]
+    question, plan = waits[0], waits[-1]
+    assert question["waiting"] == "impl" and question["question"] == "Redis or memory?"
+    assert "plan" not in question
+    assert plan["waiting"] == "plan" and plan["plan"] == "1. add a limiter" and "question" not in plan
+    assert question["wait"] != plan["wait"]

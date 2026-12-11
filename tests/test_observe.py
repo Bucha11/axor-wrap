@@ -21,6 +21,27 @@ def test_recorder_lines_keyed_by_call_id_and_shipped_once():
     assert rec.pending_lines() == []
 
 
+def test_a_result_ships_whole_up_to_16_kb():
+    """The plane showed an answer cut at 120 characters, mid-word, with no way
+    to read the rest: a result up to 16 KB ships whole."""
+    answer = '{"isAsync": true, "status": "async_launched", "agentId": "a1b2c3", ' \
+             '"description": "Console: pair the chosen machine and confirm"}' + " ok" * 2000
+    rec = RunRecorder("n1")
+    rec.end_tool(rec.begin_tool("c1", "Agent", {}), answer)
+    payload = rec.pending_lines()[1]["payload"]
+    assert payload["preview"] == answer
+    assert "preview_of" not in payload
+
+
+def test_a_longer_result_ships_its_first_16_kb_and_says_how_big_it_was():
+    answer = "é" * 20_000                         # 40 000 bytes in UTF-8
+    rec = RunRecorder("n1")
+    rec.end_tool(rec.begin_tool("c1", "read", {}), answer)
+    payload = rec.pending_lines()[1]["payload"]
+    assert payload["preview"] == "é" * 8192      # 16 384 bytes, whole characters
+    assert payload["preview_of"] == 40_000
+
+
 def test_fault_rides_before_its_call():
     rec = RunRecorder("n1")
     r = rec.begin_tool("c1", "t", {})

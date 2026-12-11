@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import subprocess
 from pathlib import Path
 
@@ -55,8 +56,19 @@ def test_a_repository_seen_once_stays_while_its_folder_is_there(tmp_path: Path) 
     asked = []
     assert sorted(daemon.known_repos(sessions=list, toplevel=asked.append)) == [api, web]
     assert asked == []
-    subprocess.run(["rm", "-rf", str(web)], check=True)
+    shutil.rmtree(web)
     assert daemon.known_repos(sessions=list) == [api]
+    assert json.loads(daemon.repos_path().read_text()) == {"repos": [str(api)]}
+
+
+def test_a_jobs_scratch_repository_in_the_temporary_folder_is_never_served(
+        tmp_path: Path) -> None:
+    api = _git_repo(tmp_path / "api")
+    scratch = _git_repo(tmp_path / "system-temp" / "axor-setup-health-69q70w80" / "repo")
+    daemon.repos_path().parent.mkdir(parents=True, exist_ok=True)
+    daemon.repos_path().write_text(json.dumps({"repos": [str(api), str(scratch)]}))
+    _session(scratch, "s1")                     # a health check's run, recorded before 0.5.9
+    assert daemon.known_repos() == [api]
     assert json.loads(daemon.repos_path().read_text()) == {"repos": [str(api)]}
 
 
@@ -94,6 +106,11 @@ def test_one_heartbeat_names_the_machine_its_jobs_and_repositories(tmp_path: Pat
     assert body["machine_id"] == "h-laptop" and body["jobs"] == worker.kinds
     assert body["repos"] == [{"path": str(api), "label": "api", "skills": ["changelog"]}]
     assert worker.root == api            # a job that names none runs where connect ran
+    assert body["sessions"] == 0
+    # what stops if the laptop goes quiet: the sessions working at the last tick
+    host._statuses = {"a": "working", "b": "done", "c": "working", "d": "asks"}
+    host.heartbeat()
+    assert plane.calls[-1][2]["sessions"] == 2
 
 
 def test_without_connect_the_daemon_says_how(capsys: pytest.CaptureFixture[str]) -> None:
@@ -180,3 +197,17 @@ def test_host_run_alone_keeps_the_machines_jobs_on_the_console(
     ((_, path, body),) = plane.calls
     assert path == "/v1/machines/heartbeat" and body["machine_id"] == host_mod.machine_id()
     assert body["jobs"] and "repos" in body
+
+
+def test_each_line_of_the_daemons_log_says_when() -> None:
+    import io
+
+    out = io.StringIO()
+    log = daemon.Stamped(out, clock=lambda: "2026-12-08 16:56:30")
+    log.write("[axor host] inbox: timed out\n[axor daemon] jobs: ")
+    log.write("refused\nTraceback (most recent call last):\n  File x\n")
+    assert out.getvalue() == ("2026-12-08 16:56:30 [axor host] inbox: timed out\n"
+                              "2026-12-08 16:56:30 [axor daemon] jobs: refused\n"
+                              "2026-12-08 16:56:30 Traceback (most recent call last):\n"
+                              "2026-12-08 16:56:30   File x\n")
+    log.flush()

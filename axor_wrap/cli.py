@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -25,9 +26,20 @@ from axor_wrap.roles import EffectGuess, infer_effect
 
 EXIT_OK = 0
 EXIT_EMPTY = 2
+AGENT_CHOICES = ("claude-code", "codex", "qwen-code")
 
 
 def main(argv: list[str] | None = None) -> int:
+    if argv is None:
+        from axor_wrap.windows import IS_WINDOWS
+
+        # Windows: this launcher copied to ~/.axor/bin as claude.exe / codex.exe /
+        # qwen.exe is the shim (axor_wrap.remote.shim) — its arguments are the agent's
+        name = Path(sys.argv[0]).name.lower().removesuffix(".exe") if sys.argv else ""
+        if IS_WINDOWS and name in ("claude", "codex", "qwen"):
+            from axor_wrap.remote import shim
+
+            return shim.run(name, sys.argv[1:])
     parser = _build_parser()
     args = parser.parse_args(argv)
     handler = {
@@ -47,6 +59,7 @@ def main(argv: list[str] | None = None) -> int:
         "host": _cmd_host,
         "session": _cmd_session,
         "swarm": _cmd_swarm,
+        "provider-exec": _cmd_provider_exec,
     }[args.command]
     return handler(args)
 
@@ -107,23 +120,27 @@ def _build_parser() -> argparse.ArgumentParser:
     p_host.add_argument("--url", default=None,
                         help="pair: the plane's address as the phone reaches it "
                              "(default: the one this machine reports to)")
-    p_session = sub.add_parser("session", help="run Claude Code / Codex so your phone can type "
+    p_session = sub.add_parser("session", help="run Claude Code / Codex / Qwen Code so your phone can type "
                                                "into it, in any terminal (axor-wrap host)")
-    p_session.add_argument("agent", choices=["claude-code", "codex"])
+    p_session.add_argument("agent", choices=list(AGENT_CHOICES))
     p_session.add_argument("args", nargs=argparse.REMAINDER,
                            help="passed to the agent unchanged")
+    p_pexec = sub.add_parser("provider-exec", help="(internal) open a provider account's sealed "
+                                                   "key, then become the agent")
+    p_pexec.add_argument("agent", choices=list(AGENT_CHOICES))
+    p_pexec.add_argument("args", nargs=argparse.REMAINDER, help="passed to the agent unchanged")
 
     # coding-agent CLIs (axor_wrap.agents)
     p_hook = sub.add_parser("hook", help="hook command run by a coding-agent CLI (reads stdin)")
-    p_hook.add_argument("agent", choices=["claude-code", "codex"])
-    p_agents = sub.add_parser("agents", help="govern Claude Code / Codex through their hooks")
+    p_hook.add_argument("agent", choices=list(AGENT_CHOICES))
+    p_agents = sub.add_parser("agents", help="govern Claude Code / Codex / Qwen Code through their hooks")
     p_agents.add_argument("action", choices=["install", "uninstall"])
-    p_agents.add_argument("agent", choices=["claude-code", "codex"])
+    p_agents.add_argument("agent", choices=list(AGENT_CHOICES))
     p_agents.add_argument("--project", type=Path, default=Path.cwd())
     p_agents.add_argument("--user", action="store_true",
                           help="the user-wide config instead of this project's")
     p_agents.add_argument("--shim", action="store_true",
-                          help="also put a `claude`/`codex` first on PATH that starts the "
+                          help="also put a `claude`/`codex`/`qwen` first on PATH that starts the "
                                "agent inside `axor-wrap session`, so your phone can type "
                                "into it in any terminal (axor-wrap host)")
     from axor_wrap.swarm.cli import add_parser as _swarm_parser
@@ -138,7 +155,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_skill.add_argument("action", choices=["check", "try", "share"])
     p_skill.add_argument("path", type=Path, help="the skill folder (SKILL.md and its files)")
     p_skill.add_argument("--json", action="store_true", help="the report as JSON")
-    p_skill.add_argument("--agent", choices=["claude-code", "codex"], default="claude-code")
+    p_skill.add_argument("--agent", choices=list(AGENT_CHOICES), default="claude-code")
     p_skill.add_argument("--task", default="", help="what to ask the agent (default: use the skill)")
     p_skill.add_argument("--model", default="")
     p_skill.add_argument("--repo", type=Path, default=Path.cwd(),
@@ -172,10 +189,16 @@ def _cmd_agents(args: argparse.Namespace) -> int:
         if args.shim:
             from axor_wrap.remote import shim
 
-            gone = shim.uninstall(args.agent)
+            try:
+                gone = shim.uninstall(args.agent)
+            except OSError as exc:
+                print(f"shim not removed: {exc}", file=sys.stderr)
+                return EXIT_EMPTY
             print(f"removed the shim {gone['shim']}" if gone["shim"] else "no shim installed")
             for rc in gone["rc"]:
                 print(f"removed the PATH line from {rc}")
+            if gone.get("path"):
+                print("removed ~/.axor/bin from your user PATH")
         return EXIT_OK
     path = install(args.agent, args.project, user=args.user)
     print(f"axor hooks written to {path}")
@@ -188,6 +211,9 @@ def _cmd_agents(args: argparse.Namespace) -> int:
               "committed: commit .claude/settings.json and .mcp.json, or install with --user.")
     if args.agent == "codex":
         print("Codex runs new hooks only after you review and trust them: run /hooks in codex.")
+    if args.agent == "qwen-code" and not args.user:
+        print("Qwen Code runs a project's hooks and MCP servers only after you approve them "
+              "when it next starts there (or install with --user).")
     if not agent_on_path(args.agent):
         print(f"note: {args.agent} is not on PATH here")
     if args.shim:
@@ -195,13 +221,15 @@ def _cmd_agents(args: argparse.Namespace) -> int:
 
         try:
             done = shim.install(args.agent)
-        except FileExistsError as exc:
+        except (FileExistsError, FileNotFoundError) as exc:
             print(f"shim not written: {exc}", file=sys.stderr)
             return EXIT_EMPTY
         print(f"shim written to {done['shim']}: new terminals start {args.agent} inside "
               "`axor-wrap session` (AXOR_SHIM=0 skips it for one command)")
         for rc in done["rc"]:
             print(f"put ~/.axor/bin first on PATH in {rc} — open a new terminal")
+        if done.get("path"):
+            print("put ~/.axor/bin first on your user PATH — open a new terminal")
     from axor_wrap import connection
 
     url = connection.plane_url()
@@ -249,25 +277,95 @@ def _cmd_connect(args: argparse.Namespace) -> int:
             print(f"error: --operator-key {item!r} is OP=<64 hex digits>", file=sys.stderr)
             return EXIT_EMPTY
         keys[op] = hexkey.lower()
+    why = ""
+    old = connection.load()
+    pinned = old.get("operator_keys") if old.get("url") == url else None
+    if not keys and (args.key or not pinned):
+        # the operators' keys the plane lists, pinned as if passed with
+        # --operator-key (trust on first use: compare the fingerprint); a
+        # re-run without --key keeps what is pinned
+        try:
+            keys = connection.fetch_operator_keys(url, key)
+        except connection.ConnectError as exc:
+            why = str(exc)
+        else:
+            why = "" if keys else "the plane lists none"
     from axor_wrap.agents.repo import _git
 
+    top = _git(str(Path.cwd()), "rev-parse", "--show-toplevel")
+    # git says C:/… on Windows: kept as the system writes it
     where = connection.save(url, key, operator_keys=keys or None,
-                            repo=_git(str(Path.cwd()), "rev-parse", "--show-toplevel") or None)
+                            repo=os.path.normpath(top) if top else None)
+    # the id this machine reports as, settled before the service starts the
+    # daemon: a new team runner's is its own (axor_wrap.machine)
+    from axor_wrap import machine
+
+    runner = connection.is_runner(url, key)
+    machine.assign(key, runner=runner, same_connection=(
+        old.get("url") == url and str(old.get("key") or "") == (key or "")))
     print(f"connected to {url} — every axor command on this machine reports there "
           f"(saved in {where})")
     from axor_wrap.agents.signed import fingerprint
 
+    keys = connection.load().get("operator_keys") or {}
     print(f"signed posture: {len(keys)} operator key(s), fingerprint {fingerprint(keys)} — "
           f"compare it with the plane's Connect page; rules, team skills and notes widen "
           f"only when an operator signed them" if keys else
           "open posture: no operator keys — the plane's word is taken as it is "
-          "(add --operator-key OP=HEX to require signatures)")
+          "(add --operator-key OP=HEX to require signatures)" + (f" — {why}" if why else ""))
     _install_hooks()
     if not args.no_service:
         from axor_wrap import service
 
         service.install_main(service.manager())
+    if runner:
+        # the team's machine: the plane pairs no person's phone with it
+        print("a team runner — it takes the jobs the team queues from the console; "
+              "no phone is paired with it")
+        from axor_wrap.issued import own_seal_fingerprint
+
+        fp = own_seal_fingerprint()
+        if fp:
+            print(f"its seal key: {fp} — Settings → runners shows the same; if it ever "
+                  "asks you to accept a new key, compare it with `axor-wrap daemon`'s line")
+    else:
+        _offer_pairing()
     return EXIT_OK
+
+
+PAIR_LATER = "Sessions → Pair a phone, in the plane's console on this laptop"
+
+
+def _offer_pairing() -> None:
+    """Pair a phone now, while the person is at the laptop: the QR in this
+    terminal. Never in a run with no one to answer (no terminal)."""
+    from axor_wrap.windows import machine_traits
+
+    if "remote_sessions" not in machine_traits().get("capabilities", []):
+        return
+    try:
+        import cryptography  # noqa: F401 - the phone's sessions are end-to-end encrypted
+    except ImportError:
+        return
+    if not (sys.stdin.isatty() and sys.stdout.isatty()):
+        print(f"pair your phone later to drive this laptop's agents from it: {PAIR_LATER}")
+        return
+    from axor_wrap.remote.devices import Devices
+
+    if Devices().load():
+        print(f"a phone is paired already — another: {PAIR_LATER}")
+        return
+    print("scan with your phone to drive this laptop's agents from it "
+          "(or later: Sessions → Pair a phone)")
+    from axor_wrap.remote import host
+
+    try:
+        done = host.pair_main() == 0
+    except Exception as exc:  # noqa: BLE001 - connecting is done; pairing can wait
+        print(f"no pairing now ({exc})")
+        done = False
+    if not done:
+        print(f"pair it later: {PAIR_LATER}")
 
 
 def _install_hooks() -> None:
@@ -290,15 +388,46 @@ def _install_hooks() -> None:
                and has_hooks(a, repo) for a in AGENTS):
             print(f"{repo}: project hooks for axor found — they stay; "
                   "each event is still judged once")
+    from axor_wrap.remote import accounts
+
     found = [a for a in AGENTS if agent_on_path(a)]
     for agent in found:
         path = install(agent, Path.cwd(), user=True)
         install_mcp(agent, Path.cwd(), user=True)
         print(f"{agent}: axor hooks in {path}")
+        # its other accounts too (~/.claude-work, …): their sessions are seen alike
+        others = [a for a in accounts.detect() if a["agent"] == agent and not a["standard"]]
+        for other in accounts.install_hooks(others):
+            print(f"{agent}: axor hooks in {other}")
         if agent == "codex":
             print("Codex runs new hooks only after you review and trust them: run /hooks in codex.")
+    _install_windows_shims(found)
     if not found:
-        print("neither claude nor codex is on PATH: install one, then run this again")
+        print("none of claude, codex, qwen is on PATH: install one, then run this again")
+
+
+def _install_windows_shims(agents: list[str]) -> None:
+    """On Windows, the shim too: an agent started in any terminal is one the
+    phone can type into (WezTerm aside, nothing else there can be typed into),
+    so connecting once is all the laptop needs."""
+    from axor_wrap.windows import IS_WINDOWS
+
+    if not IS_WINDOWS or not agents:
+        return
+    from axor_wrap.remote import shim
+
+    wrote = False
+    for agent in agents:
+        try:
+            done = shim.install(agent)
+        except (FileExistsError, FileNotFoundError) as exc:
+            print(f"{agent}: shim not written: {exc}")
+            continue
+        wrote = True
+        print(f"{agent}: shim in {done['shim']} — started in a new terminal, it can be "
+              "typed into from the phone (AXOR_SHIM=0 skips it for one command)")
+    if wrote:
+        print("open a new terminal for it to take effect")
 
 
 def _repos_here() -> list[Path]:
@@ -333,6 +462,13 @@ def _print_skill_report(report: dict) -> None:
         print("nothing here asks the agent to run, fetch, send or change anything")
 
 
+def _cmd_provider_exec(args: argparse.Namespace) -> int:
+    from axor_wrap.remote import session
+
+    rest = args.args[1:] if args.args[:1] == ["--"] else args.args
+    return session.provider_exec(args.agent, rest)
+
+
 def _cmd_session(args: argparse.Namespace) -> int:
     from axor_wrap.remote import session
 
@@ -353,7 +489,11 @@ def _cmd_host(args: argparse.Namespace) -> int:
 
 
 def _cmd_daemon(args: argparse.Namespace) -> int:  # noqa: ARG001
-    from axor_wrap import daemon
+    from axor_wrap import daemon, service
+    from axor_wrap.windows import IS_WINDOWS
+
+    if IS_WINDOWS:
+        service.follow_supervisor()     # the scheduled task's: ends with it
 
     return daemon.main()
 

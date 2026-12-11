@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import json
 import os
-import subprocess
 import sys
 import time
 from pathlib import Path
@@ -31,7 +30,7 @@ def spec(**over):
 
 
 @pytest.fixture
-def workspace(tmp_path, monkeypatch):
+def workspace(tmp_path, monkeypatch, stop_sidecar):
     (tmp_path / "src").mkdir()
     (tmp_path / "src" / "auth.py").write_text("def login(): ...\n")
     sock = str(tmp_path / "side.sock")
@@ -40,7 +39,7 @@ def workspace(tmp_path, monkeypatch):
     monkeypatch.setenv("AXOR_PLANE_URL", "")
     monkeypatch.setenv("PYTHONPATH", PKG + os.pathsep + os.environ.get("PYTHONPATH", ""))
     yield str(tmp_path)
-    subprocess.run(["pkill", "-f", "--", f"--socket {sock}"], check=False)
+    stop_sidecar(sock)
     time.sleep(0.1)
 
 
@@ -311,3 +310,210 @@ async def test_a_tree_stopped_from_the_plane_runs_no_further_stage(workspace) ->
     assert [o["status"] for o in nodes["read"]] == ["stopped"] * 5
     assert [o["status"] for o in nodes["impl"]] == ["stopped"]
     assert snapshots[-1]["status"] == "stopped"
+
+
+# ── a queued tree's recipe: waiting after the plan, a fallback agent ─────────
+
+@pytest.mark.parametrize("answer", ["continue", "stop"])
+async def test_the_tree_waits_after_the_plan_until_its_owner_says(workspace, answer) -> None:
+    """"Ask me after the plan": the planner's steps are shown, and nothing
+    after it starts before the owner's word — continue runs the rest, stop
+    leaves it stopped."""
+    asked: list[dict] = []
+
+    async def ask(what: dict) -> str:
+        asked.append(what)
+        return answer
+
+    run = await run_tree(spec(pause_after="plan"), workspace, ask=ask)
+    assert [a["node"] for a in asked] == ["plan"]
+    assert "1. add a limiter" in asked[0]["plan"]
+    nodes = run.report["nodes"]
+    assert [o["status"] for o in nodes["plan"]] == ["ok"]
+    want = "ok" if answer == "continue" else "stopped"
+    assert [o["status"] for o in nodes["read"]] == [want] * 5
+    assert [o["status"] for o in nodes["impl"]] == [want]
+
+
+async def test_a_node_whose_agent_is_out_of_quota_runs_on_its_fallback(
+        workspace, tmp_path, monkeypatch) -> None:
+    """Codex's reader says it hit its usage limit: the same prompt runs on
+    Claude Code (a stand-in `claude` here), and the tree says so on the run."""
+    if os.name == "nt":
+        pytest.skip("the stand-in claude is a POSIX script")
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    claude = bin_dir / "claude"
+    claude.write_text(f"#!{sys.executable}\nimport json\n"
+                      "print(json.dumps({'type': 'result', 'result': json.dumps({'findings': []})}))\n")
+    claude.chmod(0o755)
+    monkeypatch.setenv("PATH", str(bin_dir) + os.pathsep + os.environ.get("PATH", ""))
+    quota = [sys.executable, "-c",
+             "import json, sys; print(json.dumps({'type': 'error', 'message': "
+             "\"You've hit your usage limit.\"})); sys.exit(1)"]
+    tree = spec()
+    tree.node("read").command = quota
+    tree.node("read").fallback = "claude-code"
+    snapshots: list[dict] = []
+
+    class _Plane:
+        class connector:  # noqa: N801
+            @staticmethod
+            async def post_tree(snap):
+                snapshots.append(snap)
+
+            @staticmethod
+            async def post_trace(lines, run_id):
+                pass
+
+        @staticmethod
+        def posture():
+            return "running"
+
+        @staticmethod
+        def submit(fn):
+            import asyncio
+
+            asyncio.get_event_loop().create_task(fn())
+
+    notes: list[str] = []
+    run = await run_tree(tree, workspace, plane=_Plane(), on_note=notes.append)
+    import asyncio
+
+    await asyncio.sleep(0.1)
+    assert [o["status"] for o in run.report["nodes"]["read"]] == ["ok"] * 5
+    assert notes == ["read: codex was out of quota → read by claude-code"] * 5
+    runs = snapshots[-1]["nodes"]["read"]["runs"]
+    assert [r.get("fallback") for r in runs] == ["codex was out of quota → read by claude-code"] * 5
+
+
+async def test_a_tree_whose_agents_never_ran_has_no_answer_from_them(workspace) -> None:
+    """Every node's agent exited 1 at once, saying only why on stderr (Claude
+    Code refusing to run as root): no run is an answer, each failed with
+    what its agent said last — never an item headed "[claude-code exited 1 …]"."""
+    refuse = [sys.executable, "-c",
+              "import sys; sys.stderr.write('Error: --dangerously-skip-permissions cannot be "
+              "used with root/sudo privileges for security reasons\\n'); sys.exit(1)"]
+    tree = spec()
+    for node in tree.nodes:
+        node.command = refuse
+    run = await run_tree(tree, workspace)
+    every = [o for outs in run.report["nodes"].values() for o in outs]
+    assert every and not [o for o in every if o["status"] == "ok"]
+    assert [o["status"] for o in run.report["nodes"]["plan"]] == ["failed"]
+    reason = run.report["nodes"]["plan"][0]["reason"]
+    assert reason.startswith("claude-code/claude-fable-5-2 exited 1: ")
+    assert "cannot be used with root/sudo privileges" in reason
+    assert not run.store.items
+
+
+# ── a step that asks its person; a plan corrected before the rest runs ───────
+
+class _Plane:
+    """A plane that keeps every snapshot the tree posts."""
+
+    def __init__(self) -> None:
+        self.snapshots: list[dict] = []
+        plane = self
+
+        class connector:  # noqa: N801
+            @staticmethod
+            async def post_tree(snap):
+                plane.snapshots.append(snap)
+
+            @staticmethod
+            async def post_trace(lines, run_id):
+                pass
+
+        self.connector = connector
+
+    @staticmethod
+    def posture():
+        return "running"
+
+    @staticmethod
+    def submit(fn):
+        import asyncio
+
+        asyncio.get_event_loop().create_task(fn())
+
+
+async def test_a_step_that_asks_waits_for_the_answer_and_runs_again_with_it(
+        workspace, monkeypatch) -> None:
+    """impl asks which store to use (the ask tool's file): the tree waits for
+    its person with the question, and the step runs again with their answer.
+    The tree keeps both runs on the step, the question and the answer."""
+    monkeypatch.setenv("FAKE_ASK", "impl")
+    asked: list[dict] = []
+
+    async def ask(what: dict):
+        asked.append(what)
+        return "continue", "Redis"
+
+    plane = _Plane()
+    run = await run_tree(spec(), workspace, ask=ask, plane=plane)
+    import asyncio
+
+    await asyncio.sleep(0.1)
+    assert asked == [{"node": "impl", "run": 0,
+                      "question": "Which store should the limiter use: Redis or memory?"}]
+    (impl,) = run.report["nodes"]["impl"]
+    assert impl["status"] == "ok" and json.loads(impl["output"])["answer"] == "Redis"
+    assert [s["role"] for s in run.spawned].count("impl") == 2
+    (shown,) = plane.snapshots[-1]["nodes"]["impl"]["runs"]
+    assert shown["status"] == "ok" and "question" not in shown
+    (earlier,) = shown["rounds"]
+    assert earlier["question"].startswith("Which store") and earlier["answer"] == "Redis"
+    assert earlier["node_id"] and earlier["node_id"] != shown["node_id"]
+    # while it waited, the run said it needs its person, with the question
+    waiting = [s for s in plane.snapshots if s["status"] == "paused"]
+    assert waiting and waiting[0]["nodes"]["impl"]["runs"][0]["status"] == "needs_you"
+    assert waiting[0]["nodes"]["impl"]["runs"][0]["question"].startswith("Which store")
+
+
+async def test_a_step_that_asks_and_is_stopped_stops_the_tree(workspace, monkeypatch) -> None:
+    monkeypatch.setenv("FAKE_ASK", "plan")
+
+    async def ask(what: dict):
+        return "stop", ""
+
+    run = await run_tree(spec(), workspace, ask=ask)
+    nodes = run.report["nodes"]
+    assert [o["status"] for o in nodes["plan"]] == ["stopped"]
+    assert nodes["plan"][0]["reason"] == "stopped while it waited for your answer"
+    assert [o["status"] for o in nodes["read"]] == ["stopped"] * 5
+    assert [o["status"] for o in nodes["impl"]] == ["stopped"]
+
+
+async def test_a_step_that_asks_with_nobody_to_answer_says_its_question(
+        workspace, monkeypatch) -> None:
+    """`axor-wrap tree run` has nobody to wait for: the step ends "needs
+    you" with its question, never as an answer the next step builds on."""
+    monkeypatch.setenv("FAKE_ASK", "impl")
+    run = await run_tree(spec(), workspace)
+    (impl,) = run.report["nodes"]["impl"]
+    assert impl["status"] == "needs_you"
+    assert impl["question"] == "Which store should the limiter use: Redis or memory?"
+    assert impl["reason"].startswith("asks you: Which store")
+    assert not [i for i in run.store.items.values() if i.node == "impl"]
+
+
+async def test_what_the_owner_changes_in_the_plan_reaches_the_steps_after(workspace) -> None:
+    async def ask(what: dict):
+        return "continue", "Keep the limit per user, not per IP."
+
+    plane = _Plane()
+    run = await run_tree(spec(pause_after="plan"), workspace, ask=ask, plane=plane)
+    import asyncio
+
+    await asyncio.sleep(0.1)
+    impl = json.loads(run.report["nodes"]["impl"][0]["output"])
+    assert impl["change"] == "Keep the limit per user, not per IP."
+    assert plane.snapshots[-1]["nodes"]["plan"]["told"] == "Keep the limit per user, not per IP."
+
+
+def test_every_step_is_told_how_to_ask_its_person() -> None:
+    tree = spec()
+    store = ContextStore()
+    prompt, _ = node_prompt(tree, tree.node("impl"), 0, store)
+    assert "axor_context tool ask(question)" in prompt

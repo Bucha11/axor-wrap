@@ -19,6 +19,7 @@ import logging
 import os
 import uuid
 from collections.abc import Callable
+from typing import Any
 
 from axor_wrap.plane.session import PlaneSession
 
@@ -49,7 +50,32 @@ def _httpx():  # noqa: ANN202 - module import guard
             "the plane client needs httpx — install the plane extra: "
             "pip install 'axor-wrap[plane]'"
         ) from exc
-    return httpx
+    return _Redacting(httpx)
+
+
+class _Redacting:
+    """httpx, whose clients redact every JSON body they send: a secret issued
+    to a team runner's job — and anything shaped like a GitHub token — never
+    reaches the plane in a trace, a profile or an ask (axor_wrap.issued)."""
+
+    def __init__(self, httpx: Any) -> None:  # noqa: ANN401
+        self._httpx = httpx
+
+    def AsyncClient(self, *args: Any, **kw: Any) -> Any:  # noqa: ANN401, N802 - httpx's name
+        from axor_wrap import issued
+
+        client = self._httpx.AsyncClient(*args, **kw)
+        send = client.request
+
+        # post/put/… all go through request(): one place, on this client only
+        async def request(method: str, url: Any, *, json: Any = None, **more: Any) -> Any:  # noqa: ANN401
+            return await send(method, url, json=issued.redact(json), **more)
+
+        client.request = request
+        return client
+
+    def __getattr__(self, name: str) -> Any:  # noqa: ANN401
+        return getattr(self._httpx, name)
 
 
 def _consumed_key(event: dict) -> str | None:
@@ -200,7 +226,9 @@ class PlaneClient:
             return response.json()
 
     async def post_profile(self, kind: str, agent: str = "", developer: str = "",
-                           repo: str = "", repo_label: str = "", parent: str = "") -> bool:
+                           repo: str = "", repo_label: str = "", parent: str = "",
+                           job: str = "", backend: str = "", provider: str = "",
+                           region: str = "") -> bool:
         """Say what this node is — ``agent`` (production), ``coding`` (a coding
         agent session) or ``tree`` (a tree run) — once. The plane meters coding
         sessions by developer instead of counting them as governed nodes."""
@@ -213,6 +241,12 @@ class PlaneClient:
                           **({"repo": repo, "repo_label": repo_label} if repo else {}),
                           # a subagent: the session that started it
                           **({"parent": parent} if parent else {}),
+                          # the plane's job it runs for (a team runner's on-call answers)
+                          **({"job": job} if job else {}),
+                          # another provider behind Claude Code: "DeepSeek · <model>"
+                          **({"backend": backend} if backend else {}),
+                          # the provider it talks to and its region (data residency)
+                          **({"provider": provider, "region": region} if provider else {}),
                           # a production agent says whether it is a test bench, so
                           # the plane offers to break its tools only when it is
                           **({"test_bench": bool(self.session.test_bench)} if kind == "agent" else {})},
@@ -237,6 +271,22 @@ class PlaneClient:
                 response = await client.post(
                     f"{self._base}/v1/plane/{self.session.node_id}/title",
                     json={"title": title[:120]}, headers=self._auth())
+        except httpx.HTTPError:
+            return False
+        return response.status_code < 300
+
+    async def post_usage(self, session_id: str, provider: str, region: str,
+                         usage: dict) -> bool:
+        """What this coding session spent so far, per model, as its transcript
+        says (axor_wrap.remote.transcript.Usage), and the provider it talks
+        to: the plane prices it from its catalog. The last word wins."""
+        httpx = _httpx()
+        try:
+            async with httpx.AsyncClient(timeout=10.0) as client:
+                response = await client.post(
+                    f"{self._base}/v1/plane/{self.session.node_id}/usage",
+                    json={"session": session_id, "provider": provider, "region": region,
+                          "usage": usage}, headers=self._auth())
         except httpx.HTTPError:
             return False
         return response.status_code < 300
@@ -337,8 +387,24 @@ class PlaneClient:
         # what the developer is told in their own agent: who joined a pair on
         # this session, who asks to (taken by the sidecar, said once)
         if isinstance(news, list):
-            self.pair_news = [str(n) for n in news if isinstance(n, str)]
+            # added to, not replaced: a fetch for an allow at a refused call
+            # does not take them, and they are said once all the same
+            self.pair_news += [str(n) for n in news if isinstance(n, str)]
         return [n for n in notes if isinstance(n, dict)] if isinstance(notes, list) else None
+
+    async def post_ask(self, ask: dict) -> bool:
+        """A call a rule refused: ask the session's developer to allow it once
+        (``{tool, args_hash, detail, rule, rule_what, sources}``). Their answer
+        comes back as a note (an allow carries an operator's signature)."""
+        httpx = _httpx()
+        try:
+            async with httpx.AsyncClient(timeout=10.0) as client:
+                response = await client.post(
+                    f"{self._base}/v1/coding/notes/{self.session.node_id}/ask",
+                    json=ask, headers=self._auth())
+        except httpx.HTTPError:
+            return False
+        return response.status_code < 300
 
     async def post_notes_delivered(self, ids: list[int], at: str) -> bool:
         """Tell the plane these notes were given to the agent, and where."""
@@ -392,6 +458,27 @@ class PlaneClient:
                 detail = detail.get("detail")
             return {"error": str(detail or f"the plane answered {response.status_code}")}
         return body if isinstance(body, dict) else {"error": "an answer the plane never gives"}
+
+    async def handoff_call(self, method: str, path: str, body: dict | None = None) -> dict:
+        """One call to the plane's handoffs (axor_wrap.handoff) on this node's
+        key: the plane's answer, or ``{"error": ...}``."""
+        httpx = _httpx()
+        try:
+            async with httpx.AsyncClient(timeout=10.0) as client:
+                response = await client.request(
+                    method, f"{self._base}/v1/handoffs{path}", json=body, headers=self._auth())
+        except httpx.HTTPError as exc:
+            return {"error": f"the plane cannot be reached: {exc}"}
+        try:
+            answer = response.json()
+        except ValueError:
+            answer = {}
+        if response.status_code >= 300:
+            detail = answer.get("detail") if isinstance(answer, dict) else None
+            if isinstance(detail, dict):
+                detail = detail.get("detail")
+            return {"error": str(detail or f"the plane answered {response.status_code}")}
+        return answer if isinstance(answer, dict) else {"error": "an answer the plane never gives"}
 
     async def get_agent_thread(self, peer: str) -> list[dict] | None:
         """The latest messages either way between this session and a peer."""

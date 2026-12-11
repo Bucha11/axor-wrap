@@ -18,7 +18,7 @@ from axor_wrap.remote.devices import Device, Devices, HostKey  # noqa: E402
 from axor_wrap.remote.host import Host  # noqa: E402
 from axor_wrap.remote.pairing import pair  # noqa: E402
 
-VECTORS = json.loads((Path(__file__).parent / "fixtures" / "remote-e2e-v1.json").read_text())
+VECTORS = json.loads((Path(__file__).parent / "fixtures" / "remote-e2e-v1.json").read_text(encoding="utf-8"))
 MACHINE = "h-test"
 
 
@@ -70,7 +70,9 @@ def test_a_frame_moved_replayed_or_touched_does_not_open() -> None:
         (e2e.D2H, "h-other", "d-1", sealed),                    # another laptop
         (e2e.D2H, MACHINE, "d-2", sealed),                      # another device
         (e2e.D2H, MACHINE, "d-1", {**sealed, "n": 6}),          # another counter
-        (e2e.D2H, MACHINE, "d-1", {**sealed, "ct": sealed["ct"][:-2] + "AA"}),
+        # touched: its last characters changed (never to what they already were)
+        (e2e.D2H, MACHINE, "d-1", {**sealed, "ct": sealed["ct"][:-2]
+                                   + ("BB" if sealed["ct"].endswith("AA") else "AA")}),
     ]:
         with pytest.raises(e2e.E2EError):
             e2e.open_sealed(key, direction, machine, device, frame)
@@ -214,7 +216,9 @@ def test_a_watching_device_cannot_type_until_the_laptop_says_so(tmp_path: Path) 
                                   "text": "rm -rf ~"}, seq=1)]
     host.poll_inbox()
     (result,) = [f for f in phone.read(plane.posted) if f["type"] == "result"]
-    assert not result["ok"] and "grant" in result["error"]
+    # said in the console's terms: nothing for the phone to type on the laptop
+    assert not result["ok"] and "open Sessions and press Pair a phone" in result["error"]
+    assert "axor-wrap" not in result["error"]
     assert not [c for c in run.calls if c[2] == "send-text"]
 
     Devices().grant(phone.id, "control")
@@ -352,7 +356,123 @@ def test_history_of_a_session_without_a_transcript_still_answers(tmp_path: Path)
     plane.commands = [phone.send({"type": "history", "session": "claude-code:s2"})]
     host.poll_inbox()
     chat = [f for f in phone.read(plane.posted) if f["type"] == "chat"]
-    assert chat == [{"type": "chat", "session": "claude-code:s2", "events": [], "reset": True}]
+    assert chat == [{"type": "chat", "session": "claude-code:s2", "events": [], "reset": True,
+                     "cursor": None}]
+
+
+# ── the chat after the phone's cursor ────────────────────────────────────────
+def _line(n: int) -> str:
+    return json.dumps({"type": "user", "uuid": f"u{n}", "message": {
+        "role": "user", "content": f"message {n}"}}) + "\n"
+
+
+def _history(host: Host, plane: Plane, phone: Phone, after: object = None) -> dict:
+    plane.posted.clear()
+    command = {"type": "history", "session": "claude-code:s1", "id": "c-h"}
+    if after is not None:
+        command["after"] = after
+    plane.commands = [phone.send(command)]
+    host.poll_inbox()
+    (chat,) = [f for f in phone.read(plane.posted) if f["type"] == "chat"]
+    assert chat.pop("id") == "c-h"          # the answer names the command it answers
+    return chat
+
+
+def _paired_host(plane: Plane) -> tuple[Host, Phone]:
+    host = _host(plane, Runner())
+    phone = Phone(host.host_key.public_b64(), "d-0123456789abcdef")
+    Devices().add(Device(id=phone.id, label="iPhone", pub=phone.pub))
+    host.snapshot()
+    return host, phone
+
+
+def test_history_after_a_cursor_reads_only_what_came_after_it(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The phone keeps the chat and its cursor; opening it again asks only for
+    what came since — read from the cursor's offset, not the whole file, and
+    by a host that restarted in between too."""
+    from axor_wrap.remote import transcript
+
+    _session(tmp_path)
+    t = tmp_path / "s.jsonl"
+    with t.open("a") as f:
+        f.writelines(_line(n) for n in range(3000))
+    plane = Plane()
+    host, phone = _paired_host(plane)
+    first = _history(host, plane, phone)
+    assert first["reset"] and first["events"][-1]["text"] == "message 2999"
+    assert first["cursor"] == f"{t.stat().st_size}:" + first["cursor"].split(":")[1]
+
+    with t.open("a") as f:
+        f.writelines([_line(3000), _line(3001)])
+    again = _host(plane, Runner())              # the host restarted: the cursor holds
+    again.snapshot()                            # (its topic read from the head, once)
+    parsed: list[dict] = []
+    real = transcript.claude_events
+    monkeypatch.setattr(transcript, "claude_events", lambda line: parsed.append(line) or real(line))
+    got = _history(again, plane, phone, first["cursor"])
+    assert not got["reset"]
+    assert [e["text"] for e in got["events"]] == ["message 3000", "message 3001"]
+    assert len(parsed) == 2                       # two lines read, not 3000
+    assert got["cursor"] != first["cursor"]
+    # nothing since: nothing sent, still no reset
+    nothing = _history(again, plane, phone, got["cursor"])
+    assert nothing == {**got, "events": []}
+
+
+@pytest.mark.parametrize("change", ["rewritten", "shorter", "not a cursor"])
+def test_a_cursor_that_no_longer_fits_the_transcript_starts_over(tmp_path: Path,
+                                                                change: str) -> None:
+    _session(tmp_path)
+    t = tmp_path / "s.jsonl"
+    with t.open("a") as f:
+        f.writelines(_line(n) for n in range(5))
+    plane = Plane()
+    host, phone = _paired_host(plane)
+    cursor = _history(host, plane, phone)["cursor"]
+    if change == "rewritten":       # compacted: as long or longer, other bytes
+        t.write_text("".join(_line(n) for n in range(100, 110)))
+    elif change == "shorter":
+        t.write_text(_line(200))
+    else:
+        cursor = "12345"
+    got = _history(host, plane, phone, cursor)
+    assert got["reset"]
+    assert got["events"][-1]["text"] == {"rewritten": "message 109", "shorter": "message 200",
+                                         "not a cursor": "message 4"}[change]
+
+
+def test_a_frame_sealed_later_never_reaches_the_plane_first(tmp_path: Path) -> None:
+    """The phone drops a frame whose counter is not above the last it opened:
+    the tick's frames must not overtake the history answer sealed before them
+    (the phone then waited for a history it had dropped)."""
+    import threading
+
+    _session(tmp_path)
+    t = tmp_path / "s.jsonl"
+    plane = Plane()
+    host, phone = _paired_host(plane)
+    host.tick()
+    plane.posted.clear()
+    ticks: list[threading.Thread] = []
+    up = plane.__call__
+
+    def slow_history_post(method: str, path: str, body: dict | None) -> dict:
+        if path.endswith("/up") and not ticks:
+            # the history's answer is on its way when the tick finds a new line
+            with t.open("a") as f:
+                f.write(_line(1))
+            ticks.append(threading.Thread(target=host.tick))
+            ticks[0].start()
+            ticks[0].join(timeout=1.0)
+        return up(method, path, body)
+
+    host.http = slow_history_post
+    plane.commands = [phone.send({"type": "history", "session": "claude-code:s1"})]
+    host.poll_inbox()
+    ticks[0].join()
+    ns = [f["n"] for f in plane.posted if f["type"] == "sealed"]
+    assert len(ns) >= 3 and ns == sorted(ns)
 
 
 
@@ -372,7 +492,7 @@ def test_a_session_that_turns_to_wait_pushes_a_notice_only_its_phone_reads(
     Devices().add(Device(id=phone.id, label="iPhone", pub=phone.pub))
     host.tick()                                  # the first look: no notice
     assert plane.notices == []
-    _turn(tmp_path, "Notification", "Claude needs your permission to use Bash")
+    _turn(tmp_path, "Notification", "permission_prompt Claude needs your permission to use Bash")
     host.tick()
     (notice,) = plane.notices
     assert (notice["device"], notice["kind"]) == (phone.id, "session_permission")
@@ -384,9 +504,62 @@ def test_a_session_that_turns_to_wait_pushes_a_notice_only_its_phone_reads(
     assert inner["url"] == "/#/sessions/h-test/claude-code%3As1"
     host.tick()                                  # still waiting: said once
     assert len(plane.notices) == 1
-    _turn(tmp_path, "Stop")
+    _turn(tmp_path, "Stop")                      # a turn that ended asks nothing: no push
+    host.tick()
+    assert len(plane.notices) == 1
+    _turn(tmp_path, "Notification", "idle_prompt Claude is waiting for your input")
+    host.tick()
+    assert len(plane.notices) == 1
+    _turn(tmp_path, "Notification", "elicitation_dialog Claude Code needs your input")
     host.tick()
     assert [n["kind"] for n in plane.notices] == ["session_permission", "session_waiting"]
+    inner = e2e.open_sealed(phone.key, e2e.H2P, MACHINE, phone.id, plane.notices[1]["sealed"])
+    assert inner["title"] == "Waits for you · api"
+
+
+def test_a_session_that_finishes_its_task_pushes_done(tmp_path: Path) -> None:
+    _turn(tmp_path, "SessionStart")
+    plane = Plane()
+    host = _host(plane, Runner())
+    phone = Phone(host.host_key.public_b64())
+    Devices().add(Device(id=phone.id, label="iPhone", pub=phone.pub))
+    host.tick()                                  # the first look: no notice
+    _turn(tmp_path, "UserPromptSubmit")
+    host.tick()
+    assert plane.notices == []                   # started, nothing finished
+    _turn(tmp_path, "Stop")
+    host.tick()
+    (notice,) = plane.notices
+    assert notice["kind"] == "session_done"
+    assert "api" not in json.dumps(notice)
+    inner = e2e.open_sealed(phone.key, e2e.H2P, MACHINE, phone.id, notice["sealed"])
+    assert inner["title"] == "Done · api"
+    assert inner["url"] == "/#/sessions/h-test/claude-code%3As1"
+    host.tick()                                  # still done: said once
+    _turn(tmp_path, "Notification", "idle_prompt Claude is waiting for your input")
+    host.tick()
+    assert len(plane.notices) == 1
+    _turn(tmp_path, "Notification", "elicitation_dialog Claude Code needs your input")
+    host.tick()
+    _turn(tmp_path, "Stop")                      # an answered question is not a task done
+    host.tick()
+    assert [n["kind"] for n in plane.notices] == ["session_done", "session_waiting"]
+
+
+def test_a_session_that_starts_or_is_done_at_the_first_look_pushes_nothing(
+        tmp_path: Path) -> None:
+    plane = Plane()
+    host = _host(plane, Runner())
+    phone = Phone(host.host_key.public_b64())
+    Devices().add(Device(id=phone.id, label="iPhone", pub=phone.pub))
+    host.tick()                                  # no session yet
+    _turn(tmp_path, "SessionStart")              # a new session comes in done
+    host.tick()
+    assert plane.notices == []
+    _turn(tmp_path, "UserPromptSubmit")
+    _turn(tmp_path, "Stop")                      # done before a look saw it working
+    host.tick()
+    assert plane.notices == []
 
 
 def test_a_profiles_quiet_hours_hold_its_notices(tmp_path: Path) -> None:
@@ -401,6 +574,10 @@ def test_a_profiles_quiet_hours_hold_its_notices(tmp_path: Path) -> None:
     host._local_minutes = lambda: 22 * 60          # 22:00, after hours  # noqa: SLF001
     phone = Phone(host.host_key.public_b64())
     Devices().add(Device(id=phone.id, label="iPhone", pub=phone.pub))
+    host.tick()
+    _turn(tmp_path, "Notification", "elicitation_dialog Claude Code needs your input")
+    host.tick()
+    _turn(tmp_path, "UserPromptSubmit")
     host.tick()
     _turn(tmp_path, "Stop")
     host.tick()
@@ -430,28 +607,40 @@ def test_pairing_the_same_key_again_does_not_reopen_its_old_frames(tmp_path: Pat
 def test_a_change_waits_for_another_process_holding_the_devices_file(tmp_path: Path) -> None:
     """`host devices revoke` and the running host's counter both rewrite the
     file: one must not save over the other's change."""
-    import fcntl
     import os
     import threading
 
     store = Devices()
     store.add(Device(id="d-1", label="iPhone", pub="x"))
     fd = os.open(store.path.with_name(store.path.name + ".lock"), os.O_RDWR)
-    fcntl.flock(fd, fcntl.LOCK_EX)                 # another process, mid-change
+    if os.name == "nt":
+        import msvcrt
+
+        msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)     # another process, mid-change
+    else:
+        import fcntl
+
+        fcntl.flock(fd, fcntl.LOCK_EX)             # another process, mid-change
     revoking = threading.Thread(target=store.revoke, args=("d-1",))
     revoking.start()
     revoking.join(0.3)
     assert revoking.is_alive() and "d-1" in store.load()
+    if os.name == "nt":
+        msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
     os.close(fd)
     revoking.join(5)
     assert store.load() == {}
-    assert oct(store.path.with_name(store.path.name + ".lock").stat().st_mode & 0o777) == "0o600"
+    if os.name != "nt":     # Windows: an ACL (tests/test_remote_conpty.py)
+        assert oct(store.path.with_name(store.path.name + ".lock").stat().st_mode & 0o777) == "0o600"
 
 
 def test_the_laptops_key_is_made_once_and_never_silently_replaced(tmp_path: Path) -> None:
+    import os
+
     first = HostKey()
     pub = first.public_b64()
-    assert oct(first.path.stat().st_mode & 0o777) == "0o600"
+    if os.name != "nt":     # Windows: an ACL (tests/test_remote_conpty.py)
+        assert oct(first.path.stat().st_mode & 0o777) == "0o600"
     assert HostKey().public_b64() == pub
     # another process wrote its key first: that one is kept
     late = HostKey()
@@ -629,3 +818,89 @@ def test_a_rights_command_the_host_cannot_apply_says_why(tmp_path: Path, command
     result = _rights(phone, plane, host, 1, **{"device": phone.id, **command})
     assert not result["ok"] and why in result["error"]
     assert Devices().load()[phone.id].rights == "control"
+
+
+# ── the plane forgets, or does not take a post: the laptop says it all again ──
+class FlakyPlane(Plane):
+    """A plane with a boot id, that can be down, and that cuts off a body over
+    `limit` bytes (nginx in front of the real one: 1 MB) instead of taking it."""
+
+    def __init__(self, limit: int = 1_000_000) -> None:
+        super().__init__()
+        self.boot, self.down, self.limit = "boot-1", False, limit
+        self.requests: list[list[dict]] = []
+
+    def __call__(self, method: str, path: str, body: dict | None) -> dict:
+        if self.down or len(json.dumps(body)) > self.limit:
+            raise OSError("EOF occurred in violation of protocol")
+        if path.endswith("/up"):
+            self.requests.append(body["frames"])
+        return {**super().__call__(method, path, body), "boot": self.boot}
+
+
+def _paired(plane: Plane, tmp_path: Path) -> tuple[Host, Phone]:
+    _session(tmp_path)
+    host = _host(plane, Runner())
+    phone = Phone(host.host_key.public_b64())
+    Devices().add(Device(id=phone.id, label="iPhone", pub=phone.pub))
+    return host, phone
+
+
+def test_a_post_the_plane_did_not_take_is_followed_by_the_whole_picture(tmp_path: Path) -> None:
+    """Found on a deploy: a tick's frames lost to a 502 never went out again."""
+    plane = FlakyPlane()
+    host, phone = _paired(plane, tmp_path)
+    plane.down = True
+    with pytest.raises(OSError):
+        host.tick()
+    plane.down = False
+    host.tick()
+    assert plane.posted[0]["type"] == "devices"
+    frames = phone.read(plane.posted)
+    assert [f["type"] for f in frames] == ["sessions", "chat"]
+    assert frames[1]["reset"] and frames[1]["events"][0]["text"] == "the secret plan"
+
+
+def test_a_restarted_plane_gets_the_whole_picture_again(tmp_path: Path) -> None:
+    """The plane keeps it all in memory: after a deploy the phone saw no
+    sessions while the laptop had two, until something changed."""
+    plane = FlakyPlane()
+    host, phone = _paired(plane, tmp_path)
+    host.tick()
+    host.poll_inbox()
+    plane.posted.clear()
+    host.tick()
+    assert plane.posted == []                       # the same plane: nothing new to say
+    plane.boot = "boot-2"                           # it restarted
+    host.poll_inbox()
+    host.tick()
+    assert plane.posted[0]["type"] == "devices"
+    frames = phone.read(plane.posted)
+    assert [f["type"] for f in frames] == ["sessions", "chat"]
+    assert frames[1]["reset"] and frames[1]["events"][0]["text"] == "the secret plan"
+
+
+def test_big_transcripts_go_out_in_pieces_the_plane_takes(tmp_path: Path) -> None:
+    """Found on a laptop with a 32 MB transcript: the first post (devices,
+    sessions, every chat) was one body far over the limit, cut off every time."""
+    for sid in ("s1", "s2"):
+        t = tmp_path / f"{sid}.jsonl"
+        t.write_text("".join(json.dumps({"type": "user", "uuid": f"{sid}-{i}", "message": {
+            "role": "user", "content": f"{i} " + "x" * 3500}}) + "\n" for i in range(1500)))
+        registry.record(parse_event("claude-code", {
+            "hook_event_name": "Stop", "session_id": sid, "cwd": "/w",
+            "transcript_path": str(t)}), {"HOME": "/h", "WEZTERM_PANE": "7"})
+    plane = FlakyPlane()
+    host = _host(plane, Runner())
+    phone = Phone(host.host_key.public_b64())
+    Devices().add(Device(id=phone.id, label="iPhone", pub=phone.pub))
+    host.tick()
+    first = plane.requests[0]
+    assert first[0]["type"] == "devices"
+    assert [f["type"] for f in phone.read(first)] == ["sessions"]   # on its own, first
+    chats = [f for f in phone.read(plane.posted) if f["type"] == "chat"]
+    assert sorted(c["session"] for c in chats) == ["claude-code:s1", "claude-code:s2"]
+    for chat in chats:                              # the newest that fit
+        assert 0 < len(chat["events"]) < 1000
+        assert chat["events"][-1]["text"].startswith("1499 ")
+    assert len(plane.requests) >= 3

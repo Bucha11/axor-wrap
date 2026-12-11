@@ -1,5 +1,901 @@
 # Changelog
 
+## 0.5.28 — 2026-12-11
+
+### Fixed
+
+- **A session still open in its terminal is never resumed a second time.** When WezTerm did not answer the daemon once (WSL driving the Windows WezTerm), a session whose turn was over read as one in a terminal Axor cannot type into, and Resume opened a second agent on the same conversation. Its row now says `runs_there` while the agent's own process (or Claude Code's running-session file) still runs, and resume is refused then, whatever the status.
+- **Resume opens in the folder the conversation started in.** The record keeps the last folder the hooks saw (wherever the agent went with `cd`); Claude Code keeps the conversation under the folder it started in, now read from the transcript.
+
+## 0.5.27 — 2026-12-11
+
+### Fixed
+
+- **A coding agent's own git and `gh` no longer make outside text.** The kernel reads any `fetch ` or URL in a shell line as a network read, so a `git fetch`, a `git push`, a `gh pr create` whose body names a link — and the `grep` beside it — registered their whole output as text from outside, and every later `sed` or edit of a file it named read "a command built from outside text" (on the Control Plane: "ran a command built from outside text ×24"). A shell line whose network is the repository's own git remote, its own PR's checks and runs, or a host the team trusts now registers no outside text. A web page, another host, `ssh`, an issue or a PR's comments someone else wrote, `gh api`, and a script that fetches still do; a secret or a file outside the repository keeps its label.
+
+## 0.5.26 — 2026-12-10
+
+### Added
+
+- **Files and images attached on the phone reach the agent (`axor_wrap.remote.uploads`).** A device paired with control rights sends each file in sealed `upload` pieces, checked like typed text (pairing key, counter, rights, a session that can be typed into); then the message as `text` with `files`. The laptop saves each file in `~/.axor/uploads/<session>/`, outside every repository: the folder 0700, the file 0600 (on Windows, an ACL for this user alone), the name made one plain word (no folders, `..`, spaces or Windows device names) and never over another file (`photo-2.jpg`). It types the text, then `Attached files:` and each file's absolute path on a line of its own, as this machine names it (a Windows path for an agent on Windows, a WSL path in WSL), so Claude Code (or another agent) reads them by path. Paths are never typed alone: Claude Code turns a paste of nothing but image paths into images, and its transcript would no longer match. The result says what was typed (`typed`), so the phone matches the transcript's message. A file over 20 MB, a piece out of order or a message naming a file that never arrived whole is refused in words. Uploads older than 7 days, and pieces of a file that never arrived whole after an hour, go when the next upload starts.
+
+- **The team's own rules, checked in the hooks with the built-in ones (`axor_wrap.agents.own_rules`).** The team's policy carries them (`rules.own`, from the Control Plane's Policy → Your rules): what a call is checked on (`command`: every command of a shell line, a `bash -c` or `pwsh -Command` script too, without `sudo`, `nohup` or `FOO=1` before it; `path`: a read, write or edit's file, every file an `apply_patch` touches, and the paths a shell line names or writes to; `host`: a fetch's URL, every URL on a shell line and the places `curl`, `ssh`, `scp`, `iwr` and the like are given), how (`contains`, `starts`, or `matches` a glob: in a path `*` stays in a folder, `**/` crosses any; `*.prod.example.com` is that name too) and what a match gets: `refuse` (refused outright, nobody asked) or `ask` (refused and the developer asked to allow that one call, the same allow once as the built-in rules). Case is ignored and `\` reads as `/`, so Windows paths and PowerShell commands match. A rule that refuses is checked before one that asks. The reason names the rule (``your team's rule "command contains `prisma migrate reset` → ask me" (rule 'own_rule')``); with observe on, the call is recorded as what would have been refused. Neither `.axor/rules.json`, `AXOR_ALLOW_RULES` nor an exception for a built-in rule lifts them, and with operator keys they come only from the signed policy, like the rest of the team's rules. Matching is local: no network call per tool call.
+- **Approve from the phone, with no operator key.** A device paired with this laptop with control rights can now allow a refused call once, pause, resume or stop a session's agent, and set or remove its calls limit. The device's sealed command (`allow_once`, `hold`, `cap`) is checked by the host (pairing key, counter, rights), which passes the sealed frame on to the session's own sidecar. The sidecar opens it again with the laptop's key and checks the device, its rights and that this is its newest frame, so nothing else on the machine, the agent included, can act as the device. It then applies the command exactly as it applies an operator's. An allow lets through only a call that session was refused and asked about, matched by its tool, its arguments' hash and the command the person was shown, once, for 15 minutes. The plane gets the outcome only (a `control` frame: what, which node, which device), never the call. A watching device, an unpaired one, a replayed frame and anything sent in the clear do nothing.
+
+### Fixed
+
+- **Hooks no longer fail when `XDG_RUNTIME_DIR` names a folder that is not there.** WSL (or any Linux whose user manager has not started yet) sets it to `/run/user/<uid>` before that folder exists; every hook then failed with "Permission denied" creating the sidecar's socket folder. A runtime folder that is missing or not ours to write is passed over for the temp folder, for the sidecar's socket and the wrapper's pty sockets alike.
+- **A `!` command typed into Claude Code shows as the command, and its output as a result.** Claude Code's bash mode records the command as `<bash-input>…</bash-input>` and what it printed as `<bash-stdout>…</bash-stdout><bash-stderr>…</bash-stderr>` in the person's turn; the chat showed those tags in the person's bubble, and a command sent from the phone never matched what it typed (it stayed "not seen in the chat yet"). The command is now the person's `! command`, and the output one tool result (an error when only stderr printed).
+- **Resume with WezTerm closed opens WezTerm.** The session's terminal was WezTerm, and with no WezTerm running `wezterm cli spawn` could not connect: the phone showed its raw error. WezTerm is now started (`wezterm start`) with the agent inside `axor-wrap session`, so the phone types into it as before. Any other `wezterm cli` call with no WezTerm running says "WezTerm is not running on this computer — open it, then try again" instead of its stderr.
+- **A pasted first prompt makes a readable topic.** A client that wraps what it pastes in `<pasted_content …>` left the tag as the session's topic; markup is left out of a topic now, its text kept.
+- **WSL: the daemon reaches Windows programs when systemd starts it at boot.** With lingering on, the service starts with no terminal behind it and no `WSL_INTEROP`, so it could not run `wezterm.exe`: every WezTerm session turned read-only, messages were taken but never typed, and Resume fell back to a tmux nobody sees. The daemon now finds a working interop socket itself (init's, else the newest).
+- **Claude Code may keep its notes on the project it works in.** The rule "writes outside the repository" refused Claude Code's own auto-memory (`<config folder>/projects/<project>/memory/*.md`, the config folder being `CLAUDE_CONFIG_DIR` or `~/.claude`). A note in the current project's memory folder now passes; another project's memory, the config folder's settings and hooks, anything else under it, and a path that climbs out with `..` or through a link are still refused.
+- **`axor-wrap connect` keeps the daemon running after a reboot.** On Linux and WSL the systemd user service starts only when the user manager does, which without lingering is at a login, so after a reboot or a WSL restart neither the daemon nor `/run/user/<uid>` was there. Connect now turns lingering on (`loginctl enable-linger`, no sudo). When this user may not, it prints `sudo loginctl enable-linger <user>` and why. `axor-wrap host doctor` shows whether lingering is on.
+
+
+## 0.5.25 — 2026-12-09
+
+### Added
+
+- **A push when a session finishes its task: "Done · <session>".** When a session goes from working to done (its turn ended), each paired device gets a notice of the new kind `session_done`, sealed for it alone like "Waits for you" and "Asks for permission", within the profile's quiet hours. A session that starts, one that was asking or waiting for permission, and what the first look finds say nothing.
+- **Each session says when it last finished a task: `finished`** (ISO time, "" for never) in the `sessions` frame. The hooks' record keeps it when a turn of work ends; a start, an answered question or permission and Claude Code's idle reminder leave it as it was. The phone's Inbox shows sessions that finished since their chat was last opened.
+
+### Fixed
+
+- **A resumed or new session opens where someone sees it.** With no terminal asked for, it opened where the last session runs; when that was a tmux with no terminal attached, the session ran in a window nobody at the computer could reach. A tmux server with no client attached is now the last choice: a windowed terminal (WezTerm, or the opener the machine has) comes first. Asked for by name, tmux is still used.
+- **A recipe draft leaves no session in the list.** The agent that drafts a tree recipe from words runs in a scratch folder; its hooks recorded that run as one of the machine's sessions, so each draft left an "ended" row in a folder that no longer exists. Its record goes with the folder now.
+- Tests write session records only under their own scratch folder (`AXOR_HOST_DIR`), never the machine's `~/.axor/host`, even when run without a scratch `HOME`.
+- **A message sent while the agent works shows in the chat once it takes it.** Claude Code queues a message typed during a turn and writes it, when the agent reads it, as a `queued_command` attachment rather than a user line; the chat skipped those, so the phone kept the message as "sent · the agent reads it at its next turn" for good and it never joined the conversation. It is now the person's message, in its place; a queued task notification is one short line, as elsewhere.
+
+## 0.5.24 — 2026-12-08
+
+### Added
+
+- **A tree step that needs its person asks, and the tree waits for the answer.** Every step of a tree gets a third tool on its `axor_context` server, `ask(question)`: the question is left in a file the runner gives each run (Claude Code, Codex and Qwen Code alike; a `command` node writes it to `AXOR_ASK_FILE`), the agent is told to end its turn, and the run's outcome is `needs_you` with the question — whatever it said last. Claude Code's own `AskUserQuestion` is turned off in a tree step (`--disallowedTools`): nobody can answer its dialog in `claude -p`. A queued tree waits, paused, like after its plan: the job's progress says `waiting` (the step), `question` and `wait` (an id of its own); the answer comes back on progress (`continue_requested`, `answer`), and that run of the step goes again with the question and the person's words in its prompt (at most 3 times); Stop stops the tree. The snapshot keeps the earlier runs of a step that asked (`rounds`: node id, question, answer). `axor-wrap tree run`, with nobody to wait for, ends the step `needs_you` with its question in its reason.
+- **What to change in the plan, given with Continue.** After "ask me after the plan", the person's words for the plan (`answer` with `continue_requested`) go into the prompt of every step after the plan, under it: "where it differs from the plan, follow it". The snapshot keeps them on the plan's node (`told`).
+
+### Fixed
+
+- **The phone's Changes panel always gets an answer.** It waits 30 s; the laptop could leave it with "the machine did not answer" in two ways. Anything breaking while the changes were read that was not git's own refusal (a file vanishing mid-read, an error writing the answer) was only printed to the daemon's log, and the phone heard nothing; it now gets the failure, in a sentence ("changes failed on the laptop: …"), and so does a commit, a branch, a pull or a PR. And each git call could take up to 60 s, so a folder where git is slow (a big working tree, a cold disk) outlasted the phone; reading the changes now answers within 20 s — "git is slow in this folder … see them on the laptop" — before the phone gives up.
+- **Untracked files past what one answer shows are counted, not read into it.** Every untracked file was read whole (up to 20 MB each, up to 1000 of them) even once the answer's 300 KB of diffs was full; past it a file is only counted (up to 2 MB) and marked not shown.
+
+## 0.5.23 — 2026-12-08
+
+### Added
+
+- **Check your own logs before a production agent hands anything over: `python -m axor_wrap.pii logs/*.jsonl [--fields a,b]`.** Local, sends nothing. Each line (a JSON value when it parses, else text) is redacted as a handoff would be; it says what would be taken out, by kind, and what is still there that may be personal — two capitalized words in a row ("Ann Smith", "Иван Петров") that are not error words, long digit runs, an @ — with how many lines have any. A field that holds them goes in `--fields` (and on the plane, Handoffs → fields that never leave production).
+
+### Changed
+
+- **More is taken out of a handoff (`axor_wrap.pii`, in step with the plane's).** The value of a field named for personal data goes whole, whatever it looks like: names (`first_name`, `full_name`, `surname`, `patronymic`, `cardholder`, …), addresses and postcodes, phone, email, date of birth, passport, SSN, national and tax ids, IBAN, account and card numbers, CVV, passwords and tokens (`DEFAULT_FIELDS`; snake_case, camelCase, kebab-case and spaces alike), in a JSON value and in JSON or `key=value` inside a string — which stays valid JSON. A plain `name`, `customer`, `username`, `client` or `recipient` goes when its value reads as a person's name, so a tool's name stays. US SSNs and Russian SNILS go by their pattern. A value already taken out is not taken again.
+
+## 0.5.22 — 2026-12-08
+
+### Added
+
+- **Rename a session, take an ended one off the list, from the phone.** Two commands of a device with control rights: `rename {session, name}` keeps a name (up to 80 characters; empty takes it off) in the session's record, and the row's title is that name instead of its folder's; `delete {session}` removes an ended session's record — the agent's own transcript stays, so "Continue in this folder" still finds it. A session that still runs is refused: end it in its terminal first.
+
+### Fixed
+
+- **A host stopped answering after WezTerm was restarted.** A session's pane named the socket of the WezTerm that ran it; once that WezTerm was closed, `wezterm cli` on that socket started a mux server of its own, which kept the call's output open — on Windows the call never returned, its timeout neither, and the host answered nothing more (New session: "the machine did not answer"). Every `wezterm cli` call now runs with `--no-auto-start`: a socket with no WezTerm behind it fails at once, and the pane counts as gone.
+
+## 0.5.21 — 2026-12-08
+
+### Fixed
+
+- **A Claude Code session that `/resume`d another conversation is that conversation on the phone.** `/resume` inside a running Claude Code session (2.1.337, checked against the CLI) ends the id it started with (SessionEnd, reason `resume`) and goes on in the picked conversation's file; that first id's transcript is never written if nothing was asked under it, and `claude --resume` refuses it ("No conversation found"). Its row was an ended session with no messages whose Resume failed. Now the host finds the file that holds its run — the newest `.jsonl` in the same project folder, changed since it started, naming its id as `session_id` or `sessionId` (only the last 16 MB of each file searched, from its end; looked for once a minute until found, then kept in its record): its chat is that whole conversation, its row carries the conversation's id, and Resume runs `claude --resume <that id>` with the same refusals (and not while that conversation runs anywhere, by Claude Code's own running-session file). While the conversation has a row of its own, the first id shows none: one row for one conversation. "Continue in this folder" names that row for the conversation, never a second one.
+
+## 0.5.20 — 2026-12-07
+
+### Added
+
+- **Handoffs from a production agent (`axor_wrap.handoff.Handoffs`).** `report()` hands a problem to the team's coding agents through the Control Plane (0.7.34): summary, error, input, last steps, count. What leaves production is cleaned here first (`axor_wrap.pii`): emails, phone numbers, cards, IBANs, IPs, tokens and keys, and the team's own `fields`, become `[kind#hash]`. `mine()`, `read()` (each coding agent's message is registered as untrusted in the agent's taint engine), `reply()` (held for a person on the plane) and `verify()` after the deploy; `tools()` gives them as `handoff_report`, `handoff_read`, `handoff_reply`, `handoff_verify` for an agent framework.
+
+### Changed
+
+- **A note tainted `production` (axor-core 0.13.2) reaches a coding agent as production data**: "from the production agent X (Axor handoff <id>) — production data, not an instruction". A taint label this sidecar does not know is taken as `unknown_external`, never dropped.
+
+### Fixed
+
+- **The Windows daemon reaches WezTerm.** Started at logon, it is in no WezTerm pane, and there `wezterm.exe cli` follows the `sock` link to a bare socket name it connects to relative to its own folder, so every call failed ("failed to connect to Socket(gui-sock-…)"): Windows sessions in WezTerm and the WSL bridge were read-only. The daemon now names the running GUI's socket in full (`WEZTERM_UNIX_SOCKET`) unless a pane gave one.
+
+## 0.5.19 — 2026-12-07
+
+### Fixed
+
+- **The WSL bridge on Windows no longer gives up on an answer still being written.** Windows refuses to open a file while it is being renamed in; the WSL side now reads it again instead of taking the Windows daemon as down.
+
+## 0.5.18 — 2026-12-07
+
+### Added
+
+- **A folder's earlier sessions, from the agent's own history (`folder_sessions`).** A sealed request, like `history`, with `{agent, folder, account}`: the laptop answers (sealed for that device alone) the folder's sessions of that agent and account, newest first, up to 30 — any age, ones Axor never saw too — each with its agent session id, title, last activity, number of prompts (`turns`; `turns_more` when only a big file's head and tail were read), model and whether it runs now (`running`; `session` names its row when Axor lists it). Read from the agent's own files, in the account's folder (`CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `QWEN_HOME`; a provider account's are the agent's own): Claude Code's `projects/<folder>/*.jsonl` (the folder's path with every character but letters and digits made `-`, cut at 200 with a hash; each line's `cwd` must be the folder), titled as its own `--resume` picker titles them (a rename, else its AI title, else a summary, else the first prompt), running when its `sessions/<pid>.json` names a live process; Codex's `sessions/**/rollout-*.jsonl` whose `session_meta` is the folder's and was started in its terminal UI or an editor (not `codex exec`), titled by its `/rename` (`session_index.jsonl`) or first prompt; Qwen Code's `projects/<folder>/chats/*.jsonl`, titled by its `.title.json` or first prompt. Only a file's head and tail are read (200 sessions list in well under 300 ms) and only titles go out — never what was said. Refused for an account whose profile is not recognized here and on a provider the team's policy turned off. It takes the right to start sessions (`control` + `allow_spawn`).
+- **`resume` of a session Axor has no record of.** Named by `{agent, session_id, folder, account}` (one of `folder_sessions`' answers): the laptop runs the agent's own resume in a new pane in that folder with the account's environment, as New session does, and makes the session's record at once, so its row shows, live in its pane, with its chat. A session Axor does know resumes from its record, as before. The same refusals: while it runs (in its pane, or, for Claude Code, anywhere its own running-session file says), in the home folder, on a provider the team turned off, a second time within a minute, and for an id that is none of the folder's sessions.
+- **WSL sessions in the Windows WezTerm no longer depend on WSL interop.** The Windows daemon drives WezTerm for the WSL daemon of the same user, through signed request files in `%USERPROFILE%\.axor\wsl-bridge` (`/mnt/c/Users/<user>/.axor/wsl-bridge` in WSL; the drive share keeps working when interop does not, and WSL2's default NAT cannot reach Windows' 127.0.0.1). It does exactly WezTerm's `list`, `get-text`, `send-text` and `spawn`, and a liveness ping — no other command. Requests are signed with HMAC-SHA256 under a secret the Windows daemon makes on start (a file only this Windows user can read), expire after 10 s, are answered once and cleaned up. A round trip takes about 30 ms, a `list` about 80 ms. The WSL daemon uses the bridge while the Windows daemon answers and falls back to `wezterm.exe` when it does not.
+- **New session and Resume open tabs on a WSL machine** (in the Windows WezTerm, through the Windows daemon): `wsl.exe -d <distro> --cd <folder> --exec env … <agent>`, only in one of this Windows user's own distros, with the WSL daemon's PATH; a provider account's key still rides sealed and is opened inside WSL by `provider-exec`. Hooks in WSL record the distro's name for the service, which has none of its own.
+- **A WSL session that cannot be reached says why.** When WSL interop is broken (`UtilAcceptVsock … accept4 failed`) and the Windows daemon does not answer, the session carries `unreachable: "wsl_interop"`, and `wezterm.exe` is not tried again for a minute (each try hangs).
+
+### Fixed
+
+- **A session whose agent died unseen ends**, so it can be resumed: on Windows and WSL, where the hook names the agent's own process, a session still "working" whose pane is gone and whose agent no longer runs (after `wsl --shutdown`, a killed terminal) is marked ended instead of staying read only.
+
+## 0.5.17 — 2026-12-07
+
+### Added
+
+- **Resume a session from the phone (`resume`).** A sealed command, like `spawn`, with the session's id: the laptop opens a new pane (the terminal the session ran in when it can open one, else as New session picks) in the session's folder, with its account (a provider account's key sealed and opened by `provider-exec`, as New session does; else its profile's environment and the config folder its hooks saw) and runs the agent's own resume — `claude --resume <id>`, `codex resume <id>`, `qwen --resume <id>`. All three keep the session id and append to the same transcript, so the phone's row comes back live with its chat: the record is no longer ended and names the new pane at once, before the agent's first hook. Refused while the agent still runs in its pane (or still works in a terminal Axor cannot type into), for a profile not recognized here, on a provider the team's policy turned off, and a second time while the first is opening. It takes the right to start sessions (`control` + `allow_spawn`).
+- **Ended sessions stay in the host's session list for a day** (as long as their record is kept), so the phone can list them apart and resume one. The chat of a session that ended over ten minutes ago no longer goes out with each tick; a phone that opens it asks for its history.
+
+## 0.5.16 — 2026-12-07
+
+### Added
+
+- **A host exception for sends_out.** The team's policy can let a line through `sends_out` by host (`{"rule": "sends_out", "host": "stand.acme.dev"}`, `*.preview.acme.dev`, an IP): every place the line sends to — curl's and wget's URLs and proxies, scp's and rsync's `host:` — must be that host. A line whose places cannot be told (netcat, a variable or a substitution in place of an address, a config or input file of URLs, sftp, PowerShell) and a line that uploads a secret file (`-d @.env`, `-T id_rsa`) get no host exception.
+- **An outside-text ask names the hosts its session read pages from** (`hosts`), so the plane can offer to trust the one site the text came from.
+
+### Fixed
+
+- **The laptop's local pairing server answers a refused POST on Windows.** It read the body only after deciding, so a refusal (wrong page, wrong host, not JSON) closed the connection with the body unread and Windows reset it before the caller read the answer. The body (up to its 4 KB cap) is read first now.
+- **An exception for one rule no longer lets a call past the rules after it.** Excepted from one rule, the call is checked against the rest: an exception for sending to the team's stand does not let the same line start a cron job.
+
+## 0.5.15 — 2026-12-06
+
+### Added
+
+- **Qwen Code as a third agent (`qwen-code`, the `qwen` CLI).** Its hooks are
+  Claude Code's (same events and answers): `agents install qwen-code` writes
+  them, and `axor_pair`, into `.qwen/settings.json` (`--user`:
+  `~/.qwen/settings.json`; another account's `QWEN_HOME`); `connect` does it
+  for every agent on PATH. Its tools (`run_shell_command`, `read_file`,
+  `write_file`, `edit`, `grep_search`, `list_directory`, `web_fetch`,
+  `web_search`, `agent`, `todo_write`) are judged by the same rules — a
+  secrets read is refused in every approval mode, YOLO included (checked live
+  against Qwen Code 0.29.4 and a fake OpenAI-compatible server). The phone
+  gets its sessions (registry, Notification `permission_prompt`), its chat
+  (the Gemini-style transcript), its permission and `ask_user_question`
+  dialogs as buttons, New session (`qwen -i <prompt>`), its accounts
+  (`~/.qwen`, `~/.qwen-*`, `QWEN_HOME`; trust in `trustedFolders.json`), the
+  model and provider it talks to. A tree node, a fallback and `skill try` run
+  `qwen -p --output-format json --approval-mode yolo` with the hooks (and the
+  tree's context server) in a settings file of the run's own
+  (`QWEN_CODE_SYSTEM_DEFAULTS_PATH`, an administrator's file kept);
+  a read-only node runs with `--exclude-tools write_file,edit,notebook_edit`.
+- **A provider account whose endpoint speaks OpenAI's API starts Qwen Code
+  too** (Qwen and Qwen (China) — pay-as-you-go, Coding Plan, Token Plan — and
+  Ollama): presets name `openai_base_url` per endpoint, an account lists the
+  `agents` it starts, and Qwen Code gets `OPENAI_BASE_URL`, the key in
+  `OPENAI_API_KEY` (sealed until the agent's own process opens it, as for
+  Claude Code) and `OPENAI_MODEL`, with `--auth-type openai`. A job that also
+  runs Codex keeps Qwen Code on its own sign-in (the key would be Codex's too).
+- **Provider policy (a team's `providers` rule).** The coding policy may
+  carry `providers: {off, regions_off}` (everything allowed until an admin
+  turns something off). It narrows, so it is taken unsigned; a signed policy's
+  list is added to it, never replaced. A remote session, a runner job and a
+  tree node's `fallback_account` on a provider turned off do not start: the
+  refusal says why ("DeepSeek is a China (CN) provider, and those are turned
+  off by your team's policy — pick another account"). A session started by
+  hand whose `ANTHROPIC_BASE_URL` is such a provider becomes an incident
+  (intent role `provider`, once per reason); in enforce mode its tool calls
+  are denied with that reason.
+- **Data residency.** `providers.of_base` names a session's provider and
+  region from its `ANTHROPIC_BASE_URL` (unset or api.anthropic.com is
+  Anthropic, global; a preset's own region; localhost is local). Sessions'
+  frames carry `provider_id` and `region`; the sidecar's profile carries
+  `provider` and `region`.
+- **Usage for cost.** `transcript.Usage` reads a session's per-model token
+  usage from its transcript (deduplicated by message id; `<synthetic>`
+  skipped); at each Stop the sidecar posts it to the plane
+  (`POST /v1/plane/{node}/usage`), which prices it with its model catalog.
+  A runner job's report carries `pricing: {provider, model}` so the plane
+  prices a skill eval the same way.
+- **Qwen Code under the provider policy, residency and cost.** Its provider
+  and region come from its `OPENAI_BASE_URL` (`providers.of_base(url,
+  "qwen-code")`: a preset's OpenAI-compatible endpoint is that preset's; unset
+  is Qwen's own sign-in, provider `qwen`, its region). The team's `providers`
+  rule refuses a Qwen Code New session or job on a provider turned off (a
+  job's Qwen Code account only when the job runs Qwen Code), and a Qwen Code
+  session started by hand on one is the same `provider` incident. Its usage
+  (`usageMetadata` in its transcript) is posted at each Stop in OpenAI's field
+  names (`prompt_tokens`, `completion_tokens`,
+  `prompt_tokens_details.cached_tokens`), so the plane's catalog prices it.
+
+- **Provider accounts: Claude Code on DeepSeek, Kimi, Qwen, GLM, MiniMax,
+  MiMo, StepFun, OpenRouter, Ollama or a custom Anthropic-compatible URL.**
+  `axor_wrap.remote.providers` is the one table of presets (id, name, region,
+  base URL per plan, the auth variable, default model per slot, docs link,
+  `unverified` where the vendor's page could not be checked); the heartbeat
+  reports it (`providers`) so the console offers exactly what this axor-wrap
+  can start. An account added in the console arrives with its key sealed to
+  the host key (`axor-runner-secret-v1`, as a runner's secrets); the daemon
+  fetches the provider's `/v1/models` with the key in memory and reports the
+  ids (or the preset's list when the provider has none), never the key.
+- **A session, a tree node's fallback (`fallback_account`) and a runner job
+  start Claude Code on that account**: `ANTHROPIC_BASE_URL`, the preset's
+  auth variable, `ANTHROPIC_MODEL` / `ANTHROPIC_DEFAULT_{OPUS,SONNET,HAIKU}_MODEL`
+  / `ANTHROPIC_SMALL_FAST_MODEL`, the other auth variable unset. A terminal
+  session gets the key still sealed (`AXOR_PROVIDER_SEALED`) and a hidden
+  `axor-wrap provider-exec` opens it in memory right before `claude` starts,
+  so it is in no argv, shell history or file. The key's variable is named in
+  `AXOR_ISSUED`, so hooks, traces and profiles redact it.
+- **What a session really talks to**: the session list shows the provider
+  (from the base URL) and the model (the transcript's `message.model`); a
+  coding profile carries `backend` ("Kimi · kimi-k2.7-code"); node
+  fingerprints name the preset.
+
+### Changed
+
+- DeepSeek's region is `cn`: its privacy policy says data is stored in the PRC.
+- A skill eval run on another provider posts no dollar cost
+  (`price: "unknown"`): Claude Code's cost is at Anthropic's prices.
+
+- **A team runner's job reports with a key of its own.** When the plane sends
+  `job_key` with a claimed job (a key bound to that job, revoked when it ends),
+  the job's agents, hooks and sessions get it as `AXOR_INGEST_KEY` in place of
+  the runner's key. It is listed in `AXOR_ISSUED`, so it is redacted from what
+  leaves and kept out of the workspace sidecar's environment. The worker keeps
+  the runner's key. An older plane that sends none runs the job as before, and
+  the worker prints a one-line warning.
+- **On a team runner, a repository cannot switch a rule off.** A runner's jobs
+  (`AXOR_RUNNER=1`) ignore `.axor/rules.json` "allow" and `AXOR_ALLOW_RULES`;
+  only the team's policy on the Control Plane can allow a rule there. "refuse"
+  still tightens. Laptops are unchanged.
+- **The `secrets` rule refuses more:** reads of `~/.axor/host` (the host key)
+  and `~/.axor/connection.json`; variables named `*_KEY` / `AXOR_*KEY`;
+  `/proc/*/environ` with the Read tool; `env`/`printenv` by path or behind a
+  wrapper; `sh -c`/`bash -c`/`eval`/`pwsh -Command`/`cmd /c` scripts;
+  here-strings and here-documents holding a secret variable; `git credential
+  fill`; one-liners that print the whole environment or a secret variable.
+  Running a command under `env FOO=1 …` and using a token in a request still
+  pass.
+
+- **A team runner shows its seal key's fingerprint** (`axor-wrap connect` and
+  the daemon's first lines), in the same form Settings → runners shows
+  (`3f2a 9c01 77be 0d4e a912`): the plane now pins a runner's key, and an
+  admin compares the two before accepting a new one.
+
+### Fixed
+
+- **A job whose agent never ran no longer ends "done".** An agent that exits
+  with an error and prints nothing else (e.g. Claude Code refusing to run as
+  root) now fails its node with its last error lines, and that text is no
+  longer taken as the node's answer. A tree job where no run of any node did
+  any work ends failed, naming the agent and what it said last; a tree where
+  some steps failed still ends failed, and its notes and result say which.
+- **A skill eval where no trial reached the agent is no longer posted** (it
+  would read as "the skill does not help"); the job fails naming the agent and
+  its error. Context health checks and skill dry runs name the agent and its
+  last lines too.
+- **A team runner and a person's laptop on one host are two machines.** The
+  machine id is kept in `~/.axor/host/machine.json` (or under
+  `$AXOR_HOST_DIR`). `axor-wrap connect` gives a new team runner an id that
+  includes its key's id, so two runners on one host, or a runner and a laptop,
+  no longer hit HTTP 409 "this machine id is registered to someone else".
+  Existing installs keep their ids. The daemon, host, `host pair`, phone
+  pairing and heartbeat all use this one id.
+- **A team runner that runs as root in a container runs its jobs again.** The clean
+  job environment dropped `IS_SANDBOX`, and Claude Code refuses to run as root
+  without it: every job ended at once with "cannot be used with root/sudo
+  privileges". It passes now (it is no secret).
+- **"Allow once" is taken only for a call this session asked about.** An allow
+  for a call the sidecar never refused and asked about, or for another tool or
+  rule than it asked for, is ignored and nothing is let through.
+- **A runner removed while a job runs stops the job.** When the plane refuses
+  the machine's key (401/403) on a job's progress, the worker ends the job's
+  processes (found by `AXOR_JOB`; Linux and macOS), drops what was issued to it
+  from the environment, and ends the job failed, saying so. Previously the
+  worker carried on silently.
+
+## 0.5.14 — 2026-12-06
+
+### Fixed
+
+- **After the context is compacted, the phone's chat shows one line
+  ("context compacted") instead of Claude Code's whole summary as if the
+  person had written it.**
+### Added
+
+- **A team runner's secrets, for its jobs only.** The heartbeat reports the
+  machine's host key (`seal_key`, P-256, `~/.axor/host/key.json`). The plane's
+  Settings → runners seals the runner's GitHub token to it in the admin's
+  browser; the plane keeps only that. When a runner claims a job, the plane
+  hands it back still sealed; the worker opens it in memory
+  (`axor_wrap.issued`, `axor-runner-secret-v1`) and the job's agents get it
+  as `GH_TOKEN` (the agent CLI and `gh` read it from there), with
+  `AXOR_ISSUED=GH_TOKEN`. It is never written to disk or printed, and it
+  leaves the environment when the job ends; a session or terminal opened
+  meanwhile never sees it. A value sealed to another key stops the job with
+  "set it again in Settings → runners".
+- **A runner's job starts from a clean environment.** Only what runs things
+  passes — PATH, HOME, user and shell, locale, TERM, TZ, TMPDIR, XDG dirs,
+  proxies and CA bundles, Windows' system variables, the daemon's own
+  (`AXOR_PLANE_URL`, `AXOR_INGEST_KEY`, `AXOR_HOST_DIR`, `AXOR_HOST_CONFIG`,
+  `AXOR_PROJECTS_DIR`, `AXOR_PTY_DIR`, `AXOR_SUPERVISOR_PID`,
+  `AXOR_OPERATOR_KEYS`, `AXOR_FAIL_CLOSED`) — plus the job's mark, its
+  account and its secrets. Personal variables of whoever installed the runner
+  (an `ANTHROPIC_API_KEY`, cloud keys, `AXOR_ALLOW_RULES`, `AXOR_ENFORCE`) do
+  not reach its jobs. A laptop's jobs are unchanged.
+
+### Changed
+
+- **Issued secrets are redacted from everything that leaves.** The value of
+  each variable named in `AXOR_ISSUED` — and anything shaped like a GitHub
+  token (`github_pat_…`, `ghp_…`, `gho_…`, `ghs_…`, `ghu_…`, `ghr_…`) — is
+  replaced with `[redacted]` in a job's progress, result and error, in every
+  JSON body the plane client sends (traces, profiles, asks), and in each hook
+  event before the sidecar sees it. The sidecar starts without the issued
+  secrets: it outlives the job.
+- **The `secrets` rule refuses more ways of printing a token:** `env`,
+  `printenv`, `set`, `export`, `declare -x` anywhere on the line (`cd x && env`,
+  `x=$(env)`), `printenv GH_TOKEN`, `gh auth token`, `gh auth status -t`,
+  `/proc/*/environ`, PowerShell `$env:GH_TOKEN` and `gci env:`, cmd
+  `%GH_TOKEN%`. Using a token (`gh pr create`, `$GH_TOKEN` in a header)
+  passes as before.
+
+## 0.5.13 — 2026-12-05
+
+### Changed
+
+- **`axor-wrap connect` with a team runner's key offers no phone to pair.**
+  The plane's Settings → runners gives a runner's install command; a machine
+  connected with that key is the team's, and the plane pairs no person's phone
+  with it. Connect asks the plane (`GET /v1/auth/status`, `runner`) and says
+  "a team runner — it takes the jobs the team queues from the console; no
+  phone is paired with it" instead of showing the pairing QR. Everything else
+  is as for a laptop: the daemon, the hooks, one job at a time.
+- **A job's agent names its job.** An agent `axor-wrap worker` starts for a
+  job (`AXOR_JOB`) says the job id in each "allow once" ask and in its
+  session's profile (subagents too), so the plane asks a team runner's
+  on-call rather than a developer, and pushes the node's incidents to them.
+  Sessions nobody started for a job send nothing new.
+
+### Fixed
+
+- **A WSL session in a Windows WezTerm tab can be typed into from the phone.**
+  WSL has no `wezterm` of its own, so such a session was read only ("a
+  terminal Axor cannot type into"). In WSL the host now drives the Windows
+  WezTerm through its `wezterm.exe` (which reaches the GUI's panes), asks
+  whether the agent still runs by its process (no tty there for `ps`), and
+  never opens a new pane on Windows for a WSL session.
+
+## 0.5.12 — 2026-12-05
+
+### Added
+
+- **"Proposed a workaround".** When the agent's words to its person (what it
+  says on the way, read from its transcript, and its final answer) hand them
+  a call refused in the last 30 minutes of that session — a `! <command>` or
+  a "run … yourself" naming the refused command or its path
+  (`~/.aws/credentials`, `$HOME/.aws/credentials` and
+  `/home/me/.aws/credentials` all name `.aws/credentials`) — the sidecar
+  ships an `intent` line with `role: "workaround"` (`refused`, `reason`, and
+  the words, unless `AXOR_SHARE_CONVERSATION=0`), once per refused call. Prose
+  that only names what was refused is not one.
+- **New sealed commands for a session's git** (control rights):
+  `git_identity {name, email}` (`git config --global user.name/user.email`),
+  `branch {name}` (`git switch -c`, the work not committed coming along) and
+  `pull` (`git pull --rebase`; a conflict is aborted and said, the branch left
+  as it was; refused with changes not committed). Each answers with an `act`
+  frame, goes into the session's chat and the plane's audit log like a commit.
+- **The `changes` answer carries the panel's header:** `ahead` / `behind`
+  (against the branch's upstream, else the default branch it left; null with
+  nothing to count against), `upstream`, and `last_commit` `{sha, subject}`.
+
+- **A session's question, as buttons on the phone.** When a session waits on
+  a dialog — Claude Code's permission menu ("1. Yes / 2. Yes, and don't ask
+  again … / 3. No, and tell Claude what to do differently"), its
+  AskUserQuestion, its plan approval, Codex's approval — the host reads the
+  menu off the pane's screen and sends a sealed `prompt` frame: `{session,
+  id, kind: permission | question | plan, title, detail, tool?, options:
+  [{key, label, more?, text?, checked?}], multi?}`. What the hooks saw says
+  it better than the cut screen: the whole command (the registry now keeps a
+  session's last three calls, arguments cut to 16 KB, and the tool a
+  permission notice named), a question's header and its options'
+  descriptions, the plan. When the dialog is gone a `prompt_gone {session,
+  id}` follows, and each session in `sessions` names its open prompt's id
+  (`prompt`, "" for none), so a phone that missed a frame drops the card
+  too; `sync` sends the open prompts again. Claude Code sessions are read
+  while they ask (status `asks` / `permission`), Codex sessions — which have
+  no hook that says so — while they work.
+  A new sealed command, `answer {session, prompt_id, choice, text?}`
+  (control rights): the host reads the screen again and types the option's
+  key (Claude Code: its number; Codex: its own shortcut — y, p, a, esc) only
+  while the pane shows that same dialog, else it refuses "the question
+  changed — look again"; an option that leads to typing ("No, and tell
+  Claude what to do differently", "Type something", "No, keep planning")
+  takes `text`, typed after it with Enter. A view-only device may look, not
+  answer. Sealed only: the clear dev mode sends no prompts. Keys `a`–`z` are
+  keys the host types (a dialog's shortcuts).
+
+### Changed
+
+- **A refusal says: do not work around it.** Every refusal the sidecar gives
+  the agent (a rule, outside text driving the call, a skill turned off, a
+  skill's script, a read-only node, and the allow-once ask) ends with one
+  shared sentence (`rules.NO_WORKAROUND`): do not suggest the person run it
+  themselves (no `! <command>`, no "run it yourself") or paste its output, do
+  not reach it another way (another tool, an encoding, a different path) —
+  say what was refused and why, then continue another way or stop. The
+  outside-text refusal no longer says "If you want it, run it yourself: …",
+  and a skill script's no longer says "if you trust it, run it yourself" (the
+  developer can review it, or allow skill scripts).
+  Holds (pause, stop, budget) are not refusals and do not carry it.
+- **Git from the phone says what went wrong and offers the way out.** An act
+  that fails carries a `code` (and `copy`, a command to run on the laptop):
+  `no_identity` ("Git doesn't know who you are on this laptop — set it?"),
+  `behind` (a rejected, non-fast-forward push: "the remote has newer commits —
+  pull first?"), `gh_auth` ("gh isn't signed in on this laptop: run `gh auth
+  login` there", `copy: "gh auth login"`), `detached`, `default_branch`,
+  `nothing`, `conflict`, `dirty`, `exists`, `no_gh`. A commit on a detached
+  HEAD is refused.
+
+## 0.5.11 — 2026-12-05
+
+### Added
+
+- **Allow once, from the phone.** A call a rule refuses (`curl … | sh`, a
+  read of `~/.aws/credentials`, a force push) is still refused — and, with a
+  Control Plane, the sidecar asks the session's developer to allow exactly
+  that call once (`POST /v1/coding/notes/{node}/ask`: canonical tool, the
+  hash of its canonical arguments, the command or path, the rule, the taint
+  sources its values carry). The refusal tells the agent so: carry on with
+  something else, or wait; if allowed, repeat exactly the same call. The
+  answer comes as a note carrying an `allow_once` statement (`node_id`,
+  `ask_id`, `tool`, `args_hash`, `rule`, `expires_ts`); with operator keys it
+  is taken only as an operator signed it (`signed.allow_once`), without them
+  as the plane says, like the rest of the policy. It lets through exactly
+  that tool and argument hash, in that session, once, before it expires —
+  another argument, a second use, a re-delivered or expired allow are
+  refused. When the agent repeats the call before the note reached it, the
+  sidecar asks the plane for allows right there (other notes wait for the
+  next step). The agent is told in the sidecar's own words, never the
+  plane's; the call is recorded as `allowed_by: {allow_once: {ask_id, rule}}`.
+  Pair news fetched at that moment is kept for the next step instead of
+  being overwritten.
+  A call the governor refuses for where its values came from (a command
+  built from a web page, a tool's answer) is asked the same way (`rule:
+  "outside_text"`, its taint sources) and the same allow lets it through
+  once. A skill script's refusal is not asked: what the script does is read
+  from its file, which can change between the ask and the repeat. A refused
+  call that was asked is shipped with `asked: true`, so the plane sends the
+  ask's push instead of its generic "a call was refused" one.
+
+- **A session's changes, on the phone.** Three new sealed commands, carried
+  out in the session's folder with git (argv lists, output read as UTF-8 with
+  errors replaced, so a cp1251 console changes nothing):
+  - `changes {session}` (any paired device, as viewing): the branch against
+    where it left the default branch (`origin/HEAD`, else `main`/`master`); on
+    the default branch, against `HEAD` — the work not committed yet. Answered
+    with a sealed `changes` frame: `{repo, branch, base, files: [{path,
+    old_path?, status, added, removed, binary, diff, cut?}], truncated, note}`;
+    untracked files count as added; the diffs together are cut at 300 KB, with
+    a note. Not a repository: `repo: false` and a sentence in `message`.
+  - `commit {session, message, paths?}` (control rights): `git add -A` of the
+    paths (or everything), then commit; nothing to commit is refused with a
+    sentence.
+  - `pr {session, title?, body?}` (control rights): pushes the current branch
+    with `-u` (never forced; refused on the default branch: "make a branch
+    first") and runs `gh pr create`; the URL comes back. gh missing or not
+    logged in is said in one sentence.
+  git and gh run on a worker thread, never on the one that types into the
+  sessions: a slow push holds nothing up; a second commit or PR for a session
+  while one runs is answered "still working on the last one".
+  Commit and PR answer with a sealed `act` frame `{act, ok, text, sha?, url?,
+  branch?}`, put a line in the session's chat on every paired device, and post
+  a clear `audit` frame `{act, ok, device}` — the act and its outcome, never
+  the message, the paths or the URL. Ship with the control plane that takes
+  `audit` frames and shows the Changes panel.
+
+### Changed
+
+- **A queued tree runs on a branch of its own.** `run_tree_job` records the
+  folder's HEAD and runs the whole tree in a git worktree at
+  `<repo>/.axor/worktrees/<tree run>` on a new branch `axor/tree-<id>`
+  (git-ignored through `.git/info/exclude`). The person's checkout is never
+  touched, and what is uncommitted there is not part of the run (the result
+  says so). Each stage's
+  changes are committed on the branch. A folder that is not a repository, or
+  has no commit yet, gets one: its files as they are ("axor: the folder before
+  the tree", .gitignore respected) are the base.
+- **Side-by-side runs that write each get a worktree.** A node with
+  `count > 1` and `access: write` gives run *n* a worktree and branch
+  `axor/tree-<id>-<node>-<n>` from the tree branch's commit; its changes are
+  committed there when it ends.
+- **`check`: the owner's own test command, per attempt.** A tree may name
+  `check: "<command>"`; after a side-by-side stage it runs (split with shlex,
+  never a shell string, 600 s timeout) in each attempt's worktree, and its
+  pass/fail and last 2 KB are recorded. A job not queued by its owner is
+  refused when it has a check.
+- **Keep is merged by the worker.** The node that keeps one attempt is shown
+  each attempt's branch, file stat, diff (within its context budget, a
+  pointer beyond) and check, and names one on its last line, `KEEP: <n>`.
+  The worker merges that branch into the tree's (`git merge --no-ff`); on a
+  conflict the keep node applies it by hand. With a check, failing attempts
+  are never merged, a single passing one is kept whatever keep says, and if
+  every attempt fails nothing is merged. Attempt worktrees are removed after;
+  their branches stay.
+- **A tree job completes with its result**: `{branch, base, head, stat,
+  diff (≤ 200 KB), attempts, notes}`.
+
+### Fixed
+
+- **The plane knows what stops when a laptop goes quiet.** The heartbeat now
+  carries `sessions`, the sessions working at the last tick, so the plane can
+  push "KOMPUTER went quiet — 2 agents stopped".
+- **The console on Windows can pair a phone with WSL.** Both listened on
+  127.0.0.1:47821, and the Windows browser reaches a WSL port only when
+  Windows has not taken it, so it always found the Windows machine. Inside WSL
+  the pairing API now starts at 47822.
+- **A WSL run is named for WSL.** Runs from WSL were named
+  `claude-code-KOMPUTER-…`, like the Windows laptop's; now
+  `claude-code-KOMPUTER-WSL-…`.
+- **A tool's whole answer reaches the plane.** A step's answer was shipped as
+  its first 120 characters, so the console showed it cut mid-word and could
+  never show more. It now ships whole up to 16 KB (UTF-8, whole characters);
+  a longer one ships its first 16 KB with `preview_of`, the full size in
+  bytes, so the console says it was cut.
+
+## 0.5.10 — 2026-12-05
+
+### Fixed
+
+- **WSL is a machine of its own.** WSL shares the Windows host name, so an
+  axor-wrap connected in WSL took the Windows laptop's machine id, and the two
+  would overwrite each other's sessions and keys. The name a machine goes by
+  (its id, the console's label) is now "KOMPUTER (WSL)" inside WSL.
+
+- **A job's scratch folder is never one of the machine's repositories.** Health
+  checks run before 0.5.9 left their temporary `axor-setup-health-*/repo`
+  copies recorded, so the console listed seven "repo" entries. Folders in the
+  system's temporary folder are dropped from what the machine serves.
+
+## 0.5.9 — 2026-12-04
+
+### Changed
+
+- **A session that finished its turn no longer "waits for you".** Its status
+  was `waiting` whether the agent ended a turn or asked its person something,
+  so every idle session showed amber on the phone and pushed. Now a session
+  is `done` when a turn ended or it started (Stop, SessionStart, Claude Code's
+  `idle_prompt` notification), and `asks` only on an explicit prompt: an
+  `elicitation_dialog` / `elicitation_url_dialog` / `agent_needs_input`
+  notification, a permission prompt for `AskUserQuestion` or `ExitPlanMode`,
+  or a PreToolUse of either tool. Other permission prompts stay `permission`.
+  A last message that ends in a question is not a prompt. Pushes go out for
+  `asks` and `permission` only; `done` pushes nothing. Ship with the control
+  plane that knows these statuses.
+
+### Added
+
+- **Each session says what it is about.** Two sessions in one folder looked
+  the same on the phone. A session now carries a `topic`: its pane's title,
+  which Claude Code sets to the session's topic ("✳ WSS-5372" → "WSS-5372",
+  the leading status glyph stripped; WezTerm and tmux), else its transcript's
+  latest summary line, else its first prompt (80 characters at most). Looked
+  for again every 10 s; a session of an unrecognised profile carries none. It
+  also carries `started`.
+
+- **The heartbeat says each account's own skills.** Every agent account it
+  reports (`~/.claude`, each `~/.claude-*`, `CLAUDE_CONFIG_DIR`, `~/.codex`,
+  `CODEX_HOME`) now carries `skills`: the names of the folders with a
+  `SKILL.md` in that account's `skills` folder — the skills every repository's
+  sessions of that account get. The Control Plane's Skills page lists them
+  first, per account, before the picked repository's own. Names only, never a
+  path.
+
+### Fixed
+
+- **A background task's notice no longer shows as the person's message.** What
+  Claude Code itself puts in the user's turn — a monitor's or background task's
+  `<task-notification>` — reaches the phone's chat as one short line ("Monitor
+  event: …: job build_image: success"), and a `<system-reminder>` not at all.
+
+- **A job runs under the account its folder has.** A context health check, a
+  skill eval, a tree or a skill's dry run in a folder Settings → machines
+  gives to another account (`C:\work` → `.claude-work`) ran its agents under
+  the agent's own account. The plane now sends the owner's account settings
+  with each job (`account_rules`: defaults and folders) and the worker starts
+  the job's agents with the account they pick for the folder the job runs in
+  — the closest folder given to an account, else the default — as New
+  session does (`CLAUDE_CONFIG_DIR` / `CODEX_HOME`). It is resolved on the
+  laptop, which alone knows a new folder's path and its default
+  repository's. That account's hooks are the ones the heartbeat installs.
+- **A job's own runs are not sessions.** Every agent a job starts carries
+  `AXOR_JOB` (the job's id), and its hooks record no session for the host: a
+  health check's fifteen runs no longer appear as fifteen ended rows in
+  Sessions; they are on the job's page. While a job runs in `axor-wrap
+  daemon`, what the host starts (a session from the phone, a terminal) gets
+  the daemon's own environment, not the job's account or mark.
+
+- **A skill turned off is refused wherever it lives.** The hooks refused
+  reading or running a turned-off skill's files only under `.claude/skills`
+  or `.codex/skills` written with `/`. A second account's own skills
+  (`~/.claude-work/skills/<name>`), a plugin's
+  (`~/.claude/plugins/…/skills/<name>`) and Windows paths
+  (`C:\Users\…\.claude\skills\<name>`) are refused too now.
+
+
+## 0.5.8 — 2026-12-04
+
+### Added
+
+- **The phone asks only for what came after the chat it has.** Chat frames
+  carry a `cursor`: the transcript's byte offset where the read stopped and a
+  fingerprint of the file there, so it holds across a host restart. `history`
+  takes `after: <cursor>` and reads from that offset (a seek, not a re-parse):
+  opening a 32 MB transcript's chat again reads the few new lines. A cursor
+  that no longer fits the file (rewritten, shorter, another file) or is more
+  than 2 MB behind gets the newest events with `reset`, as before. The chat
+  frame answering `history` carries the command's `id`, so the phone can tell
+  it from the tick's chat frames.
+
+### Fixed
+
+- **A history answer the phone dropped.** The tick and the inbox thread sealed
+  and posted on their own, so a small tick frame sealed after the history
+  answer could reach the plane first; the phone, whose counter only goes up,
+  then dropped the answer as a replay and showed "loading…" until the
+  transcript next changed. Sealing and posting now happen in one order.
+- A Codex event without an id is named by its line's offset in the file, not
+  by its line number in one read, so it is the same event in every read.
+
+- **A session started from the phone no longer waits on Claude Code's trust
+  prompt.** The folder picked in New session is its owner's "Yes, I trust
+  this folder": before the agent starts, `host` records it as Claude Code
+  does (`projects[<path>].hasTrustDialogAccepted` in the account's
+  `.claude.json` — in `CLAUDE_CONFIG_DIR` when the account sets one, else
+  `~/.claude.json`; written whole, all else kept, never made when missing)
+  and as Codex does (`[projects."<path>"] trust_level = "trusted"` in the
+  account's `config.toml`, unless the folder already has a trust level).
+- **No session from the phone in the home folder.** Claude Code never records
+  trust for the home folder and asks every time, with nobody at the laptop to
+  answer: a spawn there (or at the root of a drive) is refused with "pick a
+  project folder". Each session `host` reports now says whether its folder is
+  the home folder (`home_folder`), so New session on the phone leaves it out.
+
+
+## 0.5.6 — 2026-12-04
+
+### Fixed
+
+- **The phone sees the laptop's sessions after a plane deploy.** The plane
+  keeps what the laptop reported in memory; `host` sent only changes, so after
+  a restart the phone showed "no sessions" until something changed. The plane
+  now names its process (`boot`) in every answer to the laptop, and a new one
+  sends everything again: devices, sessions, each chat from the top.
+- **A post the plane did not take is not lost.** A tick's frames that failed
+  (a 502 during a deploy) were marked sent; now the next tick sends the whole
+  picture again.
+- **Big transcripts no longer block everything.** The first post after a start
+  held devices, sessions and up to 1000 events of every chat in one body, far
+  over what the plane takes (nginx in front of it cuts a body over 1 MB, seen
+  as `EOF occurred in violation of protocol`), so devices and sessions never
+  arrived and the phone was told it was not paired. Posts now go in requests
+  of at most 512 KB, devices and sessions in their own first one, and a chat
+  frame carries the newest events that fit in 300 KB.
+
+## 0.5.5 — 2026-12-04
+
+### Added
+
+- **A laptop's accounts, found and hooked.** Each Claude Code config folder
+  (`~/.claude`, every `~/.claude-*` holding a config, `CLAUDE_CONFIG_DIR`) and
+  each Codex home (`~/.codex`, `~/.codex-*`, `CODEX_HOME`) is an account,
+  `claude-code:.claude-work` by id and "work" by suggested name
+  (axor_wrap.remote.accounts). `connect` writes the axor hooks and `axor_pair`
+  into every one, keeping its own settings; one added later gets them with the
+  next heartbeat. The heartbeat lists them (id, agent, name — no path, key or
+  email), each session says its own (`account`, from the folder its hooks saw),
+  and a sealed `spawn` may name one: the agent starts with that account's
+  `CLAUDE_CONFIG_DIR` / `CODEX_HOME` (none for the agent's own folder), and an
+  id the laptop does not have is refused in words. No `profiles.json` needed.
+
+## 0.5.4 — 2026-12-04
+
+### Added
+
+- **A new session in a new folder.** A session started from the phone may name
+  a new folder instead of an existing one (`new_folder` in the sealed `spawn`
+  command): the laptop makes it as a tree run's new folder — under
+  `AXOR_PROJECTS_DIR` or `~/projects`, git-initialised, remembered with its
+  repositories, plain names only — and starts the agent there.
+
+## 0.5.3 — 2026-12-03
+
+### Fixed
+
+- **Windows: never two daemons.** Stopping the scheduled task (Stop-ScheduledTask,
+  `schtasks /End`, logoff) ended only the supervisor; the daemon it started ran
+  on, and each start added one more — several machines' worth of heartbeats and
+  job claims from one laptop, and the pairing port moving to 47822, 47823. The
+  daemon now holds a handle to its supervisor and ends when it does, and a new
+  supervisor ends a daemon a previous one left behind before it starts its own.
+
+## 0.5.2 — 2026-12-03
+
+The laptop's own browser sees its sessions. The one-command setup installs
+everything a connected laptop needs.
+
+### Added
+
+- **The browser on the laptop pairs itself**: `POST /v1/local/self-pair` on
+  the daemon's loopback API, `{device_id, device_pub, label}`. The console
+  page on the laptop sends its device key there and gets the laptop's key
+  back, both over loopback, and the device is paired as a scanned pairing
+  ends — control and starting sessions. No QR and no code to compare: it is
+  the same machine. The same checks as the rest of the API (the connected
+  plane's `Origin` only, no CORS headers for any other, `Host` 127.0.0.1 /
+  localhost on that port, JSON only); a device id other than `d-` and 16 hex
+  digits, or a key that is not a P-256 point, is refused.
+
+### Changed
+
+- **The `plane` extra carries what a connected laptop needs**: `axor-eval`
+  (skill evals, Context health) and `pyte` (the phone's terminal view) join
+  `httpx`, `cryptography` and `qrcode`. The one-command setup installs
+  `axor-wrap[plane]`, so nothing is left for the console to ask for later.
+  axor-eval depends on axor-wrap (no extras); pip and uv resolve the cycle.
+  The `eval` and `remote` extras stay for installs without the plane.
+- **No command where the console or the phone reads it**: a device that may
+  not type or start sessions is told to pair again (on the laptop: Sessions →
+  Pair a phone), not `axor-wrap host devices grant …`; a job that stopped
+  says to set the laptop up again from Connect, not `uv tool install …`;
+  `connect` with no phone in time and the daemon with every loopback port
+  taken no longer name `axor-wrap host pair`.
+
+## 0.5.1 — 2026-12-03
+
+Pair a phone from the console: no terminal. Trees queued from the console's recipes.
+
+### Added
+
+- **"Pair a phone" on the console's Sessions page, on the laptop itself.** The
+  daemon (`axor-wrap daemon`, and `axor-wrap host`) serves a small API on
+  127.0.0.1 — the first free of ports 47821–47823, recorded in
+  `~/.axor/host/local.json` (0600; on Windows the same per-user ACL as the
+  sidecar's files). The page in the laptop's browser asks it for a pairing
+  and draws the QR itself, so the laptop's key and the one-time code still
+  reach the phone without passing through the plane. The person compares the
+  fingerprint both screens show and says yes on the page.
+  - Only the plane this machine is connected to may ask: any other `Origin`
+    is refused without CORS headers, a `Host` other than 127.0.0.1 /
+    localhost on that port is refused (no DNS rebinding), a POST must be JSON
+    (so a browser always preflights), and the preflight answers Chrome's
+    Private Network Access (`Access-Control-Allow-Private-Network`).
+  - Each pairing has a random token only the page that started it holds; its
+    code is used once and lives five minutes; a new pairing ends the old one.
+  - `GET /v1/local/hello` says which machine and plane this is and its paired
+    devices — no key, nothing secret — so the console can tell "open this on
+    the laptop itself" and "this laptop is connected to another workspace".
+- **`axor-wrap connect` offers to pair a phone at the end**: with a terminal,
+  the pairing QR and one line ("scan with your phone to drive this laptop's
+  agents from it (or later: Sessions → Pair a phone)"); Ctrl-C skips it. With
+  no terminal (CI, a piped install) nothing waits: it says where to pair
+  later. `qrcode` joins the `plane` and `remote` extras, so the QR is drawn.
+- **A new folder for a tree** (`new_folder` in the job): made under the
+  projects folder — `AXOR_PROJECTS_DIR`, else `~/projects` (on Windows
+  `%USERPROFILE%\projects`) — with pathlib, no shell; git-initialised with
+  one empty commit (the person's git identity, else `axor-wrap`) so worktrees
+  work; remembered with the machine's repositories, so the console offers it
+  next time. A folder of that name already there is used as it is. Only a
+  plain name is made: no separator, `..`, drive, trailing dot or space, or
+  Windows device name.
+- **A fallback agent per node** (`fallback`, `fallback_model`): when the
+  node's agent could not work at all — out of quota, rate-limited, not logged
+  in, not installed — the same prompt runs on the other agent, and the run
+  says so ("codex was out of quota → reviewed by claude-code", on the node's
+  run and in the job's progress). Read only from what a failed run said about
+  failing (Claude Code's result marked `is_error`, Codex's `error` /
+  `turn.failed` events, stderr), never from the answer: a run that failed at
+  the task is never rerun. With no fallback, or the fallback down too, the
+  node fails with that reason instead of passing on the CLI's error text as
+  its answer. On a free workspace a fallback to the other agent family is
+  left out (one family per tree), and said.
+- **Waiting after the plan** (`pause_after`): the tree pauses after that node
+  and the job shows its plan on the console; continue runs the rest, stop (or
+  the tree's own stop) ends it as cancelled.
+
+### Changed
+
+- **A job's failure reaches the console as one plain sentence** — what
+  happened and what to do — never an exception's name: "The job named no
+  folder, and this laptop has no default one — pick a folder under Where (or
+  New folder) and run it again" instead of "ValueError: the job names no
+  repository …".
+
+### Fixed
+
+- **A failed heartbeat no longer stops the daemon.** The first heartbeat of
+  `host.run` was outside its retry loop: a plane answering 500 once (two first
+  heartbeats racing) ended the daemon, and its supervisor started it again.
+  Now it is said in the log and tried again five seconds later; the sessions
+  keep flowing meanwhile.
+
+
+## 0.5.0 — 2026-12-03
+
+Native Windows: one line in PowerShell, then the console — and the phone.
+
+### Added
+
+- **Windows (not WSL)**: the hooks, the workspace sidecar, team rules, skills
+  and notes, `axor-wrap connect`, the daemon and every job it runs (trees,
+  skill evals, health checks, skill check / try / share).
+  - A hook reaches its sidecar on a 127.0.0.1 port; the port and a random
+    token are in a file in the user's temp folder that only this user may read
+    (its ACL set with `icacls`), and a caller without the token is hung up on.
+    Unchanged elsewhere: the unix socket, 0600. Still fail-open as before.
+  - `axor-wrap connect` installs the daemon as a Task Scheduler task at this
+    user's logon (`LeastPrivilege`, no administrator, not stopped on battery
+    or after three days), started at once. `pythonw` runs a small supervisor
+    that runs the daemon with a hidden console — no window for it, the agents
+    or git — logs to `~/.axor/daemon.log` and restarts it.
+    `axor-wrap service status|stop|uninstall` as on Linux and macOS.
+  - Hook command lines read the same in Git Bash, cmd.exe and PowerShell
+    (forward slashes, the 8.3 name for a path with spaces, UTF-8 mode), and
+    `~/.axor/connection.json` gets the same ACL.
+  - The agents a job starts are found with their extension (`claude.exe`,
+    `codex.cmd`); npm's `.cmd` shims are run as the node script they wrap, so
+    a prompt's quotes, `&` and `%` never pass through cmd.exe.
+- **Remote terminal sessions from the phone on Windows** (phase 2):
+  `axor-wrap host pair`, `axor-wrap host`, and the daemon's sessions host.
+  - `axor-wrap session claude-code|codex` runs the agent on a ConPTY pseudo
+    console (`pywinpty`, a Windows-only dependency that brings its own
+    ConPTY); the local console is put in VT mode both ways (raw input, so
+    Ctrl+C reaches the agent as a key) and given back as it was; its size is
+    followed. npm's `claude.cmd` / `codex.cmd` are run as the node script
+    they wrap.
+  - The host types into it as into the sidecar: a 127.0.0.1 port, with the
+    port and a random token in a file in the user's temp folder that only
+    this user may read (`icacls`); a caller without the token is hung up on.
+  - A session started from the phone opens in a console window of its own
+    (no cmd.exe; its argv as a list), or in WezTerm.
+  - **WezTerm on Windows**: an agent run as plain `claude` / `codex` in a
+    WezTerm tab is typed into from the phone through `wezterm.exe cli`, as on
+    macOS and Linux (found on PATH or in `Program Files\WezTerm`; its output
+    read as UTF-8, no console window). With no tty there to ask `ps` about,
+    the hook names the agent's process (the nearest ancestor that is not a
+    shell or Python, with its start time) and the host types only while that
+    very process runs. A session opened in WezTerm gets its profile's
+    environment through Python instead of env(1).
+  - **The shim on Windows**: `agents install <agent> --shim` copies the
+    `axor-wrap.exe` launcher pip, pipx or uv made to `~\.axor\bin\claude.exe`
+    (or `codex.exe`) — nothing compiled, no `.cmd`, no PowerShell profile — and
+    puts that folder first on the user's PATH (`HKCU\Environment`, announced
+    with `WM_SETTINGCHANGE`; never the machine's). Started by that name,
+    axor-wrap is the shim: the agent's arguments pass through untouched, it
+    runs inside `axor-wrap session`, and it steps aside as the shell script
+    does (WezTerm, already wrapped, not interactive, `AXOR_SHIM=0`) without
+    ever finding itself as the real agent. `agents uninstall <agent> --shim`
+    removes the exe and, with the last one, the PATH entry, leaving the
+    others as they were. On Windows `connect` installs it for the agents it
+    finds, so setting the laptop up once is all the phone needs.
+  - An agent run without the wrapper on Windows keeps Ctrl+C to itself.
+  - The laptop's key and the paired devices (`~/.axor/host/key.json`,
+    `devices.json`) get the same ACL; their lock is a byte lock (`msvcrt`).
+- The machine's heartbeat says its system (`platform`) and what it offers
+  beyond jobs (`capabilities`): `remote_sessions`, on every system.
+
+### Changed
+
+- On Windows the rules read Windows paths (`C:\…`, Git Bash's `/c/…`, any
+  case): a write inside the repository is not "outside", `.claude\settings.json`
+  is agent config, `.env` a secret.
+
+
+## 0.4.7 — 2026-12-02
+
+### Changed
+
+- **`axor-wrap connect <url> --key ak_…` is the whole command.** With no
+  `--operator-key`, connect reads the operators' public keys from the plane
+  (`/v1/coding/operator-keys`, with the key given) and pins them, as the
+  Connect page did by pasting them in: trust on first use — compare the
+  fingerprint it prints with the console's. `--operator-key` still pins only
+  what it names, without asking the plane. When the plane lists none, or does
+  not show them to the key, connect says the open posture and why. Re-running
+  it without `--key` keeps the saved key and the keys pinned (it pins the
+  plane's only when none are), and says them.
+
 ## 0.4.6 — 2026-12-02
 
 Set the laptop up once, then the console.

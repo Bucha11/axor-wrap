@@ -3,8 +3,8 @@
 The plane keeps a skill's files (uploaded with ``axor-wrap skill share``) and,
 once someone turns it on for the team, names it with its version in the coding
 policy every sidecar fetches. Each sidecar then installs it into the agent's
-personal skills folder — ``~/.claude/skills/<name>``, ``~/.codex/skills/<name>``
-— and keeps it at that version; turned back off, the folder goes.
+personal skills folder — ``~/.claude/skills/<name>``, ``~/.codex/skills/<name>``,
+``~/.qwen/skills/<name>`` — and keeps it at that version; turned back off, the folder goes.
 
 Only folders this module wrote are ever touched: each carries a marker file
 (``.axor-team.json``). A developer's own skill with the same name is left
@@ -44,7 +44,7 @@ def enabled_memory() -> bool:
 def skills_dir(agent: str) -> Path:
     """The agent's personal skills folder."""
     home = Path(os.environ.get("HOME") or Path.home())
-    return home / (".codex" if agent == "codex" else ".claude") / "skills"
+    return home / {"codex": ".codex", "qwen-code": ".qwen"}.get(agent, ".claude") / "skills"
 
 
 def wanted_from(policy: dict | None) -> dict[str, str] | None:
