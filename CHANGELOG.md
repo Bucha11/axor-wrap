@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- **Pictures in a session's chat reach the phone.** A picture pasted into Claude Code is an event that says its kind and size (`image`), and a paired device (view rights are enough) asks for the picture itself with an `image` command, a piece at a time (512 KiB, sealed); a file sent with a message is served the same way, from the uploads folder only and only of a picture's kind.
+
 ## 0.5.29 — 2026-12-11
 
 ### Fixed

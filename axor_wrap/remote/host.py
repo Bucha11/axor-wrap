@@ -53,6 +53,9 @@ MAX_FRAMES = 200
 BATCH_BYTES = 512_000
 # a chat frame's events, before sealing (base64 adds a third): the newest that fit
 CHAT_BYTES = 300_000
+IMAGE_PIECE = 512 * 1024    # a picture's piece: its base64, sealed, fits one frame
+IMAGE_MAX = 20 * 1024 * 1024
+IMAGES_KEPT = 4             # pictures read whole, kept while the phone takes their pieces
 # the plane keeps who is paired in memory: say it again now and then, so a
 # plane that restarted learns it without waiting for the set to change
 DEVICES_EVERY_S = 300.0
@@ -151,6 +154,8 @@ class Host:
         self._git_busy: set[str] = set()
         # sessions resumed a moment ago (id -> when): one tap opens one pane
         self._resuming: dict[str, float] = {}
+        # pictures being sent to a phone, a piece at a time (_image)
+        self._images: dict[str, tuple[str, bytes]] = {}
         # sessions whose run was looked for in another file (id -> when)
         self._holders: dict[str, float] = {}
         # what each session's pane asks its person now (prompts.build), as sent
@@ -1029,6 +1034,12 @@ class Host:
                       for f in self._history(str(command.get("session") or ""),
                                              command.get("after"))]
             frames.append({"type": "result", "ref": seq, **echo, "ok": True, "error": None})
+        elif kind == "image":
+            try:
+                got = {"ok": True, "error": None, **self._image(command)}
+            except ValueError as exc:
+                got = {"ok": False, "error": str(exc)[:500]}
+            frames = [{"type": "result", "ref": seq, **echo, **got}]
         elif kind == "folder_sessions":
             try:
                 found = {"ok": True, "error": None, **self._folder_sessions(command)}
@@ -1195,6 +1206,41 @@ class Host:
                  f"{command.get('rights')}")
             return {"type": "result", "ref": seq, "ok": True, "error": None}
         return {"type": "result", "ref": seq, "ok": False, "error": error}
+
+    def _image(self, command: dict[str, Any]) -> dict[str, Any]:
+        """A picture of a session's chat, a piece at a time: one the person
+        pasted into its agent (``event``, the transcript's), or a file sent
+        with a message (``path``, under its uploads folder). Its bytes from
+        ``offset``, at most IMAGE_PIECE, with its type and whole size."""
+        import base64
+
+        sid = str(command.get("session") or "")
+        with self._lock:
+            session = self.sessions.get(sid)
+        if session is None or session["profile"] is None:
+            raise ValueError("no such session on this machine")
+        event, path = str(command.get("event") or ""), str(command.get("path") or "")
+        key = f"{sid}|{event or path}"
+        got = self._images.get(key)
+        if got is None:
+            if event:
+                got = transcript_mod.claude_image(str(session.get("_transcript") or ""), event) \
+                    if session["agent"] == "claude-code" else None
+            elif path:
+                got = uploads_mod.image(path)
+            if got is None:
+                raise ValueError("that picture is not on this machine any more")
+            if len(got[1]) > IMAGE_MAX:
+                raise ValueError("that picture is too large to show here")
+            self._images[key] = got
+            while len(self._images) > IMAGES_KEPT:
+                self._images.pop(next(iter(self._images)))
+        kind, data = got
+        offset = command.get("offset") or 0
+        if not isinstance(offset, int) or not 0 <= offset <= len(data):
+            raise ValueError("no such piece of that picture")
+        return {"image": {"type": kind, "size": len(data),
+                          "data": base64.b64encode(data[offset:offset + IMAGE_PIECE]).decode()}}
 
     def _history(self, sid: str, after: Any = None) -> list[dict[str, Any]]:  # noqa: ANN401
         """The chat after the phone's cursor (what it has cached), read from

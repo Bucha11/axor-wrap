@@ -41,6 +41,27 @@ def root() -> Path:
     return Path.home() / ".axor" / "uploads"
 
 
+_IMAGE_TYPES = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg",
+                ".gif": "image/gif", ".webp": "image/webp", ".heic": "image/heic"}
+
+
+def image(path: str) -> tuple[str, bytes] | None:
+    """A picture sent with a message, by the path typed after it: only a file
+    under the uploads folder, of a picture's kind; (its type, its bytes)."""
+    try:
+        p = Path(path).resolve()
+        p.relative_to(root().resolve())
+    except (OSError, ValueError):
+        return None
+    kind = _IMAGE_TYPES.get(p.suffix.lower())
+    if kind is None or not p.is_file():
+        return None
+    try:
+        return kind, p.read_bytes()
+    except OSError:
+        return None
+
+
 def safe_name(name: str) -> str:
     """A file name the phone gave, as one plain name: no folders, no `..`,
     nothing but letters, digits, `_`, `-` and `.`; no space either, so a
