@@ -408,3 +408,28 @@ def test_it_resumes_in_the_folder_its_conversation_started_in(tmp_path: Path) ->
     assert _resume(host, plane)["ok"]
     ((_, cwd, argv, _),) = spawner.spawned
     assert cwd == "/home/ada/api" and argv[-2:] == ["--resume", "s1"]
+
+
+def test_its_name_is_the_folder_it_started_in_wherever_its_agent_went(tmp_path: Path) -> None:
+    """A session's row is named by its folder: the one it started in, not
+    the subfolder its agent cd'd to last — the same name every time."""
+    for cwd in ("/home/ada/api", "/home/ada/api/infra/cdk", "/home/ada/api/infra"):
+        registry.record(parse_event("claude-code", {"hook_event_name": "Stop", "session_id": "s1",
+                                                    "cwd": cwd, "transcript_path": ""}), VSCODE)
+    plane = _Plane()
+    (s,) = _host(plane).snapshot()
+    assert s["title"] == "api" and s["cwd"] == "/home/ada/api/infra"
+
+
+def test_a_session_recorded_before_takes_its_name_from_its_transcript(tmp_path: Path) -> None:
+    transcript = tmp_path / "s1.jsonl"
+    transcript.write_text(json.dumps({"type": "user", "cwd": "/home/ada/api"}) + "\n")
+    registry.record(parse_event("claude-code", {"hook_event_name": "Stop", "session_id": "s1",
+                                                "cwd": "/home/ada/api/infra",
+                                                "transcript_path": str(transcript)}), VSCODE)
+    path = next((tmp_path / "host").rglob("*.json"))
+    rec = json.loads(path.read_text())
+    rec.pop("home")                                  # as one recorded by an older axor-wrap
+    path.write_text(json.dumps(rec))
+    (s,) = _host(_Plane()).snapshot()
+    assert s["title"] == "api"
