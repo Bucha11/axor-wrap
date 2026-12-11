@@ -125,6 +125,8 @@ def record(event: HookEvent, env: dict[str, str], *, message: str = "",
         "agent": event.agent,
         "session_id": event.session_id,
         "cwd": event.cwd or old.get("cwd", ""),
+        # where it started: its name's folder, whatever folder it went to since
+        **({"home": home} if (home := old.get("home") or ("" if old else event.cwd)) else {}),
         "transcript_path": event.transcript_path or old.get("transcript_path", ""),
         "status": status,
         "last_tool": event.tool if event.kind == "pre_tool" else
