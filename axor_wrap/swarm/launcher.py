@@ -58,7 +58,7 @@ class ProcessLauncher:
             argv = [p.replace("{agent}", agent).replace("{lane}", str(labels.get("lane", "")))
                      .replace("{template}", template_version) for p in self.command]
         if self.origin and not (work / "repo").exists():
-            subprocess.run(["git", "clone", "-q", self.origin, str(work / "repo")],  # noqa: S603, S607
+            subprocess.run(["git", "clone", "-q", "--", self.origin, str(work / "repo")],  # noqa: S603, S607
                            check=False, capture_output=True, timeout=600)
         env = {**os.environ, **self.env, "AXOR_SWARM_AGENT": agent,
                "AXOR_SWARM_LABELS": json.dumps(labels, sort_keys=True),

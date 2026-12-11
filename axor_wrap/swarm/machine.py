@@ -125,6 +125,8 @@ def run_swarm_host(job: dict, root: Path, *, http: Callable[[str, str, dict | No
         raise SwarmJobError(f"swarm {swarm!r} pins another key for this machine — sign a spec "
                             "with the key its heartbeat reports")
     origin = str(spec_in.get("origin") or "") or origin_of(root)
+    if origin.startswith("-") or any(c.isspace() for c in origin):
+        raise SwarmJobError("origin: a repository URL or path")
     from axor_wrap.remote import registry
 
     cfg = HostConfig(name=machine, federation=federation,
