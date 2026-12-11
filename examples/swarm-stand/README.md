@@ -45,8 +45,9 @@ http://127.0.0.1:5173 when it was started with `--ui`.
 | ~+10s | the crash | the slot respawns as `safety/0#2` |
 | ~+25s | the hang | the host stops the agent as idle, and the slot respawns |
 | +45s / +60s | pause, then resume lane `safety` | exceptions PAUSED, then NORMAL, one entry each |
-| later | spend passes `usd_per_hour` | no new spawns, one budget entry in the inbox |
-| end−40s | host h2 is killed | its agents keep running, but can't reach the model |
+| any | the gate probes agents | they answer from main between steps; only the hung one stays silent |
+| later | spend passes `usd_per_hour` | no new spawns, every meter answers model calls with 429, spend stops growing, one budget entry in the inbox |
+| end−40s | host h2 is killed (SIGKILL, no cleanup) | its agents' leashes end them, and their children, within a second |
 | end−30s | stop lane `answers` | h1's agents are `confirmed`, h2's stay `unknown` |
 
 Other checks: the rogue agent's direct call gets a 401. Open-PR backpressure
@@ -54,6 +55,7 @@ refusals stay out of the inbox.
 
 ## Known limits
 
-- A spent budget only blocks new spawns. Running agents keep spending.
-- Fake agents don't answer probes, so every probe shows as unanswered.
-- Agents on a killed host keep running as orphans. Only their model access is gone.
+- A budget hold reaches the meters one controller tick after the limit is
+  crossed, so calls already in flight still land: expect a few cents over.
+- After a host dies, a stop for its agents stays `unknown`. They are gone
+  (the leash), but no one is left to confirm it.

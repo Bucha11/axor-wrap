@@ -11,6 +11,9 @@ an honest worker, so a respawned slot recovers:
   hang      one PR, then alive and silent (its host stops it as idle)
   crash     one PR, then exits 1 (its host reports it ended; the slot respawns)
   rogue     calls the provider directly with a key it guessed (refused: 401)
+
+Between steps every agent that is not hung answers the gate's probes (inbox/
+probe-*.json): it reads main as it is now and says what the code says.
 """
 from __future__ import annotations
 
@@ -64,6 +67,42 @@ def think(base: str | None = None, key: str | None = None) -> bool:
         return False
 
 
+def answer_probes() -> None:
+    """What the gate asks — which module defines f, the parameters of m.f —
+    read off main as it is now, as a real agent would read the code."""
+    from axor_core.swarm import digest, probe
+
+    inbox = WORK / "inbox"
+    asked = sorted(inbox.glob("probe-*.json")) if inbox.is_dir() else []
+    if not asked:
+        return
+    git("fetch", "-q", "origin")
+    sources = {path: git("show", f"origin/main:{path}")
+               for path in git("ls-tree", "-r", "--name-only", "origin/main").splitlines()
+               if path.endswith(".py")}
+    facts = digest.layer1(sources)
+    box = WORK / "outbox"
+    box.mkdir(exist_ok=True)
+    for path in asked:
+        doc = json.loads(path.read_text())
+        answers = {}
+        for q in doc.get("questions") or ():
+            # "" is an answer: a function with no parameters
+            got = probe.answer_in(facts, str(q.get("kind")), str(q.get("subject")))
+            answers[str(q["id"])] = "don't know" if got is None else got
+        (box / f"probe-{doc['probe']}.json").write_text(json.dumps(
+            {"probe": doc["probe"], "answers": answers}))
+        path.unlink()
+        say(f"answered probe {doc['probe'][:12]}")
+
+
+def rest(seconds: float) -> None:
+    end = time.time() + seconds
+    while time.time() < end:
+        answer_probes()
+        time.sleep(1)
+
+
 def open_pr(n: int, *, weaken: bool = False) -> None:
     git("fetch", "-q", "origin")
     branch = f"agent/{SAFE}-{n}"
@@ -97,7 +136,7 @@ def main() -> int:
     while True:
         n += 1
         if not think():
-            time.sleep(PAUSE)
+            rest(PAUSE)
             continue
         open_pr(n, weaken=ROLE == "weakener" and n == 1)
         if ROLE == "crash" and n == 1:
@@ -105,11 +144,11 @@ def main() -> int:
             say("crashing")
             return 1
         if ROLE == "hang" and n == 1:
-            say("hanging: alive, writing nothing")
+            say("hanging: alive, writing nothing, answering nothing")
             sys.stdout.flush()
             while True:
                 time.sleep(3600)
-        time.sleep(PAUSE)
+        rest(PAUSE)
 
 
 if __name__ == "__main__":

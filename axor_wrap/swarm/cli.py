@@ -251,7 +251,9 @@ def main(args: argparse.Namespace) -> int:  # noqa: PLR0911, PLR0912 - one branc
                           pubkey=_pub(args.key) if args.key else "", gates=gates,
                           gate_key=gate_key, reads=book, sessions=sessions,
                           idle_limit=args.idle,
-                          spend=meter.usd_cents if meter else None)
+                          spend=meter.usd_cents if meter else None,
+                          tokens=meter.tokens if meter else None,
+                          hold=meter.hold if meter else None)
         run(svc.step, args.period)
     return 0
 

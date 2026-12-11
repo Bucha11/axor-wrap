@@ -5,6 +5,7 @@ import json
 import os
 import signal
 import subprocess
+import sys
 from collections.abc import Callable
 from pathlib import Path
 from typing import Protocol
@@ -26,10 +27,13 @@ class ProcessLauncher:
     not get to choose them."""
 
     def __init__(self, command: list[str], root: Path, env: dict | None = None, *,
-                 env_for: Callable[[str], dict[str, str | None]] | None = None) -> None:
+                 env_for: Callable[[str], dict[str, str | None]] | None = None,
+                 leash: bool = True) -> None:
         self.command, self.root, self.env = command, root, env or {}
         # per agent (the host's spend meter): a None value removes the variable
         self.env_for = env_for
+        # each agent on a leash (axor_wrap.swarm.leash): it ends with this host
+        self.leash = leash
         self._procs: dict[str, subprocess.Popen] = {}
 
     def workdir(self, agent: str) -> Path:
@@ -48,6 +52,9 @@ class ProcessLauncher:
                "AXOR_SWARM_REPUTATION": str(work / "reputation"),
                # each call its hook saw, for sentinel's exfiltration predicates
                "AXOR_SWARM_SESSIONS": str(work / "sessions.jsonl")}
+        if self.leash:
+            argv = [sys.executable, "-I", "-m", "axor_wrap.swarm.leash", str(os.getpid()),
+                    "--", *argv]
         for key, value in (self.env_for(agent) if self.env_for else {}).items():
             if value is None:
                 env.pop(key, None)

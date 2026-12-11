@@ -20,6 +20,7 @@ import math
 import secrets
 import sys
 import threading
+import time
 import urllib.error
 import urllib.request
 from collections.abc import Mapping
@@ -87,6 +88,11 @@ class Meter:
         self._lock = threading.Lock()
         self._agents: dict[str, str] = {}          # token -> agent
         self._usd: dict[str, float] = {}           # agent -> USD so far
+        self._tokens: dict[str, int] = {}          # agent -> tokens so far, all kinds
+        # the swarm's budget is out: no call goes upstream before this time
+        # (the controller renews it each tick while out, so it lapses by itself)
+        self.hold_until = 0.0
+        self.clock = time.time                     # the host's clock (a test's own)
         if ledger is not None and ledger.exists():
             # a restarted host keeps counting from where it stopped
             self._usd = {str(k): float(v) for k, v in json.loads(ledger.read_text()).items()}
@@ -108,9 +114,10 @@ class Meter:
         with self._lock:
             return self._agents.get(token)
 
-    def add(self, agent: str, usd: float) -> None:
+    def add(self, agent: str, usd: float, tokens: int = 0) -> None:
         with self._lock:
             self._usd[agent] = self._usd.get(agent, 0.0) + usd
+            self._tokens[agent] = self._tokens.get(agent, 0) + tokens
             snapshot = dict(self._usd)
         if self.ledger is not None:
             tmp = self.ledger.with_suffix(".tmp")
@@ -122,6 +129,19 @@ class Meter:
         with self._lock:
             usd = self._usd.get(agent)
         return None if usd is None else math.ceil(usd * 100 - 1e-9)
+
+    def tokens(self, agent: str) -> int | None:
+        """Tokens its calls used so far (input, output, cache); None before any."""
+        with self._lock:
+            return self._tokens.get(agent)
+
+    def hold(self, until: float) -> None:
+        """Refuse every call until then: the swarm spent its budget. Agents
+        stay alive and keep their work; they only cannot spend more."""
+        self.hold_until = max(self.hold_until, until)
+
+    def held(self) -> bool:
+        return self.clock() < self.hold_until
 
     def close(self) -> None:
         self.server.shutdown()
@@ -141,6 +161,19 @@ def _handler(meter: Meter) -> type[BaseHTTPRequestHandler]:
                 return
             size = int(self.headers.get("content-length") or 0)
             body = self.rfile.read(size) if size else None
+            if meter.held():
+                # the provider's own shape for a limit hit, so an SDK backs off
+                data = json.dumps({"type": "error", "error": {
+                    "type": "rate_limit_error",
+                    "message": "the swarm's budget is out: no model calls until "
+                               "spend falls under its limits"}}).encode()
+                self.send_response(429)
+                self.send_header("content-type", "application/json")
+                self.send_header("retry-after", "60")
+                self.send_header("content-length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+                return
             headers = {k: v for k, v in self.headers.items() if k.lower() not in _HOP}
             headers["x-api-key"] = meter.api_key
             req = urllib.request.Request(f"{meter.upstream}/{rest}", data=body,
@@ -160,28 +193,36 @@ def _handler(meter: Meter) -> type[BaseHTTPRequestHandler]:
                         self.send_header(k, v)
                 self.end_headers()
                 stream = "text/event-stream" in (resp.headers.get("content-type") or "")
-                usd = (_relay_stream if stream else _relay_whole)(resp, self.wfile, meter)
-            if 200 <= status < 300 and usd:
-                meter.add(agent, usd)
+                usd, tokens = (_relay_stream if stream else _relay_whole)(
+                    resp, self.wfile, meter)
+            if 200 <= status < 300 and (usd or tokens):
+                meter.add(agent, usd, tokens)
 
         do_GET = do_POST = do_PUT = do_DELETE = do_PATCH = _forward
 
     return Handler
 
 
-def _relay_whole(resp, out, meter: Meter) -> float:
+def _count(usage: Mapping) -> int:
+    return sum(int(usage.get(k) or 0) for k in (
+        "input_tokens", "output_tokens", "cache_creation_input_tokens",
+        "cache_read_input_tokens"))
+
+
+def _relay_whole(resp, out, meter: Meter) -> tuple[float, int]:
     data = resp.read()
     out.write(data)
     try:
         doc = json.loads(data)
     except ValueError:
-        return 0.0
+        return 0.0, 0
     usage = doc.get("usage") if isinstance(doc, dict) else None
-    return price(usage, str(doc.get("model", "")), meter.prices) if isinstance(usage, dict) \
-        else 0.0
+    if not isinstance(usage, dict):
+        return 0.0, 0
+    return price(usage, str(doc.get("model", "")), meter.prices), _count(usage)
 
 
-def _relay_stream(resp, out, meter: Meter) -> float:
+def _relay_stream(resp, out, meter: Meter) -> tuple[float, int]:
     """Pass the events on as they come; message_start carries the input side
     of ``usage``, each message_delta the output tokens so far."""
     model, usage = "", {}
@@ -203,7 +244,7 @@ def _relay_stream(resp, out, meter: Meter) -> float:
         elif event.get("type") == "message_delta":
             usage.update({k: v for k, v in (event.get("usage") or {}).items()
                           if v is not None})
-    return price(usage, model, meter.prices) if usage else 0.0
+    return (price(usage, model, meter.prices), _count(usage)) if usage else (0.0, 0)
 
 
 def load_prices(path: Path) -> dict[str, tuple[float, float, float, float]]:

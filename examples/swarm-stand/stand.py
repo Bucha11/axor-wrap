@@ -18,8 +18,10 @@ The timeline, relative to launch (all of it in summary.md at the end):
   +~10s   safety/0 crashes: its slot respawns as #2
   +~25s   answers/2 hangs: its host stops it as idle, the slot respawns as #2
   +45s    pause lane safety; +60s resume it
-  later   spend passes usd_per_hour: no new spawns, a budget entry in the inbox
-  end-40  host h2 is killed (its agents run on unheard, with no meter to the model)
+  any     agents answer the gate's probes between steps (the hung one does not)
+  later   spend passes usd_per_hour: no new spawns, every meter holds model
+          calls (429), spend stops growing; one budget entry in the inbox
+  end-40  host h2 is killed: its agents' leashes end them with it
   end-30  stop lane answers: h1's agents confirmed, h2's stay unknown
 
     .venv/bin/python examples/swarm-stand/stand.py [--duration 180] [--ui]
@@ -70,6 +72,8 @@ class Stand:
         self.procs: dict[str, subprocess.Popen] = {}
         self.t0 = 0.0
         self.timeline: list[str] = []
+        self.budget_at: int | None = None       # total cents when the budget ran out
+        self.orphans: int | None = None         # h2's agents alive after h2 died
         self.plane = f"http://127.0.0.1:{args.plane_port}"
         self.provider = f"http://127.0.0.1:{args.provider_port}"
         self.env = {**os.environ, "AXOR_PLANE_URL": self.plane, "AXOR_INGEST_KEY": "stand",
@@ -220,15 +224,33 @@ class Stand:
                     seen[slot] = s["attempt"]
             if (state.get("spend") or {}).get("budget_out") and not budget_said:
                 budget_said = True
+                self.budget_at = int(state["spend"]["usd_cents_total"])
                 self.log(f"budget out at {state['spend']['usd_cents_last_hour']}c in the last "
-                         "hour: no new spawns")
+                         "hour: no new spawns, model calls held")
             time.sleep(2)
 
+    def _agents_of(self, host: str) -> list[int]:
+        """Pids of fake agents working under that host's directory."""
+        out = []
+        for pid in subprocess.run(["pgrep", "-f", f"fake_agent.py {self.dir}"],
+                                  capture_output=True, text=True).stdout.split():
+            try:
+                cwd = os.readlink(f"/proc/{pid}/cwd")
+            except OSError:
+                continue
+            if cwd.startswith(str(self.dir / host) + "/"):
+                out.append(int(pid))
+        return out
+
     def kill_h2(self) -> None:
+        before = self._agents_of("h2")
         p = self.procs["h2"]
-        os.killpg(p.pid, signal.SIGKILL)
-        self.log("host h2 killed: its agents keep running unheard, and without its meter "
-                 "they cannot reach the model")
+        os.kill(p.pid, signal.SIGKILL)           # the host alone: no cleanup of its own
+        time.sleep(4)
+        left = self._agents_of("h2")
+        self.orphans = len(left)
+        self.log(f"host h2 killed: {len(before)} agent(s) ran under it, "
+                 f"{len(left)} still running 4s later")
 
     # ── the result ────────────────────────────────────────────────────────
     def summary(self) -> str:
@@ -258,6 +280,14 @@ class Stand:
                                      for k, v in sorted((state.get('slots') or {}).items())),
             f"- inbox by kind: {json.dumps(kinds)}",
             f"- rogue agent refused by the provider: {'model call refused: 401' in agent_logs}",
+            f"- model calls held by the meters after the budget ran out: "
+            f"{agent_logs.count('model call refused: 429')}",
+            f"- spend at budget out / at the end: {self.budget_at}c / "
+            f"{(state.get('spend') or {}).get('usd_cents_total')}c",
+            "- probes asked / unanswered: " + ", ".join(
+                f"{lane} {v['probes']['asked']}/{v['probes']['unanswered']}"
+                for lane, v in sorted((state.get("lanes") or {}).items()) if v.get("probes")),
+            f"- h2's agents still running after it was killed: {self.orphans}",
             "", "## Inbox (last 25)", "",
         ]
         for e in inbox[-25:]:

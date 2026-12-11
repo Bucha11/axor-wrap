@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import subprocess
+import urllib.error
 from pathlib import Path
 
 import pytest
@@ -376,10 +377,13 @@ def test_spend_metered_over_usd_per_hour_stops_new_spawns_and_tells_the_operator
     meter = Meter(provider.url, "sk-host-only")
     try:
         sw = Swarm(usd_per_hour=500)
+        clock = {"now": 0}
+        meter.clock = lambda: clock["now"]
         for host in sw.hosts.values():
-            host.spend = meter.usd_cents
+            host.spend, host.tokens, host.hold = meter.usd_cents, meter.tokens, meter.hold
         sw.round(0)
-        _call(meter.env("answers/0#1"))      # the fake agent's one model call
+        env = meter.env("answers/0#1")
+        _call(env)                           # the fake agent's one model call
         sw.round(5)
         _command(sw.plane, {"command": "recycle", "selector": {"slot": "safety/0"}})
         for t in (6, 7, 8):
@@ -389,9 +393,19 @@ def test_spend_metered_over_usd_per_hour_stops_new_spawns_and_tells_the_operator
         [budget] = [e for e in _sw_inbox(sw) if e["kind"] == "budget"]
         assert budget["spent_last_hour"] == 600 and budget["usd_per_hour"] == 500
         assert sw.plane.reports[-1]["spend"]["budget_out"] is True
+        assert sw.plane.reports[-1]["lanes"]["answers"]["tokens"] == 1_100_000
+        # agents already running cannot spend on: every meter holds model calls
+        clock["now"] = 9
+        with pytest.raises(urllib.error.HTTPError) as err:
+            _call(env)
+        assert err.value.code == 429 and len(provider.seen) == 1
+        assert meter.usd_cents("answers/0#1") == 600
         for t in range(3700, 3720, 5):       # an hour on, the rate is under again
             sw.round(t)
         assert [e for e in _slot_events(sw, "slot_spawn") if e["attempt"] == 2]
+        clock["now"] = 3800                  # the holds were not renewed: they lapsed
+        _call(env)
+        assert len(provider.seen) == 2
     finally:
         meter.close()
         provider.server.shutdown()

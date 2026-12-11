@@ -174,3 +174,20 @@ def test_host_cli_refuses_to_run_without_a_meter_key_unless_told(
     code = main(["swarm", "host", "--name", "h1", "--federation", "00" * 32, "--swarm", "bot",
                  "--dir", str(tmp_path), "--run", "true", "--operator", "11" * 32])
     assert code == 2 and "ANTHROPIC_API_KEY" in capsys.readouterr().err
+
+
+def test_meter_counts_tokens_and_a_hold_refuses_calls_until_it_lapses(meter, provider) -> None:
+    env = meter.env("answers/0#1")
+    _call(env)
+    assert meter.tokens("answers/0#1") == 1_100_000 and meter.tokens("answers/1#1") is None
+    now = {"t": 100.0}
+    meter.clock = lambda: now["t"]
+    meter.hold(130)
+    with pytest.raises(urllib.error.HTTPError) as err:
+        _call(env)
+    body = json.loads(err.value.read())
+    assert err.value.code == 429 and body["error"]["type"] == "rate_limit_error"
+    assert len(provider.seen) == 1 and meter.usd_cents("answers/0#1") == 600
+    now["t"] = 131
+    _call(env)
+    assert len(provider.seen) == 2

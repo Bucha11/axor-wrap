@@ -96,6 +96,7 @@ class ControllerService:
         self._usd: dict[str, int] = {}                  # agent -> cents so far
         self._usd_ledger: list[tuple[int, int]] = []    # (when, cents added)
         self._budget_out = False
+        self.budget_hold = 30           # seconds a hold lasts on a host's meter, renewed
         self._levels: dict[str, str] = {}               # agent -> level last reported
         # M5: who a stop reached — an agent's host confirms it ended; an agent
         # whose host says nothing stays unknown (never assumed stopped)
@@ -343,7 +344,17 @@ class ControllerService:
             self._inbox.append({"kind": "budget", "spent_total": total,
                                 "usd_total": spec.usd_total, "spent_last_hour": last_hour,
                                 "usd_per_hour": per_hour,
-                                "action": "no new spawns until spend falls under the limits"})
+                                "action": "no new spawns and no model calls until spend "
+                                          "falls under the limits"})
+        if out:
+            # every host's meter refuses model calls a while; renewed each tick,
+            # so it lapses by itself once spend falls (or a host misses one)
+            for host in spec.hosts():
+                try:
+                    self.relay.send(f"host.{host}", {"kind": "budget_hold",
+                                                     "seconds": self.budget_hold})
+                except Exception:  # noqa: BLE001 - the next tick sends it again
+                    pass
         self._budget_out = out
         return last_hour, total
 
@@ -564,12 +575,17 @@ class HostService:
                  gates: tuple[str, ...] = (), gate_key: str = "",
                  reads: ReadBook | None = None, sessions: SessionBook | None = None,
                  exfil_every: int = 10, idle_limit: int = 900,
-                 spend: Callable[[str], int | None] | None = None) -> None:
+                 spend: Callable[[str], int | None] | None = None,
+                 tokens: Callable[[str], int | None] | None = None,
+                 hold: Callable[[float], None] | None = None) -> None:
         self.relay, self.name, self.federation = relay, name, federation
         # an agent alive but writing nothing for this long is hung: stopped (0: off)
         self.idle_limit = idle_limit
         # cents each agent spent at the provider, as the host's meter priced it
         self.spend = spend
+        self.tokens = tokens                 # and the tokens its calls used
+        # the meter's hold: while the swarm's budget is out, no model calls
+        self.hold = hold
         self.trust, self.launcher = trust, launcher
         # this host's key (pinned in the spec's host_keys): it signs what its
         # agents announce — a PR, a review — with the labels it spawned them with
@@ -755,6 +771,12 @@ class HostService:
         if kind == "reputation":
             self._reputation(msg)
             return
+        if kind == "budget_hold":
+            # narrowing, like stop_agent: anyone may ask that nothing be spent
+            if self.hold is not None:
+                seconds = min(max(int(msg.get("seconds") or 0), 0), 600)
+                self.hold(now + seconds)
+            return
         if kind == "stop_agent":
             self._end(str(msg.get("agent")), str(msg.get("reason", "stopped")))
             return
@@ -854,6 +876,9 @@ class HostService:
             cents = self.spend(agent) if self.spend is not None else None
             if cents is not None:
                 beats[agent]["usd_cents"] = cents
+            used = self.tokens(agent) if self.tokens is not None else None
+            if used is not None:
+                beats[agent]["tokens"] = used
         self._steps += 1
         if self.sessions is not None and self._steps % self.exfil_every == 0:
             self._exfil()
