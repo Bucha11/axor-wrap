@@ -412,7 +412,7 @@ def agent_memory_dirs(agent: str, root: str, cwd: str = "", transcript_path: str
     return tuple(dict.fromkeys(_slash(os.path.normpath(os.path.expanduser(_slash(d)))) for d in dirs))
 
 
-def _memory_file(path: str, memory: tuple[str, ...]) -> bool:
+def memory_file(path: str, memory: tuple[str, ...]) -> bool:
     """A note in this project's auto-memory folder — not the folder itself,
     not anything but a ``.md`` file, and not through a link that leads out."""
     if not path.lower().endswith(".md"):
@@ -430,13 +430,13 @@ def _writes_outside(tool: str, args: dict, root: str, memory: tuple[str, ...] = 
         if not raw:
             return False
         path = _resolve(raw, root)
-        return not _inside(path, root) and not _temp(path) and not _memory_file(path, memory)
+        return not _inside(path, root) and not _temp(path) and not memory_file(path, memory)
     if tool == "bash":
         for target in _write_targets(args.get("command", "")):
             if target.startswith("&") or target.startswith("/dev/"):
                 continue
             path = _resolve(target, root)
-            if _memory_file(path, memory):
+            if memory_file(path, memory):
                 continue
             if path.startswith(SYSTEM_DIRS) or (not _inside(path, root) and not _temp(path)
                                                 and (target.startswith(("~", "$HOME", "/", ".."))

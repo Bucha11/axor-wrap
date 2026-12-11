@@ -1404,6 +1404,12 @@ class Sidecar:
         if not decision.allowed and _refetch_ok(decision, tool, args, trusted,
                                                 self.fetched, session.sources):
             decision = _Allowed(decision)
+        if not decision.allowed and tool == "write" and rules.memory_file(str(args.get("path") or ""), memory):
+            # a note in Claude Code's own auto-memory: its path is the agent's
+            # convention, not something outside text chose — a path the kernel
+            # saw in a tool's answer (the Edit of the note beside it) drove
+            # "built from outside text" for every next note
+            decision = _Allowed(decision)
         if not decision.allowed and enforce and once is None:
             # a command built from outside text (a web page, a tool's answer):
             # the developer may allow exactly it once, as a rule's refusal
