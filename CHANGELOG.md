@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- **A note in Claude Code's auto-memory is not "built from outside text" for its path.** Once a note's path showed in an answer that was outside text (the Edit of the note beside it, its words from a web page), every next note there "would be refused": the kernel reads a write's path as what drives it. The path of a `.md` note in this project's memory folder is the agent's convention, so the kernel's word on it is set aside; a path anywhere else outside the repository still is not.
+
 ## 0.5.30 — 2026-12-11
 
 ### Added
