@@ -183,7 +183,7 @@ def test_the_sidecar_reports_a_jobs_sessions_on_the_jobs_key(
             return lambda *a, **k: None
 
     monkeypatch.setattr(link, "PlaneLink", FakeLink)
-    car = Sidecar(str(tmp_path), enforce=True, plane_url="https://plane.test", operator_keys={})
+    car = Sidecar(str(tmp_path), enforce=True, plane_url="https://plane.test", org_root="")
     raw = {"hook_event_name": "PreToolUse", "tool_name": "Bash", "cwd": str(tmp_path),
            "tool_input": {"command": "ls"}, "tool_use_id": "t"}
     job = {"AXOR_JOB": "job-1", "AXOR_INGEST_KEY": JOB_KEY, issued.ENV_ISSUED: "AXOR_INGEST_KEY"}

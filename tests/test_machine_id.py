@@ -35,7 +35,6 @@ def _home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str) -> Path:
 
 def _connect(monkeypatch: pytest.MonkeyPatch, key: str, *, runner: bool) -> None:
     monkeypatch.setattr(connection, "check", lambda url, key: None)
-    monkeypatch.setattr(connection, "fetch_operator_keys", lambda url, key: {})
     monkeypatch.setattr(connection, "is_runner", lambda url, key: runner)
     monkeypatch.setattr(cli, "_install_hooks", lambda: None)
     monkeypatch.setattr(cli, "_offer_pairing", lambda: None)

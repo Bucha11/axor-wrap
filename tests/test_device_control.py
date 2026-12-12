@@ -38,10 +38,10 @@ def _dirs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def _car() -> Sidecar:
-    # pinned operator keys: the signed posture, where a plane's unsigned allow is ignored
+    # a pinned org root: the signed posture, where a plane's unsigned allow is ignored
     link = _Link()
     return Sidecar("/repo", enforce=True, link_factory=lambda n: link,
-                   operator_keys={"op_ui": "00" * 32})
+                   org_root="sha256:" + "00" * 32)
 
 
 def _phone(rights: str = "control") -> Phone:

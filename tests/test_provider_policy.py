@@ -62,25 +62,16 @@ def test_everything_is_allowed_until_an_admin_turns_it_off() -> None:
         "Anthropic is turned off by your team's policy"
 
 
-def test_with_operator_keys_a_provider_turned_off_stays_off_until_signed() -> None:
-    from axor_core.kernel.jcs import canonicalize
-    from cryptography.hazmat.primitives import serialization
-    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
-
-    key = Ed25519PrivateKey.from_private_bytes(b"\x07" * 32)
-    keys = {"op": key.public_key().public_bytes(serialization.Encoding.Raw,
-                                                serialization.PublicFormat.Raw).hex()}
-    doc = {"kind": "coding_policy", "org": "o", "seq": 2, "rules": None, "skills_team": [],
-           "providers": {"off": ["deepseek"], "regions_off": []}}
-    sig = key.sign(canonicalize(doc)).hex()
-    statement = {"payload": doc, "operator": "op", "sig": sig}
+def test_with_a_pinned_root_a_provider_turned_off_stays_off_until_signed(org) -> None:
+    answer = org.plane_policy({"rules": None, "skills_team": [],
+                               "providers": {"off": ["deepseek"], "regions_off": []}},
+                              providers={"off": [], "regions_off": ["cn"]})
     # the plane turned DeepSeek back on, unsigned: still off here
-    out, seq, ok = signed.trusted_policy(keys, {"providers": {"off": [], "regions_off": ["cn"]},
-                                                "signed": statement}, 0)
-    assert ok and seq == 2
+    out, ok = signed.trusted_policy(org.trust(), answer)
+    assert ok
     assert out["providers"] == {"off": ["deepseek"], "regions_off": ["cn"]}
     # nothing signed: what narrows is taken as it is
-    out, _, ok = signed.trusted_policy(keys, CN_OFF, 0)
+    out, ok = signed.trusted_policy(org.trust(), {**CN_OFF, "org": org.bundle()})
     assert not ok and out["providers"] == CN_OFF["providers"]
 
 

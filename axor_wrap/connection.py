@@ -51,8 +51,8 @@ def ingest_key() -> str | None:
 
 
 def saved_key(url: str) -> str | None:
-    """The key saved for this same plane: reconnecting without --key (to add
-    operator keys) keeps it."""
+    """The key saved for this same plane: reconnecting without --key (to pin
+    the org root) keeps it."""
     old = load()
     return str(old.get("key") or "") or None if old.get("url") == url.rstrip("/") else None
 
@@ -63,19 +63,23 @@ def repo() -> str | None:
     return str(load().get("repo") or "") or None
 
 
-def save(url: str, key: str | None, *, operator_keys: dict[str, str] | None = None,
-         repo: str | None = None) -> Path:
-    """Keep the plane, its key and — when given — the operators' public keys
+def save(url: str, key: str | None, *, org_root: str | None = None,
+         policy_namespace: str | None = None, repo: str | None = None) -> Path:
+    """Keep the plane, its key and — when given — the pinned org root
     (axor_wrap.agents.signed) and the repository connect ran in. Reconnecting
-    to the same plane without them keeps what was saved: a key is taken away
+    to the same plane without them keeps what was saved: a root is unpinned
     only by disconnecting."""
     p = path()
     p.parent.mkdir(parents=True, exist_ok=True)
     old = load()
-    keep = old.get("operator_keys") if old.get("url") == url.rstrip("/") else None
+    keep = old.get("org_root") if old.get("url") == url.rstrip("/") else None
     data: dict = {"url": url.rstrip("/"), "key": key or saved_key(url) or ""}
-    if operator_keys or keep:
-        data["operator_keys"] = operator_keys or keep
+    if org_root or keep:
+        data["org_root"] = org_root or keep
+    ns = policy_namespace or (old.get("policy_namespace")
+                              if old.get("url") == url.rstrip("/") else None)
+    if ns:
+        data["policy_namespace"] = ns
     if repo or old.get("repo"):
         data["repo"] = repo or old["repo"]
     tmp = p.with_suffix(".tmp")
@@ -114,39 +118,6 @@ def check(url: str, key: str | None, *, timeout: float = 10.0) -> None:
         raise ConnectError(f"the plane answered {exc.code} — is {url} a Control Plane?") from exc
     except (urllib.error.URLError, OSError, ValueError) as exc:
         raise ConnectError(f"cannot reach {url}: {getattr(exc, 'reason', exc)}") from exc
-
-
-def fetch_operator_keys(url: str, key: str | None, *, timeout: float = 10.0) -> dict[str, str]:
-    """The operators' public keys the plane lists (GET /v1/coding/operator-keys)
-    — what its Connect page used to paste into ``--operator-key``. Trust on
-    first use: the fingerprint connect prints can be compared with the one an
-    admin shared. Raises ConnectError with the reason."""
-    req = urllib.request.Request(f"{url.rstrip('/')}/v1/coding/operator-keys")
-    if key:
-        req.add_header("Authorization", f"Bearer {key}")
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:  # noqa: S310 - the user's own plane
-            keys = json.loads(resp.read()).get("keys")
-    except urllib.error.HTTPError as exc:
-        if exc.code in (401, 403):
-            raise ConnectError("the plane does not show this key its operator keys "
-                               "(it needs the read scope)") from exc
-        raise ConnectError(f"the plane answered {exc.code} for its operator keys") from exc
-    except (urllib.error.URLError, OSError, ValueError, AttributeError) as exc:
-        raise ConnectError(f"cannot read the plane's operator keys: "
-                           f"{getattr(exc, 'reason', exc)}") from exc
-    if not isinstance(keys, dict):
-        raise ConnectError("the plane's answer has no operator keys")
-    out: dict[str, str] = {}
-    for op, hexkey in keys.items():
-        try:
-            ok = bool(op) and len(bytes.fromhex(str(hexkey))) == 32
-        except ValueError:
-            ok = False
-        if not ok:
-            raise ConnectError(f"the plane lists a malformed operator key for {op!r}")
-        out[str(op)] = str(hexkey).lower()
-    return out
 
 
 def is_runner(url: str, key: str | None, *, timeout: float = 10.0) -> bool:

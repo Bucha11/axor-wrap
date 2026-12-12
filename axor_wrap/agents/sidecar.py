@@ -381,7 +381,7 @@ class Sidecar:
         enforce: bool | None = None,
         plane_url: str | None = None,
         link_factory: Callable[[str], Any] | None = None,
-        operator_keys: dict[str, str] | None = None,
+        org_root: str | None = None,
     ) -> None:
         from axor_core.taint.engine import TaintEngine
 
@@ -403,21 +403,18 @@ class Sidecar:
             plane_url = connection.plane_url()
         self.plane_url = plane_url
         self._link_factory = link_factory
-        # operator public keys from LOCAL config (axor_wrap.agents.signed): with
-        # them, what widens must be signed and unsigned context is outside text
-        # the keys this machine's own config names: trust is worked out from
-        # them on every policy fetch (signed.apply_operators)
-        self._root_keys = signed.operator_keys() if operator_keys is None \
-            else dict(operator_keys)
+        # the org root this machine pinned (axor_wrap.agents.signed, plan O1):
+        # with one, what widens needs a chain to it and unsigned context is
+        # outside text; "" is the open posture
+        pinned = signed.org_root() if org_root is None else org_root
+        self.org = signed.OrgTrust(pinned, policy_namespace=signed.policy_namespace()) \
+            if pinned else None
         # ONE dict, shared with every session's plane link: their commands
-        # verify against the keyset as it now stands
-        self.operator_keys: dict[str, str] = dict(self._root_keys)
-        # the newest signed policy seen: an older one is never taken again
-        self._policy_seq = 0
-        # once in the signed posture, always: revoking every key leaves a
-        # sidecar that trusts nobody, never one that trusts the plane
-        self.signed_posture = bool(self._root_keys)
-        self._revoked_operators: set[str] = set()
+        # verify against the operator certificates as they now stand
+        self.operator_keys: dict[str, str] = self.org.operator_keys() if self.org else {}
+        # pinned, always signed: every operator revoked leaves a sidecar that
+        # trusts nobody, never one that trusts the plane
+        self.signed_posture = self.org is not None
         # ONE ledger for every agent in the workspace: a value one agent fetched
         # is the same value in another's call. What a session's MODEL was shown
         # (the context root, its trusted values, its outstanding secrets) is its
@@ -664,15 +661,12 @@ class Sidecar:
         if isinstance(answer, dict):
             policy = answer
             if self.signed_posture:
-                from axor_wrap.agents.signed import apply_operators, trusted_policy
+                from axor_wrap.agents.signed import trusted_policy
 
-                trusted = apply_operators(self._root_keys, answer.get("operators"),
-                                          self._revoked_operators)
+                policy, _ = trusted_policy(self.org, answer)
+                trusted = self.org.operator_keys()
                 self.operator_keys.clear()
                 self.operator_keys.update(trusted)
-
-                policy, self._policy_seq, _ = trusted_policy(
-                    self.operator_keys, answer, self._policy_seq)
         self._coding_policy = (time.time(), policy)
         return policy, True
 

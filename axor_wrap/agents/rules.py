@@ -946,7 +946,7 @@ def _launched(words: list[str]) -> list[str]:
                 words = words[2:] if words[0] in ("-u", "-g", "-n", "-I", "-L", "-P", "-d",
                                                   "-E", "-s") else words[1:]
         elif head in ("npx", "bunx", "pnpx"):
-            words = [w for w in words[1:]]
+            words = words[1:]
             while words and words[0].startswith("-"):
                 words = words[1:]
         elif head in _RUNNERS and _RUNNERS[head] in words[1:3]:

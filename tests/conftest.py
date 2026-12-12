@@ -14,6 +14,28 @@ def _isolated_connection(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Non
 
 
 @pytest.fixture(autouse=True)
+def _isolated_org_state(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """No test reads or writes the real machine's org trust state, nor
+    takes a pinned root from the environment."""
+    import hashlib
+
+    monkeypatch.delenv("AXOR_ORG_ROOT", raising=False)
+    monkeypatch.setattr(
+        "axor_wrap.agents.signed._state_path",
+        lambda pinned: tmp_path / ".axor" / "org" /
+        f"{hashlib.sha256(pinned.encode()).hexdigest()[:16]}.json")
+
+
+@pytest.fixture
+def org():
+    """A small org with a pinned root (tests/org_kit.py)."""
+    pytest.importorskip("cryptography")
+    from tests.org_kit import OrgKit
+
+    return OrgKit()
+
+
+@pytest.fixture(autouse=True)
 def _isolated_machine_id(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """No test reads or writes the real machine's kept id."""
     from axor_wrap import machine
