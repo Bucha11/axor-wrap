@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- **The daemon gates Claude Code's MCP servers itself**, once a minute: after an update, or for a server added after `connect`, nothing more to run.
+
 ## 0.5.32 — 2026-12-12
 
 ### Added
