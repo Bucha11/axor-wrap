@@ -69,6 +69,13 @@ SECRET_ENV = re.compile(
     r"|\bgh\s+auth\s+token\b|\bgh\s+auth\s+status\b[^\n|;]*(?:\s-t\b|--show-token)"
     # a process's environment, read from /proc
     rf"|{PROC_ENVIRON.pattern}"
+    # ...or printed by ps (`ps eww`, `ps auxe`, `ps -E`): every same-user
+    # process's, a sibling node's token among them (plan G6)
+    r"|\bps\s+(?:-\S*\s+)*(?:[a-zA-Z]*e[a-zA-Z]*|-E)(?:\s|$)"
+    # the hook channel itself, from a tool: a hook run by hand, or the
+    # sidecar's socket dialled, speaks with the run's token (plan G6)
+    r"|\baxor[-_]wrap(?:\.cli)?\s+hook\b|\bnc\s+(?:-\S+\s+)*-\S*U|\bsocat\b[^\n]*UNIX"
+    r"|axor-[\w.-]+/[0-9a-f]{16}\.sock"
     # a here-string or an unquoted here-document that holds a secret variable
     rf"|<<<\s*[\"']?\$\{{?{_SECRET_NAME}"
     rf"|<<-?\s*[A-Za-z_]\w*[^\n]*\n(?:.*\n)*?.*\$\{{?{_SECRET_NAME}"
@@ -820,6 +827,240 @@ def check_call(tool: str, args: dict, root: str, allow: set[str] | frozenset[str
                 return RULES[rule_id]
         except Exception:  # noqa: BLE001 - a rule that cannot parse a call never breaks it
             continue
+    return None
+
+
+# ── protected paths (plan E2) ───────────────────────────────────────────────
+
+_PYTHON = re.compile(r"(?:python|pypy)[0-9.]*|py")
+# an interpreter's flag letters that run code given on the line
+_CODE_FLAGS = {"perl": "eE", "ruby": "e", "node": "ep", "deno": "", "bun": "e", "php": "rB",
+               "tsx": "ep", "ts-node": "ep"}
+_RUN_ANY = object()      # a command that can write any file: refused outright
+
+
+def _redirect_targets(command: str) -> list[str]:
+    """Every file a shell line redirects into: ``>``, ``>>``, ``>|``, ``&>``,
+    ``2>``; quotes inside a name dropped (``t""ests`` is ``tests``)."""
+    out = []
+    for m in re.finditer(r"(?<![<>])>{1,2}\|?\s*([^\s;&|<>()]+)", command):
+        target = m.group(1)
+        if not target.startswith("&"):          # 2>&1 duplicates, writes nothing
+            out.append(re.sub(r"[\"']", "", target))
+    return out
+
+
+_HEREDOC = re.compile(r"<<-?\s*(['\"]?)(\w+)\1")
+
+
+def _shell_lines(command: str) -> list[str]:
+    """A shell line split at its unquoted newlines, heredoc bodies dropped (a
+    commit message or a PR body is text, not commands; an interpreter that
+    reads one is caught as reading stdin)."""
+    lines, cur, quote, i = [], [], "", 0
+    while i < len(command):
+        c = command[i]
+        if quote:
+            if c == "\\" and quote == '"' and i + 1 < len(command):
+                cur.append(command[i:i + 2])
+                i += 2
+                continue
+            if c == quote:
+                quote = ""
+        elif c in "'\"":
+            quote = c
+        elif c == "\n":
+            lines.append("".join(cur))
+            cur = []
+            i += 1
+            continue
+        cur.append(c)
+        i += 1
+    lines.append("".join(cur))
+    out, end = [], None
+    for line in lines:
+        if end is not None:
+            if line.strip() == end:
+                end = None
+            continue
+        out.append(line)
+        m = _HEREDOC.search(line)
+        if m and line.count("'") % 2 == 0 and line.count('"') % 2 == 0:
+            end = m.group(2)
+    return out
+
+
+def _code_on_line(head: str, words: list[str]) -> bool:
+    """An interpreter told to run code from its command line or its stdin.
+    Only the interpreter's own flags are read: they end at ``-m <module>`` or
+    at the script, whose own flags (pytest's ``-c``) are not its."""
+    flags = "c" if _PYTHON.fullmatch(head) else _CODE_FLAGS.get(head)
+    if flags is None:
+        return False
+    rest = words[1:]
+    if rest and set(rest) <= {"-V", "--version", "-h", "--help", "-VV"}:
+        return False
+    i = 0
+    while i < len(rest):
+        w = rest[i]
+        if w == "-":
+            return True                          # its code comes on stdin
+        if w in ("-m", "--"):
+            return False                         # a module, or a script, runs
+        if w in ("--eval", "--print", "--command"):
+            return True
+        if w.startswith("--"):
+            i += 1
+            continue
+        if not w.startswith("-"):
+            return False                         # the script
+        if set(w[1:]) & set(flags):
+            return True
+        # python's flags that take a value: -W ignore, -X dev
+        if w in ("-W", "-X") and i + 1 < len(rest):
+            i += 1
+        i += 1
+    return True                                  # no script: stdin
+
+
+_RUNNERS = {"uv": "run", "poetry": "run", "pipx": "run", "pdm": "run", "hatch": "run",
+            "rye": "run", "pipenv": "run", "npm": "exec", "pnpm": "exec", "yarn": "exec"}
+
+
+def _launched(words: list[str]) -> list[str]:
+    """The command a launcher runs: ``env A=1 cmd``, ``sudo cmd``, ``xargs
+    cmd``, ``uv run cmd``, ``npx cmd`` — and the wrappers _unwrap knows."""
+    for _ in range(8):
+        words = _unwrap(words)
+        if not words:
+            return words
+        head = words[0].rsplit("/", 1)[-1]
+        if head == "env":
+            words = words[1:]
+            while words and (words[0].startswith("-") or
+                             ("=" in words[0] and not words[0].startswith("="))):
+                words = words[2:] if words[0] in ("-u", "-C", "--unset", "--chdir") else words[1:]
+        elif head in ("sudo", "doas", "xargs"):
+            words = words[1:]
+            while words and words[0].startswith("-"):
+                words = words[2:] if words[0] in ("-u", "-g", "-n", "-I", "-L", "-P", "-d",
+                                                  "-E", "-s") else words[1:]
+        elif head in ("npx", "bunx", "pnpx"):
+            words = [w for w in words[1:]]
+            while words and words[0].startswith("-"):
+                words = words[1:]
+        elif head in _RUNNERS and _RUNNERS[head] in words[1:3]:
+            words = words[words.index(_RUNNERS[head], 1) + 1:]
+            while words and words[0].startswith("-"):
+                words = words[2:] if words[0] in ("--with", "--python", "-p", "--package",
+                                                  "--from") else words[1:]
+        else:
+            return words
+    return words
+
+
+def _protected_words(command: str, depth: int = 0) -> list:
+    """What a shell line writes, for protected paths: paths, plus _RUN_ANY for
+    a command that can write anything (an interpreter's one-liner or stdin, a
+    shell reading its script from stdin, eval, a patch)."""
+    if depth > 4:
+        return [_RUN_ANY]
+    # as the shell quotes it, and line by line (shlex reads a newline as a
+    # space: every line after the first would be the first's arguments)
+    lines = _shell_lines(command)
+    # a multi-line quoted string is a message's text (`-m "$(cat <<'EOF' …)"`):
+    # nothing in it is a redirection or a command
+    plain = [re.sub(r"'[^']*\n[^']*'|\"(?:\\.|[^\"\\])*\n(?:\\.|[^\"\\])*\"", "''", line)
+             for line in lines]
+    found: list = [p for line in plain for p in _redirect_targets(line) + _write_targets(line)]
+    commands = [w for line in lines for w in (_commands(line) or _chunks(line))]
+    for words in commands:
+        words = _launched([w for w in words if w])
+        if not words:
+            continue
+        head = words[0].rsplit("/", 1)[-1]
+        rest = words[1:]
+        args = [w for w in rest if not w.startswith("-")]
+        if head in _SHELLS:
+            inner = _inner_script(head, words)
+            if inner is not None:
+                found += _protected_words(inner, depth + 1)
+                # Codex's argv form arrives joined: `bash -lc rm tests/x.py`
+                if inner in words:
+                    found += _protected_words(" ".join(words[words.index(inner):]), depth + 1)
+            elif not args:
+                found.append(_RUN_ANY)           # `| sh`, `bash <<EOF`, `bash -s`
+        elif head == "eval" or _code_on_line(head, words):
+            found.append(_RUN_ANY)
+        elif head == "sed" and any(w == "-i" or w.startswith(("-i", "--in-place")) for w in rest):
+            scripted = any(w in ("-e", "-f") or w.startswith(("-e", "-f", "--expression",
+                                                              "--file")) for w in rest)
+            found += args if scripted else args[1:]
+        elif head in ("rm", "unlink", "truncate", "shred", "touch", "chmod", "rmdir"):
+            found += args
+        elif head in ("cp", "mv", "ln", "install", "rsync") and len(args) >= 2:
+            found.append(args[-1])
+            if head == "mv":
+                found += args[:-1]               # what is moved is gone from its place
+        elif head == "git" and args[:1] and args[0] in ("checkout", "restore", "rm", "mv"):
+            # every argument that could be a path: a ref is checked too, harmlessly
+            found += rest[rest.index("--") + 1:] if "--" in rest else args[1:]
+        elif head == "patch" or (head == "git" and args[:1] == ["apply"]):
+            found.append(_RUN_ANY)
+    return found
+
+
+def is_protected(path: str, protected: tuple[str, ...], root: str, cwd: str = "") -> str | None:
+    """The protected entry a written ``path`` falls under, or None. ``path`` is
+    read from ``cwd`` (the agent's folder, which a ``cd`` moves), entries from
+    ``root`` (the top of the repository): a bare entry (``tests``,
+    ``conftest.py``) is any component of the path below the root; one with a
+    slash is a path from the root."""
+    full = _resolve(path, cwd or root)
+    top = _slash(os.path.normpath(root))
+    if not _inside(full, top):
+        return None
+    rel = os.path.relpath(full, top).replace("\\", "/")
+    parts = rel.split("/")
+    for entry in protected:
+        spec = entry.strip("/")
+        if "/" in spec:
+            if rel == spec or rel.startswith(spec + "/"):
+                return entry
+        elif spec in parts:
+            return entry
+    return None
+
+
+def protected_write(tool: str, args: dict, protected: tuple[str, ...], root: str,
+                    cwd: str = "") -> str | None:
+    """Why this canonical call may not run with ``protected`` paths, or None."""
+    if not protected:
+        return None
+    cwd = cwd or root
+    if tool == "write":
+        paths = [args.get("path", "")] + str(args.get("paths", "")).split("\n")
+    elif tool == "bash":
+        command = args.get("command", "")
+        found = _protected_words(command)
+        if _RUN_ANY in found:
+            return ("this line runs code that can write any file (an interpreter's one-liner "
+                    "or stdin, a nested shell reading stdin, eval, a patch), and this node "
+                    f"may not write {', '.join(protected)}: write the code to a file and run "
+                    "it, or edit files with the editing tools")
+        paths = [p for p in found if isinstance(p, str)]
+        # `cd tests && rm x.py`: a relative target is also read from every
+        # folder the line changes into
+        dirs = [w[1] for line in _shell_lines(command) for w in (_commands(line) or _chunks(line))
+                if w and w[0] in ("cd", "pushd") and len(w) > 1]
+        paths += [os.path.join(d, p) for d in dirs for p in paths if not os.path.isabs(p)]
+    else:
+        return None
+    for path in filter(None, paths):
+        hit = is_protected(path, protected, root, cwd)
+        if hit is not None:
+            return (f"{path} is protected ({hit}): it is what this node's work is checked "
+                    "by, so it is out of the node's reach — change the code, not the check")
     return None
 
 

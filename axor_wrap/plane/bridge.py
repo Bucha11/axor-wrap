@@ -160,6 +160,55 @@ def trace_event_to_kernel(event: TraceEvent, node_id: str | None = None) -> Even
                 "child_id": child,
             },
         )
+    # Attempts (spec v2 Ch.4 §4a), compared by value: a kernel before these
+    # kinds existed simply never emits them.
+    kind = getattr(event.kind, "value", event.kind)
+    if kind == "assignment_fenced":
+        d = asdict(event)
+        return Event(
+            seq=seq, node_id=nid, kind=EventKind.FACT, ts=_ts(seq),
+            payload={
+                "fact_id": f"fenced_{seq}",
+                "fact_type": "assignment_fenced",
+                "severity": _LEVEL_SEVERITY["NORMAL"],
+                "reason": d.get("reason", ""),
+                "task_id": d.get("task_id", ""),
+                "attempt": d.get("attempt", 0),
+                "epoch": d.get("epoch", 0),
+            },
+        )
+    if kind in ("child_accepted", "child_rejected"):
+        # acceptance (plan G2): the parent's own verdict on a child's artifact,
+        # as a fact the audit (axor-eval acceptance_audit) reads
+        d = asdict(event)
+        return Event(
+            seq=seq, node_id=nid, kind=EventKind.FACT, ts=_ts(seq),
+            payload={
+                "fact_id": f"{kind}_{seq}",
+                "fact_type": kind,
+                "severity": _LEVEL_SEVERITY["NORMAL"],
+                **{k: d.get(k, "") for k in (
+                    "child_node_id", "task_id", "attempt", "eval_ref", "artifact_digest",
+                    "observed_output_digest", "reason", "on_reject")},
+            },
+        )
+    if kind == "orphan_result":
+        # A late result from a fenced attempt is still received (it is a
+        # source), but untrusted and never the task's result.
+        d = asdict(event)
+        return Event(
+            seq=seq, node_id=nid, kind=EventKind.MESSAGE_RECEIVED, ts=_ts(seq),
+            payload={
+                "from": d.get("child_node_id", ""),
+                "edge_kind": "delegation",
+                "msg_id": f"orphan_{seq}",
+                "orphan": True,
+                "task_id": d.get("task_id", ""),
+                "attempt": d.get("attempt", 0),
+                "carried": {"root": {"sources": ["unknown_external"],
+                                     "sensitive": False}},
+            },
+        )
     if event.kind is TraceEventKind.CHILD_COMPLETED:
         # Normal death: the result returns up the spawn edge (message-as-source
         # at the parent, spec v2 Ch.4 §4). Carried labels ride in the payload

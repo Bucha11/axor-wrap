@@ -59,6 +59,13 @@ class HookEvent:
     tree_run: str = ""
     role: str = ""
     access: str = ""            # "read" = a read-only node of a tree
+    # paths this node may not write (AXOR_PROTECTED_PATHS, plan E2): the eval
+    # its work is judged by, and the repository's own machinery
+    protected: tuple[str, ...] = ()
+    protected_root: str = ""    # the repository top they are read from
+    # the run's own token (AXOR_NODE_TOKEN, plan G6): what makes an event
+    # claiming a node that node's. Checked by the sidecar, never recorded.
+    node_token: str = field(default="", repr=False)
     hook: str = ""              # the agent's own event name (PostToolUseFailure, …)
     # Claude Code: the event fired inside a subagent (its Agent tool) — which
     # one, and its type ("Explore", "general-purpose", a custom agent's name)
@@ -124,6 +131,9 @@ def parse_event(agent: str, raw: str | dict, env: dict | None = None) -> HookEve
         tree_run=env.get("AXOR_TREE_RUN", ""),
         role=env.get("AXOR_ROLE", ""),
         access=env.get("AXOR_ACCESS", ""),
+        protected=tuple(p for p in env.get("AXOR_PROTECTED_PATHS", "").split("\n") if p),
+        protected_root=env.get("AXOR_PROTECTED_ROOT", ""),
+        node_token=env.get("AXOR_NODE_TOKEN", ""),
         hook=str(data.get("hook_event_name") or ""),
         subagent_id=str(data.get("agent_id") or ""),
         subagent_type=str(data.get("agent_type") or "") if data.get("agent_id") else "",

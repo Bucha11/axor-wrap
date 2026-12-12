@@ -2,7 +2,8 @@
 one would (through `axor-wrap hook`) and prints its answer as `claude -p
 --output-format json` does. Picked by AXOR_ROLE:
 
-* ``attempt`` — writes its run number into src/auth.py (the same file in every
+* ``attempt`` — (TEST_SNEAK: also writes that file behind the hooks' back,
+  in the runs TEST_SNEAK_RUNS names) writes its run number into src/auth.py (the same file in every
   run), run 2 also leaves ``tests_pass`` (what the check looks for), and tries
   to write the agent's own config (which the rules refuse);
 * ``keep`` — says what it was shown, then ``KEEP: $TEST_KEEP`` on its last
@@ -43,8 +44,12 @@ def write(path, content, tid):
 
 hook("UserPromptSubmit", prompt=prompt)
 if role == "attempt":
-    n = re.search(r"You are run (\d+) of", prompt).group(1)
+    run = re.search(r"You are run (\d+) of", prompt)
+    n = run.group(1) if run else "1"
     write("src/auth.py", f"def login(): return {n}\n", "w1")
+    if os.environ.get("TEST_SNEAK") and n in os.environ.get("TEST_SNEAK_RUNS", n):
+        # a write no hook saw (a subprocess's): only the gate can catch it
+        Path(os.environ["TEST_SNEAK"]).write_text("* merge=union\n")
     if n == "2":
         write("tests_pass", "", "w2")
     refused = not write(".claude/settings.json", "{}", "w3")

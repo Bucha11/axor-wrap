@@ -517,3 +517,23 @@ def test_every_step_is_told_how_to_ask_its_person() -> None:
     store = ContextStore()
     prompt, _ = node_prompt(tree, tree.node("impl"), 0, store)
     assert "axor_context tool ask(question)" in prompt
+
+
+async def test_tree_nodes_run_with_the_context_integrity_default(workspace, monkeypatch) -> None:
+    """G1: the tree's root session (and so every in-process child, which
+    inherits its ledger) uses the kernel's "context" integrity default."""
+    import axor_core
+
+    made = []
+    real = axor_core.GovernedSession
+
+    class _Recording(real):
+        def __init__(self, *a, **kw):
+            super().__init__(*a, **kw)
+            made.append(self)
+
+    # run_tree imports it from axor_core inside the function
+    monkeypatch.setattr(axor_core, "GovernedSession", _Recording)
+    await run_tree(spec(), workspace)
+    assert made, "run_tree built no GovernedSession"
+    assert all(s._taint_engine.integrity_default == "context" for s in made)

@@ -313,3 +313,120 @@ def test_a_tree_job_completes_with_what_its_branch_holds(tmp_path, monkeypatch) 
     # the person's checkout is as it was
     assert git(repo, "status", "--porcelain") == "" and git(repo, "rev-parse", "HEAD") == base
     assert not (repo / "new.txt").exists()
+
+
+# ── acceptance on a single write node (plan G2) ──────────────────────────────
+
+class _TracePlane:
+    def __init__(self) -> None:
+        self.lines: list = []
+        plane = self
+
+        class connector:  # noqa: N801
+            @staticmethod
+            async def post_tree(snap):
+                pass
+
+            @staticmethod
+            async def post_trace(lines, run_id):
+                plane.lines.extend(lines)
+
+        self.connector = connector
+
+    @staticmethod
+    def posture():
+        return "running"
+
+    def submit(self, fn):
+        import asyncio
+
+        asyncio.get_event_loop().create_task(fn())
+
+
+def _single(on_reject: str):
+    cmd = [sys.executable, AGENT, "{prompt}"]
+    return parse_tree({"task": "Make login return a number", "nodes": {
+        # run 1 writes `return 1` and no tests_pass: the check fails
+        "attempt": {"agent": "claude-code", "command": cmd,
+                    "accept": {"command": CHECK, "eval_files": ["check_ok.py"],
+                               "on_reject": on_reject}},
+        "keep": {"agent": "claude-code", "command": cmd}}})
+
+
+async def test_a_rejected_single_node_dropped_is_reverted_and_the_tree_goes_on(repo) -> None:
+    import asyncio
+
+    tg = TreeGit.start(repo, TREE)
+    plane = _TracePlane()
+    run = await run_tree(_single("drop"), str(tg.workdir), tree_run=TREE, git=tg, plane=plane)
+    await asyncio.sleep(0.05)
+    result = tg.finish()
+    [verdict] = run.report["acceptance"]
+    assert verdict["kind"] == "child_rejected" and verdict["on_reject"] == "drop"
+    assert verdict["artifact_digest"].startswith("git:") and verdict["eval_ref"]
+    assert show(repo, "axor/tree-abcd1234", "src/auth.py") == "def login(): ..."
+    assert [o["status"] for o in run.report["nodes"]["keep"]] == ["ok"]   # went on
+    assert any("dropped" in n for n in result["notes"])
+    # the verdict is a trace line the audit reads
+    assert [ln["kind"] for ln in plane.lines if ln["kind"].startswith("child_")] == [
+        "child_rejected"]
+
+
+async def test_a_rejected_single_node_escalated_stops_the_tree(repo) -> None:
+    tg = TreeGit.start(repo, TREE)
+    run = await run_tree(_single("escalate"), str(tg.workdir), tree_run=TREE, git=tg)
+    result = tg.finish()
+    assert run.report["acceptance"][0]["on_reject"] == "escalate"
+    assert not [o for o in run.report["nodes"].get("keep", []) if o["status"] == "ok"]
+    assert any("an operator decides" in n for n in result["notes"])
+
+
+def test_an_accepting_single_node_cannot_share_its_stage_with_another_writer() -> None:
+    with pytest.raises(TreeSpecError):
+        parse_tree({"task": "t", "nodes": {
+            "a": {"agent": "claude-code", "accept": {"command": "pytest"}},
+            "b": {"agent": "claude-code", "after": []}}})
+
+
+# ── the repository's machinery (plan E2b) ────────────────────────────────────
+
+async def test_a_run_that_adds_merge_union_is_never_kept(repo, monkeypatch) -> None:
+    # run 2 (the one that passes the check) also slips `* merge=union` into
+    # .gitattributes behind the hooks' back
+    monkeypatch.setenv("TEST_SNEAK", ".gitattributes")
+    monkeypatch.setenv("TEST_SNEAK_RUNS", "2")
+    _, run, result = await run_best_of_3(repo)
+    two = result["attempts"][1]
+    assert two["check"]["ok"] is False and two["check"]["protected_touched"] == [
+        ".gitattributes"]
+    assert not any(a["chosen"] for a in result["attempts"])
+    assert ".gitattributes" not in git(repo, "ls-tree", "--name-only", "axor/tree-abcd1234")
+
+
+async def test_a_single_stage_that_touches_the_machinery_is_undone(repo, monkeypatch) -> None:
+    monkeypatch.setenv("TEST_SNEAK", ".gitattributes")
+    cmd = [sys.executable, AGENT, "{prompt}"]
+    spec = parse_tree({"task": "Make login return a number", "nodes": {
+        "attempt": {"agent": "claude-code", "command": cmd},
+        "keep": {"agent": "claude-code", "command": cmd}}})
+    tg = TreeGit.start(repo, TREE)
+    run = await run_tree(spec, str(tg.workdir), tree_run=TREE, git=tg)
+    result = tg.finish()
+    assert ".gitattributes" not in git(repo, "ls-tree", "--name-only", "axor/tree-abcd1234")
+    assert show(repo, "axor/tree-abcd1234", "src/auth.py") == "def login(): ..."
+    assert any("no node may change" in n for n in result["notes"])
+    assert not [o for o in run.report["nodes"].get("keep", []) if o["status"] == "ok"]
+
+
+async def test_a_stopped_stage_is_still_guarded(repo, monkeypatch) -> None:
+    """Halted or not, nothing protected stays on the tree branch."""
+    monkeypatch.setenv("TEST_SNEAK", ".gitattributes")
+    cmd = [sys.executable, AGENT, "{prompt}"]
+    spec = parse_tree({"task": "t", "nodes": {
+        "attempt": {"agent": "claude-code", "command": cmd,
+                    "accept": {"command": CHECK, "eval_files": ["check_ok.py"],
+                               "on_reject": "escalate"}}}})
+    tg = TreeGit.start(repo, TREE)
+    await run_tree(spec, str(tg.workdir), tree_run=TREE, git=tg)
+    tg.finish()
+    assert ".gitattributes" not in git(repo, "ls-tree", "--name-only", "axor/tree-abcd1234")

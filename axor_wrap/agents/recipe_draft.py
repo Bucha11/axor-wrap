@@ -101,6 +101,10 @@ def draft_recipe(text: str, *, agent: str = "claude-code") -> dict[str, Any]:
     """Ask the agent for a recipe described by ``text``; what read_draft
     makes of its answer, and the answer itself."""
     from axor_wrap.agents import client
+    from axor_wrap.agents.contract import refusal
+
+    if (why := refusal(agent)) is not None:      # plan R1: only a governed runtime
+        raise ValueError(why)
     from axor_wrap.agents.runners import (
         QWEN_DEFAULTS_ENV,
         default_argv,
@@ -114,6 +118,7 @@ def draft_recipe(text: str, *, agent: str = "claude-code") -> dict[str, Any]:
     env.update({"AXOR_NODE_ID": f"recipe-draft.{agent}.{uuid.uuid4().hex[:8]}",
                 "AXOR_ROLE": "recipe-draft"})
     client.ensure_sidecar(client.workspace_root(str(work)))
+    client.issue_node(client.workspace_root(str(work)), env["AXOR_NODE_ID"], env)
     fd, last = tempfile.mkstemp(prefix="axor-last-", suffix=".txt")
     os.close(fd)
     settings = write_qwen_settings(env) if agent == "qwen-code" else ""

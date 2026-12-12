@@ -76,8 +76,13 @@ def canonical(agent: str, tool: str, args: dict) -> tuple[str, dict]:
         return "bash", {"command": str(cmd)}
     if low == "apply_patch":
         patch = str(args.get("command") or args.get("input") or args.get("patch") or "")
-        files = _PATCH_FILE.findall(patch)
-        return "write", {"path": files[0] if files else "", "content": patch}
+        files = [f.strip() for f in _PATCH_FILE.findall(patch)]
+        # every file it touches: a gate that reads one path reads the first,
+        # one that reads them all (protected paths, plan E2) gets them all
+        out = {"path": files[0] if files else "", "content": patch}
+        if len(files) > 1:
+            out["paths"] = "\n".join(files)
+        return "write", out
     if low in ("write", "edit", "multiedit", "notebookedit", "write_file", "notebook_edit"):
         content = args.get("content") or args.get("new_string") or args.get("new_source") or ""
         if not content and isinstance(args.get("edits"), list):

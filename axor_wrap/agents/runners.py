@@ -47,6 +47,18 @@ _QWEN_DEFAULTS = {"linux": "/etc/qwen-code/system-defaults.json",
                   "win32": "C:\\ProgramData\\qwen-code\\system-defaults.json"}
 
 
+def _toplevel(cwd: str) -> str:
+    """The top of the git repository ``cwd`` is in; ``cwd`` when none."""
+    import subprocess
+
+    try:
+        out = subprocess.run(["git", "-C", cwd, "rev-parse", "--show-toplevel"],
+                             capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        return cwd
+    return out.stdout.strip() if out.returncode == 0 and out.stdout.strip() else cwd
+
+
 def _claude_hooks() -> str:
     """The axor hooks as a ``--settings`` JSON string, so a node is governed
     whether or not the workspace has them installed."""
@@ -317,8 +329,11 @@ class CliAgent(Invokable):
         on_fallback: Callable[[str, str, str], None] | None = None,
         fallback_env: dict | None = None,
         fallback_label: str = "",
+        protected: tuple[str, ...] = (),
     ) -> None:
         self.context_store = context_store
+        # paths the run may not write (plan E2), on top of its policy's
+        self.protected = tuple(protected)
         # the agent that runs the node when its own could not work at all, and
         # (node_id, what happened, who runs it instead) once it did
         self.fallback, self.fallback_model = fallback, fallback_model
@@ -418,6 +433,11 @@ class CliAgent(Invokable):
             "AXOR_ACCESS": "read" if self.read_only else "write",
             "AXOR_CONTEXT_STORE": self.context_store,
         })
+        protected = tuple(dict.fromkeys((
+            *self.protected,
+            *(getattr(getattr(envelope, "policy", None), "denied_write_paths", ()) or ()))))
+        if protected:
+            env["AXOR_PROTECTED_PATHS"] = "\n".join(protected)
         # the context server imports this axor_wrap from wherever it was loaded
         package_parent = str(__import__("pathlib").Path(__file__).resolve().parents[2])
         env["PYTHONPATH"] = os.pathsep.join(
@@ -429,6 +449,14 @@ class CliAgent(Invokable):
                 cwd = self.on_start(envelope.node_id, envelope.task) or cwd
             except Exception:  # noqa: BLE001 - a view, never the run
                 pass
+        # the run's own token (plan G6), told to the sidecar before it starts
+        from axor_wrap.agents import client
+
+        client.issue_node(client.workspace_root(cwd), envelope.node_id, env)
+        if "AXOR_PROTECTED_PATHS" in env:
+            # protected entries are read from the top of the run's repository,
+            # wherever the agent cd's to
+            env["AXOR_PROTECTED_ROOT"] = _toplevel(cwd)
         text, usage, why, asked = await self._run(envelope.task, env, cwd=cwd)
         if why is not None:
             said = f"{self.agent} {UNAVAILABLE_WORDS[why]}"

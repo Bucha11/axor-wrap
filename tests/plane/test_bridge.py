@@ -156,3 +156,37 @@ def test_translated_trace_folds_and_recomputes_level() -> None:
     result = replay(events)  # scrubber-mode fold
     # the degradation fact drives the recompute to RESTRICTED
     assert result.steps[-1].state.level is DegradationLevel.RESTRICTED
+
+
+def test_a_fence_and_an_orphan_return_reach_the_plane() -> None:
+    """Spec v2 Ch.4 §4a: a fence is a fact, and a late result from a fenced
+    attempt is still received — untrusted — so the plane sees the child return."""
+    from axor_core.contracts.trace import AssignmentFencedEvent, OrphanResultEvent
+
+    trace = [
+        AssignmentFencedEvent(kind=TraceEventKind.ASSIGNMENT_FENCED, node_id="n0",
+                              sequence=0, task_id="t1", attempt=1, epoch=1,
+                              reason="timeout"),
+        OrphanResultEvent(kind=TraceEventKind.ORPHAN_RESULT, node_id="n0", sequence=1,
+                          task_id="t1", attempt=1, child_node_id="n1"),
+    ]
+    fact, orphan = trace_to_kernel(trace)
+    assert fact.kind is EventKind.FACT and fact.payload["fact_type"] == "assignment_fenced"
+    assert fact.payload["severity"] == 0                   # a fence is not an alarm
+    assert orphan.kind is EventKind.MESSAGE_RECEIVED and orphan.payload["orphan"]
+    assert orphan.payload["from"] == "n1"
+    assert orphan.payload["carried"]["root"]["sources"] == ["unknown_external"]
+    replay([fact, orphan])                                 # both fold
+
+
+def test_an_acceptance_verdict_reaches_the_plane_as_a_fact() -> None:
+    from axor_core.contracts.trace import ChildAcceptanceEvent
+
+    ev = ChildAcceptanceEvent(kind=TraceEventKind.CHILD_REJECTED, node_id="n0", sequence=0,
+                              child_node_id="n1", task_id="t1", attempt=1,
+                              eval_ref="sha256:ev", artifact_digest="git:abc",
+                              reason="3 tests failed", on_reject="retry_narrower")
+    fact = trace_event_to_kernel(ev)
+    assert fact.kind is EventKind.FACT and fact.payload["fact_type"] == "child_rejected"
+    assert fact.payload["eval_ref"] == "sha256:ev" and fact.payload["severity"] == 0
+    replay([fact])

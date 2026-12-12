@@ -434,6 +434,8 @@ class Sidecar:
         # what a tree's orchestrator said for its running nodes: "paused" or
         # "stopped" — the tree's root was, and the tree passes it child-ward
         self.held: dict[str, str] = {}
+        # plan G6: node id -> the token its run was issued (client.issue_node)
+        self.node_tokens: dict[str, str] = {}
         self.last_event = time.time()
         self._lock = threading.Lock()
         # skills turned off from the plane: (fetched at, names); re-asked
@@ -991,10 +993,51 @@ class Sidecar:
 
     # ── events ────────────────────────────────────────────────────────────────
 
-    def hold(self, node_ids: list[str], state: str) -> dict:
-        """A tree's orchestrator passes its root's pause / stop to the nodes it
-        runs (``"running"`` lifts a pause; a stop stands)."""
+    def register(self, node_id: str, token: str) -> dict:
+        """A run's token, from the process that starts it, before its agent
+        runs (plan G6). A node keeps its first token."""
+        if not node_id or len(token) < 32:
+            return {"ok": False, "error": "a node id and a token are needed"}
         with self._lock:
+            known = self.node_tokens.setdefault(node_id, token)
+        return {"ok": secrets.compare_digest(known, token)}
+
+    def _token_holds(self, node_id: str, token: str) -> bool:
+        """Whether ``token`` is ``node_id``'s; a node no run registered
+        has none to hold (it is no tree's node)."""
+        known = self.node_tokens.get(node_id)
+        return known is None or secrets.compare_digest(known, token or "")
+
+    def _unauthenticated(self, event: HookEvent) -> str | None:
+        """Why an event is not its node's own (plan G6): it names a node —
+        or a session — whose run was issued a token, without that token. An
+        agent's own bash can reach the socket; only the hook holds the token.
+
+        Without a sandbox (plan K1) the token is in the run's environment,
+        which its tools inherit: a script can still speak as its own node.
+        This stops events with no token (stray tools, another node without
+        it); acceptance still never trusts what hooks report (plan E3)."""
+        existing = self.sessions.get(f"{event.agent}:{event.session_id}")
+        node = event.node_id or (existing.node_id if existing is not None else "")
+        if existing is not None and event.node_id and existing.node_id != event.node_id:
+            return "this event names another node than its session's"
+        if node not in self.node_tokens:
+            if event.node_id and len(event.node_token) >= 32:
+                # the sidecar restarted: the run's first event says it again
+                self.node_tokens[event.node_id] = event.node_token
+            return None
+        if secrets.compare_digest(self.node_tokens[node], event.node_token or ""):
+            return None
+        return "this event does not carry its node's token"
+
+    def hold(self, node_ids: list[str], state: str,
+             tokens: dict[str, str] | None = None) -> dict:
+        """A tree's orchestrator passes its root's pause / stop to the nodes it
+        runs (``"running"`` lifts a pause; a stop stands). A node whose run was
+        issued a token is held only with it."""
+        tokens = tokens or {}
+        with self._lock:
+            node_ids = [n for n in node_ids if self._token_holds(n, tokens.get(n, ""))]
             for node in node_ids:
                 if state == "running":
                     if self.held.get(node) == "paused":
@@ -1157,7 +1200,11 @@ class Sidecar:
         """A paused agent's call is held here — outside the lock, so the other
         sessions go on — until it is resumed, stopped, or HOLD_SECONDS pass."""
         with self._lock:
-            session = self._session(event)
+            # only a session that exists: a wait makes none (an event not yet
+            # authenticated must leave nothing behind)
+            session = self.sessions.get(f"{event.agent}:{event.session_id}")
+        if session is None:
+            return
         deadline = time.time() + HOLD_SECONDS
         while time.time() < deadline and self.posture(session)[0] == "paused":
             time.sleep(0.5)
@@ -1165,6 +1212,16 @@ class Sidecar:
     def handle(self, event: HookEvent) -> dict:
         """The answer to one hook event: ``{"allow": bool, "reason": str,
         "note": str}``. Only a pre_tool answer can deny."""
+        # first whose event it is (plan G6): one that is not its node's
+        # creates, waits on and records nothing
+        with self._lock:
+            refused = self._unauthenticated(event)
+        if refused is not None:
+            _log.warning("axor: an unauthenticated hook event for %s: %s",
+                         event.node_id or event.session_id, refused)
+            if event.kind == "pre_tool":
+                return {"allow": False, "reason": f"axor: {refused} — the call is refused"}
+            return {"allow": True}
         if event.kind == "pre_tool" and HOLD_SECONDS > 0:
             self._wait_while_paused(event)
         with self._lock:
@@ -1352,6 +1409,13 @@ class Sidecar:
             refusal = taxonomy.read_only_refusal(tool, args)
             if refusal is not None:
                 return self._deny(session, event, refusal, "capability")
+        # the eval and the repository's machinery (plan E2): neither an
+        # exception, an allow-once nor observe mode lifts this
+        guarded = rules.protected_write(tool, args, event.protected,
+                                        event.protected_root or self.root,
+                                        event.cwd or self.root)
+        if guarded is not None:
+            return self._deny(session, event, guarded + ". " + rules.NO_WORKAROUND, "capability")
         # what is refused whoever asked: a skill's curl | sh, a read of
         # ~/.aws/credentials, a force push (axor_wrap.agents.rules)
         # a team runner's job: the repository's own allow is not read
@@ -1596,10 +1660,12 @@ class Sidecar:
             # success, its `error` string on a failure; the raw output else
             raw = "\n".join(str(response[k]) for k in ("stdout", "stderr", "error", "output")
                             if isinstance(response.get(k), str)) or output
+            command = str(args.get("command", ""))
             record.check = checks.check_of(
-                str(args.get("command", "")), raw,
+                command, raw,
                 failed=status == "error" or (isinstance(code, int) and code != 0),
-                interrupted=bool(response.get("interrupted")))
+                interrupted=bool(response.get("interrupted")),
+                at_sha=_head(event.cwd or self.root) if checks.check_kind(command) else "")
         if record.sources is None:
             record.sources = _result_sources(session.governor, decision)
         session.recorder.end_tool(record, output, status=status)
@@ -1814,13 +1880,13 @@ class Sidecar:
                 + ", ".join(labels) + " — the receiving agent is told so"}
                if labels else {})}}
 
-    def node_report(self, node_id: str) -> dict:
+    def node_report(self, node_id: str, token: str = "") -> dict:
         """What one node did, for the orchestrator that spawned it: the calls
         that ran (to check its findings) and the untrusted sources it read (to
         taint what it returns)."""
         with self._lock:
             session = self.by_node.get(node_id)
-            if session is None:
+            if session is None or not self._token_holds(node_id, token):
                 return {"known": False, "calls": [], "sources": []}
             # what its subagents did is its own work too (a reader's findings
             # are checked against every file it, or a subagent of it, opened)
@@ -1879,7 +1945,11 @@ async def serve(root: str, path: str, *, idle: float | None = None) -> None:
         try:
             message = json.loads(await reader.readline())
             if message.get("op") == "node_report":
-                answer = sidecar.node_report(str(message.get("node_id", "")))
+                answer = sidecar.node_report(str(message.get("node_id", "")),
+                                             str(message.get("token", "")))
+            elif message.get("op") == "register":
+                answer = sidecar.register(str(message.get("node_id", "")),
+                                          str(message.get("token", "")))
             elif message.get("op") == "pair_call":
                 answer = await asyncio.to_thread(
                     sidecar.pair_call, str(message.get("tool", "")),
@@ -1888,7 +1958,9 @@ async def serve(root: str, path: str, *, idle: float | None = None) -> None:
                 answer = await asyncio.to_thread(sidecar.device, message)
             elif message.get("op") == "hold":
                 answer = sidecar.hold([str(n) for n in message.get("node_ids") or []],
-                                      str(message.get("state", "running")))
+                                      str(message.get("state", "running")),
+                                      {str(k): str(v) for k, v in
+                                       dict(message.get("tokens") or {}).items()})
             else:
                 answer = await asyncio.to_thread(sidecar.handle, HookEvent.from_wire(message))
         except Exception as exc:  # noqa: BLE001 - answer, never hang the agent
@@ -2069,6 +2141,18 @@ def workaround_of(text: str, refused: list, now: float) -> tuple[str, list] | No
             if any(_names(region, k) for k in _keys(entry[1])):
                 return " ".join(region.split())[:300], entry
     return None
+
+
+def _head(cwd: str) -> str:
+    """The commit a working tree is at, or "" (not a repository, git missing)."""
+    import subprocess
+
+    try:
+        out = subprocess.run(["git", "rev-parse", "HEAD"], cwd=cwd or None,
+                             capture_output=True, text=True, timeout=5, check=False)
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    return out.stdout.strip() if out.returncode == 0 else ""
 
 
 def _result_sources(governor: Any, decision: Any) -> list[str] | None:  # noqa: ANN401
