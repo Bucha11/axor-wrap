@@ -293,6 +293,16 @@ def assistant_text_since(transcript_path: str, pos: int) -> tuple[list[str], int
     return out, pos + end + 1
 
 
+# what Claude Code puts in a turn itself: a background task's or a monitor's
+# ``<task-notification>``, a ``<system-reminder>`` — never the person's words
+_AGENT_NOTICES = ("<task-notification>", "<system-reminder>")
+
+
+def agent_notice(prompt: str | None) -> bool:
+    """Whether a prompt is Claude Code's own notice, not the developer's."""
+    return bool(prompt) and prompt.lstrip().startswith(_AGENT_NOTICES)
+
+
 def transcript_end(transcript_path: str) -> int:
     try:
         return os.path.getsize(transcript_path)
@@ -1619,6 +1629,10 @@ class Sidecar:
             self._finish(session, "")
         if event.transcript_path:
             session.transcript_pos = transcript_end(event.transcript_path)
+        if agent_notice(event.prompt):
+            # Claude Code's own turn (a background task finished): not the
+            # developer's words — no request, no trusted destination, no name
+            return {"allow": True}
         if event.prompt and share_conversation():
             # the developer's request opens the turn — in the pair feed too
             session.recorder.last_request = event.prompt
@@ -1628,7 +1642,8 @@ class Sidecar:
             # the user's own words: a destination they named is not tainted
             session.governor.register_task(event.prompt)
             link = session.link
-            if not session.titled and link is not None and hasattr(link, "connector"):
+            if not session.titled and link is not None and hasattr(link, "connector") \
+                    and not event.prompt.lstrip().startswith(("<command-", "<local-command")):
                 # the session's name on the plane: what it was asked first
                 session.titled = True
                 title = " ".join(event.prompt.split())[:120]

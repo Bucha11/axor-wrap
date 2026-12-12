@@ -224,3 +224,20 @@ def test_a_tree_nodes_report_counts_what_its_subagents_read(car_links) -> None:
     car.handle(_ev("PostToolUse", 1, sub="agent-9", tool_response={"content": "b"}))
     parent, = [n for n in links if "." not in n]
     assert len(car.node_report(parent)["calls"]) == 2
+
+
+def test_a_task_notification_is_not_the_developers_request(car_links) -> None:
+    # Claude Code writes a finished background task into the session as a
+    # prompt of its own: it does not name the session, nor count as asked
+    car, links = car_links
+    note = ("<task-notification><task-id>b38762ojj</task-id>"
+            "<tool-use-id>toolu_01XNQJHro4GNxSZ1xsFFePzn</tool-use-id>"
+            "<status>completed</status><summary>Background command finished</summary>"
+            "</task-notification>")
+    car.handle(_ev("UserPromptSubmit", 0, prompt=note))
+    car.handle(_ev("UserPromptSubmit", 1, prompt="  <system-reminder>x</system-reminder>"))
+    car.handle(_ev("UserPromptSubmit", 2, prompt="<command-name>/model</command-name>"))
+    car.handle(_ev("UserPromptSubmit", 3, prompt="Fix the MCP pins API"))
+    session, = links
+    titles = [a for name, a, k in links[session].said if name == "post_title"]
+    assert titles == [("Fix the MCP pins API",)]
