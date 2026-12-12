@@ -316,6 +316,7 @@ class CliAgent(Invokable):
         fallback_model: str = "",
         on_fallback: Callable[[str, str, str], None] | None = None,
         fallback_env: dict | None = None,
+        account_env: dict | None = None,
         fallback_label: str = "",
     ) -> None:
         self.context_store = context_store
@@ -325,6 +326,8 @@ class CliAgent(Invokable):
         # a fallback on another account (a provider's: "DeepSeek · deepseek-pro"):
         # what its run starts with on top of the node's, and its name
         self.fallback_env, self.fallback_label = fallback_env, fallback_label
+        # the node's own account (not the machine's default): its first run only
+        self.account_env = account_env
         self.on_fallback = on_fallback
         # (node_id, task) when a run of this node starts — how a tree learns
         # which plane node each of its runs is, while they run; it answers
@@ -429,7 +432,8 @@ class CliAgent(Invokable):
                 cwd = self.on_start(envelope.node_id, envelope.task) or cwd
             except Exception:  # noqa: BLE001 - a view, never the run
                 pass
-        text, usage, why, asked = await self._run(envelope.task, env, cwd=cwd)
+        text, usage, why, asked = await self._run(
+            envelope.task, {**env, **(self.account_env or {})}, cwd=cwd)
         if why is not None:
             said = f"{self.agent} {UNAVAILABLE_WORDS[why]}"
             if self.fallback:
