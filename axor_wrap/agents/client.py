@@ -146,12 +146,12 @@ def node_report(root: str, node_id: str) -> dict:
         return {"known": False, "calls": [], "sources": []}
 
 
-def hold(root: str, node_ids: list[str], state: str) -> dict:
-    """A tree's orchestrator passes its root's pause / stop to the nodes it runs
-    (see Sidecar.hold). An unreachable sidecar holds nothing."""
+def hold(root: str, node_ids: list[str], state: str, floor: int | None = None) -> dict:
+    """A tree's orchestrator passes its root's pause / stop and level floor to
+    the nodes it runs (see Sidecar.hold). An unreachable sidecar holds nothing."""
     try:
         return _request(socket_path(root), {"op": "hold", "node_ids": node_ids,
-                                            "state": state,
+                                            "state": state, "floor": floor,
                                             "tokens": {n: _TOKENS[n] for n in node_ids
                                                        if n in _TOKENS}}, 10.0)
     except (OSError, ValueError):

@@ -125,6 +125,32 @@ _FIND_WRITES = frozenset({"-delete", "-exec", "-execdir", "-ok", "-okdir", "-fpr
                           "-fprintf", "-fls"})
 
 
+# sed's own writes: a `w file` / `W file` / `e cmd` command, and the s///w|e flags
+_SED_WRITES = re.compile(r"(^|[;{}\n0-9$/!])\s*[wWe](\s|$)")
+_SED_S_WRITES = re.compile(r"s(.)(?:(?!\1).)*\1(?:(?!\1).)*\1[gpiIm0-9]*[wWe]")
+
+
+def _sed_reads(args: list[str]) -> bool:
+    """Whether a sed's scripts only read: no script file (``-f``: the hook
+    never sees it), and no w / W / e in any script, glued to its flag or not."""
+    for w in args:
+        if w in ("-f", "--file") or w.startswith(("-f", "--file=")) or \
+                (w.startswith("-") and not w.startswith("--") and "f" in w[1:] and
+                 not w.startswith("-e")):
+            return False
+        script = w
+        for flag in ("--expression=", "--expression", "-e"):
+            if w.startswith(flag):
+                script = w[len(flag):]
+                break
+        else:
+            if w.startswith("-"):
+                continue
+        if _SED_WRITES.search(script) or _SED_S_WRITES.search(script):
+            return False
+    return True
+
+
 def read_only_command(command: str) -> bool:
     """Whether every command in a shell line only reads. Redirections into a
     file, ``sed -i``, ``find -delete``/``-exec`` and any command not known to
@@ -152,6 +178,8 @@ def read_only_command(command: str) -> bool:
             return False
         if head == "sed" and any(w.startswith("-i") or w == "--in-place" for w in words[1:]):
             return False
+        if head == "sed" and not _sed_reads(words[1:]):
+            return False        # a w / W command or flag writes a file; e runs one
         if head == "find" and any(w in _FIND_WRITES for w in words[1:]):
             return False
         if head == "sort" and any(w == "-o" or w.startswith(("-o", "--output")) for w in words[1:]):

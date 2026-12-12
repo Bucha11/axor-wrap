@@ -619,6 +619,15 @@ class TreeExecutor(Invokable):
         except Exception:  # noqa: BLE001 - a plane outage never stops the tree
             return "running"
 
+    def _floor(self) -> int | None:
+        """The level floor the operator holds the tree's root at (plan G7)."""
+        get = getattr(self.plane, "level_floor", None)
+        try:
+            value = get() if get is not None else None
+        except Exception:  # noqa: BLE001 - an outage raises nothing
+            return None
+        return value if isinstance(value, int) and not isinstance(value, bool) else None
+
     def _running_nodes(self) -> list[str]:
         return [r["node_id"] for runs in self.runs.values() for r in runs.values()
                 if r.get("node_id") and r.get("status") == "running"]
@@ -642,18 +651,22 @@ class TreeExecutor(Invokable):
             await asyncio.sleep(self.poll)
 
     async def _watch(self) -> None:
-        """During a stage: the root's pause / stop reaches the nodes running."""
+        """During a stage: the root's pause / stop, and its level floor, reach
+        the nodes running — said again when a node starts, so a node of a later
+        stage is held too."""
         import asyncio
 
-        said = "running"
+        said: tuple = ("running", None, frozenset())
         while True:
-            state = self._posture()
-            if state != said and self.hold is not None:
+            state, floor = self._posture(), self._floor()
+            nodes = self._running_nodes()
+            now = (state, floor, frozenset(nodes))
+            if now != said and self.hold is not None:
                 try:
-                    self.hold(self._running_nodes(), state)
+                    self.hold(nodes, state, floor)
                 except Exception:  # noqa: BLE001 - the sidecar may be gone
                     pass
-                said = state
+                said = now
                 if state in ("paused", "stopped") or self.status == "paused":
                     self.status = state
                     self.publish()
@@ -1260,7 +1273,7 @@ async def run_tree(spec: TreeSpec, workspace: str, *, report: Any = None,
     for role in roles:
         role.executor.on_fallback = executor.note_fallback
     if start_sidecar:
-        executor.hold = lambda ids, state: client.hold(root_dir, ids, state)
+        executor.hold = lambda ids, state, floor=None: client.hold(root_dir, ids, state, floor)
     for role in roles:
         role.executor.on_start = executor.note_start
     session = GovernedSession(

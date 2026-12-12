@@ -310,6 +310,11 @@ def transcript_end(transcript_path: str) -> int:
         return 0
 
 
+# operator level floors (axor_core DegradationLevel values; plan G7)
+FLOOR_RESTRICTED, FLOOR_LOCKED, FLOOR_TERMINAL = 2, 3, 4
+_FLOOR_NAMES = {2: "restricted", 3: "locked", 4: "terminal"}
+
+
 @dataclass
 class _Session:
     agent: str
@@ -431,6 +436,8 @@ class Sidecar:
         # what a tree's orchestrator said for its running nodes: "paused" or
         # "stopped" — the tree's root was, and the tree passes it child-ward
         self.held: dict[str, str] = {}
+        # node id -> the level floor its tree's root passed down (plan G7)
+        self.held_floor: dict[str, int] = {}
         # plan G6: node id -> the token its run was issued (client.issue_node)
         self.node_tokens: dict[str, str] = {}
         self.last_event = time.time()
@@ -1025,14 +1032,19 @@ class Sidecar:
         return "this event does not carry its node's token"
 
     def hold(self, node_ids: list[str], state: str,
-             tokens: dict[str, str] | None = None) -> dict:
+             tokens: dict[str, str] | None = None, floor: int | None = None) -> dict:
         """A tree's orchestrator passes its root's pause / stop to the nodes it
-        runs (``"running"`` lifts a pause; a stop stands). A node whose run was
-        issued a token is held only with it."""
+        runs (``"running"`` lifts a pause; a stop stands), and its level floor
+        (plan G7: it only rises). A node whose run was issued a token is held
+        only with it."""
         tokens = tokens or {}
+        if not (isinstance(floor, int) and not isinstance(floor, bool) and 0 <= floor <= 4):
+            floor = None
         with self._lock:
             node_ids = [n for n in node_ids if self._token_holds(n, tokens.get(n, ""))]
             for node in node_ids:
+                if floor is not None and floor > self.held_floor.get(node, -1):
+                    self.held_floor[node] = floor
                 if state == "running":
                     if self.held.get(node) == "paused":
                         del self.held[node]
@@ -1181,6 +1193,23 @@ class Sidecar:
         if brake:
             return "paused", "brake"
         return "running", ""
+
+    def _floor_of(self, session: _Session) -> int | None:
+        """The highest level floor over this session and those that started
+        it: a floor holds the subtree below it (plan G7)."""
+        out: int | None = None
+        node: _Session | None = session
+        while node is not None:
+            read = getattr(node.link, "level_floor", None) if node.link is not None else None
+            try:
+                value = read() if read is not None else None
+            except Exception:  # noqa: BLE001 - unreadable: the strictest, never an allow
+                value = FLOOR_TERMINAL
+            for v in (value, self.held_floor.get(node.node_id)):
+                if isinstance(v, int) and not isinstance(v, bool) and (out is None or v > out):
+                    out = v
+            node = node.parent
+        return out
 
     def _brake(self, link: Any) -> dict | None:  # noqa: ANN401
         """The team's brake (an admin's pause of every agent), with the policy."""
@@ -1373,6 +1402,24 @@ class Sidecar:
                               f"the call budget set {where} ({cap}) "
                               "is spent — stop here and say what is left to do",
                               "budget", "budget")
+        tool, args = taxonomy.canonical(event.agent, event.tool, event.tool_input)
+        floor = self._floor_of(session)
+        if floor is not None and floor >= FLOOR_RESTRICTED:
+            # the operator holds this node (or the session that started it)
+            # at a level (plan G7): neither an exception, an allow-once nor
+            # observe mode lifts it
+            why = ("the operator stopped this agent from the Control Plane — end this turn"
+                   if floor >= FLOOR_TERMINAL else
+                   f"the operator holds this agent read-only from the Control Plane"
+                   f" ({_FLOOR_NAMES.get(floor, floor)})")
+            if floor >= FLOOR_TERMINAL:
+                return self._deny(session, event, why, "capability", "stopped")
+            refusal = taxonomy.read_only_refusal(tool, args)
+            if refusal is None and floor >= FLOOR_LOCKED and tool in (
+                    "bash", "web_fetch", "web_search", "mcp_tool", "delegate"):
+                refusal = "only reading the workspace"
+            if refusal is not None:
+                return self._deny(session, event, f"{why}: {refusal}", "capability")
         pair = pair_tool(event.tool)
         if pair is not None:
             # the agent writes to a peer's agent: the MCP server will ask for
@@ -1381,7 +1428,6 @@ class Sidecar:
             self._pair_calls = [c for c in self._pair_calls if now - c[0] < PAIR_CALL_TTL]
             self._pair_calls.append((now, pair, _args_key(event.tool_input), session.node_id))
             return {"allow": True}
-        tool, args = taxonomy.canonical(event.agent, event.tool, event.tool_input)
         off = self.skills_off(link, session.agent) | rules.local_skills_off(self.root)
         # the team's rules, once an admin saved them: what is allowed, and
         # whether the hooks refuse at all or only record (observe)
@@ -1954,7 +2000,8 @@ async def serve(root: str, path: str, *, idle: float | None = None) -> None:
                 answer = sidecar.hold([str(n) for n in message.get("node_ids") or []],
                                       str(message.get("state", "running")),
                                       {str(k): str(v) for k, v in
-                                       dict(message.get("tokens") or {}).items()})
+                                       dict(message.get("tokens") or {}).items()},
+                                      message.get("floor"))
             else:
                 answer = await asyncio.to_thread(sidecar.handle, HookEvent.from_wire(message))
         except Exception as exc:  # noqa: BLE001 - answer, never hang the agent

@@ -33,7 +33,8 @@ from axor_core.kernel.state import Excision, Injection, excision_refused_refs
 class AppliedEffect:
     """What applying one downstream message did — mirrored upstream."""
 
-    kind: str  # applied | noop_absorbed | noop_stale | rejected_widening | sig_invalid
+    kind: str  # applied | noop_absorbed | noop_stale | rejected_widening |
+    #            rejected_malformed | sig_invalid
     detail: str = ""
 
 
@@ -79,6 +80,8 @@ class PlaneSession:
     paused: bool = False
     stopped: bool = False
     budget_cap_calls: int | None = None
+    # the operator's level floor (plan G7): raise-only, enforced HERE
+    level_floor: int | None = None
     _pending_injection: Injection | None = None
     _pending_excision: Excision | None = None
     _pending_replan: dict | None = None
@@ -220,23 +223,33 @@ class PlaneSession:
             self._report(effect, version)
             return effect
 
+        # every lattice field is checked BEFORE anything is applied: a command
+        # one of whose fields would widen is refused whole, never half-applied
+        cap = state.get("budget_cap_calls")
+        if cap is not None:
+            if not isinstance(cap, int) or isinstance(cap, bool) or cap < 0:
+                return self._refuse(version, "rejected_malformed", f"budget_cap_calls {cap!r}")
+            if self.budget_cap_calls is not None and cap > self.budget_cap_calls:
+                # Narrowing-only, enforced HERE — not in backend validation.
+                return self._refuse(version, "rejected_widening",
+                                    f"cap {cap} > local cap {self.budget_cap_calls}")
+        floor = state.get("level_floor")
+        if floor is not None:
+            if not isinstance(floor, int) or isinstance(floor, bool) or not 0 <= floor <= 4:
+                return self._refuse(version, "rejected_malformed", f"level_floor {floor!r}")
+            if self.level_floor is not None and floor < self.level_floor:
+                # raise-only, enforced HERE — the backend never checks the lattice
+                return self._refuse(version, "rejected_widening",
+                                    f"level floor {floor} < local floor {self.level_floor}")
+
         if "stopped" in state:
             self.stopped = bool(state["stopped"])
         if "paused" in state:
             self.paused = bool(state["paused"])
-
-        if "budget_cap_calls" in state and state["budget_cap_calls"] is not None:
-            requested = int(state["budget_cap_calls"])
-            current = self.budget_cap_calls
-            if current is not None and requested > current:
-                # Narrowing-only, enforced HERE — not in backend validation.
-                effect = AppliedEffect(
-                    "rejected_widening",
-                    f"cap {requested} > local cap {current}",
-                )
-                self._report(effect, version)
-                return effect
-            self.budget_cap_calls = requested
+        if cap is not None:
+            self.budget_cap_calls = cap
+        if floor is not None:
+            self.level_floor = floor
 
         if state.get("replan"):
             # Replan is a one-shot operator directive (not a lattice field): "drop
@@ -281,6 +294,11 @@ class PlaneSession:
             )
 
         effect = AppliedEffect("applied")
+        self._report(effect, version)
+        return effect
+
+    def _refuse(self, version: int, kind: str, detail: str) -> AppliedEffect:
+        effect = AppliedEffect(kind, detail)
         self._report(effect, version)
         return effect
 
