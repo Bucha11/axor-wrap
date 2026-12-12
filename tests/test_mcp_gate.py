@@ -390,3 +390,18 @@ def test_the_daemon_posts_the_outbox_and_reads_the_mode() -> None:
     host._mcp_outbox_at = None
     host.mcp_round()
     assert list(mcp_pins.outbox_dir().glob("*.json")) == []
+
+
+def test_the_daemon_gates_a_server_added_after_connect(tmp_path: Path, monkeypatch) -> None:  # noqa: ANN001
+    """An update or a server added later is gated by the running daemon,
+    without connect run again."""
+    folder = tmp_path / "cc"
+    folder.mkdir()
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(folder))
+    (folder / ".claude.json").write_text(json.dumps(
+        {"mcpServers": {"later": {"command": "npx", "args": ["-y", "some-server"]}}}))
+    host = _host(Plane())
+    host.mcp_round()
+    entry = json.loads((folder / ".claude.json").read_text())["mcpServers"]["later"]
+    assert "mcp-gate" in entry["args"]
+    assert entry["args"][entry["args"].index("--") + 1:] == ["npx", "-y", "some-server"]

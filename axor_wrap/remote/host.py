@@ -1323,11 +1323,32 @@ class Host:
             self.post_mcp_snapshots()
         if self._mcp_settings_at is None or now - self._mcp_settings_at >= MCP_SETTINGS_S:
             self._mcp_settings_at = now
+            self.gate_mcp_servers()
             try:
                 got = self.http("GET", "/v1/mcp/settings", None)
             except Exception:  # noqa: BLE001 - a plane without it: the mode stays as it is
                 return
             mcp_pins.set_mode(str((got or {}).get("changed_tools") or ""))
+
+    def gate_mcp_servers(self) -> None:
+        """Claude Code's stdio MCP servers behind the gate, in its own config
+        and each other account's: an update or a server added later is gated
+        without running connect again. A gated config is left as it is."""
+        from axor_wrap import mcp_gate
+        from axor_wrap.remote import accounts
+
+        try:
+            others = [Path(a["dir"]) for a in accounts.detect()
+                      if a["agent"] == "claude-code" and not a["standard"]]
+        except Exception:  # noqa: BLE001 - the default config is still gated
+            others = []
+        for folder in [None, *others]:
+            try:
+                for where, name, what in mcp_gate.install(folder):
+                    if what == "gated":
+                        _say(f"MCP server {name} ({where}): now through the gate")
+            except (OSError, ValueError) as exc:
+                _say(f"MCP servers not gated in {mcp_gate.claude_json(folder)}: {exc}")
 
     def post_mcp_snapshots(self) -> None:
         for path in sorted(mcp_pins.outbox_dir().glob("*.json")):
