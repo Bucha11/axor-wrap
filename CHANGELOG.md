@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- **A tree step may run on an account of its own.** A node of a tree (a recipe step) names an `account`, one of the machine's for that agent; the heartbeat says the laptop can (`step_accounts`), so the Control Plane offers the pick.
+
 ## 0.5.33 — 2026-12-12
 
 ### Changed
