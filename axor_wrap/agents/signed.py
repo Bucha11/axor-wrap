@@ -23,6 +23,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+from pathlib import Path
 from typing import Any
 
 ENV_KEYS = "AXOR_OPERATOR_KEYS"
@@ -83,11 +84,45 @@ def bundle_digest(files: list[dict]) -> str:
     return hashlib.sha256(_canonical({"files": rows})).hexdigest()
 
 
+def approved_path() -> Path:
+    """The team's policy as a paired device approved it on this machine."""
+    from axor_wrap import connection
+
+    return connection.path().parent / "approved-policy.json"
+
+
+def approve_policy(payload: Any) -> int:  # noqa: ANN401
+    """Keep ``payload`` (GET /v1/coding/policy/document's) as this machine's
+    approved policy; its seq. A paired device with control rights is trusted
+    on this machine the way an operator's signature is everywhere."""
+    if not isinstance(payload, dict) or payload.get("kind") != "coding_policy" \
+            or not isinstance(payload.get("seq"), int):
+        raise ValueError("not the team's policy document")
+    _canonical(payload)          # one JCS refuses is not taken
+    path = approved_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps({"payload": payload}), encoding="utf-8")
+    os.replace(tmp, path)
+    return payload["seq"]
+
+
+def approved_policy() -> dict | None:
+    try:
+        doc = json.loads(approved_path().read_text(encoding="utf-8")).get("payload")
+    except (OSError, ValueError, AttributeError):
+        return None
+    ok = isinstance(doc, dict) and doc.get("kind") == "coding_policy" \
+        and isinstance(doc.get("seq"), int)
+    return doc if ok else None
+
+
 def trusted_policy(keys: dict[str, str], policy: dict | None,
                    min_seq: int) -> tuple[dict | None, int, bool]:
     """``(policy to apply, newest signed seq, whether its widening part was
     signed)``. What narrows passes through; rules and team skills come only
-    from a signed document at least as new as ``min_seq``."""
+    from a signed document at least as new as ``min_seq`` — or from one a
+    paired device approved on this machine, when it is newer."""
     if not isinstance(policy, dict):
         return policy, min_seq, False
     out: dict = {k: policy[k] for k in ("skills_off", "brake") if k in policy}
@@ -96,8 +131,12 @@ def trusted_policy(keys: dict[str, str], policy: dict | None,
     if isinstance(policy.get("providers"), dict):
         out["providers"] = policy["providers"]
     doc = verify(keys, policy.get("signed"))
-    if doc is not None and doc.get("kind") == "coding_policy" \
-            and isinstance(doc.get("seq"), int) and doc["seq"] >= min_seq:
+    if doc is not None and (doc.get("kind") != "coding_policy" or not isinstance(doc.get("seq"), int)):
+        doc = None
+    mine = approved_policy()
+    if mine is not None and (doc is None or mine["seq"] > doc["seq"]):
+        doc = mine
+    if doc is not None and doc["seq"] >= min_seq:
         if isinstance(doc.get("rules"), dict):
             out["rules"] = doc["rules"]
         out["skills_team"] = [s for s in doc.get("skills_team") or [] if isinstance(s, dict)]
