@@ -11,6 +11,12 @@ def _isolated_connection(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Non
     from axor_wrap import connection
 
     monkeypatch.setattr(connection, "path", lambda: tmp_path / ".axor" / "connection.json")
+    # and in every process a test starts (a tree's agents, their hooks and
+    # sidecars): a test run by an agent under Axor once had its fake agents
+    # report to the developer's real plane, and push to their phone
+    monkeypatch.setenv(connection.ENV_FILE, str(tmp_path / ".axor" / "connection.json"))
+    monkeypatch.delenv(connection.ENV_URL, raising=False)
+    monkeypatch.delenv(connection.ENV_KEY, raising=False)
 
 
 @pytest.fixture(autouse=True)

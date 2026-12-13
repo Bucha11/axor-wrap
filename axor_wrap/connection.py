@@ -23,7 +23,14 @@ ENV_URL = "AXOR_PLANE_URL"
 ENV_KEY = "AXOR_INGEST_KEY"
 
 
+ENV_FILE = "AXOR_CONNECTION_FILE"
+
+
 def path() -> Path:
+    # another file in its place: tests point it (and every process they start)
+    # away from the machine's real connection
+    if os.environ.get(ENV_FILE):
+        return Path(os.environ[ENV_FILE])
     home = Path(os.environ.get("HOME") or Path.home())
     return home / ".axor" / "connection.json"
 
