@@ -405,3 +405,15 @@ def test_the_daemon_gates_a_server_added_after_connect(tmp_path: Path, monkeypat
     entry = json.loads((folder / ".claude.json").read_text())["mcpServers"]["later"]
     assert "mcp-gate" in entry["args"]
     assert entry["args"][entry["args"].index("--") + 1:] == ["npx", "-y", "some-server"]
+
+
+def test_a_paired_device_approves_the_team_policy_on_this_machine() -> None:
+    from axor_wrap.agents.signed import approved_policy
+
+    assert Device(id="d", label="p", pub="k", rights="control").may("policy_approve")
+    assert not Device(id="d", label="p", pub="k", rights="view").may("policy_approve")
+    host = _host(Plane())
+    doc = {"kind": "coding_policy", "org": "o", "seq": 3, "rules": {"allow": ["secrets"]}}
+    assert host.handle({"type": "policy_approve", "payload": doc, "seq": 1})["ok"] is True
+    assert approved_policy() == doc
+    assert host.handle({"type": "policy_approve", "payload": {"seq": 4}, "seq": 2})["ok"] is False

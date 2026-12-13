@@ -30,6 +30,13 @@ def _isolated_host_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.fixture(autouse=True)
+def _isolated_approved_policy(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """No test reads nor writes this machine's policy a paired device approved."""
+    monkeypatch.setattr("axor_wrap.agents.signed.approved_path",
+                        lambda: tmp_path / ".axor" / "approved-policy.json")
+
+
+@pytest.fixture(autouse=True)
 def _isolated_uploads(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """No test writes a phone's attachments under the real ~/.axor/uploads."""
     monkeypatch.setattr("axor_wrap.remote.uploads.root", lambda: tmp_path / ".axor" / "uploads")

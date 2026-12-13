@@ -655,6 +655,12 @@ class Host:
         if kind == "mcp_approve":
             self._mcp_approve(command)
             return
+        if kind == "policy_approve":
+            from axor_wrap.agents.signed import approve_policy
+
+            _say(f"the team's policy v{approve_policy(command.get('payload'))}: approved "
+                 f"from a paired device")
+            return
         if kind == "resume":
             self._resume(command)
             return

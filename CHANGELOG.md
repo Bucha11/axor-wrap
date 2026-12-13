@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- **A paired phone approves the team's policy on its laptop.** A device paired with control sends `policy_approve` with the policy as it stands; the laptop takes it as if an operator had signed it, until a newer signed one comes. Widening the policy no longer needs the computer that holds the operator key — for the laptops the phone controls.
+
 ## 0.5.34 — 2026-12-12
 
 ### Added
