@@ -2,6 +2,12 @@
 
 
 
+## Unreleased
+
+### Fixed
+
+- **A message from the phone reads as it was written.** The laptop types it into Claude Code as a paste, and Claude Code now keeps a paste between `<pasted_content>` tags: the chat showed the tags, and the phone never matched its own message, which stayed "sent · the agent reads it at its next turn". The tags are taken off the person's messages.
+
 ## 0.5.44 — 2026-12-14
 
 ### Fixed
