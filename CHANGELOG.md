@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.5.40 — 2026-12-14
+
+### Changed
+
+- **0.5.39 on PyPI.** Its release was held by a test that hung on one CI runner; the same code, released again with CI that fails a hung test in 20 minutes and says where it hung.
+
 ## 0.5.39 — 2026-12-14
 
 ### Changed
