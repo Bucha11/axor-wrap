@@ -34,6 +34,17 @@ MAX_READ = 2 * 1024 * 1024       # a first read takes at most the file's tail
 CURSOR_PROBE = 64                # bytes before a cursor's offset, in its fingerprint
 
 
+# Claude Code keeps what was pasted into its prompt between these tags (the
+# phone's message arrives as a paste): the person's words are what is inside
+_PASTED = re.compile(r'\n?</?pasted_content(?: id="[^"]*")?>\n?')
+
+
+def _unpasted(text: object) -> str:
+    """A message of the person's as they wrote it: without the tags around
+    what they pasted (or what the phone typed, which is pasted)."""
+    return _PASTED.sub("\n", str(text)).strip()
+
+
 def _cut(text: str, limit: int = MAX_TEXT) -> str:
     return text if len(text) <= limit else text[: limit - 1] + "…"
 
@@ -122,7 +133,7 @@ def claude_events(line: dict[str, Any]) -> list[dict[str, Any]]:
             else None
         if not isinstance(prompt, str) or not prompt.strip():
             return []
-        uid, ts, text = str(line.get("uuid") or ""), str(line.get("timestamp") or ""), prompt.strip()
+        uid, ts, text = str(line.get("uuid") or ""), str(line.get("timestamp") or ""), _unpasted(prompt)
         note = _notice(text)        # a queued task notification is no message of the person's
         if note is None:
             return [_event(uid, "user", text, ts)]
@@ -141,7 +152,7 @@ def claude_events(line: dict[str, Any]) -> list[dict[str, Any]]:
                        ts, "notification")]
     content = msg.get("content")
     if isinstance(content, str):
-        text = content.strip()
+        text = _unpasted(content) if kind == "user" else content.strip()
         if not text or text.startswith("<command-") or text.startswith("<local-command"):
             return []
         bash = _bash_mode(uid, text, ts) if kind == "user" else None
@@ -158,7 +169,7 @@ def claude_events(line: dict[str, Any]) -> list[dict[str, Any]]:
         eid = f"{uid}:{n}"
         btype = block.get("type")
         if btype == "text" and str(block.get("text", "")).strip():
-            text = str(block["text"]).strip()
+            text = _unpasted(block["text"]) if kind == "user" else str(block["text"]).strip()
             note = _notice(text) if kind == "user" else None
             if note is None:
                 out.append(_event(eid, kind, text, ts))
