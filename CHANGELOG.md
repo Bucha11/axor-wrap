@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- **The developer's own tools still run once a page was read.** After any web read, a command naming a URL or run through `npx` was refused as built from outside text: `gh pr checks <the PR gh pr create printed>`, `npx playwright test <a spec>`. A line that only runs git, gh on the repository, test runners, linters and builds — `npx` only a package already in `node_modules/.bin`, never installing one — on what is here, its output read only by filters, now passes. A package, address or download a page named is still refused.
+
 ## 0.5.38 — 2026-12-14
 
 ### Fixed

@@ -896,3 +896,66 @@ def local_skills_off(root: str) -> set[str]:
         return {str(x) for x in data.get("skills_off", []) if isinstance(x, str)}
     except (OSError, ValueError, AttributeError):
         return set()
+
+
+
+# the developer's own tools, and what of each runs only what is here: a test
+# run, a build, a linter, git and the repository's own PRs — never installing
+# or fetching a package a page could have named
+_LOCAL_SUBS: dict[str, frozenset[str] | None] = {
+    "git": None, "gh": None, "pytest": None, "make": None, "tsc": None, "ruff": None,
+    "mypy": None, "pyright": None, "eslint": None, "prettier": None, "vitest": None,
+    "jest": None, "playwright": frozenset(("test", "show-report")),
+    "npm": frozenset(("test", "run", "run-script", "ci")),
+    "pnpm": frozenset(("test", "run", "exec", "lint", "build", "typecheck")),
+    "yarn": frozenset(("test", "run", "exec", "lint", "build")),
+    "uv": frozenset(("run", "sync")), "cargo": frozenset(("build", "test", "check", "clippy", "fmt")),
+    "go": frozenset(("build", "test", "vet", "fmt")),
+    "npx": None, "cd": None, "echo": None, "sleep": None, "true": None, "pwd": None, "ls": None,
+}
+# what may read their output through a pipe
+_FILTERS = frozenset(("grep", "rg", "head", "tail", "sort", "uniq", "cut", "wc", "tr", "sed",
+                      "awk", "jq", "column"))
+
+
+def _installed(name: str, cwd: str) -> bool:
+    """A package's command already in node_modules/.bin, here or above."""
+    from pathlib import Path
+
+    here = Path(cwd or ".").resolve()
+    return any((d / "node_modules" / ".bin" / name).exists() for d in (here, *here.parents))
+
+
+def local_tool_line(command: str, own_hosts: set[str], trusted: list[str], cwd: str = "") -> bool:
+    """Whether a shell line only runs the developer's own tools on what is
+    here: each command one of them (npx only a package already installed;
+    npm, uv, cargo… only running, never adding one), what reads their output
+    through a pipe a filter, and nothing reaching outside (reads_outside).
+    Such a line naming a URL or a file outside text also named is still the
+    developer's work: `gh pr checks <its PR>`, `npx playwright test <a spec>`."""
+    if reads_outside(command, own_hosts, trusted) or "$(" in command or "`" in command:
+        return False
+    for seg in re.split(r"&&|\|\||;|\n", command):
+        for n, part in enumerate(re.split(r"(?<!\|)\|(?!\|)", seg)):
+            try:
+                words = _unwrap(shlex.split(part))
+            except ValueError:
+                return False
+            words = [w for w in words if not re.fullmatch(r"\d*>&?\d*|\d*>>?\S*|<\S*", w)]
+            if not words:
+                continue
+            head = words[0].rsplit("/", 1)[-1]
+            if n:
+                if head not in _FILTERS:
+                    return False
+                continue
+            if head not in _LOCAL_SUBS:
+                return False
+            subs, rest = _LOCAL_SUBS[head], [w for w in words[1:] if not w.startswith("-")]
+            if subs is not None and (not rest or rest[0] not in subs):
+                return False
+            if head == "npx" and (not rest or not _installed(rest[0], cwd)):
+                return False
+            if any(w.startswith("--with") for w in words) or {"install", "add", "dlx"} & set(rest):
+                return False
+    return True
