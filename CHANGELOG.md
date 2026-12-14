@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- **A subagent's report is one line in the chat, not the person's message.** Claude Code hands it back in the user's turn, inside its own frame: the chat showed it all as a bubble of the person's, frame and all. It is now one notice line: "a subagent reported: …".
+
 ## 0.5.36 — 2026-12-14
 
 ### Added

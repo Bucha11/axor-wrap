@@ -99,6 +99,11 @@ def _notice(text: str) -> str | None:
     line for the chat, not the person's words. None: it is the person's."""
     if text.startswith("<system-reminder>"):
         return ""
+    if text.startswith("<agent-message"):
+        # a subagent's report, handed back inside Claude Code's own frame
+        body = text.split("The report follows:", 1)[-1].split("</agent-message>", 1)[0]
+        body = " ".join(body.split()) or "(empty)"
+        return _cut(f"a subagent reported: {body}", 300)
     if not text.startswith("<task-notification>"):
         return None
     parts = {k: " ".join(v.split()) for k, v in _NOTE.findall(text)}
