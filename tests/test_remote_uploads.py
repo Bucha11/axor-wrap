@@ -71,6 +71,24 @@ def test_a_photo_lands_privately_and_its_path_follows_the_message(tmp_path: Path
         assert folder.stat().st_mode & 0o777 == 0o700
 
 
+def test_a_message_with_files_waits_for_its_paste_before_enter(tmp_path: Path) -> None:
+    from axor_wrap.remote import host as host_mod
+    host, plane, run, phone = _paired(tmp_path)
+    host._sleep = lambda s: run.calls.append(("", "", "sleep", s))  # noqa: SLF001
+    _upload(host, plane, phone, "u-00000001", "a.png", b"png")
+    assert _ask(host, plane, phone, {"type": "text", "session": SID, "text": "look",
+                                     "submit": True, "files": ["u-00000001"]})["ok"]
+    sent = [c[2] if c[2] == "sleep" else ("enter" if "--no-paste" in c else "text")
+            for c in run.calls if c[2] in ("send-text", "sleep")]
+    assert sent[-3:] == ["text", "sleep", "enter"]
+    assert run.calls[-2][-1] == host_mod.FILES_SETTLE_S
+    # a message of words alone goes at once
+    run.calls.clear()
+    assert _ask(host, plane, phone, {"type": "text", "session": SID, "text": "go",
+                                     "submit": True})["ok"]
+    assert all(c[2] != "sleep" for c in run.calls)
+
+
 def test_the_same_name_again_never_overwrites(tmp_path: Path) -> None:
     host, plane, run, phone = _paired(tmp_path)
     for i, uid in enumerate(("u-00000001", "u-00000002")):
