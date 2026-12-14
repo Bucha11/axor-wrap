@@ -55,6 +55,10 @@ MAX_FRAMES = 200
 BATCH_BYTES = 512_000
 # a chat frame's events, before sealing (base64 adds a third): the newest that fit
 CHAT_BYTES = 300_000
+# what a round sends of a session it starts reading (the daemon started, the
+# plane restarted, a device paired): the tail the phone joins to what it has.
+# A chat opened on the phone asks for its history by its cursor, up to CHAT_BYTES
+TAIL_BYTES = 32_000
 IMAGE_PIECE = 512 * 1024    # a picture's piece: its base64, sealed, fits one frame
 IMAGE_MAX = 20 * 1024 * 1024
 IMAGES_KEPT = 4             # pictures read whole, kept while the phone takes their pieces
@@ -472,7 +476,7 @@ class Host:
                 reader = self.readers[s["id"]] = Reader(s["_transcript"], s["agent"])
             events = reader.read()
             if events or first:
-                fit = _fit(events)
+                fit = _fit(events, TAIL_BYTES if first else CHAT_BYTES)
                 # cut short: the phone starts over from these, with no gap
                 frames.append({"type": "chat", "session": s["id"], "events": fit,
                                "reset": first or len(fit) < len(events),
@@ -1537,13 +1541,13 @@ def _agent_gone(anchors: dict[str, str]) -> bool:
     return bool(tag) and not process_running(tag)
 
 
-def _fit(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """The newest of the last 1000 events that fit in CHAT_BYTES (an event's
-    text is already cut to transcript.MAX_TEXT, so one always fits)."""
+def _fit(events: list[dict[str, Any]], most: int = CHAT_BYTES) -> list[dict[str, Any]]:
+    """The newest of the last 1000 events that fit in ``most`` bytes (an
+    event's text is already cut to transcript.MAX_TEXT, so one always fits)."""
     kept, size = 0, 0
     for event in reversed(events[-1000:]):
         size += len(json.dumps(event)) + 1
-        if size > CHAT_BYTES:
+        if size > most:
             break
         kept += 1
     return events[len(events) - kept:]

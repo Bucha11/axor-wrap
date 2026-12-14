@@ -2,6 +2,12 @@
 
 
 
+## Unreleased
+
+### Fixed
+
+- **Less sent to the phone when the laptop starts reading its sessions.** On the daemon's start, after the plane restarted (each deploy) and for a new device, a round sent the last 300 KB of every session to every paired phone — megabytes the phone did not keep, since it saves only the chat it has open, and that one asks for its own history. It is the last 32 KB now; the history a chat asks for is as before.
+
 ## 0.5.43 — 2026-12-14
 
 ### Fixed
