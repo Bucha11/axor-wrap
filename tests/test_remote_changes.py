@@ -527,10 +527,10 @@ def test_another_repository_the_session_edited_shows_beside_its_own(tmp_path: Pa
     got = changes.collect(str(here), [str(there / "a.txt"), str(there / "gone" / "x.py"),
                                       str(here / "a.txt"), str(clean / "a.txt"), "/"])
     # its own repository: the answer's fields, as before; then the other one
-    assert got["repo"] and got["files"] == [] and got["top"] == str(here)
+    assert got["repo"] and got["files"] == [] and changes._key(got["top"]) == changes._key(str(here))
     assert [r["name"] for r in got["repos"]] == ["here", "there"]
     assert got["repos"][1]["files"][0]["path"] == "a.txt"
-    assert got["repos"][1]["top"] == str(there)
+    assert changes._key(got["repos"][1]["top"]) == changes._key(str(there))
     # one it only read, with nothing to show, is not listed; with a commit of
     # its own, ahead of its base, it is (a pull request to open)
     git(clean, "checkout", "-q", "-b", "feat")
@@ -546,7 +546,7 @@ def test_a_session_started_outside_any_repository_still_shows_the_ones_it_edited
     (there / "new.txt").write_bytes(b"hi\n")
     got = changes.collect(str(tmp_path), [str(there / "new.txt")])
     assert got["repo"] is False and "is not a git repository" in got["message"]
-    assert [r["top"] for r in got["repos"]] == [str(there)]
+    assert [changes._key(r["top"]) for r in got["repos"]] == [changes._key(str(there))]
 
 
 def test_the_folders_a_transcript_names_claude_and_codex(tmp_path: Path) -> None:

@@ -388,7 +388,7 @@ def _read(top: str, cap: int) -> dict[str, Any]:
                      f"{'s' if cut != 1 else ''} not shown here — see them on the laptop")
     if more:
         notes.append(f"{more} more files not listed")
-    return {"repo": True, "top": top, "name": os.path.basename(top.rstrip("/\\")) or top,
+    return {"repo": True, "top": os.path.normpath(top), "name": os.path.basename(top.rstrip("/\\")) or top,
             "branch": branch, "base": base_name, **_header(top, branch),
             "files": files, "truncated": bool(cut or more), "note": "; ".join(notes)}
 
