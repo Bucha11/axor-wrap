@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- **Fewer refusals for research.** A link a web page or a search showed is opened as it stands — following a link is reading; an address built from a page's words is still refused, and a read secret still never leaves. A subagent started with a page's words is started: each of its own calls is checked as before.
+- **A here-document a line writes is not read as commands.** `cat > check.sh <<'EOF'` with `sudo` in the script, or Python fed to `python3 -` that names it, was refused as asking for root. A here-document fed to a shell (`bash <<EOF`) is still read.
+
 ## 0.5.38 — 2026-12-14
 
 ### Fixed

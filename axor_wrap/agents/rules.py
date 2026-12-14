@@ -138,9 +138,42 @@ def _temp(path: str) -> bool:
     return path.startswith(TEMP_DIRS) or bool(tmp and path.startswith(tmp.rstrip("/") + "/"))
 
 
+# a here-document: its opening line's operator, its word
+_HEREDOC = re.compile(r"(?<!<)<<(?!<)(-?)\s*(['\"]?)([A-Za-z_][\w.-]*)\2")
+# what runs a here-document's text as commands
+_RUNS_TEXT = frozenset({"sh", "bash", "zsh", "dash", "ksh", "mksh", "ash", "fish", "sudo",
+                        "doas", "su", "pkexec", "env", "xargs", "source", "."})
+
+
+def _without_text(command: str) -> str:
+    """The line without the here-documents it writes somewhere (``cat > x.sh
+    <<'EOF'``, a script for ``python3 -``): their text is not commands this
+    line runs. One fed to a shell (``bash <<EOF``) stays: it is."""
+    lines, out, i = command.split("\n"), [], 0
+    while i < len(lines):
+        line = lines[i]
+        out.append(line)
+        i += 1
+        m = _HEREDOC.search(line)
+        if m is None:
+            continue
+        before = re.split(r"&&|\|\||;|\|", line[:m.start()])[-1].split()
+        head = before[0].rsplit("/", 1)[-1] if before else ""
+        body: list[str] = []
+        while i < len(lines):
+            end = lines[i].lstrip("\t") if m.group(1) else lines[i]
+            i += 1
+            if end.strip() == m.group(3):
+                break
+            body.append(lines[i - 1])
+        if head in _RUNS_TEXT:
+            out += body
+    return "\n".join(out)
+
+
 def _chunks(command: str) -> list[list[str]]:
     out: list[list[str]] = []
-    for chunk in re.split(r"&&|\|\||;|\||\n", command):
+    for chunk in re.split(r"&&|\|\||;|\||\n", _without_text(command)):
         try:
             words = shlex.split(chunk)
         except ValueError:
