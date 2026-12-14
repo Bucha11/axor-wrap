@@ -5,6 +5,8 @@
 ### Changed
 
 - **The developer's own tools still run once a page was read.** After any web read, a command naming a URL or run through `npx` was refused as built from outside text: `gh pr checks <the PR gh pr create printed>`, `npx playwright test <a spec>`. A line that only runs git, gh on the repository, test runners, linters and builds — `npx` only a package already in `node_modules/.bin`, never installing one — on what is here, its output read only by filters, now passes. A package, address or download a page named is still refused.
+- **Fewer refusals for research.** A link a web page or a search showed is opened as it stands — following a link is reading; an address built from a page's words is still refused, and a read secret still never leaves. A subagent started with a page's words is started: each of its own calls is checked as before.
+- **A here-document a line writes is not read as commands.** `cat > check.sh <<'EOF'` with `sudo` in the script, or Python fed to `python3 -` that names it, was refused as asking for root. A here-document fed to a shell (`bash <<EOF`) is still read.
 
 ## 0.5.38 — 2026-12-14
 
