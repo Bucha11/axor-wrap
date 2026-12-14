@@ -161,3 +161,18 @@ def test_old_uploads_go_when_the_next_one_starts(tmp_path: Path) -> None:
     os.utime(folder / "old.txt", (stale, stale))
     _upload(host, plane, phone, "u-00000002", "new.txt", b"new")
     assert sorted(p.name for p in folder.iterdir()) == ["new.txt"]
+
+
+def test_a_message_sent_again_with_its_id_is_typed_once(tmp_path: Path) -> None:
+    """The phone's retry of a message that went through (its answer lost while
+    the plane restarted) carries the same id: typed once, said as done."""
+    host, plane, run, phone = _paired(tmp_path)
+    msg = {"type": "text", "session": SID, "text": "revert later?", "submit": True, "mid": "k-1"}
+    assert _ask(host, plane, phone, msg)["ok"]
+    typed = sum(c[2] == "send-text" and "--no-paste" not in c for c in run.calls)
+    again = _ask(host, plane, phone, msg)
+    assert again["ok"] and again.get("again") is True
+    assert sum(c[2] == "send-text" and "--no-paste" not in c for c in run.calls) == typed
+    # another message, or one with no id, is typed as before
+    assert _ask(host, plane, phone, {**msg, "mid": "k-2"})["ok"]
+    assert sum(c[2] == "send-text" and "--no-paste" not in c for c in run.calls) == typed + 1

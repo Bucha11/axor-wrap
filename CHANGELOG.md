@@ -1,6 +1,12 @@
 # Changelog
 
 
+
+## Unreleased
+
+### Fixed
+
+- **A message the phone sends again is typed once.** While the plane restarted, a message's answer was lost; the phone said it failed, and its retry typed the same words a second time into the agent's box ("revert later?revert later?"). The phone now sends each message with its own id (`mid`), and the laptop types an id it has typed already no more — it answers as done.
 ## 0.5.41 — 2026-12-14
 
 ### Fixed

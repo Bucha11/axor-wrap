@@ -87,6 +87,7 @@ MCP_SETTINGS_S = 60.0
 # is a session late on the phone
 SLOW_ROUND_S = 5.0
 FILES_SETTLE_S = 1.0     # a message with files: its paste settles before Enter
+TYPED_IDS_KEPT = 500     # the phone's message ids remembered, so a retry types nothing
 GIT_KINDS = {"changes": "", "commit": "Commit", "pr": "Pull request",
              "git_identity": "Git identity", "branch": "New branch", "pull": "Pull"}
 
@@ -176,6 +177,9 @@ class Host:
         self.prompts: dict[str, dict[str, Any]] = {}
         # files a paired device attaches to a message, as their pieces arrive
         self.uploads = uploads_mod.Uploads(clock)
+        # the phone's own id of each message typed: a retry of one that went
+        # through (its answer lost while the plane restarted) is not typed twice
+        self._typed_ids: dict[str, None] = {}
         self._sleep: Callable[[float], None] = time.sleep
         self._local_minutes: Callable[[], int] = lambda: (
             time.localtime().tm_hour * 60 + time.localtime().tm_min)
@@ -697,6 +701,9 @@ class Host:
                 self.panes.pop(sid, None)
             raise ValueError("the agent no longer runs in that terminal — nothing was typed")
         if kind == "text":
+            mid = f"{sid}/{command.get('mid')}" if command.get("mid") else ""
+            if mid and mid in self._typed_ids:
+                return {"again": True}
             text = str(command.get("text") or "")
             files = command.get("files")
             if files:
@@ -710,6 +717,10 @@ class Host:
                     # its box until the next one went with it
                     self._sleep(FILES_SETTLE_S)
                 backend.send_keys(pane, ["enter"])
+            if mid:
+                self._typed_ids[mid] = None
+                while len(self._typed_ids) > TYPED_IDS_KEPT:
+                    del self._typed_ids[next(iter(self._typed_ids))]
             # what the transcript will show, so the phone knows its message there
             return {"typed": text} if files else None
         elif kind == "keys":
