@@ -6,6 +6,7 @@
 ### Fixed
 
 - **`grep --exclude='.env*'` is not "reads secrets".** The flag keeps `.env` files out of the search, but the secrets rule read the name on the line and refused it. Words of `--exclude…` are not read as files now; `grep … app/.env*` and `--include='.env*'` still are.
+
 ## 0.5.40 — 2026-12-14
 
 ### Changed
