@@ -82,6 +82,10 @@ GOVERN_KINDS = ("allow_once", "hold", "cap")
 # the team's mode for a changed tool is read back this often
 MCP_OUTBOX_S = 10.0
 MCP_SETTINGS_S = 60.0
+# a round of the loop past this is said, with what took the time: a new
+# session reaches the phone only through the round (tick), so a slow one
+# is a session late on the phone
+SLOW_ROUND_S = 5.0
 GIT_KINDS = {"changes": "", "commit": "Commit", "pr": "Pull request",
              "git_identity": "Git identity", "branch": "New branch", "pull": "Pull"}
 
@@ -1394,6 +1398,8 @@ class Host:
         beat: float | None = None
         backoff = 1.0
         while not stop.is_set():
+            took: list[tuple[str, float]] = []
+            t0 = time.monotonic()
             if beat is None or self._clock() - beat >= HEARTBEAT_S:
                 try:
                     self.heartbeat()
@@ -1402,12 +1408,19 @@ class Host:
                     # (a first heartbeat refused once took the daemon down with it)
                     _say(f"heartbeat: {exc}")
                     beat = self._clock() - HEARTBEAT_S + HEARTBEAT_RETRY_S
+            took.append(("heartbeat", time.monotonic() - t0))
+            t0 = time.monotonic()
             try:
                 self.mcp_round()
             except Exception as exc:  # noqa: BLE001 - never fatal: said, tried again
                 _say(f"mcp: {exc}")
+            took.append(("mcp", time.monotonic() - t0))
+            t0 = time.monotonic()
             try:
                 self.tick()
+                took.append(("sessions", time.monotonic() - t0))
+                if sum(t for _, t in took) >= SLOW_ROUND_S:
+                    _say("slow round: " + " · ".join(f"{name} {t:.1f}s" for name, t in took))
                 backoff = 1.0
             except Exception as exc:  # noqa: BLE001 - keep running, say why
                 _say(f"plane: {exc}")

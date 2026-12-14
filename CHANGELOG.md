@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- **A slow round of the daemon is said in its log.** A round over 5 s logs "slow round: heartbeat … · mcp … · sessions …": a session started from the phone reaches it only through that round, and when it showed minutes late nothing said why.
+
 ## 0.5.35 — 2026-12-13
 
 ### Added
