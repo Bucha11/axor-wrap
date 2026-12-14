@@ -354,6 +354,28 @@ def test_a_pasted_first_prompt_is_a_topic_without_its_markup(tmp_path: Path) -> 
     assert transcript.topic(str(t), "claude-code") == "Apply to the jobs below please"
 
 
+def test_a_round_sends_a_short_tail_and_an_opened_chat_asks_for_the_rest(tmp_path: Path) -> None:
+    """A round that starts reading a session (the daemon started, the plane
+    restarted) sent its last 300 KB to every phone, for every session: the
+    tail is short now; the chat the phone opens asks for its history."""
+    from axor_wrap.remote import host as host_mod
+
+    t = tmp_path / "s.jsonl"
+    _jsonl(t, [{"type": "assistant", "uuid": f"a{n}", "message": {"role": "assistant",
+                "content": "y" * 500}} for n in range(400)])
+    registry.record(_event(transcript=str(t)), ENV)
+    plane = _Plane()
+    host = _host(plane, _Runner())
+    host.tick()
+    (chat,) = [f for f in plane.posted if f["type"] == "chat"]
+    assert chat["reset"] and chat["events"][-1]["id"] == "a399"
+    assert sum(len(json.dumps(e)) for e in chat["events"]) <= host_mod.TAIL_BYTES
+    assert len(chat["events"]) < 100
+    # the phone's history command (sealed) is answered from the transcript, in full
+    (answer,) = [f for f in host._history("claude-code:s1", None) if f["type"] == "chat"]
+    assert len(answer["events"]) == 400
+
+
 def test_the_host_reports_sessions_and_their_chat(tmp_path: Path) -> None:
     t = tmp_path / "s.jsonl"
     _jsonl(t, [{"type": "user", "uuid": "u1", "message": {"role": "user", "content": "hi"}}])

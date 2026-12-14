@@ -946,4 +946,5 @@ def test_big_transcripts_go_out_in_pieces_the_plane_takes(tmp_path: Path) -> Non
     for chat in chats:                              # the newest that fit
         assert 0 < len(chat["events"]) < 1000
         assert chat["events"][-1]["text"].startswith("1499 ")
-    assert len(plane.requests) >= 3
+    assert len(plane.requests) >= 2                 # sessions on their own, then the tails
+    assert all(len(json.dumps(r)) <= 520_000 for r in plane.requests)
