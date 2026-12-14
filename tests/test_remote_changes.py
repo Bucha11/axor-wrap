@@ -116,7 +116,7 @@ def test_a_folder_that_is_not_a_repository_says_so(tmp_path: Path) -> None:
     (tmp_path / "plain").mkdir()
     got = changes.collect(str(tmp_path / "plain"))
     assert got == {"repo": False, "message": f"{tmp_path / 'plain'} is not a git repository — "
-                                             "there are no changes to show"}
+                                             "there are no changes to show", "repos": []}
 
 
 # ── commit and PR, on their own ──────────────────────────────────────────────
@@ -490,7 +490,7 @@ def test_the_phone_always_gets_an_answer_never_silence(tmp_path: Path,
     host, phone, plane = _host(tmp_path, r, rights="view")
 
     # something that is not git's refusal breaks on the laptop: said, not swallowed
-    def broken(cwd: str) -> dict:
+    def broken(cwd: str, folders: list[str]) -> dict:
         raise RuntimeError("disk on fire")
     monkeypatch.setattr(changes, "collect", broken)
     (got,) = _ask(host, phone, plane, {"type": "changes"})
@@ -518,3 +518,73 @@ def test_untracked_files_past_the_cap_are_counted_not_read_into_the_answer(
     assert files["mid.txt"]["added"] == 3000 and files["mid.txt"]["cut"] and not files["mid.txt"]["diff"]
     assert files["big.bin"]["binary"]
     assert got["truncated"] and "not shown" in got["note"]
+
+
+# ── every repository the session worked in, wherever it started ─────────────
+def test_another_repository_the_session_edited_shows_beside_its_own(tmp_path: Path) -> None:
+    here, there, clean = repo(tmp_path, "here"), repo(tmp_path, "there"), repo(tmp_path, "c")
+    (there / "a.txt").write_bytes(b"one\nTWO\nthree\n")
+    got = changes.collect(str(here), [str(there / "a.txt"), str(there / "gone" / "x.py"),
+                                      str(here / "a.txt"), str(clean / "a.txt"), "/"])
+    # its own repository: the answer's fields, as before; then the other one
+    assert got["repo"] and got["files"] == [] and changes._key(got["top"]) == changes._key(str(here))
+    assert [r["name"] for r in got["repos"]] == ["here", "there"]
+    assert got["repos"][1]["files"][0]["path"] == "a.txt"
+    assert changes._key(got["repos"][1]["top"]) == changes._key(str(there))
+    # one it only read, with nothing to show, is not listed; with a commit of
+    # its own, ahead of its base, it is (a pull request to open)
+    git(clean, "checkout", "-q", "-b", "feat")
+    git(clean, "commit", "-q", "--allow-empty", "-m", "on feat")
+    got = changes.collect(str(here), [str(clean / "a.txt")])
+    assert [r["name"] for r in got["repos"]] == ["here", "c"]
+    assert got["repos"][1]["ahead"] == 1 and got["repos"][1]["files"] == []
+
+
+def test_a_session_started_outside_any_repository_still_shows_the_ones_it_edited(
+        tmp_path: Path) -> None:
+    there = repo(tmp_path, "there")
+    (there / "new.txt").write_bytes(b"hi\n")
+    got = changes.collect(str(tmp_path), [str(there / "new.txt")])
+    assert got["repo"] is False and "is not a git repository" in got["message"]
+    assert [changes._key(r["top"]) for r in got["repos"]] == [changes._key(str(there))]
+
+
+def test_the_folders_a_transcript_names_claude_and_codex(tmp_path: Path) -> None:
+    from axor_wrap.remote.transcript import Folders
+
+    t = tmp_path / "t.jsonl"
+    lines = [
+        {"type": "user", "cwd": "/w/api", "message": {"role": "user", "content": "hi"}},
+        {"type": "assistant", "cwd": "/w/api", "message": {"role": "assistant", "content": [
+            {"type": "tool_use", "name": "Edit", "input": {"file_path": "/w/web/src/x.ts"}},
+            {"type": "tool_use", "name": "Glob", "input": {"path": "relative/only"}}]}},
+        {"type": "response_item", "payload": {"type": "function_call", "name": "shell",
+                                              "arguments": json.dumps({"workdir": "/w/cli"})}},
+    ]
+    t.write_text("".join(json.dumps(x) + "\n" for x in lines) + '{"cwd": "/half')
+    f = Folders()
+    assert f.read(str(t)) == ["/w/api", "/w/cli", "/w/web/src/x.ts"]
+    with t.open("a") as out:                       # the half line, finished, and one more
+        out.write('-written"}\n' + json.dumps({"cwd": "/w/more"}) + "\n")
+    assert f.read(str(t)) == ["/half-written", "/w/api", "/w/cli", "/w/more", "/w/web/src/x.ts"]
+
+
+def test_the_phone_commits_in_the_other_repository_and_no_other(tmp_path: Path) -> None:
+    here, there, elsewhere = repo(tmp_path, "here"), repo(tmp_path, "there"), repo(tmp_path, "z")
+    (there / "a.txt").write_bytes(b"edited there\n")
+    (elsewhere / "a.txt").write_bytes(b"not the session's\n")
+    host, phone, plane = _host(tmp_path, here)
+    with (tmp_path / "s.jsonl").open("a") as t:
+        t.write(json.dumps({"type": "assistant", "message": {"role": "assistant", "content": [
+            {"type": "tool_use", "name": "Write", "input": {"file_path": str(there / "a.txt")}}]}})
+            + "\n")
+    (got,) = _ask(host, phone, plane, {"type": "changes"})
+    assert got["ok"] and [r["name"] for r in got["repos"]] == ["here", "there"]
+    act, _ = _ask(host, phone, plane, {"type": "commit", "message": "There", "repo": str(there)}, 2)
+    assert act["ok"], act
+    assert git(there, "log", "-1", "--format=%s").strip() == "There"
+    assert git(here, "log", "-1", "--format=%s").strip() == "first"
+    # a repository the session never worked in: refused, nothing done
+    act, _ = _ask(host, phone, plane, {"type": "commit", "message": "No", "repo": str(elsewhere)}, 3)
+    assert not act["ok"] and "not one this session worked in" in act["text"]
+    assert git(elsewhere, "log", "-1", "--format=%s").strip() == "first"
