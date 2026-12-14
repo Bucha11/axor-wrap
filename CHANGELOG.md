@@ -2,6 +2,12 @@
 
 
 
+## Unreleased
+
+### Fixed
+
+- **A session started from the phone opens at once.** The laptop's answer to a command (a session started, a message typed) waited behind the whole history a round was sending to the phone — tens of seconds on Windows, more after the plane restarted. A history now goes out a request at a time, and a command's answer goes between two of them, still in the order it was sealed.
+
 ## 0.5.42 — 2026-12-14
 
 ### Fixed
