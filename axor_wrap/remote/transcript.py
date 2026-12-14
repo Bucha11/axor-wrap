@@ -25,6 +25,7 @@ import hashlib
 import json
 import os
 import re
+import threading
 from dataclasses import dataclass
 from typing import Any
 
@@ -541,3 +542,64 @@ class Usage:
             for k, v in fields.items():
                 into[k] = into.get(k, 0) + v
         return out
+
+
+# the keys whose value names a folder or a file an agent worked in: Claude
+# Code's line ``cwd`` and its Edit / Write / NotebookEdit inputs, Codex's
+# ``cwd`` and its calls' ``workdir`` (inside the JSON string ``arguments``),
+# Qwen Code's ``file_path`` / ``path`` args
+_FOLDER_KEYS = {"cwd", "workdir", "file_path", "notebook_path", "path", "absolute_path"}
+MAX_FOLDERS = 500
+
+
+def _paths_in(value: Any, out: set[str]) -> None:  # noqa: ANN401 - transcript JSON
+    if isinstance(value, dict):
+        for k, v in value.items():
+            if isinstance(v, str) and k in _FOLDER_KEYS and os.path.isabs(v):
+                out.add(v)
+            elif isinstance(v, str) and k == "arguments" and v.startswith("{"):
+                try:
+                    _paths_in(json.loads(v), out)
+                except ValueError:
+                    pass
+            elif isinstance(v, (dict, list)):
+                _paths_in(v, out)
+    elif isinstance(value, list):
+        for v in value:
+            _paths_in(v, out)
+
+
+class Folders:
+    """The folders and files a session's agent worked in, read from its
+    transcript as it grows (``read`` goes on from where it stopped): where its
+    changes may be, the repository it started in or any other. Absolute paths
+    only, at most :data:`MAX_FOLDERS`."""
+
+    def __init__(self) -> None:
+        self.path = ""
+        self.pos = 0
+        self.found: set[str] = set()
+        self._lock = threading.Lock()
+
+    def read(self, path: str) -> list[str]:
+        with self._lock:
+            if path != self.path:
+                self.path, self.pos, self.found = path, 0, set()
+            try:
+                with open(path, "rb") as f:
+                    if os.fstat(f.fileno()).st_size < self.pos:      # rewritten
+                        self.pos, self.found = 0, set()
+                    f.seek(self.pos)
+                    chunk = f.read()
+            except OSError:
+                return sorted(self.found)
+            end = chunk.rfind(b"\n")
+            for raw in chunk[:end + 1].split(b"\n") if end >= 0 else []:
+                if len(self.found) >= MAX_FOLDERS:
+                    break
+                try:
+                    _paths_in(json.loads(raw), self.found)
+                except ValueError:
+                    continue
+            self.pos += end + 1
+            return sorted(self.found)

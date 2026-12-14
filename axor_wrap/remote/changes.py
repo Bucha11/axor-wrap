@@ -10,7 +10,11 @@ a Windows console's code page (cp1251) never decides how a diff reads.
   count as added. The diffs together are cut at :data:`CAP_BYTES`. All of it
   within :data:`ANSWER_S`: the phone waits 30 s, so a git that is slow in this
   folder is said — "took longer than …" — before the phone gives up, never
-  left unanswered.
+  left unanswered. Besides the session's folder, every other repository its
+  agent worked in (the folders and files its transcript names) that has
+  changes or commits of its own: ``repos``.
+* :func:`repo_for` — where an act runs: the session's folder, or one of
+  those other repositories, named by the phone; never any other.
 * :func:`commit` — ``git add`` the paths given (or everything), then commit.
 * :func:`pr` — push the current branch (``-u``, never forced) and open a pull
   request with ``gh``; never from the default branch.
@@ -52,6 +56,7 @@ _URL = re.compile(r"https://\S+/pull/\d+")
 
 _EMAIL = re.compile(r"^[^\s@<>]+@[^\s@<>]+\.[^\s@<>]+$")
 MAX_BRANCH = 100
+MAX_REPOS = 20               # other repositories a session worked in, read at most
 
 
 class GitError(ValueError):
@@ -250,22 +255,105 @@ def _untracked(top: str, path: str, room: int = CAP_BYTES) -> tuple[dict[str, An
             head + f"--- /dev/null\n+++ b/{path}\n@@ -0,0 +1,{lines} @@\n{body}")
 
 
-def collect(cwd: str) -> dict[str, Any]:
+def collect(cwd: str, folders: list[str] | tuple[str, ...] = ()) -> dict[str, Any]:
     """What the phone's Changes panel shows. Not a repository: ``repo`` false
     and the sentence in ``message``. Within :data:`ANSWER_S`, or a GitError
-    saying git was slow."""
+    saying git was slow.
+
+    The session's folder's repository is the answer's own fields (as before);
+    ``repos`` lists it first, then every other repository among ``folders``
+    (the folders and files its agent worked in) with changes or commits of
+    its own: a session started in one repository that edits another shows
+    both. Each with its ``top`` and ``name``; the diffs of all of them
+    together within :data:`CAP_BYTES`."""
     _deadline.at = time.monotonic() + ANSWER_S
     try:
-        return _collect(cwd)
+        return _collect(cwd, folders)
     finally:
         _deadline.at = None
 
 
-def _collect(cwd: str) -> dict[str, Any]:
+def _key(path: str) -> str:
+    return os.path.normcase(os.path.realpath(path))
+
+
+def _repo_of(path: str) -> str | None:
+    """The repository a path is in: the nearest folder up from it with a
+    ``.git`` (a folder, or a worktree's file); None outside any."""
+    d = path
+    while d and not os.path.isdir(d):
+        up = os.path.dirname(d)
+        if up == d:
+            return None
+        d = up
+    while True:
+        if os.path.exists(os.path.join(d, ".git")):
+            return d
+        up = os.path.dirname(d)
+        if up == d:
+            return None
+        d = up
+
+
+def _others(primary: str | None, folders: list[str] | tuple[str, ...]) -> list[str]:
+    """The repositories of ``folders`` other than ``primary``, once each."""
+    seen = {_key(primary)} if primary else set()
+    out = []
+    for path in folders:
+        top = _repo_of(path)
+        if top is not None and _key(top) not in seen:
+            seen.add(_key(top))
+            out.append(top)
+    return out[:MAX_REPOS]
+
+
+def repo_for(cwd: str, folders: list[str] | tuple[str, ...], wanted: str | None) -> str:
+    """Where an act runs: the session's folder, or ``wanted`` when it is one
+    of the repositories the session worked in."""
+    if not wanted:
+        return cwd
     try:
-        top = _top(cwd)
+        primary: str | None = _top(cwd)
+    except GitError:
+        primary = None
+    if any(_key(top) == _key(wanted) for top in [*([primary] if primary else []),
+                                                  *_others(primary, folders)]):
+        return wanted
+    raise GitError("that repository is not one this session worked in — read the changes again")
+
+
+def _collect(cwd: str, folders: list[str] | tuple[str, ...] = ()) -> dict[str, Any]:
+    try:
+        top: str | None = _top(cwd)
     except _NotRepo as exc:
-        return {"repo": False, "message": str(exc)}
+        top, main = None, {"repo": False, "message": str(exc)}
+    else:
+        main = _read(top, CAP_BYTES)
+    repos = [main] if top else []
+    room = CAP_BYTES - _used(main)
+    notes = []
+    for other in _others(top, folders):
+        if (_left() or 1) <= 0:
+            notes.append("git was slow: other repositories this session worked in not read")
+            break
+        try:
+            got = _read(other, max(0, room))
+        except GitError as exc:
+            notes.append(f"{os.path.basename(other)}: {exc}")
+            continue
+        if got["files"] or got["ahead"]:
+            room -= _used(got)
+            repos.append(got)
+    # what kept another repository out: said apart from the first one's note
+    return {**main, "repos": repos, **({"others_note": "; ".join(notes)} if notes else {})}
+
+
+def _used(found: dict[str, Any]) -> int:
+    return sum(len(f["diff"].encode("utf-8")) for f in found.get("files", []))
+
+
+def _read(top: str, cap: int) -> dict[str, Any]:
+    """One repository's changes, its diffs within ``cap`` bytes."""
     branch = current_branch(top)
     base, base_name = _base(top, branch)
     stats = _numstat(_git(top, *_DIFF, "--numstat", "-z", base))
@@ -275,7 +363,7 @@ def _collect(cwd: str) -> dict[str, Any]:
         chunk = chunks[i] if i < len(chunks) else ""
         files.append({**st, "status": _status(chunk) if chunk else "modified", "diff": chunk})
     raw = _git(top, "-c", "core.quotepath=false", "ls-files", "--others", "--exclude-standard", "-z")
-    room = CAP_BYTES - sum(len(f["diff"].encode("utf-8")) for f in files)
+    room = cap - sum(len(f["diff"].encode("utf-8")) for f in files)
     for path in [p for p in raw.split("\0") if p][:MAX_FILES]:
         if (_left() or 1) <= 0:
             raise _slow()
@@ -289,7 +377,7 @@ def _collect(cwd: str) -> dict[str, Any]:
         size = len(f["diff"].encode("utf-8"))
         if f.get("cut"):
             cut += 1
-        elif used + size > CAP_BYTES:
+        elif used + size > cap:
             f["diff"], f["cut"] = "", True
             cut += 1
         else:
@@ -300,7 +388,8 @@ def _collect(cwd: str) -> dict[str, Any]:
                      f"{'s' if cut != 1 else ''} not shown here — see them on the laptop")
     if more:
         notes.append(f"{more} more files not listed")
-    return {"repo": True, "branch": branch, "base": base_name, **_header(top, branch),
+    return {"repo": True, "top": top, "name": os.path.basename(top.rstrip("/\\")) or top,
+            "branch": branch, "base": base_name, **_header(top, branch),
             "files": files, "truncated": bool(cut or more), "note": "; ".join(notes)}
 
 

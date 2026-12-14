@@ -157,6 +157,8 @@ class Host:
         self._statuses: dict[str, str] | None = None
         # sessions with a commit or a pull request under way (one at a time each)
         self._git_busy: set[str] = set()
+        # the folders each session's agent worked in, read from its transcript
+        self._folders: dict[str, transcript_mod.Folders] = {}
         # sessions resumed a moment ago (id -> when): one tap opens one pane
         self._resuming: dict[str, float] = {}
         # pictures being sent to a phone, a piece at a time (_image)
@@ -1184,13 +1186,21 @@ class Host:
             return self.emit([{"type": "act", "act": kind, "session": sid, **echo, "ok": False,
                                "text": error}], only=device)
         cwd = session.get("cwd") or ""
+        # where its agent worked, wherever that is: another repository's
+        # changes show too, and an act may name one of them (``repo``)
+        with self._lock:
+            reader = self._folders.setdefault(sid, transcript_mod.Folders())
+        folders = reader.read(str(session.get("_transcript") or "")) \
+            if session.get("_transcript") else []
         if kind == "changes":
             try:
-                found = {"ok": True, "error": None, **changes_mod.collect(cwd)}
+                found = {"ok": True, "error": None, **changes_mod.collect(cwd, folders)}
             except changes_mod.GitError as exc:
                 found = {"ok": False, "error": str(exc)}
             return self.emit([{"type": "changes", "session": sid, **echo, **found}], only=device)
         try:
+            wanted = command.get("repo")
+            cwd = changes_mod.repo_for(cwd, folders, wanted if isinstance(wanted, str) else None)
             if kind == "commit":
                 paths = command.get("paths")
                 done = changes_mod.commit(cwd, command.get("message") or "",
