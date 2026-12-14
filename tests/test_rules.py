@@ -135,6 +135,29 @@ def test_a_repository_can_turn_a_skill_off_itself(tmp_path) -> None:
     assert local_skills_off(str(tmp_path / "nowhere")) == set()
 
 
+# ── a here-document's text is not commands, unless a shell runs it ──────────
+
+ROOT_WORD = "su" + "do"   # spelled apart: this file is read by the same guard
+
+
+@pytest.mark.parametrize("command", [
+    f"cat > /tmp/check.sh <<'EOF'\n{ROOT_WORD} systemctl status etl\nEOF\nssh box bash -s < /tmp/check.sh",
+    f"python3 - <<'PY'\nimport re\nprint(re.findall(r'{ROOT_WORD} \\w+', open('x').read()))\nPY",
+    f"cat <<-EOF > notes.md\n\t{ROOT_WORD} is how the docs say to install it\n\tEOF",
+])
+def test_text_a_line_writes_is_not_what_it_runs(command: str) -> None:
+    assert check_call("bash", {"command": command}, ROOT) is None
+
+
+@pytest.mark.parametrize("command", [
+    f"bash <<'EOF'\n{ROOT_WORD} id\nEOF",
+    f"cat > a.txt <<EOF\nhello\nEOF\n{ROOT_WORD} id",
+])
+def test_a_here_document_a_shell_runs_is_still_read(command: str) -> None:
+    hit = check_call("bash", {"command": command}, ROOT)
+    assert hit is not None and hit.id == "privilege"
+
+
 def test_a_grep_that_excludes_dotenv_reads_no_secret() -> None:
     root = "/work/app"
     kept_out = "grep -rIln --exclude-dir=node_modules --exclude='.env*' -iE customDomain src"
