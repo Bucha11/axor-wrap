@@ -701,7 +701,7 @@ class Host:
                 self.panes.pop(sid, None)
             raise ValueError("the agent no longer runs in that terminal — nothing was typed")
         if kind == "text":
-            mid = f"{sid}/{command.get('id')}" if command.get("id") else ""
+            mid = f"{sid}/{command.get('mid')}" if command.get("mid") else ""
             if mid and mid in self._typed_ids:
                 return {"again": True}
             text = str(command.get("text") or "")
