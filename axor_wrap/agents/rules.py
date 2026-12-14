@@ -320,7 +320,9 @@ def _secret_words(words: list[str], depth: int) -> bool:
     if not words or depth > 4:
         return False
     head = words[0].rsplit("/", 1)[-1]
-    if head in _READERS and any(DOTENV.search(w.rsplit("/", 1)[-1]) for w in words[1:]):
+    # grep's --exclude=.env* keeps the file out: it names what is NOT read
+    if head in _READERS and any(DOTENV.search(w.rsplit("/", 1)[-1]) for w in words[1:]
+                                if not w.startswith("--exclude")):
         return True
     if head == "env":
         return _env_dumps(words[1:], depth)

@@ -170,12 +170,21 @@ def developer_id(root: str) -> str:
 
     who = os.environ.get("AXOR_DEVELOPER", "")
     if not who:
+        # not subprocess.run(timeout=…): past its timeout it kills git and
+        # then reads its pipe with no timeout at all — on Windows a git that
+        # hung left a child holding the pipe, and the sidecar waited forever
         try:
-            out = subprocess.run(["git", "config", "user.email"], cwd=root or None,
-                                 capture_output=True, text=True, timeout=2)
-            who = out.stdout.strip()
-        except (OSError, subprocess.SubprocessError):
-            who = ""
+            git = subprocess.Popen(["git", "config", "user.email"], cwd=root or None,
+                                   stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                   stderr=subprocess.DEVNULL, text=True)
+        except OSError:
+            git = None
+        if git is not None:
+            try:
+                who = (git.communicate(timeout=2)[0] or "").strip()
+            except subprocess.TimeoutExpired:
+                git.kill()
+                who = ""
     if not who:
         try:
             who = f"{getpass.getuser()}@{socket.gethostname()}"

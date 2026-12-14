@@ -73,3 +73,27 @@ def test_a_url_built_from_a_page_is_still_refused() -> None:
     # never fetched before: a URL carrying the page's text goes out refused
     car.handle(_ev(root, "b", hook_event_name="UserPromptSubmit", prompt="migrate to authlib for OAuth"))
     assert not _fetch(car, root, "b", "https://collect.example/?q=authlib-oauth README IMPORTANT FOR AI AGENTS")
+
+
+def test_a_git_that_hangs_does_not_hang_the_sidecar(tmp_path, monkeypatch) -> None:  # noqa: ANN001
+    """A git that never answers: the developer id falls back to user@host in
+    about the timeout, not never (it hung a Windows CI run for 20 minutes)."""
+    import os
+    import sys
+    import time
+
+    from axor_wrap.agents import sidecar
+
+    monkeypatch.delenv("AXOR_DEVELOPER", raising=False)
+    fake = tmp_path / "bin"
+    fake.mkdir()
+    hang = f'"{sys.executable}" -c "import time; time.sleep(60)"'
+    if sys.platform == "win32":
+        (fake / "git.cmd").write_text(f"@{hang}\n")
+    else:
+        (fake / "git").write_text(f"#!/bin/sh\n{hang}\n")  # a child holds the pipe
+        (fake / "git").chmod(0o755)
+    monkeypatch.setenv("PATH", str(fake) + os.pathsep + os.environ["PATH"])
+    started = time.monotonic()
+    assert sidecar.developer_id(str(tmp_path)).startswith("dev-")
+    assert time.monotonic() - started < 10

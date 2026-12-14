@@ -1,5 +1,13 @@
 # Changelog
 
+
+## Unreleased
+
+### Fixed
+
+- **`grep --exclude='.env*'` is not "reads secrets".** The flag keeps `.env` files out of the search, but the secrets rule read the name on the line and refused it. Words of `--exclude…` are not read as files now; `grep … app/.env*` and `--include='.env*'` still are.
+- **A git that hangs no longer hangs the sidecar on Windows.** Its developer id asks `git config user.email` with a 2-second timeout; past it, Python's `subprocess.run` on Windows kills git and reads its pipe again with no timeout, and a git child still holding the pipe kept it waiting forever. Seen as a CI test hung for 20 minutes; on a laptop it would hold a session's first call. Past the timeout the id now falls back to user@host.
+
 ## 0.5.40 — 2026-12-14
 
 ### Changed
