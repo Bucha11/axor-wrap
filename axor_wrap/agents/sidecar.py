@@ -170,12 +170,21 @@ def developer_id(root: str) -> str:
 
     who = os.environ.get("AXOR_DEVELOPER", "")
     if not who:
+        # not subprocess.run(timeout=…): past its timeout it kills git and
+        # then reads its pipe with no timeout at all — on Windows a git that
+        # hung left a child holding the pipe, and the sidecar waited forever
         try:
-            out = subprocess.run(["git", "config", "user.email"], cwd=root or None,
-                                 capture_output=True, text=True, timeout=2)
-            who = out.stdout.strip()
-        except (OSError, subprocess.SubprocessError):
-            who = ""
+            git = subprocess.Popen(["git", "config", "user.email"], cwd=root or None,
+                                   stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                   stderr=subprocess.DEVNULL, text=True)
+        except OSError:
+            git = None
+        if git is not None:
+            try:
+                who = (git.communicate(timeout=2)[0] or "").strip()
+            except subprocess.TimeoutExpired:
+                git.kill()
+                who = ""
     if not who:
         try:
             who = f"{getpass.getuser()}@{socket.gethostname()}"
@@ -1417,6 +1426,13 @@ class Sidecar:
         if not decision.allowed and _refetch_ok(decision, tool, args, trusted,
                                                 self.fetched, session.sources, session.links):
             decision = _Allowed(decision)
+        if not decision.allowed and tool == "bash" and _outside_only(decision) \
+                and rules.local_tool_line(str(args.get("command", "")), self._own_hosts(),
+                                          rules.trusted_sources(policy), event.cwd or self.root):
+            # the developer's own tools on what is here: once a page was read,
+            # `gh pr checks <the PR it made>` and `npx playwright test <a spec>`
+            # were refused as built from outside text
+            decision = _Allowed(decision)
         if not decision.allowed and tool == "write" and args.get("path") \
                 and rules.memory_file(rules.resolve(str(args["path"]), self.root), memory):
             # a note in Claude Code's own auto-memory: its path is the agent's
@@ -2000,6 +2016,15 @@ def _refetch_ok(decision: Any, tool: str, args: dict, trusted: str | None,  # no
         return True
     url = str(args.get("url", ""))
     return bool(trusted) or url in links or (url in fetched and not sources)
+
+
+def _outside_only(decision: Any) -> bool:  # noqa: ANN401
+    """The kernel refused a call only as built from outside text — not a
+    secret that would leave."""
+    reason = str(decision.reason).lower()
+    category = str(getattr(decision, "category", "") or "").lower()
+    return "confidential" not in reason \
+        and any(w in category + " " + reason for w in ("taint", "carrier"))
 
 
 def _plain_refusal(reason: str, gate: str, args: dict, sources: set) -> str:

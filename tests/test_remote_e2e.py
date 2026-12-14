@@ -476,6 +476,49 @@ def test_a_frame_sealed_later_never_reaches_the_plane_first(tmp_path: Path) -> N
 
 
 
+
+def test_a_commands_answer_goes_out_between_the_requests_of_a_long_history(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Found when a new session took a minute to start from the phone: the
+    laptop's answer waited for the whole history a round was sending (tens of
+    seconds on Windows). It now goes out after the request in flight."""
+    import threading
+    import time
+
+    from axor_wrap.remote import host as host_mod
+
+    monkeypatch.setattr(host_mod, "BATCH_BYTES", 20_000)
+    plane = Plane()
+    host, phone = _paired_host(plane)
+    host.emit([{"type": "sessions", "sessions": [], "terminals": []}])
+    plane.posted.clear()
+    history = [{"type": "chat", "session": "claude-code:s1", "reset": False, "cursor": i,
+                "events": [{"id": f"e{i}", "role": "assistant", "text": "x" * 1000}]}
+               for i in range(100)]
+    answer: list[threading.Thread] = []
+    up = plane.__call__
+
+    def slow_post(method: str, path: str, body: dict | None) -> dict:
+        if path.endswith("/up") and not answer:
+            # a command is answered while the first request of the history is in flight
+            answer.append(threading.Thread(target=host.emit, args=(
+                [{"type": "result", "ref": 1, "ok": True, "error": None}],)))
+            answer[0].start()
+            until = time.monotonic() + 5
+            while host._wanting == 0 and time.monotonic() < until:
+                time.sleep(0.001)
+        return up(method, path, body)
+
+    host.http = slow_post
+    host.emit(history)
+    answer[0].join()
+    read = [f["type"] for f in phone.read(plane.posted)]
+    assert read.count("chat") == 100 and read.count("result") == 1
+    assert read.index("result") < 20, read.index("result")      # not after the whole history
+    ns = [f["n"] for f in plane.posted if f["type"] == "sealed"]
+    assert ns == sorted(ns)                                     # and nothing the phone drops as a replay
+
+
 # ── push (docs/push-v0.1.md) ─────────────────────────────────────────────────
 def _turn(tmp_path: Path, kind: str, message: str = "") -> None:
     registry.record(parse_event("claude-code", {"hook_event_name": kind, "session_id": "s1",
@@ -903,4 +946,5 @@ def test_big_transcripts_go_out_in_pieces_the_plane_takes(tmp_path: Path) -> Non
     for chat in chats:                              # the newest that fit
         assert 0 < len(chat["events"]) < 1000
         assert chat["events"][-1]["text"].startswith("1499 ")
-    assert len(plane.requests) >= 3
+    assert len(plane.requests) >= 2                 # sessions on their own, then the tails
+    assert all(len(json.dumps(r)) <= 520_000 for r in plane.requests)

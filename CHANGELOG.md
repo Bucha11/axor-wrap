@@ -7,6 +7,49 @@
 - **Fewer refusals for research.** A link a web page or a search showed is opened as it stands — following a link is reading; an address built from a page's words is still refused, and a read secret still never leaves. A subagent started with a page's words is started: each of its own calls is checked as before.
 - **A here-document a line writes is not read as commands.** `cat > check.sh <<'EOF'` with `sudo` in the script, or Python fed to `python3 -` that names it, was refused as asking for root. A here-document fed to a shell (`bash <<EOF`) is still read.
 
+
+## 0.5.45 — 2026-12-14
+
+### Fixed
+
+- **A message from the phone reads as it was written.** The laptop types it into Claude Code as a paste, and Claude Code now keeps a paste between `<pasted_content>` tags: the chat showed the tags, and the phone never matched its own message, which stayed "sent · the agent reads it at its next turn". The tags are taken off the person's messages.
+
+## 0.5.44 — 2026-12-14
+
+### Fixed
+
+- **Less sent to the phone when the laptop starts reading its sessions.** On the daemon's start, after the plane restarted (each deploy) and for a new device, a round sent the last 300 KB of every session to every paired phone — megabytes the phone did not keep, since it saves only the chat it has open, and that one asks for its own history. It is the last 32 KB now; the history a chat asks for is as before.
+
+## 0.5.43 — 2026-12-14
+
+### Fixed
+
+- **A session started from the phone opens at once.** The laptop's answer to a command (a session started, a message typed) waited behind the whole history a round was sending to the phone — tens of seconds on Windows, more after the plane restarted. A history now goes out a request at a time, and a command's answer goes between two of them, still in the order it was sealed.
+
+## 0.5.42 — 2026-12-14
+
+### Fixed
+
+- **A message the phone sends again is typed once.** While the plane restarted, a message's answer was lost; the phone said it failed, and its retry typed the same words a second time into the agent's box ("revert later?revert later?"). The phone now sends each message with its own id (`mid`), and the laptop types an id it has typed already no more — it answers as done.
+## 0.5.41 — 2026-12-14
+
+### Fixed
+
+- **`grep --exclude='.env*'` is not "reads secrets".** The flag keeps `.env` files out of the search, but the secrets rule read the name on the line and refused it. Words of `--exclude…` are not read as files now; `grep … app/.env*` and `--include='.env*'` still are.
+- **A git that hangs no longer hangs the sidecar on Windows.** Its developer id asks `git config user.email` with a 2-second timeout; past it, Python's `subprocess.run` on Windows kills git and reads its pipe again with no timeout, and a git child still holding the pipe kept it waiting forever. Seen as a CI test hung for 20 minutes; on a laptop it would hold a session's first call. Past the timeout the id now falls back to user@host.
+
+## 0.5.40 — 2026-12-14
+
+### Changed
+
+- **0.5.39 on PyPI.** Its release was held by a test that hung on one CI runner; the same code, released again with CI that fails a hung test in 20 minutes and says where it hung.
+
+## 0.5.39 — 2026-12-14
+
+### Changed
+
+- **The developer's own tools still run once a page was read.** After any web read, a command naming a URL or run through `npx` was refused as built from outside text: `gh pr checks <the PR gh pr create printed>`, `npx playwright test <a spec>`. A line that only runs git, gh on the repository, test runners, linters and builds — `npx` only a package already in `node_modules/.bin`, never installing one — on what is here, its output read only by filters, now passes. A package, address or download a page named is still refused.
+
 ## 0.5.38 — 2026-12-14
 
 ### Fixed

@@ -156,3 +156,13 @@ def test_text_a_line_writes_is_not_what_it_runs(command: str) -> None:
 def test_a_here_document_a_shell_runs_is_still_read(command: str) -> None:
     hit = check_call("bash", {"command": command}, ROOT)
     assert hit is not None and hit.id == "privilege"
+
+
+def test_a_grep_that_excludes_dotenv_reads_no_secret() -> None:
+    root = "/work/app"
+    kept_out = "grep -rIln --exclude-dir=node_modules --exclude='.env*' -iE customDomain src"
+    assert check_call("bash", {"command": kept_out}, root) is None
+    read = "grep -rIn -E SERVER_IP app/.env* app/src"
+    assert check_call("bash", {"command": read}, root).id == "secrets"
+    included = "grep -rIn --include='.env*' -E SERVER_IP app"
+    assert check_call("bash", {"command": included}, root).id == "secrets"

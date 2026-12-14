@@ -101,3 +101,27 @@ def test_a_subagent_started_from_a_page_is_started_its_calls_still_checked() -> 
                                      "prompt": f"Read these and list the providers: {LISTING}"},
                          tool_use_id="a-agent"))
     assert out["allow"] is True, out
+
+
+def test_a_git_that_hangs_does_not_hang_the_sidecar(tmp_path, monkeypatch) -> None:  # noqa: ANN001
+    """A git that never answers: the developer id falls back to user@host in
+    about the timeout, not never (it hung a Windows CI run for 20 minutes)."""
+    import os
+    import sys
+    import time
+
+    from axor_wrap.agents import sidecar
+
+    monkeypatch.delenv("AXOR_DEVELOPER", raising=False)
+    fake = tmp_path / "bin"
+    fake.mkdir()
+    hang = f'"{sys.executable}" -c "import time; time.sleep(60)"'
+    if sys.platform == "win32":
+        (fake / "git.cmd").write_text(f"@{hang}\n")
+    else:
+        (fake / "git").write_text(f"#!/bin/sh\n{hang}\n")  # a child holds the pipe
+        (fake / "git").chmod(0o755)
+    monkeypatch.setenv("PATH", str(fake) + os.pathsep + os.environ["PATH"])
+    started = time.monotonic()
+    assert sidecar.developer_id(str(tmp_path)).startswith("dev-")
+    assert time.monotonic() - started < 10
