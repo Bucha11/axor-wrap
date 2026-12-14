@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- **A message with a picture is sent, not left in the agent's box.** Claude Code turns a pasted picture's path into "[Image #N]" first; the Enter typed at once was lost, and the message waited unsent until the next one went with it. Enter now waits a second after a message with files.
+
 ## 0.5.36 — 2026-12-14
 
 ### Added

@@ -86,6 +86,7 @@ MCP_SETTINGS_S = 60.0
 # session reaches the phone only through the round (tick), so a slow one
 # is a session late on the phone
 SLOW_ROUND_S = 5.0
+FILES_SETTLE_S = 1.0     # a message with files: its paste settles before Enter
 GIT_KINDS = {"changes": "", "commit": "Commit", "pr": "Pull request",
              "git_identity": "Git identity", "branch": "New branch", "pull": "Pull"}
 
@@ -703,6 +704,11 @@ class Host:
                 text = uploads_mod.typed(text, self.uploads.take(sid, files))
             backend.send_text(pane, text)
             if command.get("submit", True):
+                if files:
+                    # Claude Code reads a pasted picture's path into "[Image #N]"
+                    # first: an Enter at once was lost, the message left unsent in
+                    # its box until the next one went with it
+                    self._sleep(FILES_SETTLE_S)
                 backend.send_keys(pane, ["enter"])
             # what the transcript will show, so the phone knows its message there
             return {"typed": text} if files else None
