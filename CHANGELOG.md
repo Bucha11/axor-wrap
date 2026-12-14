@@ -6,6 +6,12 @@
 
 - **A message with a picture is sent, not left in the agent's box.** Claude Code turns a pasted picture's path into "[Image #N]" first; the Enter typed at once was lost, and the message waited unsent until the next one went with it. Enter now waits a second after a message with files.
 
+## 0.5.37 — 2026-12-14
+
+### Fixed
+
+- **A subagent's report is one line in the chat, not the person's message.** Claude Code hands it back in the user's turn, inside its own frame: the chat showed it all as a bubble of the person's, frame and all. It is now one notice line: "a subagent reported: …".
+
 ## 0.5.36 — 2026-12-14
 
 ### Added
