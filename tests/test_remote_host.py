@@ -9,6 +9,7 @@ import io
 import json
 import os
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -651,6 +652,33 @@ def test_a_failed_heartbeat_is_said_and_tried_again_never_fatal(
     host.run(stop)                       # returns: it did not raise
     assert len(beats) == 2 and next(ticks) >= 1
     assert "heartbeat: POST /v1/machines/heartbeat: HTTP 500" in capsys.readouterr().err
+
+
+def test_a_slow_round_is_said_with_what_took_the_time(
+        monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    """A session started from the phone showed there minutes late, and the
+    log said nothing: a round past SLOW_ROUND_S now says where it went."""
+    import threading
+
+    from axor_wrap.remote import host as host_mod
+
+    monkeypatch.setattr(host_mod, "TICK_S", 0.001)
+    monkeypatch.setattr(host_mod, "INBOX_WAIT_S", 0)
+    monkeypatch.setattr(host_mod, "SLOW_ROUND_S", 0.05)
+    stop = threading.Event()
+    host = Host(_Plane(), machine="h-test", backends=[], plaintext=True, load_profiles=lambda: None,
+                beat=lambda sessions=0: None)
+
+    def slow_tick() -> list:
+        time.sleep(0.06)
+        stop.set()
+        return []
+
+    monkeypatch.setattr(host, "mcp_round", lambda: None)
+    monkeypatch.setattr(host, "tick", slow_tick)
+    host.run(stop)
+    err = capsys.readouterr().err
+    assert "slow round: heartbeat 0.0s · mcp 0.0s · sessions 0.1s" in err
 
 
 # ── a name for a session, and one taken off the list ────────────────────────
