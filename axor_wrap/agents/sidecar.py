@@ -67,7 +67,10 @@ ENV_RUNNER = "AXOR_RUNNER"
 
 # the axor_pair MCP server's tools as each agent CLI names them in a hook:
 # Claude Code ``mcp__axor_pair__send``, Codex the same or ``axor_pair.send``
-_PAIR_TOOL = re.compile(r"(?:^|__|[./])axor_pair(?:__|[./])(peers|send|thread)$")
+_PAIR_TOOL = re.compile(r"(?:^|__|[./])axor_pair(?:__|[./])"
+                        r"(peers|send|thread|board_channels|board_post|board_read|"
+                        r"doc_read|doc_edit)$")
+# the board's tools (plan B1): carried out here, with no plane
 # how long a call the hook saw waits for the MCP server to carry it out
 PAIR_CALL_TTL = 120.0
 # the chaos modes a hook can apply: the tool fails, so refusing the call with
@@ -417,6 +420,7 @@ class _Session:
     recorder: Any
     link: Any = None
     taint: Any = None              # its engine: the shared ledger, its own context
+    role: str = ""                 # its tree node's name: how the board mentions it
     pending: dict = field(default_factory=dict)   # tool_use_id → (decision, record)
     calls: int = 0
     # what actually ran, in the kernel's vocabulary (for a tree's findings
@@ -565,6 +569,9 @@ class Sidecar:
         # axor_pair calls seen in a PreToolUse hook, waiting for the MCP server
         # to ask for them: (seen at, tool, args key, node_id)
         self._pair_calls: list[tuple[float, str, str, str]] = []
+        self._board: Any = None
+        self._board_spec_taken = False
+        self.node_roles: dict[str, str] = {}
         # every "allow once" taken here, (node, ask id): each is good for one
         # call, however often the plane hands it over
         self._allows_seen: set[tuple[str, int]] = set()
@@ -626,6 +633,9 @@ class Sidecar:
                            RunRecorder(node_id, cwd=event.cwd or self.root))
         self._checkout_seen(event.cwd or self.root)
         session.taint = taint
+        # its name on the board: what the runner registered for its node,
+        # never what the hook's environment says
+        session.role = self.node_roles.get(event.node_id, "") if event.node_id else ""
         session.job = event.job
         session.runner = event.runner
         session.job_key = event.job_key
@@ -1127,14 +1137,23 @@ class Sidecar:
 
     # ── events ────────────────────────────────────────────────────────────────
 
-    def register(self, node_id: str, token: str) -> dict:
+    def register(self, node_id: str, token: str, role: str = "",
+                 board: str | None = None) -> dict:
         """A run's token, from the process that starts it, before its agent
-        runs (plan G6). A node keeps its first token."""
+        runs (plan G6). A node keeps its first token, and its first role (its
+        name on the board, plan B1). The first registration with this sidecar
+        sets the board's limits from the tree's spec (none: the defaults);
+        any later one only lowers them."""
         if not node_id or len(token) < 32:
             return {"ok": False, "error": "a node id and a token are needed"}
         with self._lock:
             known = self.node_tokens.setdefault(node_id, token)
-        return {"ok": secrets.compare_digest(known, token)}
+            ok = secrets.compare_digest(known, token)
+            if ok:
+                self.node_roles.setdefault(node_id, role[:64])
+                if board is not None:
+                    self._board_limits(board)
+        return {"ok": ok}
 
     def _token_holds(self, node_id: str, token: str) -> bool:
         """Whether ``token`` is ``node_id``'s; a node no run registered
@@ -1988,6 +2007,10 @@ class Sidecar:
         self._reputation_check(session, event)
         pair = pair_tool(event.tool)
         if pair is not None:
+            if pair == "doc_edit" and event.access == "read":
+                # a doc edit is a write (plan B1): a read-only node posts, never edits
+                return self._deny(session, event, "a read-only node does not edit the "
+                                  "board's docs — post what you found instead", "capability")
             # the agent writes to a peer's agent: the MCP server will ask for
             # this very call, and the sidecar carries it out as THIS session
             now = time.time()
@@ -2501,6 +2524,10 @@ class Sidecar:
             self.last_event = now
             link = session.link
             labels: list[str] = []
+            if tool.startswith(("board_", "doc_")):
+                # under the lock: a read registers into the ledger every
+                # session's hook derives from
+                return self._board_call(session, tool, args)
             if tool == "send":
                 try:
                     carried = session.taint.derive_carried(str(args.get("text", "")))
@@ -2536,6 +2563,181 @@ class Sidecar:
             **({"carries": labels, "note": "your message carries content from "
                 + ", ".join(labels) + " — the receiving agent is told so"}
                if labels else {})}}
+
+    # ── the swarm's board (plan B1) ──────────────────────────────────────────
+
+    def board(self) -> Any:  # noqa: ANN401
+        """This workspace's board, kept in the state dir across restarts."""
+        if self._board is None:
+            from axor_wrap.agents.board import Board
+
+            name = hashlib.sha256(os.path.abspath(self.root).encode()).hexdigest()[:16]
+            self._board = Board(state_dir() / "board" / f"{name}.json")
+        return self._board
+
+    def _board_limits(self, spec: str) -> None:
+        from axor_wrap.agents.board import Limits
+
+        try:
+            spec_map = json.loads(spec)
+        except ValueError:
+            _log.warning("axor: the tree's board limits could not be read")
+            return
+        board = self.board()
+        if not self._board_spec_taken:
+            board.limits, self._board_spec_taken = Limits.from_spec(spec_map), True
+            board.save()
+        elif isinstance(spec_map, dict):
+            board.limits.lower(**spec_map)
+            board.save()
+
+    @staticmethod
+    def _labels_of(session: _Session, text: str) -> tuple[list[str], bool]:
+        """What ``text`` itself carries (plan T1: an intra edge is judged by
+        its value, never by the poster's whole context)."""
+        root = session.taint.derive_carried(text)
+        return sorted(str(getattr(s, "value", s)) for s in root.sources), bool(root.sensitive)
+
+    @staticmethod
+    def _register_read(session: _Session, text: str, labels: list[str],
+                       sensitive: bool) -> None:
+        """A reader takes what it read with the labels it carries."""
+        if not labels and not sensitive:
+            return
+        from axor_core.contracts.taint import TaintSource
+        from axor_core.taint.causal_root import CausalRoot
+
+        sources = set()
+        for label in labels:
+            with contextlib.suppress(ValueError):
+                sources.add(TaintSource(label))
+        if not sources and labels:
+            sources.add(TaintSource.UNKNOWN_EXTERNAL)
+        session.taint.register_value(text, CausalRoot(sources=frozenset(sources),
+                                                      sensitive=sensitive))
+        session.sources.update(labels)
+
+    def _board_call(self, session: _Session, tool: str, args: dict) -> dict:
+        from axor_wrap.agents.board import BoardError
+
+        board = self.board()
+        top = session.parent if session.parent is not None else session
+        me = top.role or top.node_id
+        for key in ("channel", "name"):
+            # a name is text too: one carrying something is refused, never stored
+            value = args.get(key)
+            if isinstance(value, str) and value:
+                labels, sensitive = self._labels_of(session, value)
+                if labels or sensitive:
+                    return {"error": f"axor: that {key} carries content from "
+                                     f"{', '.join(labels) or 'a secret'} — name it plainly"}
+        try:
+            if tool == "board_channels":
+                return {"result": {"you": me, "channels": board.channels()}}
+            if tool == "board_post":
+                text = str(args.get("text", ""))
+                labels, sensitive = self._labels_of(session, text)
+                thread = args.get("thread")
+                post = board.post(me, str(args.get("channel", "")), text, labels=labels,
+                                  sensitive=sensitive,
+                                  thread=int(thread) if thread not in (None, "") else None)
+                return {"result": {"id": post["id"], "channel": post["channel"],
+                                   **({"carries": labels} if labels else {})}}
+            if tool == "board_read":
+                thread = args.get("thread")
+                posts = board.read(str(args.get("channel", "")),
+                                   int(thread) if thread not in (None, "") else None)
+                out = []
+                for p in posts:
+                    if p["kind"] == "operator_post" and not self._operator_post_holds(p):
+                        # its signature does not check (the file was edited, the
+                        # key revoked): shown as anyone's text
+                        p = {**p, "kind": "agent_post", "text": p.get("operator_text"),
+                             "author": f"{p['author']} (unverified)"}
+                    body = p.get("text") if p["kind"] == "agent_post" else p.get("operator_text")
+                    self._register_read(session, body or "", p["labels"], p["sensitive"])
+                    out.append({"id": p["id"], "thread": p["thread"], "author": p["author"],
+                                # an agent's post is agent text, whatever it says;
+                                # only a signed operator post is the operator's
+                                **({"operator": body} if p["kind"] == "operator_post"
+                                   else {"agent_text": body}),
+                                **({"carries": p["labels"]} if p["labels"] else {})})
+                return {"result": {"channel": args.get("channel"), "posts": out}}
+            if tool == "doc_read":
+                paragraphs = board.doc(str(args.get("name", "")))
+                for p in paragraphs:
+                    self._register_read(session, p["text"], p["labels"], p["sensitive"])
+                return {"result": {"name": args.get("name"), "paragraphs": [
+                    {"index": i, "author": p["author"], "text": p["text"],
+                     **({"carries": p["labels"]} if p["labels"] else {})}
+                    for i, p in enumerate(paragraphs)]}}
+            if tool == "doc_edit":
+                text = str(args.get("text", ""))
+                labels, sensitive = self._labels_of(session, text)
+                index = args.get("index")
+                at = board.edit(me, str(args.get("name", "")),
+                                int(index) if index not in (None, "") else None, text,
+                                labels=labels, sensitive=sensitive)
+                return {"result": {"name": args.get("name"), "index": at,
+                                   **({"carries": labels} if labels else {})}}
+        except (BoardError, TypeError, ValueError, KeyError) as exc:
+            return {"error": f"axor: {exc}"}
+        return {"error": f"axor: no board tool {tool!r}"}
+
+    def _operator_post_holds(self, post: dict) -> bool:
+        from axor_wrap.agents.signed import verify
+
+        payload = verify(self.operator_keys, post.get("signed"))
+        return bool(payload) and payload.get("text") == post.get("operator_text") \
+            and payload.get("channel") == post.get("channel")
+
+    def board_operator(self, statement: Any) -> dict:  # noqa: ANN401
+        """An operator's post, signed (``{"payload": {"kind": "board_post",
+        "channel", "text", "thread"?}, "operator", "sig"}``). Unsigned or
+        signed by a key this machine does not trust: refused."""
+        from axor_wrap.agents.board import BoardError
+        from axor_wrap.agents.signed import verify
+
+        payload = verify(self.operator_keys, statement)
+        if not payload or payload.get("kind") != "board_post":
+            return {"error": "axor: not an operator's signed board post"}
+        nonce, expires = payload.get("nonce"), payload.get("expires_ts")
+        now = time.time()
+        if not isinstance(nonce, str) or not nonce or not isinstance(expires, (int, float)) \
+                or not now < expires <= now + 86_400:
+            return {"error": "axor: an operator's post names a nonce and expires within a day"}
+        thread = payload.get("thread")
+        try:
+            post = self.board().post_operator(
+                str(statement.get("operator")), str(payload.get("channel", "")),
+                str(payload.get("text", "")), nonce=nonce, signed=statement,
+                thread=thread if isinstance(thread, int) and not isinstance(thread, bool)
+                else None)
+        except BoardError as exc:
+            return {"error": f"axor: {exc}"}
+        return {"result": {"id": post["id"]}}
+
+    def board_notifications(self, node_id: str) -> dict | None:
+        """What is new on the board for one node, at most every
+        ``notify_every`` (plan B1). The controller pushes it between rounds
+        (M2); it is agent text, so its labels go with it."""
+        with self._lock:
+            session = self.by_node.get(node_id)
+            names = {node_id, self.node_roles.get(node_id, "")} - {""}
+            board = self.board()
+            digest = board.notifications(names)
+            if digest:
+                by_id = {p["id"]: p for p in board.posts}
+                for item in digest["items"]:
+                    post = by_id.get(item["id"])
+                    if item["kind"] == "operator_post" and (
+                            post is None or not self._operator_post_holds(post)):
+                        item["kind"], item["author"] = "agent_post", f"{item['author']} (unverified)"
+            if digest and session is not None:
+                for item in digest["items"]:
+                    self._register_read(session, item["text"], digest["labels"],
+                                        digest["sensitive"])
+            return digest
 
     def node_report(self, node_id: str, token: str = "") -> dict:
         """What one node did, for the orchestrator that spawned it: the calls
@@ -2610,12 +2812,18 @@ async def serve(root: str, path: str, *, idle: float | None = None) -> None:
                 answer = sidecar.node_report(str(message.get("node_id", "")),
                                              str(message.get("token", "")))
             elif message.get("op") == "register":
+                board = message.get("board")
                 answer = sidecar.register(str(message.get("node_id", "")),
-                                          str(message.get("token", "")))
+                                          str(message.get("token", "")),
+                                          str(message.get("role") or ""),
+                                          board if isinstance(board, str) else None)
             elif message.get("op") == "pair_call":
                 answer = await asyncio.to_thread(
                     sidecar.pair_call, str(message.get("tool", "")),
                     dict(message.get("args") or {}))
+            elif message.get("op") == "board_operator":
+                answer = await asyncio.to_thread(sidecar.board_operator,
+                                                 message.get("statement"))
             elif message.get("op") == "device":
                 answer = await asyncio.to_thread(sidecar.device, message)
             elif message.get("op") == "hold":

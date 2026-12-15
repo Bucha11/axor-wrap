@@ -101,6 +101,9 @@ class TreeSpec:
     # the repository's machinery no node may change (plan E2b): CI and runner
     # config, a fixed runtime, a schema — on top of ALWAYS_PROTECTED
     protected: tuple[str, ...] = ()
+    # the swarm's board limits (plan B1): rate_per_min, max_len, channels_max,
+    # at_all, notify_every; a command only lowers them
+    board: dict = field(default_factory=dict)
 
     def node(self, name: str) -> NodeSpec:
         return next(n for n in self.nodes if n.name == name)
@@ -206,8 +209,12 @@ def parse_tree(data: dict) -> TreeSpec:
             and not p.startswith(("/", "~")) for p in protected):
         raise TreeSpecError("protected is a list of paths in the repository "
                             "(tests, .github/workflows, bot/modules/arbiter.py)")
+    board = data.get("board") or {}
+    allowed = {"rate_per_min", "max_len", "channels_max", "at_all", "notify_every"}
+    if not isinstance(board, dict) or not set(board) <= allowed:
+        raise TreeSpecError("board is a map of " + ", ".join(sorted(allowed)))
     spec = TreeSpec(task=data["task"], nodes=nodes, pause_after=str(pause_after),
-                    check=check.strip(), protected=tuple(protected))
+                    check=check.strip(), protected=tuple(protected), board=dict(board))
     for stage in spec.stages():
         writers = [n for n in stage if n.access == "write"]
         for n in writers:
@@ -1247,6 +1254,12 @@ async def run_tree(spec: TreeSpec, workspace: str, *, report: Any = None,
     # each node's own account, the same way, for its agent
     own = {(n.agent, n.account): account_env(n.account, n.agent)
            for n in spec.nodes if n.account and not n.command}
+    import os
+
+    # the board's limits reach the sidecar when each node registers (plan B1);
+    # a tree with none sets the defaults
+    env = {**(env if env is not None else os.environ),
+           "AXOR_BOARD": json.dumps(spec.board, sort_keys=True)}
     roles = [
         ChildRole(
             node.name,

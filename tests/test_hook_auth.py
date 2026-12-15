@@ -94,7 +94,8 @@ def test_a_run_is_issued_a_token_in_its_environment(monkeypatch) -> None:
     env: dict = {}
     client.issue_node("/repo", "node_x", env)
     assert len(env["AXOR_NODE_TOKEN"]) == 64
-    assert sent[0] == {"op": "register", "node_id": "node_x", "token": env["AXOR_NODE_TOKEN"]}
+    assert sent[0] == {"op": "register", "node_id": "node_x", "token": env["AXOR_NODE_TOKEN"],
+                       "role": "", "board": "{}"}
     # what the tree later asks carries it
     client.node_report("/repo", "node_x")
     assert sent[-1]["token"] == env["AXOR_NODE_TOKEN"]
