@@ -739,3 +739,17 @@ def test_a_device_that_only_watches_may_neither_rename_nor_delete() -> None:
     for kind in ("rename", "delete"):
         assert not watch.may(kind)
         assert control.may(kind)
+
+
+def test_the_phone_pages_through_a_full_screen_agent() -> None:
+    """Claude Code draws on the alternate screen: the terminal keeps no
+    scrollback, so the phone reads up the session by paging the agent itself."""
+    registry.record(_event(), ENV)
+    run = _Runner({"get-text": "> claude is waiting"})
+    plane = _Plane([{"seq": 1, "type": "keys", "session": "claude-code:s1",
+                     "keys": ["page_up", "page_down"]}])
+    host = _host(plane, run)
+    host.snapshot()
+    assert [r["ok"] for r in host.poll_inbox()] == [True]
+    sent = [argv[2:] for argv, _ in run.calls if argv[0] == "wezterm" and argv[2] == "send-text"]
+    assert sent == [["send-text", "--pane-id", "7", "--no-paste", "--", "\x1b[5~\x1b[6~"]]
