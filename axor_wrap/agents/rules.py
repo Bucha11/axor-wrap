@@ -59,11 +59,13 @@ _SECRET_NAME = (r"(?:[A-Z0-9_]*(?:TOKEN|SECRET|PASSWORD|PASSWD|API_KEY|ACCESS_KE
                 r"[A-Z0-9_]*|[A-Z0-9_]*_KEY(?![A-Za-z0-9_])|AXOR_[A-Z0-9_]*KEY(?![A-Za-z0-9_]))")
 # a process's environment, read from /proc (self, a pid, a thread's)
 PROC_ENVIRON = re.compile(r"/proc/(?:[^/\s'\"]+/)+environ\b")
-SECRET_ENV = re.compile(
-    # the whole environment, at the start of any command on the line
+# the whole environment, at the start of any command on the line (read on the
+# line without its quoted text: awk's /^(export )?/ prints nothing)
+WHOLE_ENV = re.compile(
     r"(?:^|[;&|(`]|\$\()\s*(?:printenv|env|set|export(?:\s+-p)?|declare\s+-[a-z]*[px][a-z]*"
-    r"|typeset\s+-[a-z]*x[a-z]*)\s*(?:$|[|;&>)`])"
-    rf"|\b(?:echo|printf)\b[^\n|;]*\$\{{?{_SECRET_NAME}"
+    r"|typeset\s+-[a-z]*x[a-z]*)\s*(?:$|[|;&>)`])", re.M)
+SECRET_ENV = re.compile(
+    rf"\b(?:echo|printf)\b[^\n|;]*\$\{{?{_SECRET_NAME}"
     rf"|\bprintenv\s+(?:-\S+\s+)*{_SECRET_NAME}"
     # the GitHub CLI says its token (GH_TOKEN, on a team runner) when asked
     r"|\bgh\s+auth\s+token\b|\bgh\s+auth\s+status\b[^\n|;]*(?:\s-t\b|--show-token)"
@@ -378,12 +380,28 @@ def _secret_words(words: list[str], depth: int) -> bool:
     return inner is not None and _secret_command(inner, depth + 1)
 
 
+# a key ssh is told to sign in with (`ssh -i ~/.ssh/id_ed25519`, `-o
+# IdentityFile=…`, in GIT_SSH_COMMAND or rsync -e too): ssh uses it, nothing
+# reads it out — a path the same line names otherwise still counts
+_KEY_USED = re.compile(r"(\b(?:ssh|scp|sftp|autossh|ssh-copy-id)\b[^\n;|&]*?"
+                       r"(?:\s-i\s*|\s-o\s*['\"]?IdentityFile[=\s]\s*))['\"]?[^\s'\"]+['\"]?")
+
+
+def _unquoted(cmd: str) -> str:
+    """The line without the text it quotes: a single-quoted string, and a
+    double-quoted one that runs nothing (no ``$(…)``, no backticks)."""
+    return re.sub(r"'[^']*'|\"(?:[^\"\\]|\\.)*\"",
+                  lambda m: m.group(0) if m.group(0)[0] == '"' and ("$(" in m.group(0) or "`" in m.group(0))
+                  else "''", cmd)
+
+
 def _secret_command(cmd: str, depth: int = 0) -> bool:
     """A shell line that reads a secret: names a secret file, prints the
     environment or a secret variable — however the command is spelled."""
     if depth > 4 or not cmd:
         return False
-    if _secret_path(cmd) or SECRET_ENV.search(cmd):
+    used = _KEY_USED.sub(r"\1KEY", cmd)
+    if _secret_path(used) or SECRET_ENV.search(cmd) or WHOLE_ENV.search(_unquoted(cmd)):
         return True
     commands = _chunks(cmd) + _commands(cmd)
     if any(_INTERPRETER.match(_unwrap(words)[0].rsplit("/", 1)[-1] if _unwrap(words) else "")

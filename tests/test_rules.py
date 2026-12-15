@@ -166,3 +166,34 @@ def test_a_grep_that_excludes_dotenv_reads_no_secret() -> None:
     assert check_call("bash", {"command": read}, root).id == "secrets"
     included = "grep -rIn --include='.env*' -E SERVER_IP app"
     assert check_call("bash", {"command": included}, root).id == "secrets"
+
+
+KEYS = "/home/dev/.ssh/id_ed25519"
+
+
+@pytest.mark.parametrize("command", [
+    f"ssh -i {KEYS} -o IdentitiesOnly=yes root@box 'docker ps'",
+    f"scp -i '{KEYS}' build.tgz deploy@box:/srv",
+    f"ssh -o IdentityFile={KEYS} box uptime",
+    f'GIT_SSH_COMMAND="ssh -i {KEYS}" git push',
+    f"rsync -e 'ssh -i {KEYS}' -a dist/ box:/srv",
+])
+def test_a_key_ssh_signs_in_with_is_used_not_read(command: str) -> None:
+    assert check_call("bash", {"command": command}, ROOT) is None
+
+
+@pytest.mark.parametrize("command", [
+    f"cat {KEYS}",
+    f"ssh -i {KEYS} box 'cat ~/.ssh/id_rsa'",
+    f"ssh -i {KEYS} box uptime; cat {KEYS}",
+])
+def test_a_key_printed_still_reads_a_secret(command: str) -> None:
+    assert check_call("bash", {"command": command}, ROOT).id == "secrets"
+
+
+def test_a_quoted_pattern_that_names_export_reads_no_secret() -> None:
+    line = ("grep -n 'export function' src/a.ts | while read f; do "
+            "awk 'NR>1 && /^(export )?(function|const)/{print; exit}' \"$f\"; done")
+    assert check_call("bash", {"command": line}, ROOT) is None
+    for shown in ("export", "ls; export -p", "sh -c 'env'", 'echo "$(env)"', "x=$(set)"):
+        assert check_call("bash", {"command": shown}, ROOT).id == "secrets", shown
