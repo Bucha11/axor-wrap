@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- **The hook and the sidecar run their own code, not the repository's.** They were started with `python -m` and the session's folder as cwd, and Python put that folder first on the import path: a session in a checkout of axor-core governed itself with the kernel under edit (every event failed once it lacked a call this package makes, and its calls went ungoverned), and a session in a checkout of axor-wrap ran another session's unfinished sidecar. Every interpreter axor-wrap starts — the hook, the sidecar, the daemon, the MCP gate, axor_pair, the context server, a session's launcher — now runs with `-P`, which keeps the folder off the path. The heartbeat rewrites hooks an older axor-wrap wrote, so an update takes effect without installing again.
+
 ## 0.5.54 — 2026-12-15
 
 ### Changed

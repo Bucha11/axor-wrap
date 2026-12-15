@@ -223,7 +223,7 @@ def claude_json(config_dir: Path | None = None) -> Path:
 def _gate_args() -> tuple[str, list[str]]:
     """This interpreter, this package — as the hooks are started (install.py)."""
     return sys.executable, [*(["-X", "utf8"] if IS_WINDOWS else []),
-                            "-m", "axor_wrap.cli", "mcp-gate"]
+                            "-P", "-m", "axor_wrap.cli", "mcp-gate"]
 
 
 def original(entry: dict[str, Any]) -> list[str] | None:

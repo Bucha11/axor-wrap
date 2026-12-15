@@ -215,7 +215,7 @@ def test_a_native_terminal_starts_the_agent_through_the_launcher_when_a_key_is_s
     s.spawn("wezterm", "claude-code", "/w", ["claude", "fix it"],
             {providers.ENV_SEALED: "c2VhbGVk", "ANTHROPIC_BASE_URL": "https://x"}, [])
     s.spawn("wezterm", "claude-code", "/w", ["claude"], {}, [])
-    assert native.got[0][0] == [sys.executable, "-m", "axor_wrap.cli", "provider-exec",
+    assert native.got[0][0] == [sys.executable, "-P", "-m", "axor_wrap.cli", "provider-exec",
                                 "claude-code", "--", "fix it"]
     assert native.got[1][0] == ["claude"]
 

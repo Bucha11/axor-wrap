@@ -223,7 +223,7 @@ def test_install_registers_the_server_for_both_agents(tmp_path) -> None:
     install_mcp("claude-code", tmp_path)
     servers = json.loads(path.read_text())["mcpServers"]
     assert set(servers) == {"other", "axor_pair"}
-    assert servers["axor_pair"]["args"] == ["-m", "axor_wrap.agents.pair_mcp"]
+    assert servers["axor_pair"]["args"] == ["-P", "-m", "axor_wrap.agents.pair_mcp"]
     assert uninstall_mcp("claude-code", tmp_path) == path
     assert set(json.loads(path.read_text())["mcpServers"]) == {"other"}
 
