@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- **The team's listed hosts are the kernel's.** Its "sends to" hosts and trusted sources go to axor-core 0.13.4 as trusted destinations and trusted source hosts, and the kernel itself lets a call to them through after outside text, and to a "sends to" host with a secret read outstanding. The two overrides the wrapper applied after the kernel's refusal are gone; what goes through is the same, and the kernel's record says why.
+
 ## 0.5.52 — 2026-12-15
 
 ### Added
