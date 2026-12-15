@@ -54,7 +54,7 @@ if [ -n "$AXOR_SESSION" ] || [ -n "$WEZTERM_PANE" ] || [ -n "$TMUX_PANE" ] \\
   export PATH
   exec {binary} "$@"
 fi
-exec {shlex.quote(python)} -m axor_wrap.cli session {agent} -- "$@"
+exec {shlex.quote(python)} -P -m axor_wrap.cli session {agent} -- "$@"
 """
 
 

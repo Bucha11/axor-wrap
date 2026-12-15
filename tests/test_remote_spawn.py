@@ -121,7 +121,7 @@ def test_an_opener_runs_the_agent_inside_the_wrapper() -> None:
             {"CLAUDE_CONFIG_DIR": "/c"}, [])
     ((cwd, argv, env),) = ghost.opened
     assert (cwd, env) == ("/home/ada/api", {"CLAUDE_CONFIG_DIR": "/c"})
-    assert argv == [sys.executable, "-m", "axor_wrap.cli", "session", "claude-code", "--",
+    assert argv == [sys.executable, "-P", "-m", "axor_wrap.cli", "session", "claude-code", "--",
                     "add a test"]
 
 

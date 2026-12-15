@@ -56,7 +56,7 @@ def test_on_linux_a_user_unit_runs_the_daemon_and_logs_under_axor(home: Path) ->
     assert isinstance(found, service.Systemd)
     assert service.install_main(found, say=lambda _s: None) == 0
     unit = (home / ".config/systemd/user/axor-wrap.service").read_text()
-    assert f"ExecStart={sys.executable} -m axor_wrap.cli daemon" in unit
+    assert f"ExecStart={sys.executable} -P -m axor_wrap.cli daemon" in unit
     assert f"StandardOutput=append:{home}/.axor/daemon.log" in unit
     assert "Restart=always" in unit and "WantedBy=default.target" in unit
     assert 'Environment="PATH=' in unit
@@ -151,7 +151,7 @@ def test_on_macos_a_launch_agent_runs_the_daemon(home: Path) -> None:
         assert service.install_main(found, say=lambda _s: None) == 0
     plist = home / "Library/LaunchAgents/net.useaxor.axor-wrap.plist"
     data = plistlib.loads(plist.read_bytes())
-    assert data["ProgramArguments"] == [sys.executable, "-m", "axor_wrap.cli", "daemon"]
+    assert data["ProgramArguments"] == [sys.executable, "-P", "-m", "axor_wrap.cli", "daemon"]
     assert data["RunAtLoad"] and data["KeepAlive"]
     assert data["StandardOutPath"] == data["StandardErrorPath"] == f"{home}/.axor/daemon.log"
     assert "PATH" in data["EnvironmentVariables"]
@@ -195,7 +195,7 @@ def test_on_windows_a_logon_task_runs_the_supervisor_without_a_window(home: Path
     assert "<RunLevel>LeastPrivilege</RunLevel>" in xml            # /RL LIMITED
     assert "<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>" in xml  # not stopped after 3 days
     assert "<DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>" in xml
-    assert "<Arguments>-m axor_wrap.service</Arguments>" in xml
+    assert "<Arguments>-P -m axor_wrap.service</Arguments>" in xml
     xml_path = str(home / ".axor" / "axor-wrap-task.xml")
     assert ctl.calls[:5] == [["schtasks", "/Query", "/TN", "axor-wrap"],
                              ["schtasks", "/Create", "/TN", "axor-wrap", "/XML", xml_path, "/F"],
@@ -212,8 +212,8 @@ def test_the_windows_task_runs_pythonw_beside_this_interpreter(tmp_path: Path,
     for name in ("python.exe", "pythonw.exe"):
         (scripts / name).write_text("")
     monkeypatch.setattr(sys, "executable", str(scripts / "python.exe"))
-    assert service.command(windows=True) == [str(scripts / "pythonw.exe"), "-m", "axor_wrap.service"]
-    assert service.command(windows=False) == [str(scripts / "python.exe"), "-m", "axor_wrap.cli",
+    assert service.command(windows=True) == [str(scripts / "pythonw.exe"), "-P", "-m", "axor_wrap.service"]
+    assert service.command(windows=False) == [str(scripts / "python.exe"), "-P", "-m", "axor_wrap.cli",
                                               "daemon"]
 
 
@@ -266,7 +266,7 @@ def test_the_supervisor_runs_the_daemon_hidden_and_again_after_it_ends(home: Pat
     assert service.supervise(home=home, popen=popen, rest=rests.append, rounds=2, run=Ctl()) == 0
     assert len(started) == 2 and rests == [service.RESTART_S] * 2
     argv, kw = started[0]
-    assert argv[-5:] == ["-X", "utf8", "-m", "axor_wrap.cli", "daemon"]
+    assert argv[-6:] == ["-X", "utf8", "-P", "-m", "axor_wrap.cli", "daemon"]
     assert kw["creationflags"] == 0x08000000                       # CREATE_NO_WINDOW
     assert kw["env"][service.SUPERVISOR_ENV] == str(os.getpid())   # the daemon follows it
     assert service.pid_path(home).read_text() == "31337"
@@ -381,7 +381,7 @@ def test_connect_gates_claude_codes_mcp_servers(plane: str, home: Path, machine:
     assert main(["connect", plane, "--key", "good", "--no-service"]) == 0
     servers = json.loads((home / ".claude.json").read_text())["mcpServers"]
     assert servers["files"]["args"][-5:] == ["mcp-gate", "--name", "files", "--", "npx"]
-    assert servers["axor_pair"]["args"] == ["-m", "axor_wrap.agents.pair_mcp"]
+    assert servers["axor_pair"]["args"] == ["-P", "-m", "axor_wrap.agents.pair_mcp"]
     assert "files (user): gated" in capsys.readouterr().out
 
 

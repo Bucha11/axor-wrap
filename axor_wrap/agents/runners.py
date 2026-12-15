@@ -94,7 +94,7 @@ def _context_server(store: str, ask_file: str = "") -> tuple[str, list[str]]:
     ``ask``, which writes the node's question to the person there."""
     import sys
 
-    return sys.executable, ["-m", "axor_wrap.agents.context_mcp", store,
+    return sys.executable, ["-P", "-m", "axor_wrap.agents.context_mcp", store,
                             *([ask_file] if ask_file else [])]
 
 

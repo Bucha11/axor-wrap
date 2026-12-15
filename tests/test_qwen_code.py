@@ -77,7 +77,7 @@ def test_install_writes_the_hooks_and_axor_pair_in_qwen_codes_settings(tmp_path:
     assert "hook qwen-code" in data["hooks"]["PreToolUse"][0]["hooks"][0]["command"]
     inst.install_mcp("qwen-code", tmp_path)
     data = json.loads(path.read_text(encoding="utf-8"))
-    assert data["mcpServers"]["axor_pair"]["args"] == ["-m", "axor_wrap.agents.pair_mcp"]
+    assert data["mcpServers"]["axor_pair"]["args"] == ["-P", "-m", "axor_wrap.agents.pair_mcp"]
     assert "hooks" in data                       # one file: the hooks are kept
     assert inst.has_hooks("qwen-code", tmp_path)
     other = tmp_path / ".qwen-work"

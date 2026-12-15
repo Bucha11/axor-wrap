@@ -329,16 +329,22 @@ def install_hooks(accounts: list[dict[str, Any]], *, missing_only: bool = False)
     ``missing_only`` (the heartbeat): only where an agent's own folder has
     them and this account's has none yet — a folder added since connecting
     joins without asking again, and nothing is written for an agent the
-    developer never connected."""
-    from axor_wrap.agents.install import has_hooks, install, install_mcp
+    developer never connected — or where they are an older axor-wrap's
+    command (hooks_stale): an update takes effect without installing again."""
+    from axor_wrap.agents.install import has_hooks, hooks_stale, install, install_mcp
 
     here = Path.cwd()
     done: list[Path] = []
     for a in accounts:
         folder = None if a["standard"] else Path(a["dir"])
-        if missing_only and (folder is None or has_hooks(a["agent"], here, config_dir=folder)
-                             or not has_hooks(a["agent"], here, user=True)):
-            continue
+        if missing_only:
+            if folder is None:
+                if not hooks_stale(a["agent"], here, user=True):
+                    continue
+            elif not has_hooks(a["agent"], here, user=True) or (
+                    has_hooks(a["agent"], here, config_dir=folder)
+                    and not hooks_stale(a["agent"], here, config_dir=folder)):
+                continue
         try:
             done.append(install(a["agent"], here, user=True, config_dir=folder))
             # a Claude Code folder's .claude.json is its whole state: one is
