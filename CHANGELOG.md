@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- **A message with a picture sent while the agent worked shows as sent and read.** Claude Code writes such a message, when it takes it, as a list of blocks (the text and the picture), and only a message of text alone was read: the phone's bubble stayed "sent" for good.
+
 ## 0.5.56 — 2026-12-16
 
 ### Added
