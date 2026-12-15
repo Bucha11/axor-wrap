@@ -841,6 +841,30 @@ def excepted(rule: Rule, tool: str, args: dict, root: str, exceptions: list[dict
     return None
 
 
+def floor_hosts(text: str) -> set[str] | None:
+    """The hosts a call names by URL — what the kernel's secret floor reads as
+    where it sends; None when it names none, or pipes into netcat (a place no
+    URL says)."""
+    if NET_PIPE.search(text):
+        return None
+    hosts = {m.group(1).lower() for m in re.finditer(r"\b[a-z][a-z0-9+.-]*://(?:[^/@\s'\"]*@)?([^/:?#\s'\"`)]+)",
+                                                      text, re.I)}
+    return hosts or None
+
+
+def sends_allowed(text: str, exceptions: list[dict]) -> dict | None:
+    """The team's "sends to" exception every host the call names is under:
+    a secret read earlier may go there — the admin said so for that host."""
+    entries = [e for e in exceptions if e.get("rule") == "sends_out" and e.get("host")]
+    hosts = floor_hosts(text) if entries else None
+    if not hosts:
+        return None
+    for e in entries:
+        if all(host_matches(h, str(e["host"])) for h in hosts):
+            return e
+    return None
+
+
 def trusted_host(url: str, sources: list[str]) -> str | None:
     """The trusted-source entry this URL's host is under, or None."""
     from urllib.parse import urlsplit

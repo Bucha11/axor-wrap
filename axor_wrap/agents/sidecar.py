@@ -1426,6 +1426,14 @@ class Sidecar:
         if not decision.allowed and _refetch_ok(decision, tool, args, trusted,
                                                 self.fetched, session.sources, session.links):
             decision = _Allowed(decision)
+        if not decision.allowed and tool in ("bash", "web_fetch") and _floor_only(decision) \
+                and team is not None and rules.sends_allowed(
+                    str(args.get("command") or args.get("url") or ""),
+                    rules.team_exceptions(policy)):
+            # a secret read earlier, and a call to a host the admin let the team
+            # send to (its own plane, a test stand): what the floor guards is
+            # whether it may go there — the admin's "sends to" said it may
+            decision = _Allowed(decision)
         if not decision.allowed and tool == "bash" and _outside_only(decision) \
                 and rules.local_tool_line(str(args.get("command", "")), self._own_hosts(),
                                           rules.trusted_sources(policy), event.cwd or self.root):
@@ -2016,6 +2024,12 @@ def _refetch_ok(decision: Any, tool: str, args: dict, trusted: str | None,  # no
         return True
     url = str(args.get("url", ""))
     return bool(trusted) or url in links or (url in fetched and not sources)
+
+
+def _floor_only(decision: Any) -> bool:  # noqa: ANN401
+    """The kernel refused a call as sending out while a secret read is
+    outstanding."""
+    return "egress under the sound floor" in str(decision.reason).lower()
 
 
 def _outside_only(decision: Any) -> bool:  # noqa: ANN401
