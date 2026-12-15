@@ -1430,7 +1430,7 @@ class Sidecar:
         decision = session.governor.evaluate(tool, args)
         trusted = (rules.trusted_host(str(args.get("url", "")), rules.trusted_sources(policy))
                    if tool == "web_fetch" else None)
-        if not decision.allowed and _refetch_ok(decision, tool, args, trusted,
+        if not decision.allowed and _refetch_ok(decision, tool, args,
                                                 self.fetched, session.sources, session.links):
             decision = _Allowed(decision)
         if not decision.allowed and tool == "bash" and _outside_only(decision) \
@@ -2005,13 +2005,13 @@ class _Allowed:
         return getattr(self._decision, name)
 
 
-def _refetch_ok(decision: Any, tool: str, args: dict, trusted: str | None,  # noqa: ANN401
+def _refetch_ok(decision: Any, tool: str, args: dict,  # noqa: ANN401
                 fetched: set[str], sources: set, links: set[str] = frozenset()) -> bool:
     """A call the kernel refused as built from outside text that is not
     dangerous for it: a web fetch of the same URL fetched here before (a page
-    names itself) while this session read no outside text, of a link a page or
-    a search showed as it stands (following a link is reading), or of a host
-    the team trusts; and a subagent started — each of its own calls is checked
+    names itself) while this session read no outside text, or of a link a page
+    or a search showed as it stands (following a link is reading) — a host the
+    team trusts the kernel lets through itself; and a subagent started — each of its own calls is checked
     as this session's are. A secret leaving is never let through here."""
     if tool not in ("web_fetch", "delegate") or "confidential" in str(decision.reason).lower():
         return False
@@ -2022,7 +2022,7 @@ def _refetch_ok(decision: Any, tool: str, args: dict, trusted: str | None,  # no
     if tool == "delegate":
         return True
     url = str(args.get("url", ""))
-    return bool(trusted) or url in links or (url in fetched and not sources)
+    return url in links or (url in fetched and not sources)
 
 
 def _outside_only(decision: Any) -> bool:  # noqa: ANN401
