@@ -27,6 +27,8 @@ KEY_BYTES = {
     "esc": "\x1b", "enter": "\r", "tab": "\t", "shift_tab": "\x1b[Z",
     "up": "\x1b[A", "down": "\x1b[B", "right": "\x1b[C", "left": "\x1b[D",
     "ctrl_c": "\x03", "backspace": "\x7f",
+    # reading up a full-screen agent (Claude Code on the alternate screen: no scrollback)
+    "page_up": "\x1b[5~", "page_down": "\x1b[6~",
     **{str(i): str(i) for i in range(1, 10)},
     # a dialog's own shortcut: Codex's approval takes y, a, p, n
     **{c: c for c in "abcdefghijklmnopqrstuvwxyz"},

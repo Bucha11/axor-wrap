@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- **The phone pages through a full-screen agent.** Claude Code draws on the terminal's alternate screen, so the pane keeps no scrollback: what the phone's Terminal view showed was the last screenful and nothing above it. The host now takes `page_up` and `page_down` keys, which page the agent's own view.
+
 ## 0.5.55 — 2026-12-16
 
 ### Fixed
