@@ -113,6 +113,8 @@ class Device:
             return True
         if command in ("text", "upload", "keys", "answer", "commit", "pr", "git_identity", "branch", "pull",
                        "rename", "delete",
+                       # a file of a session's folder, kept on the phone (host.py's _file)
+                       "file",
                        # a session's agent itself: allow a refused call once, pause,
                        # resume, stop, a calls limit (host.py's _govern)
                        "allow_once", "hold", "cap",

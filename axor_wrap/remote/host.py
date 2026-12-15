@@ -177,6 +177,8 @@ class Host:
         self._resuming: dict[str, float] = {}
         # pictures being sent to a phone, a piece at a time (_image)
         self._images: dict[str, tuple[str, bytes]] = {}
+        # files being sent to a phone to keep, a piece at a time (_file)
+        self._files: dict[str, tuple[str, bytes]] = {}
         # a Claude Code transcript's first folder, read once (_home)
         self._homes: dict[str, str] = {}
         # sessions whose run was looked for in another file (id -> when)
@@ -1157,6 +1159,12 @@ class Host:
             except ValueError as exc:
                 got = {"ok": False, "error": str(exc)[:500]}
             frames = [{"type": "result", "ref": seq, **echo, **got}]
+        elif kind == "file":
+            try:
+                got = {"ok": True, "error": None, **self._file(command)}
+            except ValueError as exc:
+                got = {"ok": False, "error": str(exc)[:500]}
+            frames = [{"type": "result", "ref": seq, **echo, **got}]
         elif kind == "folder_sessions":
             try:
                 found = {"ok": True, "error": None, **self._folder_sessions(command)}
@@ -1366,6 +1374,52 @@ class Host:
             raise ValueError("no such piece of that picture")
         return {"image": {"type": kind, "size": len(data),
                           "data": base64.b64encode(data[offset:offset + IMAGE_PIECE]).decode()}}
+
+    def _file(self, command: dict[str, Any]) -> dict[str, Any]:
+        """A file of a session's folder for the phone to keep, a piece at a
+        time like a picture: ``path`` as the chat names it, relative to the
+        folder or in it. Not one outside the folder, nor a secret's; at most
+        IMAGE_MAX. Its name, type and whole size, and its bytes from ``offset``."""
+        import base64
+        import mimetypes
+
+        sid = str(command.get("session") or "")
+        with self._lock:
+            session = self.sessions.get(sid)
+        if session is None or session["profile"] is None:
+            raise ValueError("no such session on this machine")
+        cwd, path = str(session.get("cwd") or ""), str(command.get("path") or "").strip()
+        if not cwd or not path:
+            raise ValueError("no such file in this session's folder")
+        try:
+            folder = Path(cwd).resolve()
+            p = (folder / Path(path).expanduser()).resolve()
+            p.relative_to(folder)
+        except (OSError, ValueError, RuntimeError):
+            raise ValueError("only a file in this session's folder can be downloaded") from None
+        from axor_wrap.agents import rules
+        if rules._secret_path(rules._slash(str(p))) or rules.DOTENV.search(p.name):
+            raise ValueError("that file holds secrets: it stays on the laptop")
+        key = f"{sid}|{p}"
+        got = self._files.get(key)
+        if got is None or not command.get("offset"):
+            if not p.is_file():
+                raise ValueError("no such file in this session's folder")
+            try:
+                if p.stat().st_size > IMAGE_MAX:
+                    raise ValueError("that file is too large to download here")
+                got = (mimetypes.guess_type(p.name)[0] or "application/octet-stream", p.read_bytes())
+            except OSError:
+                raise ValueError("that file could not be read") from None
+            self._files[key] = got
+            while len(self._files) > IMAGES_KEPT:
+                self._files.pop(next(iter(self._files)))
+        kind, data = got
+        offset = command.get("offset") or 0
+        if not isinstance(offset, int) or not 0 <= offset <= len(data):
+            raise ValueError("no such piece of that file")
+        return {"file": {"name": p.name, "type": kind, "size": len(data),
+                         "data": base64.b64encode(data[offset:offset + IMAGE_PIECE]).decode()}}
 
     def _history(self, sid: str, after: Any = None) -> list[dict[str, Any]]:  # noqa: ANN401
         """The chat after the phone's cursor (what it has cached), read from
