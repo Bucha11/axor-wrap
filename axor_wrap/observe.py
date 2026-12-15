@@ -117,6 +117,8 @@ class ToolRecord:
     # are filed: the other files on its line were not what it was refused for
     tampered: tuple = ()
     cwd: str = ""              # where the agent was when it made the call
+    # plan W2: the roots a write's targets carried before it ran
+    prior: list = field(default_factory=list)
 
 
 @dataclass
@@ -310,6 +312,7 @@ def file_accesses(tool: str, args: dict, cwd: str = "") -> list[tuple[str, dict]
         import re
         import shlex
 
+        canon = {**canon, "command": _unwrapped(canon.get("command", ""))}
         here = cwd
         reads: set[str] = set()
         writes: set[str] = set()
@@ -342,6 +345,34 @@ def file_accesses(tool: str, args: dict, cwd: str = "") -> list[tuple[str, dict]
     return [(tool, args)]
 
 
+def _unwrapped(command: str, depth: int = 0) -> str:
+    """A shell line with every ``sh -c '<script>'`` / ``bash -lc …`` replaced
+    by its script — Codex's argv arrives joined (``bash -lc cat notes.md``),
+    and a read inside it is a read."""
+    import shlex
+
+    from axor_wrap.agents import rules
+
+    if depth > 4:
+        return command
+    out = []
+    for line in command.split("\n"):
+        try:
+            words = shlex.split(line)
+        except ValueError:
+            out.append(line)
+            continue
+        head = words[0].rsplit("/", 1)[-1] if words else ""
+        inner = rules._inner_script(head, words) if words else None
+        if inner is None:
+            out.append(line)
+            continue
+        # the argv form: the script is every word after the flag
+        rest = words[words.index(inner):] if inner in words else [inner]
+        out.append(_unwrapped(" ".join(rest) if len(rest) > 1 else inner, depth + 1))
+    return "\n".join(out)
+
+
 # readers whose every operand is a file (no script, no count before it)
 _PLAIN_READERS = frozenset({"cat", "less", "more", "bat", "file", "nl"})
 
@@ -358,7 +389,13 @@ def _plain_reads(command: str) -> set[str]:
             words = shlex.split(chunk)
         except ValueError:
             continue
-        if not words or words[0].rsplit("/", 1)[-1] not in _PLAIN_READERS:
+        head = words[0].rsplit("/", 1)[-1] if words else ""
+        if head in ("cp", "mv", "ln", "install", "rsync"):
+            # what is copied is read: its content goes where the last names
+            args = [w for w in words[1:] if not w.startswith("-")]
+            found.update(args[:-1])
+            continue
+        if head not in _PLAIN_READERS:
             continue
         skip = False
         for w in words[1:]:

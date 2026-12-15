@@ -929,7 +929,7 @@ class TreeExecutor(Invokable):
         """The keeper named one attempt on its last line (``KEEP: <n>``): that
         branch is merged into the tree's — here, not by an agent. On a
         conflict the keeper applies it by hand, as before worktrees."""
-        from axor_wrap.agents.worktrees import keep_choice
+        from axor_wrap.agents.worktrees import NotAccepted, keep_choice
 
         attempts = self.git.attempts[kept.name]
         # with a check, an attempt that failed it drops out; one that alone
@@ -955,9 +955,15 @@ class TreeExecutor(Invokable):
             return
         a = attempts[n - 1]
         a.chosen = True
+        try:
+            merged = bool(a.stat) and self.git.merge(a)
+        except NotAccepted as exc:
+            self._say(f"{keeper.name} kept {kept.name} {n}, but it was not merged: {exc}")
+            self.git.remove(kept.name)
+            return
         if not a.stat:
             self._say(f"{keeper.name} kept {kept.name} {n}, which changed nothing")
-        elif self.git.merge(a):
+        elif merged:
             self._say(f"{keeper.name} kept {kept.name} {n}: {a.branch} merged into "
                       f"{self.git.branch}")
         else:
@@ -1238,6 +1244,7 @@ async def run_tree(spec: TreeSpec, workspace: str, *, report: Any = None,
         ChildRole(
             node.name,
             executor=CliAgent(node.agent, node.model, workspace=work_dir, tree_run=tree_run,
+                              run_base=git.base if git is not None else "",
                               role=node.name, read_only=node.access == "read",
                               command=node.command, timeout=node.timeout, report=report,
                               env=env, fallback=node.fallback,

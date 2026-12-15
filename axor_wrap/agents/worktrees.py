@@ -63,7 +63,19 @@ def _who(cwd: str | Path) -> list[str]:
     return ["-c", "user.name=axor-wrap", "-c", "user.email=axor-wrap@localhost"]
 
 
-def commit_all(cwd: str | Path, message: str, leave: tuple[str, ...] = ()) -> bool:
+def trailers(root: str, attempt: str = "") -> str:
+    """A commit's provenance (plan W3): ``Axor-Root`` names whose work it
+    holds (the tree run and its nodes), ``Axor-Attempt`` the attempt — the
+    edge git is between agents, read back by whoever builds on it."""
+    def one(value: str) -> str:
+        return " ".join(str(value).split())[:200]
+
+    lines = [f"Axor-Root: {one(root)}"] + ([f"Axor-Attempt: {one(attempt)}"] if attempt else [])
+    return "\n".join(lines)
+
+
+def commit_all(cwd: str | Path, message: str, leave: tuple[str, ...] = (),
+               trailer: str = "") -> bool:
     """Commit everything in the worktree at ``cwd`` but the paths in
     ``leave``; True when there was something to commit. The repository's own
     commit hooks are not run: nobody is there to answer them."""
@@ -71,8 +83,13 @@ def commit_all(cwd: str | Path, message: str, leave: tuple[str, ...] = ()) -> bo
     git(cwd, "add", "-A", *spec)
     if not git(cwd, "diff", "--cached", "--name-only", check=False):
         return False
-    git(cwd, *_who(cwd), "commit", "-q", "--no-verify", "-m", message)
+    git(cwd, *_who(cwd), "commit", "-q", "--no-verify", "-m",
+        f"{message}\n\n{trailer}" if trailer else message)
     return True
+
+
+class NotAccepted(GitError):
+    """A merge of a commit no check accepted (plan W3, E7)."""
 
 
 def numstat(cwd: str | Path, a: str, b: str) -> list[dict]:
@@ -164,7 +181,7 @@ class TreeGit:
             top = git(folder, "rev-parse", "--show-toplevel")
             git(top, "add", "-A")
             git(top, *_who(top), "commit", "-q", "--allow-empty", "--no-verify",
-                "-m", "axor: the folder before the tree")
+                "-m", f"axor: the folder before the tree\n\n{trailers(tree_run)}")
             notes.append(f"{top} became a git repository: its files are the base commit")
         top = Path(git(folder, "rev-parse", "--show-toplevel"))
         sub = os.path.relpath(Path(folder).resolve(), top.resolve())
@@ -207,7 +224,8 @@ class TreeGit:
 
     def commit_stage(self, names: list[str]) -> None:
         commit_all(self.path, f"axor {self.tree_run}: {', '.join(names)}",
-                   self._ours.get(self.path, ()))
+                   self._ours.get(self.path, ()),
+                   trailers(f"{self.tree_run}/{','.join(names)}"))
 
     # ── a node run side by side, one worktree per run ───────────────────────
 
@@ -234,7 +252,8 @@ class TreeGit:
         eval_files = tuple((accept or {}).get("eval_files") or DEFAULT_EVAL_FILES)
         for a in self.attempts.get(node, []):
             commit_all(a.path, f"axor {self.tree_run}: {node} {a.run}",
-                       self._ours.get(a.path, ()))
+                       self._ours.get(a.path, ()),
+                       trailers(f"{self.tree_run}/{node}", f"{node}-{a.run}"))
             a.head = git(a.path, "rev-parse", "HEAD")
             a.stat = numstat(self.repo, a.fork, a.head)
             hit = touched_protected(self.repo, a.fork, a.head, protected)
@@ -252,12 +271,23 @@ class TreeGit:
 
     def merge(self, a: Attempt) -> bool:
         """The chosen attempt merged into the tree branch; False on a conflict
-        (the merge is undone)."""
+        (the merge is undone). The gate (plan W3, E7): only the commit that was
+        collected — and, with a check, the one the check passed at — is
+        merged, never whatever its branch points at now; anything else raises
+        :class:`NotAccepted`."""
+        if a.check is not None:
+            if not a.check.get("ok") or not a.check.get("at_sha") \
+                    or a.check["at_sha"] != a.head:
+                raise NotAccepted(f"{a.node} {a.run}: its commit was not accepted by its check")
+            what = a.check["at_sha"]
+        else:
+            what = a.head
+        if not what or git(self.repo, "rev-parse", "--verify", "-q", f"{what}^{{commit}}",
+                           check=False) != what:
+            raise NotAccepted(f"{a.node} {a.run}: no collected commit to merge")
         self.commit_stage([f"before keeping {a.node} {a.run}"])
-        msg = f"Keep {a.node} {a.run} of {self.tree_run} ({a.branch})"
-        # a checked attempt is merged as the exact commit that was checked, not
-        # as whatever its branch points at now
-        what = (a.check or {}).get("at_sha") or a.branch
+        msg = f"Keep {a.node} {a.run} of {self.tree_run} ({a.branch})\n\n" + trailers(
+            f"{self.tree_run}/{a.node}", f"{a.node}-{a.run}")
         try:
             git(self.path, *_who(self.path), "merge", "--no-ff", "--no-verify", "-q",
                 "-m", msg, what)

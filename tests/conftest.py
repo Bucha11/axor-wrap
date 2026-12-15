@@ -52,6 +52,13 @@ def _isolated_host_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.fixture(autouse=True)
+def _isolated_axor_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """No test writes the real ~/.axor state a sidecar keeps (the reputation
+    book, file provenance — plans S4, W2)."""
+    monkeypatch.setenv("AXOR_STATE_DIR", str(tmp_path / ".axor"))
+
+
+@pytest.fixture(autouse=True)
 def _isolated_uploads(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """No test writes a phone's attachments under the real ~/.axor/uploads."""
     monkeypatch.setattr("axor_wrap.remote.uploads.root", lambda: tmp_path / ".axor" / "uploads")

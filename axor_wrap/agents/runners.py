@@ -47,6 +47,44 @@ _QWEN_DEFAULTS = {"linux": "/etc/qwen-code/system-defaults.json",
                   "win32": "C:\\ProgramData\\qwen-code\\system-defaults.json"}
 
 
+def _snapshot_of(cwd: str) -> str:
+    """The files of ``cwd``'s checkout as they are at the start of a run —
+    tracked changes and untracked files too, what git ignores left out — as a
+    git tree id (written to the object store, the checkout's index
+    untouched); "" outside git. A run's W1 base: a file dirty before it
+    started is not a writer nobody saw."""
+    import subprocess
+    import tempfile
+
+    try:
+        top = subprocess.run(["git", "-C", cwd, "rev-parse", "--show-toplevel"],
+                             capture_output=True, text=True, timeout=10).stdout.strip()
+        if not top:
+            return ""
+        index = subprocess.run(["git", "-C", top, "rev-parse", "--path-format=absolute",
+                                "--git-path", "index"], capture_output=True, text=True,
+                               timeout=10).stdout.strip()
+        with tempfile.TemporaryDirectory() as tmp:
+            env = {**os.environ, "GIT_INDEX_FILE": os.path.join(tmp, "index")}
+            if index and os.path.isfile(index):
+                # the checkout's own index, copied: its stat data spares
+                # re-hashing every tracked file
+                import shutil
+
+                shutil.copyfile(index, env["GIT_INDEX_FILE"])
+            else:
+                subprocess.run(["git", "-C", top, "read-tree", "HEAD"], env=env,
+                               capture_output=True, timeout=30)
+            subprocess.run(["git", "-C", top, "add", "-A"], env=env, capture_output=True,
+                           timeout=120, check=True)
+            out = subprocess.run(["git", "-C", top, "write-tree"], env=env,
+                                 capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    sha = out.stdout.strip()
+    return sha if out.returncode == 0 and len(sha) in (40, 64) else ""
+
+
 def _toplevel(cwd: str) -> str:
     """The top of the git repository ``cwd`` is in; ``cwd`` when none."""
     import subprocess
@@ -330,8 +368,12 @@ class CliAgent(Invokable):
         fallback_env: dict | None = None,
         fallback_label: str = "",
         protected: tuple[str, ...] = (),
+        run_base: str = "",
     ) -> None:
         self.context_store = context_store
+        # plan W1: the commit a tree's files are judged against — the tree's
+        # own base, so what an earlier node merged keeps its provenance
+        self.run_base = run_base
         # paths the run may not write (plan E2), on top of its policy's
         self.protected = tuple(protected)
         # the agent that runs the node when its own could not work at all, and
@@ -453,6 +495,9 @@ class CliAgent(Invokable):
         from axor_wrap.agents import client
 
         client.issue_node(client.workspace_root(cwd), envelope.node_id, env)
+        base = self.run_base or _snapshot_of(cwd)
+        if base:
+            env["AXOR_RUN_BASE"] = base     # plan W1: what its files were at the start
         if "AXOR_PROTECTED_PATHS" in env:
             # protected entries are read from the top of the run's repository,
             # wherever the agent cd's to

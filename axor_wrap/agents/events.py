@@ -57,6 +57,9 @@ class HookEvent:
     node_id: str = ""
     parent_node: str = ""
     tree_run: str = ""
+    # the commit the run started from (plan W1): a file read that changed
+    # since, with no write recorded here, came from a writer nobody saw
+    run_base: str = ""
     role: str = ""
     access: str = ""            # "read" = a read-only node of a tree
     # paths this node may not write (AXOR_PROTECTED_PATHS, plan E2): the eval
@@ -129,6 +132,7 @@ def parse_event(agent: str, raw: str | dict, env: dict | None = None) -> HookEve
         node_id=env.get("AXOR_NODE_ID", ""),
         parent_node=env.get("AXOR_PARENT_NODE", ""),
         tree_run=env.get("AXOR_TREE_RUN", ""),
+        run_base=env.get("AXOR_RUN_BASE", ""),
         role=env.get("AXOR_ROLE", ""),
         access=env.get("AXOR_ACCESS", ""),
         protected=tuple(p for p in env.get("AXOR_PROTECTED_PATHS", "").split("\n") if p),
