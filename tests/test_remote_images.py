@@ -69,3 +69,42 @@ def test_a_file_sent_with_a_message_only_from_the_uploads_folder(
     assert uploads.image(str(shot.parent / ".." / ".." / "secret.png")) is None
     (shot.parent / "notes.txt").write_text("x")
     assert uploads.image(str(shot.parent / "notes.txt")) is None                   # not a picture
+
+
+def test_a_file_of_the_session_folder_downloads_a_piece_at_a_time_and_nothing_else(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    work = tmp_path / "api"
+    (work / "out").mkdir(parents=True)
+    report = bytes(range(256)) * 50
+    (work / "out" / "report.pdf").write_bytes(report)
+    (work / ".env").write_text("TOKEN=x")
+    (tmp_path / "elsewhere.txt").write_text("x")
+    t = _transcript(tmp_path)
+    registry.record(parse_event("claude-code", {"hook_event_name": "Stop", "session_id": "s1",
+                                                "cwd": str(work), "transcript_path": str(t)}),
+                    VSCODE)
+    monkeypatch.setattr(host_mod, "IMAGE_PIECE", 4000)
+    host = _host(_Plane())
+    host.snapshot()
+    for path in ("out/report.pdf", str(work / "out" / "report.pdf")):    # as the chat names it
+        got, offset = b"", 0
+        while offset < len(report):
+            piece = host._file({"session": "claude-code:s1", "path": path, "offset": offset})["file"]
+            assert piece["name"] == "report.pdf" and piece["type"] == "application/pdf"
+            data = base64.b64decode(piece["data"])
+            got, offset = got + data, offset + len(data)
+        assert got == report
+    with pytest.raises(ValueError, match="session's folder"):
+        host._file({"session": "claude-code:s1", "path": "../elsewhere.txt"})
+    with pytest.raises(ValueError, match="session's folder"):
+        host._file({"session": "claude-code:s1", "path": str(tmp_path / "elsewhere.txt")})
+    with pytest.raises(ValueError, match="secrets"):
+        host._file({"session": "claude-code:s1", "path": ".env"})
+    with pytest.raises(ValueError, match="no such file"):
+        host._file({"session": "claude-code:s1", "path": "out"})
+
+
+def test_only_a_device_that_drives_the_laptop_takes_its_files() -> None:
+    from axor_wrap.remote.devices import Device
+    assert Device("d", "phone", "k", rights="control").may("file")
+    assert not Device("d", "phone", "k", rights="view").may("file")
