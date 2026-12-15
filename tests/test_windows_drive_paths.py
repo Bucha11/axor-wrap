@@ -32,6 +32,7 @@ def test_a_windows_path_stays_as_written_with_forward_slashes() -> None:
     assert seen["path"] == "C:/work/app/a.md"
 
 
-def test_elsewhere_a_path_is_as_written() -> None:
+def test_elsewhere_a_path_is_as_written(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(rules, "IS_WINDOWS", False)
     _, seen = taxonomy.canonical("claude-code", "Write", {"file_path": "/c/work/app/a.md"})
     assert seen["path"] == "/c/work/app/a.md"
