@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- **A word on a shell line is not a secret read.** The kernel reads a secret-like word anywhere in a command (`.keys()` or `process.env` in a script, `password_reset` in a grep, an ssh key that signs in with `-i`) as a secret file read: the output armed the confidentiality floor and became outside text, and the session's later `curl`, `npx mocha`, `python3 - <<EOF` and `sed -i` were refused. Where the secrets rule finds no secret read, nothing is armed now; an ssh host's answer is still outside text. A line that reads a secret (`cat .env`, a key printed, the environment) keeps the floor.
+
 ## 0.5.52 — 2026-12-15
 
 ### Added

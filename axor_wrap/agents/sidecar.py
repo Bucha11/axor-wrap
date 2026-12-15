@@ -639,6 +639,20 @@ class Sidecar:
         trusted = rules.trusted_sources(self._coding_policy[1])
         return not rules.reads_outside(str(args.get("command", "")), self._own_hosts(), trusted)
 
+    def _names_a_secret_only(self, session: _Session, decision: Any, args: dict) -> bool:  # noqa: ANN401
+        """Whether the kernel reads a shell line's output as a secret read only
+        for a word on it — it matches ``.key``, ``.env``, ``token``, an ssh
+        key's name anywhere in the text — where the secrets rule finds no
+        secret read."""
+        try:
+            root = session.governor.output_root_of(decision)
+        except Exception:  # noqa: BLE001 - an older kernel: the kernel's label stands
+            return False
+        if root is None or not root.sensitive \
+                or {getattr(x, "value", str(x)) for x in root.sources} != {"file"}:
+            return False
+        return not rules._secret_command(str(args.get("command", "")))
+
     def _own_hosts(self) -> set[str]:
         """The hosts of this repository's git remotes (asked once)."""
         if self._remote_hosts is None:
@@ -1605,6 +1619,21 @@ class Sidecar:
             # repo's remote, its PR's checks): its output is no outside text
             session.executed.append((tool, args))
             record.sources = []
+        elif status == "ok" and tool == "bash" and self._names_a_secret_only(session, decision, args):
+            # a secret-like word on the line (`.keys()`, `process.env`, an ssh
+            # key signing in), no secret read: nothing armed; what came from
+            # another host is still outside text, a plain one
+            from axor_core.contracts.taint import TaintSource
+            from axor_core.taint.causal_root import CausalRoot
+
+            session.executed.append((tool, args))
+            if rules.reads_outside(str(args.get("command", "")), self._own_hosts(),
+                                   rules.trusted_sources(self._coding_policy[1])):
+                session.taint.register_value(output, CausalRoot.external_read(TaintSource.WEB))
+                session.sources.add("web")
+                record.sources = ["web"]
+            else:
+                record.sources = []
         elif status == "ok":
             session.governor.register_output(decision, output)
             session.executed.append((tool, args))
