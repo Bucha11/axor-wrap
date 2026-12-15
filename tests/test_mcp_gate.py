@@ -405,3 +405,12 @@ def test_the_daemon_gates_a_server_added_after_connect(tmp_path: Path, monkeypat
     entry = json.loads((folder / ".claude.json").read_text())["mcpServers"]["later"]
     assert "mcp-gate" in entry["args"]
     assert entry["args"][entry["args"].index("--") + 1:] == ["npx", "-y", "some-server"]
+
+
+def test_a_paired_device_cannot_widen_the_team_policy_on_this_machine() -> None:
+    """Plan O1: what widens the team's policy is taken only signed under the
+    org root; a paired device holds no operator key there yet."""
+    host = _host(Plane())
+    doc = {"kind": "coding_policy", "org": "o", "seq": 3, "rules": {"allow": ["secrets"]}}
+    out = host.handle({"type": "policy_approve", "payload": doc, "seq": 1})
+    assert out["ok"] is False and "org root" in out["error"]

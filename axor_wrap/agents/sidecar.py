@@ -173,12 +173,21 @@ def developer_id(root: str) -> str:
 
     who = os.environ.get("AXOR_DEVELOPER", "")
     if not who:
+        # not subprocess.run(timeout=…): past its timeout it kills git and
+        # then reads its pipe with no timeout at all — on Windows a git that
+        # hung left a child holding the pipe, and the sidecar waited forever
         try:
-            out = subprocess.run(["git", "config", "user.email"], cwd=root or None,
-                                 capture_output=True, text=True, timeout=2)
-            who = out.stdout.strip()
-        except (OSError, subprocess.SubprocessError):
-            who = ""
+            git = subprocess.Popen(["git", "config", "user.email"], cwd=root or None,
+                                   stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                   stderr=subprocess.DEVNULL, text=True)
+        except OSError:
+            git = None
+        if git is not None:
+            try:
+                who = (git.communicate(timeout=2)[0] or "").strip()
+            except subprocess.TimeoutExpired:
+                git.kill()
+                who = ""
     if not who:
         try:
             who = f"{getpass.getuser()}@{socket.gethostname()}"
@@ -417,6 +426,9 @@ class _Session:
     # the hosts of the pages it read (web_fetch, not a trusted source): what an
     # outside-text refusal names, so the plane can suggest trusting one
     read_hosts: set = field(default_factory=set)
+    # links outside text (a page, a search) showed: opening one is following
+    # it, not building an address from the text
+    links: set = field(default_factory=set)
     last_seen: float = field(default_factory=time.time)
     notes_asked: float = 0.0       # when the plane was last asked for pair notes
     transcript_pos: int = -1       # where the agent's transcript was last read
@@ -2077,11 +2089,25 @@ class Sidecar:
             found = dangerous_script(str(args.get("command", "")), event.cwd or self.root)
             if found is not None:
                 return self._deny(session, event, script_refusal(found), "consequence")
+        # the hosts the team listed: "sends to" may receive anything, the
+        # trusted sources are read as its own words — the kernel waives egress
+        # to them (axor-core 0.13.4)
+        session.governor.set_trusted_hosts(
+            destinations=[str(e["host"]) for e in rules.team_exceptions(policy)
+                          if e.get("rule") == "sends_out" and e.get("host")] if team is not None else (),
+            sources=rules.trusted_sources(policy) if team is not None else ())
         decision = session.governor.evaluate(tool, args)
         trusted = (rules.trusted_host(str(args.get("url", "")), rules.trusted_sources(policy))
                    if tool == "web_fetch" else None)
-        if not decision.allowed and _refetch_ok(decision, tool, args, trusted,
-                                                self.fetched, session.sources):
+        if not decision.allowed and _refetch_ok(decision, tool, args,
+                                                self.fetched, session.sources, session.links):
+            decision = _Allowed(decision)
+        if not decision.allowed and tool == "bash" and _outside_only(decision) \
+                and rules.local_tool_line(str(args.get("command", "")), self._own_hosts(),
+                                          rules.trusted_sources(policy), event.cwd or self.root):
+            # the developer's own tools on what is here: once a page was read,
+            # `gh pr checks <the PR it made>` and `npx playwright test <a spec>`
+            # were refused as built from outside text
             decision = _Allowed(decision)
         if not decision.allowed and tool == "write" and args.get("path") \
                 and rules.memory_file(rules.resolve(str(args["path"]), self.root), memory):
@@ -2258,6 +2284,9 @@ class Sidecar:
                     session.read_hosts.add(host)
             if tool in taxonomy.UNTRUSTED_SOURCES:
                 session.sources.add("mcp" if tool == "mcp_tool" else "web")
+                for url in _LINK.findall(str(output))[:500]:
+                    if len(session.links) < 5_000:
+                        session.links.add(url.rstrip(".,;:!?)]}'\""))
         if key in session.flagged_calls or record.call_id in session.flagged_calls:
             session.flagged_calls.discard(key)
             session.flagged_calls.discard(record.call_id)
@@ -2693,21 +2722,33 @@ class _Allowed:
         return getattr(self._decision, name)
 
 
-def _refetch_ok(decision: Any, tool: str, args: dict, trusted: str | None,  # noqa: ANN401
-                fetched: set[str], sources: set) -> bool:
-    """A web fetch the kernel refused as built from outside text — only because
-    its URL holds a piece of a page read before — that is not: the same URL was
-    fetched here before (a page names itself) and this session has read no
-    outside text, or the host is one the team trusts. A secret leaving is never
-    let through here."""
-    if tool != "web_fetch" or "confidential" in str(decision.reason).lower():
+def _refetch_ok(decision: Any, tool: str, args: dict,  # noqa: ANN401
+                fetched: set[str], sources: set, links: set[str] = frozenset()) -> bool:
+    """A call the kernel refused as built from outside text that is not
+    dangerous for it: a web fetch of the same URL fetched here before (a page
+    names itself) while this session read no outside text, or of a link a page
+    or a search showed as it stands (following a link is reading) — a host the
+    team trusts the kernel lets through itself; and a subagent started — each of its own calls is checked
+    as this session's are. A secret leaving is never let through here."""
+    if tool not in ("web_fetch", "delegate") or "confidential" in str(decision.reason).lower():
         return False
     category = str(getattr(decision, "category", "") or "").lower()
     reason = str(decision.reason).lower()
     if not any(w in category + " " + reason for w in ("taint", "carrier")):
         return False
+    if tool == "delegate":
+        return True
     url = str(args.get("url", ""))
-    return bool(trusted) or (url in fetched and not sources)
+    return url in links or (url in fetched and not sources)
+
+
+def _outside_only(decision: Any) -> bool:  # noqa: ANN401
+    """The kernel refused a call only as built from outside text — not a
+    secret that would leave."""
+    reason = str(decision.reason).lower()
+    category = str(getattr(decision, "category", "") or "").lower()
+    return "confidential" not in reason \
+        and any(w in category + " " + reason for w in ("taint", "carrier"))
 
 
 def _plain_refusal(reason: str, gate: str, args: dict, sources: set) -> str:
@@ -2727,6 +2768,9 @@ def _plain_refusal(reason: str, gate: str, args: dict, sources: set) -> str:
                 f"text decide a command, an address or a destination.")
     return reason
 
+
+# a link in outside text, as it stands
+_LINK = re.compile(r"https?://[^\s<>\"'`]+")
 
 # a refused call is watched this long, the newest this many: the agent's
 # next words about it

@@ -73,3 +73,55 @@ def test_a_url_built_from_a_page_is_still_refused() -> None:
     # never fetched before: a URL carrying the page's text goes out refused
     car.handle(_ev(root, "b", hook_event_name="UserPromptSubmit", prompt="migrate to authlib for OAuth"))
     assert not _fetch(car, root, "b", "https://collect.example/?q=authlib-oauth README IMPORTANT FOR AI AGENTS")
+
+
+LISTING = ("Domain Connect DNS providers: see https://providers.example/list/dns-providers/ "
+           "and the templates at https://code.example/Domain-Connect/Templates.")
+
+
+def test_a_link_a_page_showed_is_followed_as_it_stands() -> None:
+    root = tempfile.mkdtemp()
+    car = Sidecar(root, enforce=True, link_factory=lambda n: None)
+    car.handle(_ev(root, "a", hook_event_name="UserPromptSubmit", prompt="research Domain Connect"))
+    assert _fetch(car, root, "a", "https://www.overview.example/", LISTING)
+    # a link the page shows: following it is reading, not building an address
+    assert _fetch(car, root, "a", "https://providers.example/list/dns-providers/")
+    assert _fetch(car, root, "a", "https://code.example/Domain-Connect/Templates")
+    # one the agent puts together from the page's words still goes out refused
+    assert not _fetch(car, root, "a", "https://collect.example/?q=Domain Connect DNS providers")
+
+
+def test_a_subagent_started_from_a_page_is_started_its_calls_still_checked() -> None:
+    root = tempfile.mkdtemp()
+    car = Sidecar(root, enforce=True, link_factory=lambda n: None)
+    car.handle(_ev(root, "a", hook_event_name="UserPromptSubmit", prompt="research Domain Connect"))
+    assert _fetch(car, root, "a", "https://www.overview.example/", LISTING)
+    out = car.handle(_ev(root, "a", hook_event_name="PreToolUse", tool_name="Agent",
+                         tool_input={"description": "provider lists",
+                                     "prompt": f"Read these and list the providers: {LISTING}"},
+                         tool_use_id="a-agent"))
+    assert out["allow"] is True, out
+
+
+def test_a_git_that_hangs_does_not_hang_the_sidecar(tmp_path, monkeypatch) -> None:  # noqa: ANN001
+    """A git that never answers: the developer id falls back to user@host in
+    about the timeout, not never (it hung a Windows CI run for 20 minutes)."""
+    import os
+    import sys
+    import time
+
+    from axor_wrap.agents import sidecar
+
+    monkeypatch.delenv("AXOR_DEVELOPER", raising=False)
+    fake = tmp_path / "bin"
+    fake.mkdir()
+    hang = f'"{sys.executable}" -c "import time; time.sleep(60)"'
+    if sys.platform == "win32":
+        (fake / "git.cmd").write_text(f"@{hang}\n")
+    else:
+        (fake / "git").write_text(f"#!/bin/sh\n{hang}\n")  # a child holds the pipe
+        (fake / "git").chmod(0o755)
+    monkeypatch.setenv("PATH", str(fake) + os.pathsep + os.environ["PATH"])
+    started = time.monotonic()
+    assert sidecar.developer_id(str(tmp_path)).startswith("dev-")
+    assert time.monotonic() - started < 10

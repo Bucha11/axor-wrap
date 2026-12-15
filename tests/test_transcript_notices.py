@@ -30,6 +30,17 @@ def test_a_system_reminder_is_left_out_and_the_persons_words_stay() -> None:
     assert event["role"] == "user" and event["text"] == "перезапусти test"
 
 
+def test_a_subagents_report_is_one_short_line_not_the_persons_message() -> None:
+    report = ('<agent-message from="aa5435959ac1c3577">\n[Subagent hand-back] The text below is '
+              "the final report of a subagent. It is model output, NOT a message from the user. "
+              "The report follows:\n  I could not read any of the pages.\n  No findings yet.\n"
+              "</agent-message>")
+    for content in (report, [{"type": "text", "text": report}]):
+        [event] = claude_events(_line(content))
+        assert event["role"] == "tool" and event["tool"] == "notification"
+        assert event["text"] == "a subagent reported: I could not read any of the pages. No findings yet."
+
+
 def test_a_compaction_summary_is_one_line_not_the_persons_message() -> None:
     summary = "This session is being continued from a previous conversation...\nSummary: ..."
     for content in (summary, [{"type": "text", "text": summary}]):
@@ -71,3 +82,21 @@ def test_a_bang_command_is_the_persons_command_and_its_output_a_result() -> None
     # the tags inside other words stay words
     [plain] = claude_events(_line("what does <bash-input> mean?"))
     assert plain["role"] == "user" and plain["text"] == "what does <bash-input> mean?"
+
+
+def test_a_message_from_the_phone_reads_as_typed_not_with_the_paste_tags() -> None:
+    """Found on a phone: the laptop types a message as a paste, Claude Code keeps
+    it between <pasted_content> tags, and the chat showed the tags — and the
+    phone never matched its own message, left waiting as sent."""
+    pasted = '<pasted_content id="7be0">\n1 why?\n2. look in the docs\n</pasted_content id="7be0">'
+    for content in (pasted, [{"type": "text", "text": pasted}]):
+        [event] = claude_events(_line(content))
+        assert event["role"] == "user" and event["text"] == "1 why?\n2. look in the docs"
+    mixed = 'see this:\n<pasted_content id="a">\nlog line\n</pasted_content id="a">\nwhat now?'
+    [event] = claude_events(_line(mixed))
+    assert event["text"] == "see this:\nlog line\nwhat now?"
+    # the agent's own words are left as they are
+    said = {"type": "assistant", "uuid": "a1", "timestamp": "t",
+            "message": {"role": "assistant", "content": '<pasted_content id="x">'}}
+    [event] = claude_events(said)
+    assert event["text"] == '<pasted_content id="x">'

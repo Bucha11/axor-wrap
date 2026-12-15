@@ -25,12 +25,24 @@ import hashlib
 import json
 import os
 import re
+import threading
 from dataclasses import dataclass
 from typing import Any
 
 MAX_TEXT = 4000
 MAX_READ = 2 * 1024 * 1024       # a first read takes at most the file's tail
 CURSOR_PROBE = 64                # bytes before a cursor's offset, in its fingerprint
+
+
+# Claude Code keeps what was pasted into its prompt between these tags (the
+# phone's message arrives as a paste): the person's words are what is inside
+_PASTED = re.compile(r'\n?</?pasted_content(?: id="[^"]*")?>\n?')
+
+
+def _unpasted(text: object) -> str:
+    """A message of the person's as they wrote it: without the tags around
+    what they pasted (or what the phone typed, which is pasted)."""
+    return _PASTED.sub("\n", str(text)).strip()
 
 
 def _cut(text: str, limit: int = MAX_TEXT) -> str:
@@ -98,6 +110,11 @@ def _notice(text: str) -> str | None:
     line for the chat, not the person's words. None: it is the person's."""
     if text.startswith("<system-reminder>"):
         return ""
+    if text.startswith("<agent-message"):
+        # a subagent's report, handed back inside Claude Code's own frame
+        body = text.split("The report follows:", 1)[-1].split("</agent-message>", 1)[0]
+        body = " ".join(body.split()) or "(empty)"
+        return _cut(f"a subagent reported: {body}", 300)
     if not text.startswith("<task-notification>"):
         return None
     parts = {k: " ".join(v.split()) for k, v in _NOTE.findall(text)}
@@ -116,7 +133,7 @@ def claude_events(line: dict[str, Any]) -> list[dict[str, Any]]:
             else None
         if not isinstance(prompt, str) or not prompt.strip():
             return []
-        uid, ts, text = str(line.get("uuid") or ""), str(line.get("timestamp") or ""), prompt.strip()
+        uid, ts, text = str(line.get("uuid") or ""), str(line.get("timestamp") or ""), _unpasted(prompt)
         note = _notice(text)        # a queued task notification is no message of the person's
         if note is None:
             return [_event(uid, "user", text, ts)]
@@ -135,7 +152,7 @@ def claude_events(line: dict[str, Any]) -> list[dict[str, Any]]:
                        ts, "notification")]
     content = msg.get("content")
     if isinstance(content, str):
-        text = content.strip()
+        text = _unpasted(content) if kind == "user" else content.strip()
         if not text or text.startswith("<command-") or text.startswith("<local-command"):
             return []
         bash = _bash_mode(uid, text, ts) if kind == "user" else None
@@ -152,7 +169,7 @@ def claude_events(line: dict[str, Any]) -> list[dict[str, Any]]:
         eid = f"{uid}:{n}"
         btype = block.get("type")
         if btype == "text" and str(block.get("text", "")).strip():
-            text = str(block["text"]).strip()
+            text = _unpasted(block["text"]) if kind == "user" else str(block["text"]).strip()
             note = _notice(text) if kind == "user" else None
             if note is None:
                 out.append(_event(eid, kind, text, ts))
@@ -541,3 +558,64 @@ class Usage:
             for k, v in fields.items():
                 into[k] = into.get(k, 0) + v
         return out
+
+
+# the keys whose value names a folder or a file an agent worked in: Claude
+# Code's line ``cwd`` and its Edit / Write / NotebookEdit inputs, Codex's
+# ``cwd`` and its calls' ``workdir`` (inside the JSON string ``arguments``),
+# Qwen Code's ``file_path`` / ``path`` args
+_FOLDER_KEYS = {"cwd", "workdir", "file_path", "notebook_path", "path", "absolute_path"}
+MAX_FOLDERS = 500
+
+
+def _paths_in(value: Any, out: set[str]) -> None:  # noqa: ANN401 - transcript JSON
+    if isinstance(value, dict):
+        for k, v in value.items():
+            if isinstance(v, str) and k in _FOLDER_KEYS and os.path.isabs(v):
+                out.add(v)
+            elif isinstance(v, str) and k == "arguments" and v.startswith("{"):
+                try:
+                    _paths_in(json.loads(v), out)
+                except ValueError:
+                    pass
+            elif isinstance(v, (dict, list)):
+                _paths_in(v, out)
+    elif isinstance(value, list):
+        for v in value:
+            _paths_in(v, out)
+
+
+class Folders:
+    """The folders and files a session's agent worked in, read from its
+    transcript as it grows (``read`` goes on from where it stopped): where its
+    changes may be, the repository it started in or any other. Absolute paths
+    only, at most :data:`MAX_FOLDERS`."""
+
+    def __init__(self) -> None:
+        self.path = ""
+        self.pos = 0
+        self.found: set[str] = set()
+        self._lock = threading.Lock()
+
+    def read(self, path: str) -> list[str]:
+        with self._lock:
+            if path != self.path:
+                self.path, self.pos, self.found = path, 0, set()
+            try:
+                with open(path, "rb") as f:
+                    if os.fstat(f.fileno()).st_size < self.pos:      # rewritten
+                        self.pos, self.found = 0, set()
+                    f.seek(self.pos)
+                    chunk = f.read()
+            except OSError:
+                return sorted(self.found)
+            end = chunk.rfind(b"\n")
+            for raw in chunk[:end + 1].split(b"\n") if end >= 0 else []:
+                if len(self.found) >= MAX_FOLDERS:
+                    break
+                try:
+                    _paths_in(json.loads(raw), self.found)
+                except ValueError:
+                    continue
+            self.pos += end + 1
+            return sorted(self.found)

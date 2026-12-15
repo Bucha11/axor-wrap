@@ -70,7 +70,9 @@ def _start_sidecar(root: str, path: str) -> None:
         p for p in (package_parent, env.get("PYTHONPATH", "")) if p)
     with open(log, "ab") as out:
         spawn_detached(
-            [sys.executable, "-m", "axor_wrap.agents.sidecar", "--root", root,
+            # -P: the workspace (cwd) is not first on the import path — a
+            # checkout of axor-core or axor-wrap would govern with its own code
+            [sys.executable, "-P", "-m", "axor_wrap.agents.sidecar", "--root", root,
              "--socket", path],
             stdin=subprocess.DEVNULL, stdout=out, stderr=out, cwd=root, env=env,
         )

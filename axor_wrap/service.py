@@ -64,8 +64,8 @@ def command(*, windows: bool | None = None) -> list[str]:
     started at logon would open a console window."""
     if windows if windows is not None else sys.platform == "win32":
         gui = Path(sys.executable).with_name("pythonw.exe")
-        return [str(gui) if gui.exists() else sys.executable, "-m", "axor_wrap.service"]
-    return [sys.executable, "-m", "axor_wrap.cli", "daemon"]
+        return [str(gui) if gui.exists() else sys.executable, "-P", "-m", "axor_wrap.service"]
+    return [sys.executable, "-P", "-m", "axor_wrap.cli", "daemon"]
 
 
 def log_path(home: Path) -> Path:
@@ -445,7 +445,7 @@ def supervise(*, home: Path | None = None, popen: Callable[..., subprocess.Popen
     log_path(home).parent.mkdir(parents=True, exist_ok=True)
     python = Path(sys.executable).with_name("python.exe")
     argv = [str(python) if python.exists() else sys.executable,
-            "-X", "utf8", "-m", "axor_wrap.cli", "daemon"]
+            "-X", "utf8", "-P", "-m", "axor_wrap.cli", "daemon"]
     _end_left_behind(home, run or _run, alive or _pid_alive)
     done = 0
     while rounds is None or done < rounds:

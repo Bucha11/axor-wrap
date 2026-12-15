@@ -292,7 +292,7 @@ def test_a_provider_key_rides_sealed_to_the_launcher_in_wsl(
                   {ENV_SEALED: "c2VhbGVk"}, [])
     argv = wez_exe.calls[-1]
     assert argv[argv.index("/usr/bin/env") + 3:] == [
-        sys.executable, "-m", "axor_wrap.cli", "provider-exec", "claude-code", "--"]
+        sys.executable, "-P", "-m", "axor_wrap.cli", "provider-exec", "claude-code", "--"]
     assert f"{ENV_SEALED}=c2VhbGVk" in argv and "sk-" not in " ".join(argv)
 
 

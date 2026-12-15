@@ -77,7 +77,7 @@ def test_install_writes_the_hooks_and_axor_pair_in_qwen_codes_settings(tmp_path:
     assert "hook qwen-code" in data["hooks"]["PreToolUse"][0]["hooks"][0]["command"]
     inst.install_mcp("qwen-code", tmp_path)
     data = json.loads(path.read_text(encoding="utf-8"))
-    assert data["mcpServers"]["axor_pair"]["args"] == ["-m", "axor_wrap.agents.pair_mcp"]
+    assert data["mcpServers"]["axor_pair"]["args"] == ["-P", "-m", "axor_wrap.agents.pair_mcp"]
     assert "hooks" in data                       # one file: the hooks are kept
     assert inst.has_hooks("qwen-code", tmp_path)
     other = tmp_path / ".qwen-work"
@@ -134,7 +134,12 @@ def test_a_deny_a_stop_and_a_word_to_the_person_are_answered_as_qwen_code_reads_
     ("agent", {"description": "d", "prompt": "do it"}, ("delegate", {"prompt": "do it"})),
     ("todo_write", {"todos": []}, ("todo", {})),
 ])
-def test_qwen_codes_tools_in_the_kernels_terms(tool: str, args: dict, want: tuple) -> None:
+def test_qwen_codes_tools_in_the_kernels_terms(tool: str, args: dict, want: tuple,
+                                               monkeypatch: pytest.MonkeyPatch) -> None:
+    # the names, read as on Linux (on Windows /r/a.py is R:/a.py: test_windows_drive_paths)
+    from axor_wrap.agents import rules
+
+    monkeypatch.setattr(rules, "IS_WINDOWS", False)
     assert taxonomy.canonical("qwen-code", tool, args) == want
 
 

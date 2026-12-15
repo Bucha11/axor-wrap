@@ -50,10 +50,14 @@ def hook_command(agent: str) -> str:
     """Absolute, so the hook works whatever PATH or virtualenv the agent runs
     with: this interpreter, this package. On Windows a line Git Bash, cmd.exe
     and PowerShell all read the same (axor_wrap.windows.command_word), and
-    UTF-8 mode: the event comes in UTF-8 whatever the console's code page."""
+    UTF-8 mode: the event comes in UTF-8 whatever the console's code page.
+    ``-P``: the session's folder is not put first on the import path — a
+    repository with its own ``axor_core`` or ``axor_wrap`` (this package's own
+    checkout, the kernel's) ran the hook from its working tree, so the code
+    under edit governed its own session."""
     if IS_WINDOWS:
-        return f"{command_word(sys.executable)} -X utf8 -m axor_wrap.cli hook {agent}"
-    return f"{shlex.quote(sys.executable)} -m axor_wrap.cli hook {agent}"
+        return f"{command_word(sys.executable)} -X utf8 -P -m axor_wrap.cli hook {agent}"
+    return f"{shlex.quote(sys.executable)} -P -m axor_wrap.cli hook {agent}"
 
 
 def config_path(agent: str, project: Path, user: bool, config_dir: Path | None = None) -> Path:
@@ -73,6 +77,25 @@ def config_path(agent: str, project: Path, user: bool, config_dir: Path | None =
 
 def _ours(entry: dict) -> bool:
     return any(_MARK in str(h.get("command", "")) for h in entry.get("hooks", []) or [])
+
+
+def hooks_stale(agent: str, project: Path, *, user: bool = False,
+                config_dir: Path | None = None) -> bool:
+    """Whether the config holds an axor hook that is not this one's command:
+    written by an older axor-wrap (one without ``-P``), or another interpreter."""
+    try:
+        data = json.loads(config_path(agent, project, user, config_dir).read_text(
+            encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    hooks = data.get("hooks") if isinstance(data, dict) else None
+    if not isinstance(hooks, dict):
+        return False
+    now = hook_command(agent)
+    return any(_MARK in str(h.get("command", "")) and h.get("command") != now
+               for entries in hooks.values() if isinstance(entries, list)
+               for e in entries if isinstance(e, dict)
+               for h in e.get("hooks", []) or [] if isinstance(h, dict))
 
 
 def install(agent: str, project: Path, *, user: bool = False,
@@ -133,7 +156,7 @@ _TOML_CLOSE = f"# <<< {MCP_NAME} (axor-wrap)"
 
 
 def mcp_command() -> tuple[str, list[str]]:
-    return sys.executable, ["-m", "axor_wrap.agents.pair_mcp"]
+    return sys.executable, ["-P", "-m", "axor_wrap.agents.pair_mcp"]
 
 
 def mcp_config_path(agent: str, project: Path, user: bool,

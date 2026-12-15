@@ -17,6 +17,7 @@ Phase 1.0 — what it is and is not yet:
 """
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 from urllib.parse import quote
@@ -25,7 +26,7 @@ import re
 import sys
 import threading
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -54,6 +55,10 @@ MAX_FRAMES = 200
 BATCH_BYTES = 512_000
 # a chat frame's events, before sealing (base64 adds a third): the newest that fit
 CHAT_BYTES = 300_000
+# what a round sends of a session it starts reading (the daemon started, the
+# plane restarted, a device paired): the tail the phone joins to what it has.
+# A chat opened on the phone asks for its history by its cursor, up to CHAT_BYTES
+TAIL_BYTES = 32_000
 IMAGE_PIECE = 512 * 1024    # a picture's piece: its base64, sealed, fits one frame
 IMAGE_MAX = 20 * 1024 * 1024
 IMAGES_KEPT = 4             # pictures read whole, kept while the phone takes their pieces
@@ -82,6 +87,12 @@ GOVERN_KINDS = ("allow_once", "hold", "cap")
 # the team's mode for a changed tool is read back this often
 MCP_OUTBOX_S = 10.0
 MCP_SETTINGS_S = 60.0
+# a round of the loop past this is said, with what took the time: a new
+# session reaches the phone only through the round (tick), so a slow one
+# is a session late on the phone
+SLOW_ROUND_S = 5.0
+FILES_SETTLE_S = 1.0     # a message with files: its paste settles before Enter
+TYPED_IDS_KEPT = 500     # the phone's message ids remembered, so a retry types nothing
 GIT_KINDS = {"changes": "", "commit": "Commit", "pr": "Pull request",
              "git_identity": "Git identity", "branch": "New branch", "pull": "Pull"}
 
@@ -144,6 +155,9 @@ class Host:
         # not reach the plane first, or the phone drops the earlier one as a
         # replay (its counter `n` only goes up) — a history answer, typically
         self._send_lock = threading.Lock()
+        # how many posts wait for the send lock: a long history steps aside for them
+        self._wanting = 0
+        self._wanting_lock = threading.Lock()
         self._last_devices: tuple[bool, list[dict[str, Any]]] | None = None
         self._devices_at = 0.0
         self._seen_devices: set[str] = set()
@@ -157,10 +171,14 @@ class Host:
         self._statuses: dict[str, str] | None = None
         # sessions with a commit or a pull request under way (one at a time each)
         self._git_busy: set[str] = set()
+        # the folders each session's agent worked in, read from its transcript
+        self._folders: dict[str, transcript_mod.Folders] = {}
         # sessions resumed a moment ago (id -> when): one tap opens one pane
         self._resuming: dict[str, float] = {}
         # pictures being sent to a phone, a piece at a time (_image)
         self._images: dict[str, tuple[str, bytes]] = {}
+        # files being sent to a phone to keep, a piece at a time (_file)
+        self._files: dict[str, tuple[str, bytes]] = {}
         # a Claude Code transcript's first folder, read once (_home)
         self._homes: dict[str, str] = {}
         # sessions whose run was looked for in another file (id -> when)
@@ -169,6 +187,9 @@ class Host:
         self.prompts: dict[str, dict[str, Any]] = {}
         # files a paired device attaches to a message, as their pieces arrive
         self.uploads = uploads_mod.Uploads(clock)
+        # the phone's own id of each message typed: a retry of one that went
+        # through (its answer lost while the plane restarted) is not typed twice
+        self._typed_ids: dict[str, None] = {}
         self._sleep: Callable[[float], None] = time.sleep
         self._local_minutes: Callable[[], int] = lambda: (
             time.localtime().tm_hour * 60 + time.localtime().tm_min)
@@ -457,7 +478,7 @@ class Host:
                 reader = self.readers[s["id"]] = Reader(s["_transcript"], s["agent"])
             events = reader.read()
             if events or first:
-                fit = _fit(events)
+                fit = _fit(events, TAIL_BYTES if first else CHAT_BYTES)
                 # cut short: the phone starts over from these, with no gap
                 frames.append({"type": "chat", "session": s["id"], "events": fit,
                                "reset": first or len(fit) < len(events),
@@ -569,8 +590,12 @@ class Host:
         goes sealed for that device alone (docs/push-v0.1.md)."""
         kind, words = self._NOTICE[status]
         tag = "s:" + hashlib.sha256(f"{self.machine}|{session['id']}".encode()).hexdigest()[:16]
-        inner = {"title": f"{words} · {session['title']}"[:80],
-                 "body": " · ".join(x for x in (session.get("profile"), session["agent"],
+        # the session as the phone's list names it (its topic: "Billing plan"),
+        # not only its folder — three sessions in one repository read alike
+        topic = str(session.get("topic") or "").strip()
+        inner = {"title": f"{words} · {topic or session['title']}"[:80],
+                 "body": " · ".join(x for x in ((session["title"] if topic else ""),
+                                                session.get("profile"), session["agent"],
                                                 session.get("last_tool")) if x)[:120],
                  "url": f"/#/sessions/{self.machine}/{quote(session['id'], safe='')}",
                  "tag": tag}
@@ -608,30 +633,79 @@ class Host:
     def emit(self, frames: list[dict[str, Any]],
              only: devices_mod.Device | None = None) -> list[dict[str, Any]]:
         """Post frames: in the clear in dev mode, else sealed for each paired
-        device (or ``only`` one); with none paired, no content at all."""
-        with self._send_lock:
-            # devices and sessions go in a request of their own, ahead of any chat
-            parts: list[list[dict[str, Any]]] = [[], []]
-            for f in frames:
-                parts[f["type"] != "sessions"].append(f)
-            if self.plaintext:
-                sent = parts
-            else:
-                paired = self._paired()
-                state = (True, sorted((d.public() for d in paired.values()), key=lambda d: d["id"]))
-                targets = [only] if only is not None else list(paired.values())
-                sent = [[self.seal_for(d, f) for d in targets for f in part] for part in parts]
-                if state != self._last_devices or time.monotonic() - self._devices_at > DEVICES_EVERY_S:
-                    sent[0].insert(0, {"type": "devices", "sealed": True, "devices": state[1]})
-                    self._last_devices, self._devices_at = state, time.monotonic()
+        device (or ``only`` one); with none paired, no content at all.
+
+        Sealed and posted a request at a time, each under the send lock: a
+        command's answer (a session started, a message typed) goes out between
+        two requests of a long history, not after all of it — and still in
+        the order it was sealed, so the phone drops nothing as a replay."""
+        # devices and sessions go in a request of their own, ahead of any chat
+        parts: list[list[dict[str, Any]]] = [[], []]
+        for f in frames:
+            parts[f["type"] != "sessions"].append(f)
+        if self.plaintext:
             try:
-                for part in sent:
-                    if part:
-                        self.post(part)
+                with self._sending():
+                    for part in parts:
+                        if part:
+                            self.post(part)
             except Exception:
-                self._mark_stale()      # the next tick sends the whole picture again
+                self._mark_stale()
                 raise
-        return sent[0] + sent[1]
+            return parts[0] + parts[1]
+        paired = self._paired()
+        targets = [only] if only is not None else list(paired.values())
+        state = (True, sorted((d.public() for d in paired.values()), key=lambda d: d["id"]))
+        devices: dict[str, Any] | None = None
+        with self._sending():
+            if state != self._last_devices or time.monotonic() - self._devices_at > DEVICES_EVERY_S:
+                devices = {"type": "devices", "sealed": True, "devices": state[1]}
+                self._last_devices, self._devices_at = state, time.monotonic()
+        sent: list[dict[str, Any]] = []
+        try:
+            for i, part in enumerate(parts):
+                pairs = [(d, f) for d in targets for f in part]
+                for k, chunk in enumerate(_chunks(pairs)):
+                    if k:
+                        self._step_aside()
+                    with self._sending():
+                        batch = [self.seal_for(d, f) for d, f in chunk]
+                        if i == 0 and devices is not None:
+                            batch.insert(0, devices)
+                            devices = None
+                        self.post(batch)
+                    sent += batch
+                if i == 0 and devices is not None:
+                    with self._sending():
+                        self.post([devices])
+                    sent.append(devices)
+                    devices = None
+        except Exception:
+            self._mark_stale()      # the next tick sends the whole picture again
+            raise
+        return sent
+
+    @contextlib.contextmanager
+    def _sending(self) -> Iterator[None]:
+        """The send lock, counted while it is waited for (_step_aside)."""
+        with self._wanting_lock:
+            self._wanting += 1
+        try:
+            self._send_lock.acquire()
+        finally:
+            with self._wanting_lock:
+                self._wanting -= 1
+        try:
+            yield
+        finally:
+            self._send_lock.release()
+
+    def _step_aside(self, most_s: float = 2.0) -> None:
+        """Between two requests of a long post: a post another thread waits
+        to make (a command's answer) goes first — a lock is not a queue."""
+        until = time.monotonic() + most_s
+        while self._wanting > 0 and time.monotonic() < until:
+            time.sleep(0.01)
 
     # ── what the owner typed ─────────────────────────────────────────────────
     def _backend(self, pane: terminal.Pane) -> Any:  # noqa: ANN401
@@ -655,6 +729,12 @@ class Host:
         if kind == "mcp_approve":
             self._mcp_approve(command)
             return
+        if kind == "policy_approve":
+            # a paired device holds no operator key under the org root yet:
+            # what widens the team's policy is taken only signed there (plan
+            # O1); what narrows reaches the machine without anyone's approval
+            raise ValueError("a paired device cannot approve the team's policy here: "
+                             "widening it needs an operator's signature under the org root")
         if kind == "resume":
             self._resume(command)
             return
@@ -684,6 +764,9 @@ class Host:
                 self.panes.pop(sid, None)
             raise ValueError("the agent no longer runs in that terminal — nothing was typed")
         if kind == "text":
+            mid = f"{sid}/{command.get('mid')}" if command.get("mid") else ""
+            if mid and mid in self._typed_ids:
+                return {"again": True}
             text = str(command.get("text") or "")
             files = command.get("files")
             if files:
@@ -691,7 +774,16 @@ class Host:
                 text = uploads_mod.typed(text, self.uploads.take(sid, files))
             backend.send_text(pane, text)
             if command.get("submit", True):
+                if files:
+                    # Claude Code reads a pasted picture's path into "[Image #N]"
+                    # first: an Enter at once was lost, the message left unsent in
+                    # its box until the next one went with it
+                    self._sleep(FILES_SETTLE_S)
                 backend.send_keys(pane, ["enter"])
+            if mid:
+                self._typed_ids[mid] = None
+                while len(self._typed_ids) > TYPED_IDS_KEPT:
+                    del self._typed_ids[next(iter(self._typed_ids))]
             # what the transcript will show, so the phone knows its message there
             return {"typed": text} if files else None
         elif kind == "keys":
@@ -1067,6 +1159,12 @@ class Host:
             except ValueError as exc:
                 got = {"ok": False, "error": str(exc)[:500]}
             frames = [{"type": "result", "ref": seq, **echo, **got}]
+        elif kind == "file":
+            try:
+                got = {"ok": True, "error": None, **self._file(command)}
+            except ValueError as exc:
+                got = {"ok": False, "error": str(exc)[:500]}
+            frames = [{"type": "result", "ref": seq, **echo, **got}]
         elif kind == "folder_sessions":
             try:
                 found = {"ok": True, "error": None, **self._folder_sessions(command)}
@@ -1126,7 +1224,7 @@ class Host:
                      "label": label, **({"ask": got["ask"]} if "ask" in got else {}),
                      **({"cap": got.get("cap")} if act in ("cap", "uncap") else {})}
             try:
-                with self._send_lock:
+                with self._sending():
                     self.post([frame])
             except Exception as exc:  # noqa: BLE001 - done on the laptop; its record is said
                 _say(f"the plane's record of {act}: {exc}")
@@ -1178,13 +1276,21 @@ class Host:
             return self.emit([{"type": "act", "act": kind, "session": sid, **echo, "ok": False,
                                "text": error}], only=device)
         cwd = session.get("cwd") or ""
+        # where its agent worked, wherever that is: another repository's
+        # changes show too, and an act may name one of them (``repo``)
+        with self._lock:
+            reader = self._folders.setdefault(sid, transcript_mod.Folders())
+        folders = reader.read(str(session.get("_transcript") or "")) \
+            if session.get("_transcript") else []
         if kind == "changes":
             try:
-                found = {"ok": True, "error": None, **changes_mod.collect(cwd)}
+                found = {"ok": True, "error": None, **changes_mod.collect(cwd, folders)}
             except changes_mod.GitError as exc:
                 found = {"ok": False, "error": str(exc)}
             return self.emit([{"type": "changes", "session": sid, **echo, **found}], only=device)
         try:
+            wanted = command.get("repo")
+            cwd = changes_mod.repo_for(cwd, folders, wanted if isinstance(wanted, str) else None)
             if kind == "commit":
                 paths = command.get("paths")
                 done = changes_mod.commit(cwd, command.get("message") or "",
@@ -1211,7 +1317,7 @@ class Host:
             else f"{what} from {who} refused: {done['text']}",
             "is_error": not ok, "ts": _iso(time.time())}]}])
         try:
-            with self._send_lock:
+            with self._sending():
                 self.post([{"type": "audit", "act": kind, "ok": ok, "device": device.id}])
         except Exception as exc:  # noqa: BLE001 - the act is done; its record is said, not fatal
             _say(f"audit of {kind}: {exc}")
@@ -1268,6 +1374,52 @@ class Host:
             raise ValueError("no such piece of that picture")
         return {"image": {"type": kind, "size": len(data),
                           "data": base64.b64encode(data[offset:offset + IMAGE_PIECE]).decode()}}
+
+    def _file(self, command: dict[str, Any]) -> dict[str, Any]:
+        """A file of a session's folder for the phone to keep, a piece at a
+        time like a picture: ``path`` as the chat names it, relative to the
+        folder or in it. Not one outside the folder, nor a secret's; at most
+        IMAGE_MAX. Its name, type and whole size, and its bytes from ``offset``."""
+        import base64
+        import mimetypes
+
+        sid = str(command.get("session") or "")
+        with self._lock:
+            session = self.sessions.get(sid)
+        if session is None or session["profile"] is None:
+            raise ValueError("no such session on this machine")
+        cwd, path = str(session.get("cwd") or ""), str(command.get("path") or "").strip()
+        if not cwd or not path:
+            raise ValueError("no such file in this session's folder")
+        try:
+            folder = Path(cwd).resolve()
+            p = (folder / Path(path).expanduser()).resolve()
+            p.relative_to(folder)
+        except (OSError, ValueError, RuntimeError):
+            raise ValueError("only a file in this session's folder can be downloaded") from None
+        from axor_wrap.agents import rules
+        if rules._secret_path(rules._slash(str(p))) or rules.DOTENV.search(p.name):
+            raise ValueError("that file holds secrets: it stays on the laptop")
+        key = f"{sid}|{p}"
+        got = self._files.get(key)
+        if got is None or not command.get("offset"):
+            if not p.is_file():
+                raise ValueError("no such file in this session's folder")
+            try:
+                if p.stat().st_size > IMAGE_MAX:
+                    raise ValueError("that file is too large to download here")
+                got = (mimetypes.guess_type(p.name)[0] or "application/octet-stream", p.read_bytes())
+            except OSError:
+                raise ValueError("that file could not be read") from None
+            self._files[key] = got
+            while len(self._files) > IMAGES_KEPT:
+                self._files.pop(next(iter(self._files)))
+        kind, data = got
+        offset = command.get("offset") or 0
+        if not isinstance(offset, int) or not 0 <= offset <= len(data):
+            raise ValueError("no such piece of that file")
+        return {"file": {"name": p.name, "type": kind, "size": len(data),
+                         "data": base64.b64encode(data[offset:offset + IMAGE_PIECE]).decode()}}
 
     def _history(self, sid: str, after: Any = None) -> list[dict[str, Any]]:  # noqa: ANN401
         """The chat after the phone's cursor (what it has cached), read from
@@ -1388,6 +1540,8 @@ class Host:
         beat: float | None = None
         backoff = 1.0
         while not stop.is_set():
+            took: list[tuple[str, float]] = []
+            t0 = time.monotonic()
             if beat is None or self._clock() - beat >= HEARTBEAT_S:
                 try:
                     self.heartbeat()
@@ -1396,12 +1550,19 @@ class Host:
                     # (a first heartbeat refused once took the daemon down with it)
                     _say(f"heartbeat: {exc}")
                     beat = self._clock() - HEARTBEAT_S + HEARTBEAT_RETRY_S
+            took.append(("heartbeat", time.monotonic() - t0))
+            t0 = time.monotonic()
             try:
                 self.mcp_round()
             except Exception as exc:  # noqa: BLE001 - never fatal: said, tried again
                 _say(f"mcp: {exc}")
+            took.append(("mcp", time.monotonic() - t0))
+            t0 = time.monotonic()
             try:
                 self.tick()
+                took.append(("sessions", time.monotonic() - t0))
+                if sum(t for _, t in took) >= SLOW_ROUND_S:
+                    _say("slow round: " + " · ".join(f"{name} {t:.1f}s" for name, t in took))
                 backoff = 1.0
             except Exception as exc:  # noqa: BLE001 - keep running, say why
                 _say(f"plane: {exc}")
@@ -1438,13 +1599,13 @@ def _agent_gone(anchors: dict[str, str]) -> bool:
     return bool(tag) and not process_running(tag)
 
 
-def _fit(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """The newest of the last 1000 events that fit in CHAT_BYTES (an event's
-    text is already cut to transcript.MAX_TEXT, so one always fits)."""
+def _fit(events: list[dict[str, Any]], most: int = CHAT_BYTES) -> list[dict[str, Any]]:
+    """The newest of the last 1000 events that fit in ``most`` bytes (an
+    event's text is already cut to transcript.MAX_TEXT, so one always fits)."""
     kept, size = 0, 0
     for event in reversed(events[-1000:]):
         size += len(json.dumps(event)) + 1
-        if size > CHAT_BYTES:
+        if size > most:
             break
         kept += 1
     return events[len(events) - kept:]
@@ -1454,6 +1615,21 @@ def _which(binary: str) -> bool:
     import shutil
 
     return shutil.which(binary) is not None
+
+
+def _chunks(pairs: list[tuple[Any, dict[str, Any]]]) -> list[list[tuple[Any, dict[str, Any]]]]:
+    """(device, frame) pairs in groups that seal to about one request: at most
+    MAX_FRAMES, and BATCH_BYTES by their clear size (sealing adds a third)."""
+    out: list[list[tuple[Any, dict[str, Any]]]] = []
+    size = 0
+    for pair in pairs:
+        n = (len(json.dumps(pair[1])) * 4) // 3 + 200
+        if not out or len(out[-1]) == MAX_FRAMES or size + n > BATCH_BYTES:
+            out.append([])
+            size = 0
+        out[-1].append(pair)
+        size += n
+    return out
 
 
 def _iso(ts: float) -> str:

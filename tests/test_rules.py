@@ -133,3 +133,67 @@ def test_a_repository_can_turn_a_skill_off_itself(tmp_path) -> None:
     (tmp_path / ".axor" / "rules.json").write_text('{"skills_off": ["house-style"]}')
     assert local_skills_off(str(tmp_path)) == {"house-style"}
     assert local_skills_off(str(tmp_path / "nowhere")) == set()
+
+
+# ── a here-document's text is not commands, unless a shell runs it ──────────
+
+ROOT_WORD = "su" + "do"   # spelled apart: this file is read by the same guard
+
+
+@pytest.mark.parametrize("command", [
+    f"cat > /tmp/check.sh <<'EOF'\n{ROOT_WORD} systemctl status etl\nEOF\nssh box bash -s < /tmp/check.sh",
+    f"python3 - <<'PY'\nimport re\nprint(re.findall(r'{ROOT_WORD} \\w+', open('x').read()))\nPY",
+    f"cat <<-EOF > notes.md\n\t{ROOT_WORD} is how the docs say to install it\n\tEOF",
+])
+def test_text_a_line_writes_is_not_what_it_runs(command: str) -> None:
+    assert check_call("bash", {"command": command}, ROOT) is None
+
+
+@pytest.mark.parametrize("command", [
+    f"bash <<'EOF'\n{ROOT_WORD} id\nEOF",
+    f"cat > a.txt <<EOF\nhello\nEOF\n{ROOT_WORD} id",
+])
+def test_a_here_document_a_shell_runs_is_still_read(command: str) -> None:
+    hit = check_call("bash", {"command": command}, ROOT)
+    assert hit is not None and hit.id == "privilege"
+
+
+def test_a_grep_that_excludes_dotenv_reads_no_secret() -> None:
+    root = "/work/app"
+    kept_out = "grep -rIln --exclude-dir=node_modules --exclude='.env*' -iE customDomain src"
+    assert check_call("bash", {"command": kept_out}, root) is None
+    read = "grep -rIn -E SERVER_IP app/.env* app/src"
+    assert check_call("bash", {"command": read}, root).id == "secrets"
+    included = "grep -rIn --include='.env*' -E SERVER_IP app"
+    assert check_call("bash", {"command": included}, root).id == "secrets"
+
+
+KEYS = "/home/dev/.ssh/id_ed25519"
+
+
+@pytest.mark.parametrize("command", [
+    f"ssh -i {KEYS} -o IdentitiesOnly=yes root@box 'docker ps'",
+    f"scp -i '{KEYS}' build.tgz deploy@box:/srv",
+    f"ssh -o IdentityFile={KEYS} box uptime",
+    f'GIT_SSH_COMMAND="ssh -i {KEYS}" git push',
+    f"rsync -e 'ssh -i {KEYS}' -a dist/ box:/srv",
+])
+def test_a_key_ssh_signs_in_with_is_used_not_read(command: str) -> None:
+    assert check_call("bash", {"command": command}, ROOT) is None
+
+
+@pytest.mark.parametrize("command", [
+    f"cat {KEYS}",
+    f"ssh -i {KEYS} box 'cat ~/.ssh/id_rsa'",
+    f"ssh -i {KEYS} box uptime; cat {KEYS}",
+])
+def test_a_key_printed_still_reads_a_secret(command: str) -> None:
+    assert check_call("bash", {"command": command}, ROOT).id == "secrets"
+
+
+def test_a_quoted_pattern_that_names_export_reads_no_secret() -> None:
+    line = ("grep -n 'export function' src/a.ts | while read f; do "
+            "awk 'NR>1 && /^(export )?(function|const)/{print; exit}' \"$f\"; done")
+    assert check_call("bash", {"command": line}, ROOT) is None
+    for shown in ("export", "ls; export -p", "sh -c 'env'", 'echo "$(env)"', "x=$(set)"):
+        assert check_call("bash", {"command": shown}, ROOT).id == "secrets", shown

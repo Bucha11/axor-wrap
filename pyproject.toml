@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "axor-wrap"
-version = "0.5.33"
+version = "0.5.56"
 description = "Wrap engine for the Axor ecosystem: scan agent code, emit tool manifests, compile governance, wrap the runtime"
 readme = { file = "README.md", content-type = "text/markdown" }
 license = { text = "Apache-2.0" }
@@ -116,6 +116,8 @@ axor-core = { path = "../axor-core", editable = true }
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
 testpaths = ["tests"]
+# a test stuck this long dumps every thread's stack: where it hangs, in the log
+faulthandler_timeout = 120
 
 [tool.ruff]
 target-version = "py311"

@@ -9,6 +9,7 @@ import io
 import json
 import os
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -353,6 +354,28 @@ def test_a_pasted_first_prompt_is_a_topic_without_its_markup(tmp_path: Path) -> 
     assert transcript.topic(str(t), "claude-code") == "Apply to the jobs below please"
 
 
+def test_a_round_sends_a_short_tail_and_an_opened_chat_asks_for_the_rest(tmp_path: Path) -> None:
+    """A round that starts reading a session (the daemon started, the plane
+    restarted) sent its last 300 KB to every phone, for every session: the
+    tail is short now; the chat the phone opens asks for its history."""
+    from axor_wrap.remote import host as host_mod
+
+    t = tmp_path / "s.jsonl"
+    _jsonl(t, [{"type": "assistant", "uuid": f"a{n}", "message": {"role": "assistant",
+                "content": "y" * 500}} for n in range(400)])
+    registry.record(_event(transcript=str(t)), ENV)
+    plane = _Plane()
+    host = _host(plane, _Runner())
+    host.tick()
+    (chat,) = [f for f in plane.posted if f["type"] == "chat"]
+    assert chat["reset"] and chat["events"][-1]["id"] == "a399"
+    assert sum(len(json.dumps(e)) for e in chat["events"]) <= host_mod.TAIL_BYTES
+    assert len(chat["events"]) < 100
+    # the phone's history command (sealed) is answered from the transcript, in full
+    (answer,) = [f for f in host._history("claude-code:s1", None) if f["type"] == "chat"]
+    assert len(answer["events"]) == 400
+
+
 def test_the_host_reports_sessions_and_their_chat(tmp_path: Path) -> None:
     t = tmp_path / "s.jsonl"
     _jsonl(t, [{"type": "user", "uuid": "u1", "message": {"role": "user", "content": "hi"}}])
@@ -653,6 +676,33 @@ def test_a_failed_heartbeat_is_said_and_tried_again_never_fatal(
     assert "heartbeat: POST /v1/machines/heartbeat: HTTP 500" in capsys.readouterr().err
 
 
+def test_a_slow_round_is_said_with_what_took_the_time(
+        monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    """A session started from the phone showed there minutes late, and the
+    log said nothing: a round past SLOW_ROUND_S now says where it went."""
+    import threading
+
+    from axor_wrap.remote import host as host_mod
+
+    monkeypatch.setattr(host_mod, "TICK_S", 0.001)
+    monkeypatch.setattr(host_mod, "INBOX_WAIT_S", 0)
+    monkeypatch.setattr(host_mod, "SLOW_ROUND_S", 0.05)
+    stop = threading.Event()
+    host = Host(_Plane(), machine="h-test", backends=[], plaintext=True, load_profiles=lambda: None,
+                beat=lambda sessions=0: None)
+
+    def slow_tick() -> list:
+        time.sleep(0.06)
+        stop.set()
+        return []
+
+    monkeypatch.setattr(host, "mcp_round", lambda: None)
+    monkeypatch.setattr(host, "tick", slow_tick)
+    host.run(stop)
+    err = capsys.readouterr().err
+    assert "slow round: heartbeat 0.0s · mcp 0.0s · sessions 0.1s" in err
+
+
 # ── a name for a session, and one taken off the list ────────────────────────
 def test_a_session_renamed_from_the_phone_wears_the_name_until_taken_off() -> None:
     registry.record(_event(), ENV)
@@ -689,3 +739,17 @@ def test_a_device_that_only_watches_may_neither_rename_nor_delete() -> None:
     for kind in ("rename", "delete"):
         assert not watch.may(kind)
         assert control.may(kind)
+
+
+def test_the_phone_pages_through_a_full_screen_agent() -> None:
+    """Claude Code draws on the alternate screen: the terminal keeps no
+    scrollback, so the phone reads up the session by paging the agent itself."""
+    registry.record(_event(), ENV)
+    run = _Runner({"get-text": "> claude is waiting"})
+    plane = _Plane([{"seq": 1, "type": "keys", "session": "claude-code:s1",
+                     "keys": ["page_up", "page_down"]}])
+    host = _host(plane, run)
+    host.snapshot()
+    assert [r["ok"] for r in host.poll_inbox()] == [True]
+    sent = [argv[2:] for argv, _ in run.calls if argv[0] == "wezterm" and argv[2] == "send-text"]
+    assert sent == [["send-text", "--pane-id", "7", "--no-paste", "--", "\x1b[5~\x1b[6~"]]

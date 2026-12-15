@@ -123,7 +123,7 @@ def test_a_windows_hook_command_reads_the_same_in_every_shell(
     monkeypatch.setattr(install, "IS_WINDOWS", True)
     monkeypatch.setattr(sys, "executable", exe)
     monkeypatch.setattr(windows, "_short_path", lambda p: p)     # a volume without 8.3 names
-    assert install.hook_command("claude-code") == f"{word} -X utf8 -m axor_wrap.cli hook claude-code"
+    assert install.hook_command("claude-code") == f"{word} -X utf8 -P -m axor_wrap.cli hook claude-code"
 
 
 def test_a_path_with_a_space_takes_its_short_name_when_there_is_one(
@@ -135,7 +135,7 @@ def test_a_path_with_a_space_takes_its_short_name_when_there_is_one(
 def test_unix_hook_commands_are_as_before(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(install, "IS_WINDOWS", False)
     monkeypatch.setattr(sys, "executable", "/opt/my env/bin/python")
-    assert install.hook_command("codex") == "'/opt/my env/bin/python' -m axor_wrap.cli hook codex"
+    assert install.hook_command("codex") == "'/opt/my env/bin/python' -P -m axor_wrap.cli hook codex"
 
 
 @on_windows
@@ -159,7 +159,7 @@ def test_the_written_settings_hold_the_windows_command(tmp_path: Path,
     path = install.install("claude-code", tmp_path)
     hooks = json.loads(path.read_text(encoding="utf-8"))["hooks"]
     assert hooks["PreToolUse"][0]["hooks"][0]["command"] == (
-        "C:/tools/Scripts/python.exe -X utf8 -m axor_wrap.cli hook claude-code")
+        "C:/tools/Scripts/python.exe -X utf8 -P -m axor_wrap.cli hook claude-code")
     assert install.has_hooks("claude-code", tmp_path)           # still found as ours
 
 
@@ -218,10 +218,10 @@ def test_an_agent_exe_is_run_by_its_full_path_and_elsewhere_nothing_changes(
 def test_the_heartbeat_says_the_system_and_sessions_on_every_system(
         monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(windows, "IS_WINDOWS", False)
-    assert windows.machine_traits()["capabilities"] == ["remote_sessions", "tree_worktrees"]
+    assert windows.machine_traits()["capabilities"] == ["remote_sessions", "tree_worktrees", "step_accounts"]
     monkeypatch.setattr(windows, "IS_WINDOWS", True)
     monkeypatch.setattr("platform.system", lambda: "Windows")
-    assert windows.machine_traits() == {"platform": "windows", "capabilities": ["remote_sessions", "tree_worktrees"]}
+    assert windows.machine_traits() == {"platform": "windows", "capabilities": ["remote_sessions", "tree_worktrees", "step_accounts"]}
 
 
 # ── the rules read Windows paths ─────────────────────────────────────────────

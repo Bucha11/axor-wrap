@@ -215,7 +215,7 @@ def test_a_native_terminal_starts_the_agent_through_the_launcher_when_a_key_is_s
     s.spawn("wezterm", "claude-code", "/w", ["claude", "fix it"],
             {providers.ENV_SEALED: "c2VhbGVk", "ANTHROPIC_BASE_URL": "https://x"}, [])
     s.spawn("wezterm", "claude-code", "/w", ["claude"], {}, [])
-    assert native.got[0][0] == [sys.executable, "-m", "axor_wrap.cli", "provider-exec",
+    assert native.got[0][0] == [sys.executable, "-P", "-m", "axor_wrap.cli", "provider-exec",
                                 "claude-code", "--", "fix it"]
     assert native.got[1][0] == ["claude"]
 
@@ -392,5 +392,41 @@ async def test_a_node_that_cannot_work_falls_back_to_a_provider_account(
         parse_tree({"task": "t", "nodes": {"a": {"agent": "claude-code", "fallback": "claude-code"}}})
     gone = parse_tree({"task": "t", "nodes": {"a": {"agent": "claude-code", "command": ["true"],
                                                     "fallback_account": "claude-code:provider-x-0a0a0a"}}})
+    with pytest.raises(TreeSpecError, match="no account"):
+        await run_tree(gone, workspace)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="the stand-in claude is a POSIX script")
+async def test_a_node_runs_on_the_account_its_recipe_step_names(
+        workspace: str, host_key: HostKey, tmp_path: Path,  # noqa: F811
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    from axor_wrap.agents.tree import TreeSpecError, parse_tree, run_tree
+
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    claude = bin_dir / "claude"
+    # works only with the account's endpoint and key: never on the default one
+    claude.write_bytes(
+        f"#!{sys.executable}\nimport json, os, sys\n"
+        "ok = (os.environ.get('ANTHROPIC_BASE_URL') == 'https://api.deepseek.com/anthropic'\n"
+        f"      and os.environ.get('ANTHROPIC_AUTH_TOKEN') == {KEY!r})\n"
+        "print(json.dumps({'type': 'result', 'result': 'done'}))\n"
+        "sys.exit(0 if ok else 3)\n".encode())
+    claude.chmod(0o755)
+    monkeypatch.setenv("PATH", str(bin_dir) + os.pathsep + os.environ.get("PATH", ""))
+    monkeypatch.setattr(accounts, "detect", lambda: [])
+    plane = _Plane([], [_account(host_key)])
+    providers.PLANE.configure(plane, MACHINE, host_key.private)
+    providers.PLANE.on_heartbeat({"provider_rev": "r1"})
+    tree = parse_tree({"task": "t", "nodes": {"build": {"agent": "claude-code",
+                                                        "account": ACCOUNT_ID}}})
+    assert tree.node("build").account == ACCOUNT_ID
+    run = await run_tree(tree, workspace)
+    assert [o["status"] for o in run.report["nodes"]["build"]] == ["ok"]
+    assert KEY not in json.dumps(run.report)
+
+    # an account this machine does not have stops the tree before anything runs
+    gone = parse_tree({"task": "t", "nodes": {"build": {"agent": "claude-code",
+                                                        "account": "claude-code:provider-x-0a0a0a"}}})
     with pytest.raises(TreeSpecError, match="no account"):
         await run_tree(gone, workspace)

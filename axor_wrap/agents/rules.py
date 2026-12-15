@@ -62,11 +62,13 @@ _SECRET_NAME = (r"(?:[A-Z0-9_]*(?:TOKEN|SECRET|PASSWORD|PASSWD|API_KEY|ACCESS_KE
                 r"[A-Z0-9_]*|[A-Z0-9_]*_KEY(?![A-Za-z0-9_])|AXOR_[A-Z0-9_]*KEY(?![A-Za-z0-9_]))")
 # a process's environment, read from /proc (self, a pid, a thread's)
 PROC_ENVIRON = re.compile(r"/proc/(?:[^/\s'\"]+/)+environ\b")
-SECRET_ENV = re.compile(
-    # the whole environment, at the start of any command on the line
+# the whole environment, at the start of any command on the line (read on the
+# line without its quoted text: awk's /^(export )?/ prints nothing)
+WHOLE_ENV = re.compile(
     r"(?:^|[;&|(`]|\$\()\s*(?:printenv|env|set|export(?:\s+-p)?|declare\s+-[a-z]*[px][a-z]*"
-    r"|typeset\s+-[a-z]*x[a-z]*)\s*(?:$|[|;&>)`])"
-    rf"|\b(?:echo|printf)\b[^\n|;]*\$\{{?{_SECRET_NAME}"
+    r"|typeset\s+-[a-z]*x[a-z]*)\s*(?:$|[|;&>)`])", re.M)
+SECRET_ENV = re.compile(
+    rf"\b(?:echo|printf)\b[^\n|;]*\$\{{?{_SECRET_NAME}"
     rf"|\bprintenv\s+(?:-\S+\s+)*{_SECRET_NAME}"
     # the GitHub CLI says its token (GH_TOKEN, on a team runner) when asked
     r"|\bgh\s+auth\s+token\b|\bgh\s+auth\s+status\b[^\n|;]*(?:\s-t\b|--show-token)"
@@ -148,9 +150,42 @@ def _temp(path: str) -> bool:
     return path.startswith(TEMP_DIRS) or bool(tmp and path.startswith(tmp.rstrip("/") + "/"))
 
 
+# a here-document: its opening line's operator, its word
+_HEREDOC = re.compile(r"(?<!<)<<(?!<)(-?)\s*(['\"]?)([A-Za-z_][\w.-]*)\2")
+# what runs a here-document's text as commands
+_RUNS_TEXT = frozenset({"sh", "bash", "zsh", "dash", "ksh", "mksh", "ash", "fish", "sudo",
+                        "doas", "su", "pkexec", "env", "xargs", "source", "."})
+
+
+def _without_text(command: str) -> str:
+    """The line without the here-documents it writes somewhere (``cat > x.sh
+    <<'EOF'``, a script for ``python3 -``): their text is not commands this
+    line runs. One fed to a shell (``bash <<EOF``) stays: it is."""
+    lines, out, i = command.split("\n"), [], 0
+    while i < len(lines):
+        line = lines[i]
+        out.append(line)
+        i += 1
+        m = _HEREDOC.search(line)
+        if m is None:
+            continue
+        before = re.split(r"&&|\|\||;|\|", line[:m.start()])[-1].split()
+        head = before[0].rsplit("/", 1)[-1] if before else ""
+        body: list[str] = []
+        while i < len(lines):
+            end = lines[i].lstrip("\t") if m.group(1) else lines[i]
+            i += 1
+            if end.strip() == m.group(3):
+                break
+            body.append(lines[i - 1])
+        if head in _RUNS_TEXT:
+            out += body
+    return "\n".join(out)
+
+
 def _chunks(command: str) -> list[list[str]]:
     out: list[list[str]] = []
-    for chunk in re.split(r"&&|\|\||;|\||\n", command):
+    for chunk in re.split(r"&&|\|\||;|\||\n", _without_text(command)):
         try:
             words = shlex.split(chunk)
         except ValueError:
@@ -330,7 +365,9 @@ def _secret_words(words: list[str], depth: int) -> bool:
     if not words or depth > 4:
         return False
     head = words[0].rsplit("/", 1)[-1]
-    if head in _READERS and any(DOTENV.search(w.rsplit("/", 1)[-1]) for w in words[1:]):
+    # grep's --exclude=.env* keeps the file out: it names what is NOT read
+    if head in _READERS and any(DOTENV.search(w.rsplit("/", 1)[-1]) for w in words[1:]
+                                if not w.startswith("--exclude")):
         return True
     if head == "env":
         return _env_dumps(words[1:], depth)
@@ -353,12 +390,28 @@ def _secret_words(words: list[str], depth: int) -> bool:
     return inner is not None and _secret_command(inner, depth + 1)
 
 
+# a key ssh is told to sign in with (`ssh -i ~/.ssh/id_ed25519`, `-o
+# IdentityFile=…`, in GIT_SSH_COMMAND or rsync -e too): ssh uses it, nothing
+# reads it out — a path the same line names otherwise still counts
+_KEY_USED = re.compile(r"(\b(?:ssh|scp|sftp|autossh|ssh-copy-id)\b[^\n;|&]*?"
+                       r"(?:\s-i\s*|\s-o\s*['\"]?IdentityFile[=\s]\s*))['\"]?[^\s'\"]+['\"]?")
+
+
+def _unquoted(cmd: str) -> str:
+    """The line without the text it quotes: a single-quoted string, and a
+    double-quoted one that runs nothing (no ``$(…)``, no backticks)."""
+    return re.sub(r"'[^']*'|\"(?:[^\"\\]|\\.)*\"",
+                  lambda m: m.group(0) if m.group(0)[0] == '"' and ("$(" in m.group(0) or "`" in m.group(0))
+                  else "''", cmd)
+
+
 def _secret_command(cmd: str, depth: int = 0) -> bool:
     """A shell line that reads a secret: names a secret file, prints the
     environment or a secret variable — however the command is spelled."""
     if depth > 4 or not cmd:
         return False
-    if _secret_path(cmd) or SECRET_ENV.search(cmd):
+    used = _KEY_USED.sub(r"\1KEY", cmd)
+    if _secret_path(used) or SECRET_ENV.search(cmd) or WHOLE_ENV.search(_unquoted(cmd)):
         return True
     commands = _chunks(cmd) + _commands(cmd)
     if any(_INTERPRETER.match(_unwrap(words)[0].rsplit("/", 1)[-1] if _unwrap(words) else "")
@@ -853,7 +906,7 @@ def _redirect_targets(command: str) -> list[str]:
     return out
 
 
-_HEREDOC = re.compile(r"<<-?\s*(['\"]?)(\w+)\1")
+_HEREDOC_END = re.compile(r"<<-?\s*(['\"]?)(\w+)\1")
 
 
 def _shell_lines(command: str) -> list[str]:
@@ -887,7 +940,7 @@ def _shell_lines(command: str) -> list[str]:
                 end = None
             continue
         out.append(line)
-        m = _HEREDOC.search(line)
+        m = _HEREDOC_END.search(line)
         if m and line.count("'") % 2 == 0 and line.count('"') % 2 == 0:
             end = m.group(2)
     return out
@@ -1167,3 +1220,66 @@ def local_skills_off(root: str) -> set[str]:
         return {str(x) for x in data.get("skills_off", []) if isinstance(x, str)}
     except (OSError, ValueError, AttributeError):
         return set()
+
+
+
+# the developer's own tools, and what of each runs only what is here: a test
+# run, a build, a linter, git and the repository's own PRs — never installing
+# or fetching a package a page could have named
+_LOCAL_SUBS: dict[str, frozenset[str] | None] = {
+    "git": None, "gh": None, "pytest": None, "make": None, "tsc": None, "ruff": None,
+    "mypy": None, "pyright": None, "eslint": None, "prettier": None, "vitest": None,
+    "jest": None, "playwright": frozenset(("test", "show-report")),
+    "npm": frozenset(("test", "run", "run-script", "ci")),
+    "pnpm": frozenset(("test", "run", "exec", "lint", "build", "typecheck")),
+    "yarn": frozenset(("test", "run", "exec", "lint", "build")),
+    "uv": frozenset(("run", "sync")), "cargo": frozenset(("build", "test", "check", "clippy", "fmt")),
+    "go": frozenset(("build", "test", "vet", "fmt")),
+    "npx": None, "cd": None, "echo": None, "sleep": None, "true": None, "pwd": None, "ls": None,
+}
+# what may read their output through a pipe
+_FILTERS = frozenset(("grep", "rg", "head", "tail", "sort", "uniq", "cut", "wc", "tr", "sed",
+                      "awk", "jq", "column"))
+
+
+def _installed(name: str, cwd: str) -> bool:
+    """A package's command already in node_modules/.bin, here or above."""
+    from pathlib import Path
+
+    here = Path(cwd or ".").resolve()
+    return any((d / "node_modules" / ".bin" / name).exists() for d in (here, *here.parents))
+
+
+def local_tool_line(command: str, own_hosts: set[str], trusted: list[str], cwd: str = "") -> bool:
+    """Whether a shell line only runs the developer's own tools on what is
+    here: each command one of them (npx only a package already installed;
+    npm, uv, cargo… only running, never adding one), what reads their output
+    through a pipe a filter, and nothing reaching outside (reads_outside).
+    Such a line naming a URL or a file outside text also named is still the
+    developer's work: `gh pr checks <its PR>`, `npx playwright test <a spec>`."""
+    if reads_outside(command, own_hosts, trusted) or "$(" in command or "`" in command:
+        return False
+    for seg in re.split(r"&&|\|\||;|\n", command):
+        for n, part in enumerate(re.split(r"(?<!\|)\|(?!\|)", seg)):
+            try:
+                words = _unwrap(shlex.split(part))
+            except ValueError:
+                return False
+            words = [w for w in words if not re.fullmatch(r"\d*>&?\d*|\d*>>?\S*|<\S*", w)]
+            if not words:
+                continue
+            head = words[0].rsplit("/", 1)[-1]
+            if n:
+                if head not in _FILTERS:
+                    return False
+                continue
+            if head not in _LOCAL_SUBS:
+                return False
+            subs, rest = _LOCAL_SUBS[head], [w for w in words[1:] if not w.startswith("-")]
+            if subs is not None and (not rest or rest[0] not in subs):
+                return False
+            if head == "npx" and (not rest or not _installed(rest[0], cwd)):
+                return False
+            if any(w.startswith("--with") for w in words) or {"install", "add", "dlx"} & set(rest):
+                return False
+    return True

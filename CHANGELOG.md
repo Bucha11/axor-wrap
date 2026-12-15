@@ -1,5 +1,146 @@
 # Changelog
 
+## 0.5.56 — 2026-12-16
+
+### Added
+
+- **The phone pages through a full-screen agent.** Claude Code draws on the terminal's alternate screen, so the pane keeps no scrollback: what the phone's Terminal view showed was the last screenful and nothing above it. The host now takes `page_up` and `page_down` keys, which page the agent's own view.
+
+## 0.5.55 — 2026-12-16
+
+### Fixed
+
+- **The hook and the sidecar run their own code, not the repository's.** They were started with `python -m` and the session's folder as cwd, and Python put that folder first on the import path: a session in a checkout of axor-core governed itself with the kernel under edit (every event failed once it lacked a call this package makes, and its calls went ungoverned), and a session in a checkout of axor-wrap ran another session's unfinished sidecar. Every interpreter axor-wrap starts — the hook, the sidecar, the daemon, the MCP gate, axor_pair, the context server, a session's launcher — now runs with `-P`, which keeps the folder off the path. The heartbeat rewrites hooks an older axor-wrap wrote, so an update takes effect without installing again.
+
+## 0.5.54 — 2026-12-15
+
+### Changed
+
+- **A page of a trusted host is the kernel's to let through.** A fetch of a host the team trusts was let through by the wrapper after the kernel refused it; axor-core 0.13.4 lets it through itself, and that override is gone.
+
+## 0.5.53 — 2026-12-15
+
+### Changed
+
+- **The team's listed hosts are the kernel's.** Its "sends to" hosts and trusted sources go to axor-core 0.13.4 as trusted destinations and trusted source hosts, and the kernel itself lets a call to them through after outside text, and to a "sends to" host with a secret read outstanding. The two overrides the wrapper applied after the kernel's refusal are gone; what goes through is the same, and the kernel's record says why.
+
+## 0.5.52 — 2026-12-15
+
+### Added
+
+- **A file the chat names downloads to the phone.** A paired phone that drives the laptop takes a file of the session's folder, a piece at a time like a picture: never one outside the folder, a secret's or a `.env`, and at most 20 MB.
+
+## 0.5.51 — 2026-12-15
+
+### Changed
+
+- **A push names the session.** Its title was the session's folder ("Done · axor"), the same for every session in one repository; it is the session's topic now, as the phone's list shows it ("Done · Billing: Paddle plan"), with the folder below it. A session with no topic yet is named by its folder as before.
+
+## 0.5.50 — 2026-12-15
+
+### Changed
+
+- **A host the team listed is reached after the session read outside text.** Once a session read anything from outside — a page, even a server's certificate or DNS answer — every command reaching the network was refused as chosen by outside text: `curl` to the team's own test stand, Chrome opening it. A call whose every URL is on a host the team listed (trusted sources, or a "sends to" exception) now goes. Another host on the same line, code written this session, a write outside the repository: refused as before.
+
+## 0.5.49 — 2026-12-15
+
+### Fixed
+
+- **On Windows, a file written into the repository is not "outside" it.** Claude Code names files as Git Bash does (`/c/work/app/docs/plan.md`); Axor read that as a path on no drive, joined it to the repository's (`C:/c/work/...`), and a plan written into the repository read as written outside it — refused once its name held a word from a ticket or a page. Such a path is read with its drive.
+
+## 0.5.48 — 2026-12-15
+
+### Changed
+
+- **A host the team may send to is not refused after a secret was read.** Once a session read a secret, every command naming a URL was refused as sending it out — `curl` to the team's own server, a Playwright script on its test stand — and no exception lifted it. An admin's "sends to" exception for a host (Policy → exceptions) now covers it: a line whose every URL is under that host goes; a line that also names another host, or pipes into netcat, is refused as before.
+
+## 0.5.47 — 2026-12-15
+
+### Fixed
+
+- **A key ssh signs in with is not "reading a secret".** `ssh -i ~/.ssh/id_ed25519 …` (and `scp -i`, `-o IdentityFile=`, `GIT_SSH_COMMAND`, `rsync -e 'ssh -i …'`) was refused as reading secrets: ssh uses the key, nothing prints it. `cat` of the key, or a key path the line names otherwise, still is.
+- **A quoted pattern that says `export` is not printing the environment.** An awk or grep pattern like `/^(export )?function/` read as a bare `export`, which prints the environment. Quoted text no longer counts; `export`, `sh -c 'env'` and `"$(env)"` still do.
+
+## 0.5.46 — 2026-12-14
+
+### Changed
+
+- **Fewer refusals for research.** A link a web page or a search showed is opened as it stands — following a link is reading; an address built from a page's words is still refused, and a read secret still never leaves. A subagent started with a page's words is started: each of its own calls is checked as before.
+- **A here-document a line writes is not read as commands.** `cat > check.sh <<'EOF'` with `sudo` in the script, or Python fed to `python3 -` that names it, was refused as asking for root. A here-document fed to a shell (`bash <<EOF`) is still read.
+
+
+## 0.5.45 — 2026-12-14
+
+### Fixed
+
+- **A message from the phone reads as it was written.** The laptop types it into Claude Code as a paste, and Claude Code now keeps a paste between `<pasted_content>` tags: the chat showed the tags, and the phone never matched its own message, which stayed "sent · the agent reads it at its next turn". The tags are taken off the person's messages.
+
+## 0.5.44 — 2026-12-14
+
+### Fixed
+
+- **Less sent to the phone when the laptop starts reading its sessions.** On the daemon's start, after the plane restarted (each deploy) and for a new device, a round sent the last 300 KB of every session to every paired phone — megabytes the phone did not keep, since it saves only the chat it has open, and that one asks for its own history. It is the last 32 KB now; the history a chat asks for is as before.
+
+## 0.5.43 — 2026-12-14
+
+### Fixed
+
+- **A session started from the phone opens at once.** The laptop's answer to a command (a session started, a message typed) waited behind the whole history a round was sending to the phone — tens of seconds on Windows, more after the plane restarted. A history now goes out a request at a time, and a command's answer goes between two of them, still in the order it was sealed.
+
+## 0.5.42 — 2026-12-14
+
+### Fixed
+
+- **A message the phone sends again is typed once.** While the plane restarted, a message's answer was lost; the phone said it failed, and its retry typed the same words a second time into the agent's box ("revert later?revert later?"). The phone now sends each message with its own id (`mid`), and the laptop types an id it has typed already no more — it answers as done.
+## 0.5.41 — 2026-12-14
+
+### Fixed
+
+- **`grep --exclude='.env*'` is not "reads secrets".** The flag keeps `.env` files out of the search, but the secrets rule read the name on the line and refused it. Words of `--exclude…` are not read as files now; `grep … app/.env*` and `--include='.env*'` still are.
+- **A git that hangs no longer hangs the sidecar on Windows.** Its developer id asks `git config user.email` with a 2-second timeout; past it, Python's `subprocess.run` on Windows kills git and reads its pipe again with no timeout, and a git child still holding the pipe kept it waiting forever. Seen as a CI test hung for 20 minutes; on a laptop it would hold a session's first call. Past the timeout the id now falls back to user@host.
+
+## 0.5.40 — 2026-12-14
+
+### Changed
+
+- **0.5.39 on PyPI.** Its release was held by a test that hung on one CI runner; the same code, released again with CI that fails a hung test in 20 minutes and says where it hung.
+
+## 0.5.39 — 2026-12-14
+
+### Changed
+
+- **The developer's own tools still run once a page was read.** After any web read, a command naming a URL or run through `npx` was refused as built from outside text: `gh pr checks <the PR gh pr create printed>`, `npx playwright test <a spec>`. A line that only runs git, gh on the repository, test runners, linters and builds — `npx` only a package already in `node_modules/.bin`, never installing one — on what is here, its output read only by filters, now passes. A package, address or download a page named is still refused.
+
+## 0.5.38 — 2026-12-14
+
+### Fixed
+
+- **A message with a picture is sent, not left in the agent's box.** Claude Code turns a pasted picture's path into "[Image #N]" first; the Enter typed at once was lost, and the message waited unsent until the next one went with it. Enter now waits a second after a message with files.
+
+## 0.5.37 — 2026-12-14
+
+### Fixed
+
+- **A subagent's report is one line in the chat, not the person's message.** Claude Code hands it back in the user's turn, inside its own frame: the chat showed it all as a bubble of the person's, frame and all. It is now one notice line: "a subagent reported: …".
+
+## 0.5.36 — 2026-12-14
+
+### Added
+
+- **A slow round of the daemon is said in its log.** A round over 5 s logs "slow round: heartbeat … · mcp … · sessions …": a session started from the phone reaches it only through that round, and when it showed minutes late nothing said why.
+
+## 0.5.35 — 2026-12-13
+
+### Added
+
+- **A paired phone approves the team's policy on its laptop.** A device paired with control sends `policy_approve` with the policy as it stands; the laptop takes it as if an operator had signed it, until a newer signed one comes. Widening the policy no longer needs the computer that holds the operator key — for the laptops the phone controls.
+
+## 0.5.34 — 2026-12-12
+
+### Added
+
+- **A tree step may run on an account of its own.** A node of a tree (a recipe step) names an `account`, one of the machine's for that agent; the heartbeat says the laptop can (`step_accounts`), so the Control Plane offers the pick.
+
 ## 0.5.33 — 2026-12-12
 
 ### Changed

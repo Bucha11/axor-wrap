@@ -78,6 +78,8 @@ class NodeSpec:
     # the node's own acceptance check (plan G2): {command, eval_files?, on_reject?}
     # — run on a clean checkout of the commit, never in the node's worktree
     accept: dict | None = None
+    # the machine's account the node runs on (none: the agent's default one)
+    account: str = ""
 
     @property
     def side_by_side(self) -> bool:
@@ -179,6 +181,7 @@ def parse_tree(data: dict) -> TreeSpec:
             fallback_model=str(raw.get("fallback_model") or ""),
             fallback_account=str(raw.get("fallback_account") or ""),
             accept=dict(raw["accept"]) if isinstance(raw.get("accept"), dict) else raw.get("accept"),
+            account=str(raw.get("account") or ""),
         )
         _check(node, [n.name for n in nodes], nodes)
         nodes.append(node)
@@ -1150,8 +1153,9 @@ def _fetch_entitlements(plane_url: str, ingest_key: str | None) -> dict:
         return json.loads(resp.read().decode())
 
 
-def fallback_account_env(account_id: str) -> tuple[dict[str, str], str]:
-    """A fallback account's environment (its key opened in memory, named as
+def fallback_account_env(account_id: str,
+                         agent: str = "claude-code") -> tuple[dict[str, str], str]:
+    """A node's (or a fallback's) account's environment (its key opened in memory, named as
     issued so all the run sends is redacted) and its name in words."""
     import os
 
@@ -1160,7 +1164,7 @@ def fallback_account_env(account_id: str) -> tuple[dict[str, str], str]:
 
     found = accounts.detect() + providers.PLANE.accounts()
     try:
-        account = accounts.by_id(account_id, "claude-code", found)
+        account = accounts.by_id(account_id, agent, found)
         # a provider the team's policy turned off: the tree does not start
         providers.PLANE.refuse(account)
     except ValueError as exc:
@@ -1185,8 +1189,8 @@ async def run_tree(spec: TreeSpec, workspace: str, *, report: Any = None,
     for the run (``tree_run``, or a fresh id), and its spawns draw the tree there.
     ``ask`` is how the tree waits after ``spec.pause_after`` (none: it does not);
     ``on_note(line)`` hears what the run as a whole should say, such as a node
-    run on its fallback. ``account_env(id) -> (env, name)`` is how a node's
-    fallback account starts (default: this machine's accounts,
+    run on its fallback. ``account_env(id, agent) -> (env, name)`` is how a node's
+    own account, or its fallback account, starts (default: this machine's accounts,
     axor_wrap.remote.accounts). With ``git`` (a worktrees.TreeGit) the tree works in
     its worktree, a side-by-side node's runs each in one of their own, and the
     node that keeps one of them has its choice merged."""
@@ -1240,6 +1244,9 @@ async def run_tree(spec: TreeSpec, workspace: str, *, report: Any = None,
     # an account this machine does not have stops the tree now, in words
     fell = {n.fallback_account: account_env(n.fallback_account)
             for n in spec.nodes if n.fallback_account}
+    # each node's own account, the same way, for its agent
+    own = {(n.agent, n.account): account_env(n.account, n.agent)
+           for n in spec.nodes if n.account and not n.command}
     roles = [
         ChildRole(
             node.name,
@@ -1255,7 +1262,9 @@ async def run_tree(spec: TreeSpec, workspace: str, *, report: Any = None,
                               if node.fallback_account else "",
                               # what the node's acceptance check reads is out
                               # of its reach (plan E2)
-                              protected=_protected(node, spec)),
+                              protected=_protected(node, spec),
+                              account_env=own[(node.agent, node.account)][0]
+                              if node.account and not node.command else None),
             label=f"{node.agent}/{node.model}" if node.model else node.agent,
             policy=read_policy if node.access == "read" else write_policy,
             output="findings" if node.out == "findings" else "text",

@@ -29,8 +29,17 @@ def _path(args: dict) -> str:
     for key in ("file_path", "path", "notebook_path", "filename"):
         v = args.get(key)
         if isinstance(v, str) and v:
-            return v
+            return _drive(v)
     return ""
+
+
+def _drive(path: str) -> str:
+    """On Windows, Git Bash's ``/c/work/x`` as ``C:/work/x``: the governor
+    read it as rooted on no drive, joined it to the repository's drive
+    (``C:/c/work/x``), and a write into the repository was outside it."""
+    from axor_wrap.agents.rules import _slash
+
+    return _slash(path)
 
 
 # `[cd DIR;|&&] cat >|>> FILE <<'TAG' … TAG`: a quoted heredoc, which the
@@ -72,11 +81,11 @@ def canonical(agent: str, tool: str, args: dict) -> tuple[str, dict]:
         # a note written with `cat >> notes.md <<'EOF'`: a file write, whatever
         # its text says (a URL in it is no network call, nor its text a command)
         if (wrote := heredoc_write(str(cmd))) is not None:
-            return "write", {"path": wrote[0], "content": wrote[1]}
+            return "write", {"path": _drive(wrote[0]), "content": wrote[1]}
         return "bash", {"command": str(cmd)}
     if low == "apply_patch":
         patch = str(args.get("command") or args.get("input") or args.get("patch") or "")
-        files = [f.strip() for f in _PATCH_FILE.findall(patch)]
+        files = [_drive(f.strip()) for f in _PATCH_FILE.findall(patch)]
         # every file it touches: a gate that reads one path reads the first,
         # one that reads them all (protected paths, plan E2) gets them all
         out = {"path": files[0] if files else "", "content": patch}
