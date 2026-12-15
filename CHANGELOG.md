@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- **On Windows, a file written into the repository is not "outside" it.** Claude Code names files as Git Bash does (`/c/work/app/docs/plan.md`); Axor read that as a path on no drive, joined it to the repository's (`C:/c/work/...`), and a plan written into the repository read as written outside it — refused once its name held a word from a ticket or a page. Such a path is read with its drive.
+
 ## 0.5.48 — 2026-12-15
 
 ### Changed
