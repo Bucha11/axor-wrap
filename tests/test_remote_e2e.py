@@ -948,3 +948,19 @@ def test_big_transcripts_go_out_in_pieces_the_plane_takes(tmp_path: Path) -> Non
         assert chat["events"][-1]["text"].startswith("1499 ")
     assert len(plane.requests) >= 2                 # sessions on their own, then the tails
     assert all(len(json.dumps(r)) <= 520_000 for r in plane.requests)
+
+
+def test_a_push_names_the_session_by_its_topic_and_its_folder_below(tmp_path: Path) -> None:
+    plane = Plane()
+    host = _host(plane, Runner())
+    phone = Phone(host.host_key.public_b64())
+    Devices().add(Device(id=phone.id, label="iPhone", pub=phone.pub))
+    session = {"id": "claude-code:s1", "title": "api", "agent": "claude-code",
+               "topic": "Billing: Paddle plan and licences", "last_tool": "Bash"}
+    assert host.notify(session, "done") == 1
+    inner = e2e.open_sealed(phone.key, e2e.H2P, MACHINE, phone.id, plane.notices[0]["sealed"])
+    assert inner["title"].endswith("· Billing: Paddle plan and licences")
+    assert inner["body"] == "api · claude-code · Bash"
+    host.notify({**session, "topic": ""}, "done")      # no topic yet: its folder
+    inner = e2e.open_sealed(phone.key, e2e.H2P, MACHINE, phone.id, plane.notices[1]["sealed"])
+    assert inner["title"].endswith("· api") and inner["body"] == "claude-code · Bash"

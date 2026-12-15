@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- **A push names the session.** Its title was the session's folder ("Done · axor"), the same for every session in one repository; it is the session's topic now, as the phone's list shows it ("Done · Billing: Paddle plan"), with the folder below it. A session with no topic yet is named by its folder as before.
+
 ## 0.5.50 — 2026-12-15
 
 ### Changed
