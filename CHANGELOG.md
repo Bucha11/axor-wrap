@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- **A key ssh signs in with is not "reading a secret".** `ssh -i ~/.ssh/id_ed25519 …` (and `scp -i`, `-o IdentityFile=`, `GIT_SSH_COMMAND`, `rsync -e 'ssh -i …'`) was refused as reading secrets: ssh uses the key, nothing prints it. `cat` of the key, or a key path the line names otherwise, still is.
+- **A quoted pattern that says `export` is not printing the environment.** An awk or grep pattern like `/^(export )?function/` read as a bare `export`, which prints the environment. Quoted text no longer counts; `export`, `sh -c 'env'` and `"$(env)"` still do.
+
 ## 0.5.46 — 2026-12-14
 
 ### Changed
