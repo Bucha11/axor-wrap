@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- **A page of a trusted host is the kernel's to let through.** A fetch of a host the team trusts was let through by the wrapper after the kernel refused it; axor-core 0.13.4 lets it through itself, and that override is gone.
+
 ## 0.5.53 — 2026-12-15
 
 ### Changed
