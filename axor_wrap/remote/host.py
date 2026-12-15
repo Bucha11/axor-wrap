@@ -588,8 +588,12 @@ class Host:
         goes sealed for that device alone (docs/push-v0.1.md)."""
         kind, words = self._NOTICE[status]
         tag = "s:" + hashlib.sha256(f"{self.machine}|{session['id']}".encode()).hexdigest()[:16]
-        inner = {"title": f"{words} · {session['title']}"[:80],
-                 "body": " · ".join(x for x in (session.get("profile"), session["agent"],
+        # the session as the phone's list names it (its topic: "Billing plan"),
+        # not only its folder — three sessions in one repository read alike
+        topic = str(session.get("topic") or "").strip()
+        inner = {"title": f"{words} · {topic or session['title']}"[:80],
+                 "body": " · ".join(x for x in ((session["title"] if topic else ""),
+                                                session.get("profile"), session["agent"],
                                                 session.get("last_tool")) if x)[:120],
                  "url": f"/#/sessions/{self.machine}/{quote(session['id'], safe='')}",
                  "tag": tag}
