@@ -131,6 +131,10 @@ def claude_events(line: dict[str, Any]) -> list[dict[str, Any]]:
         att = line.get("attachment")
         prompt = att.get("prompt") if isinstance(att, dict) and att.get("type") == "queued_command" \
             else None
+        if isinstance(prompt, list):
+            # with a picture: its text blocks (the picture is the agent's alone)
+            prompt = "\n".join(str(b.get("text") or "") for b in prompt
+                               if isinstance(b, dict) and b.get("type") == "text")
         if not isinstance(prompt, str) or not prompt.strip():
             return []
         uid, ts, text = str(line.get("uuid") or ""), str(line.get("timestamp") or ""), _unpasted(prompt)
