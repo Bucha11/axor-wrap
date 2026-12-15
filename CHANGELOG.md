@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- **A host the team may send to is not refused after a secret was read.** Once a session read a secret, every command naming a URL was refused as sending it out — `curl` to the team's own server, a Playwright script on its test stand — and no exception lifted it. An admin's "sends to" exception for a host (Policy → exceptions) now covers it: a line whose every URL is under that host goes; a line that also names another host, or pipes into netcat, is refused as before.
+
 ## 0.5.47 — 2026-12-15
 
 ### Fixed
