@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- **A file the chat names downloads to the phone.** A paired phone that drives the laptop takes a file of the session's folder, a piece at a time like a picture: never one outside the folder, a secret's or a `.env`, and at most 20 MB.
+
 ## 0.5.51 — 2026-12-15
 
 ### Changed
