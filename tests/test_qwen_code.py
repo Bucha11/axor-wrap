@@ -134,7 +134,12 @@ def test_a_deny_a_stop_and_a_word_to_the_person_are_answered_as_qwen_code_reads_
     ("agent", {"description": "d", "prompt": "do it"}, ("delegate", {"prompt": "do it"})),
     ("todo_write", {"todos": []}, ("todo", {})),
 ])
-def test_qwen_codes_tools_in_the_kernels_terms(tool: str, args: dict, want: tuple) -> None:
+def test_qwen_codes_tools_in_the_kernels_terms(tool: str, args: dict, want: tuple,
+                                               monkeypatch: pytest.MonkeyPatch) -> None:
+    # the names, read as on Linux (on Windows /r/a.py is R:/a.py: test_windows_drive_paths)
+    from axor_wrap.agents import rules
+
+    monkeypatch.setattr(rules, "IS_WINDOWS", False)
     assert taxonomy.canonical("qwen-code", tool, args) == want
 
 
