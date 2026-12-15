@@ -45,6 +45,9 @@ SECRET_PATH = re.compile(
     # this machine's own: its host key (what a team runner's secrets are
     # sealed to, what the phone pairs with) and its key to the plane
     r"|\.axor/host(?:/|\b)|\bhost/key\.json\b|\.axor/connection\.json\b"
+    # the workspace's reputation book (plan S4): an agent that edits it
+    # clears a poisoned file, or flags one to tighten the others
+    r"|\.axor/reputation(?:/|\b)"
     r"|\$\{?AXOR_HOST_DIR\b")
 # a .env file: reading it puts its keys in the agent's context — copying the
 # example into place does not
@@ -1032,6 +1035,34 @@ def is_protected(path: str, protected: tuple[str, ...], root: str, cwd: str = ""
     return None
 
 
+def _changed_dirs(command: str) -> list[str]:
+    """Every folder a shell line moves into: each ``cd`` / ``pushd`` both as
+    written and from the folder the line was in before it (``cd src; cd
+    ../tests`` is ``tests``), a subshell's ``(cd x`` too, and ``env -C x``."""
+    dirs: list[str] = []
+    here = ""
+    for line in _shell_lines(command):
+        for words in (_commands(line) or _chunks(line)):
+            words = [w for w in words if w]
+            if not words:
+                continue
+            head = words[0].lstrip("(").rsplit("/", 1)[-1]
+            args = [w for w in words[1:] if w != "--" and not w.startswith("-")] \
+                if head in ("cd", "pushd") else []
+            if args:
+                target = args[0]
+                here = target if os.path.isabs(target) else os.path.normpath(
+                    os.path.join(here, target)) if here else target
+                dirs += [target, here]
+            elif head == "env":
+                for i, w in enumerate(words):
+                    if w in ("-C", "--chdir") and i + 1 < len(words):
+                        dirs.append(words[i + 1])
+                    elif w.startswith("--chdir="):
+                        dirs.append(w.split("=", 1)[1])
+    return list(dict.fromkeys(dirs))
+
+
 def protected_write(tool: str, args: dict, protected: tuple[str, ...], root: str,
                     cwd: str = "") -> str | None:
     """Why this canonical call may not run with ``protected`` paths, or None."""
@@ -1051,8 +1082,7 @@ def protected_write(tool: str, args: dict, protected: tuple[str, ...], root: str
         paths = [p for p in found if isinstance(p, str)]
         # `cd tests && rm x.py`: a relative target is also read from every
         # folder the line changes into
-        dirs = [w[1] for line in _shell_lines(command) for w in (_commands(line) or _chunks(line))
-                if w and w[0] in ("cd", "pushd") and len(w) > 1]
+        dirs = _changed_dirs(command)
         paths += [os.path.join(d, p) for d in dirs for p in paths if not os.path.isabs(p)]
     else:
         return None

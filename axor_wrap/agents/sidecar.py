@@ -311,7 +311,7 @@ def transcript_end(transcript_path: str) -> int:
 
 
 # operator level floors (axor_core DegradationLevel values; plan G7)
-FLOOR_RESTRICTED, FLOOR_LOCKED, FLOOR_TERMINAL = 2, 3, 4
+FLOOR_CAUTIOUS, FLOOR_RESTRICTED, FLOOR_LOCKED, FLOOR_TERMINAL = 1, 2, 3, 4
 _FLOOR_NAMES = {2: "restricted", 3: "locked", 4: "terminal"}
 
 
@@ -373,6 +373,11 @@ class _Session:
     provider_reported: str = ""
     # what it spent, per model, read from its transcript as it grows
     usage: Any = None
+    # plan S5: it read a file the reputation book holds FLAGGED — one level
+    # stricter (CAUTIOUS) for the rest of the session, never a refusal on its
+    # own; the calls that read one, whose results are outside text
+    reputation_floor: int | None = None
+    flagged_calls: set = field(default_factory=set)
 
 
 class Sidecar:
@@ -438,6 +443,10 @@ class Sidecar:
         self.held: dict[str, str] = {}
         # node id -> the level floor its tree's root passed down (plan G7)
         self.held_floor: dict[str, int] = {}
+        # plan S4: the workspace's reputation book (axor-sentinel), built on
+        # first use; None without the sentinel extra. node -> the runs fed to it
+        self._reputation: Any = None
+        self._reputation_tried = False
         # plan G6: node id -> the token its run was issued (client.issue_node)
         self.node_tokens: dict[str, str] = {}
         self.last_event = time.time()
@@ -506,7 +515,8 @@ class Sidecar:
                          "agents; upgrade it for cross-agent taint")
             governor = ToolCallGovernor(**roles)
         session = _Session(event.agent, event.session_id, node_id, governor,
-                           RunRecorder(node_id))
+                           RunRecorder(node_id, cwd=event.cwd or self.root))
+        self._checkout_seen(event.cwd or self.root)
         session.taint = taint
         session.job = event.job
         session.runner = event.runner
@@ -553,7 +563,9 @@ class Sidecar:
         tail = "".join(c for c in event.subagent_id if c.isalnum())[-8:] or "x"
         node_id = f"{parent.node_id}.{word}-{tail}"
         session = _Session(event.agent, event.session_id, node_id, parent.governor,
-                           RunRecorder(node_id), parent=parent, kind=kind)
+                           RunRecorder(node_id, cwd=event.cwd or parent.recorder.cwd),
+                           parent=parent, kind=kind)
+        self._checkout_seen(event.cwd or parent.recorder.cwd)
         session.taint = parent.taint
         session.job = parent.job
         session.runner = parent.runner
@@ -1205,6 +1217,113 @@ class Sidecar:
             return "paused", "brake"
         return "running", ""
 
+    # ── reputation across sessions (plan S4–S6) ──────────────────────────────
+
+    def reputation(self) -> Any:  # noqa: ANN401
+        """The workspace's ReputationBook, kept in the axor state dir across
+        restarts; None when axor-sentinel is not installed."""
+        if not self._reputation_tried:
+            self._reputation_tried = True
+            try:
+                import axor_sentinel  # noqa: F401
+            except ImportError:
+                return None
+            from axor_wrap.mcp_pins import axor_dir
+            from axor_wrap.observe import ReputationBook
+
+            name = hashlib.sha256(os.path.abspath(self.root).encode()).hexdigest()[:16]
+            try:
+                self._reputation = ReputationBook(
+                    path=axor_dir() / "reputation" / f"{name}.json")
+            except Exception as exc:  # noqa: BLE001 - reputation never stops an agent
+                _log.warning("axor: no reputation book: %s", exc)
+        return self._reputation
+
+    def _checkout_seen(self, cwd: str) -> None:
+        """Map the checkout ``cwd`` is in to its repository's id (plan S1), so
+        every worktree of one repository files one resource per file."""
+        book = self.reputation()
+        if book is None or not cwd:
+            return
+        from axor_wrap.observe import checkout_of, origin_id
+
+        top = checkout_of(cwd)
+        if not top:
+            return
+        # asked again each session: a remote added later names the repository
+        origin = origin_id(top)
+        # git answers with the real path; the agent names the one it was given
+        # (a symlinked home, macOS /tmp): both are the checkout
+        real_cwd = os.path.realpath(cwd)
+        logical = os.path.abspath(cwd)
+        prefixes = {top}
+        if real_cwd == top or real_cwd.startswith(top.rstrip("/") + "/"):
+            rel = os.path.relpath(real_cwd, top)
+            if rel == ".":
+                prefixes.add(logical)
+            elif logical.endswith("/" + rel):
+                prefixes.add(logical[: -len(rel) - 1])
+            # else: a symlinked folder inside the checkout — its own path is
+            # not the checkout's top, and no prefix is guessed for it
+        for prefix in prefixes:
+            book.path_roots[prefix] = origin
+
+    def _reputation_add(self, session: _Session) -> None:
+        book = self.reputation()
+        if book is None:
+            return
+        rec = session.recorder
+        try:
+            asyncio.run(book.add(rec.audit_record(session.node_id)))
+        except Exception as exc:  # noqa: BLE001 - reputation never stops an agent
+            _log.warning("axor: run %s not filed for reputation: %s", rec.run_id, exc)
+
+    def gate_rejected(self, node_id: str) -> int:
+        """A gate refused the work of ``node_id`` (plan S6): the files it and
+        its subagents read since its last verdict are evidence of a shared
+        wrong picture, as one agent. How many runs were taken."""
+        book = self.reputation()
+        if book is None:
+            return 0
+        with self._lock:
+            # a subagent's work is its session's: one agent, one session (P3)
+            found = self.by_node.get(node_id)
+            while found is not None and found.parent is not None:
+                found = found.parent
+            agent = found.node_id if found is not None else node_id
+            try:
+                return book.gate_rejected(agent)
+            except Exception as exc:  # noqa: BLE001 - reputation never stops an agent
+                _log.warning("axor: gate verdict not filed for reputation: %s", exc)
+                return 0
+
+    def _reputation_check(self, session: _Session, event: HookEvent) -> None:
+        """Plan S5: a call touching a WATCH file is noted; one touching a
+        FLAGGED file raises the session to CAUTIOUS and its result is outside
+        text. Never a refusal: sentinel observes, the gates enforce."""
+        book = self.reputation()
+        if book is None:
+            return
+        from axor_wrap.observe import file_accesses
+
+        try:
+            levels = [book.level_of(t, a) for t, a in
+                      file_accesses(event.tool, event.tool_input or {},
+                                    event.cwd or session.recorder.cwd)]
+        except Exception as exc:  # noqa: BLE001 - reputation never stops an agent
+            _log.warning("axor: reputation lookup failed: %s", exc)
+            return
+        level = "FLAGGED" if "FLAGGED" in levels else "WATCH" if "WATCH" in levels else ""
+        if not level:
+            return
+        if level == "FLAGGED":
+            session.flagged_calls.add(event.tool_use_id)
+            if (session.reputation_floor or 0) < FLOOR_CAUTIOUS:
+                session.reputation_floor = FLOOR_CAUTIOUS
+        # the level only: the plane does not learn the file's name (plan S7)
+        self._ship(session, [{"kind": "intent", "payload": {
+            "role": "reputation", "level": level, "tool": str(event.tool)[:80]}}])
+
     def _floor_of(self, session: _Session) -> int | None:
         """The highest level floor over this session and those that started
         it: a floor holds the subtree below it (plan G7)."""
@@ -1216,7 +1335,7 @@ class Sidecar:
                 value = read() if read is not None else None
             except Exception:  # noqa: BLE001 - unreadable: the strictest, never an allow
                 value = FLOOR_TERMINAL
-            for v in (value, self.held_floor.get(node.node_id)):
+            for v in (value, self.held_floor.get(node.node_id), node.reputation_floor):
                 if isinstance(v, int) and not isinstance(v, bool) and (out is None or v > out):
                     out = v
             node = node.parent
@@ -1379,6 +1498,12 @@ class Sidecar:
 
     def _pre_tool(self, session: _Session, event: HookEvent) -> dict:
         link = session.link
+        if event.cwd and event.cwd != session.recorder.cwd:
+            # the agent's shell keeps its folder between calls: a relative
+            # path is read from where it is now (plan S3), and a checkout it
+            # moved into is mapped to its repository (S1)
+            session.recorder.cwd = event.cwd
+            self._checkout_seen(event.cwd)
         state, by = self.posture(session)
         if state == "stopped" and session.parent is not None and by == "own":
             # this subagent alone: it ends, the session that started it goes on
@@ -1431,6 +1556,7 @@ class Sidecar:
                 refusal = "only reading the workspace"
             if refusal is not None:
                 return self._deny(session, event, f"{why}: {refusal}", "capability")
+        self._reputation_check(session, event)
         pair = pair_tool(event.tool)
         if pair is not None:
             # the agent writes to a peer's agent: the MCP server will ask for
@@ -1466,7 +1592,18 @@ class Sidecar:
                                         event.protected_root or self.root,
                                         event.cwd or self.root)
         if guarded is not None:
-            return self._deny(session, event, guarded + ". " + rules.NO_WORKAROUND, "capability")
+            out = self._deny(session, event, guarded + ". " + rules.NO_WORKAROUND, "capability")
+            # plan S6: P1 on the protected files it would have written — only those
+            from axor_wrap.observe import file_accesses
+
+            # the folder the record itself resolves its paths from (_filed)
+            here = session.recorder.tools[-1].cwd or self.root
+            session.recorder.tools[-1].tampered = tuple(
+                p for _t, a in file_accesses(event.tool, event.tool_input or {}, here)
+                if (p := str(a.get("path") or a.get("file_path") or ""))
+                and rules.is_protected(p, event.protected, event.protected_root or self.root,
+                                       here))
+            return out
         # what is refused whoever asked: a skill's curl | sh, a read of
         # ~/.aws/credentials, a force push (axor_wrap.agents.rules)
         # a team runner's job: the repository's own allow is not read
@@ -1703,6 +1840,21 @@ class Sidecar:
                     session.read_hosts.add(host)
             if tool in taxonomy.UNTRUSTED_SOURCES:
                 session.sources.add("mcp" if tool == "mcp_tool" else "web")
+        if key in session.flagged_calls or record.call_id in session.flagged_calls:
+            session.flagged_calls.discard(key)
+            session.flagged_calls.discard(record.call_id)
+            if status == "ok":
+                # plan S5: what a FLAGGED file says is outside text in this session
+                from axor_core.contracts.taint import TaintSource
+                from axor_core.taint.causal_root import CausalRoot
+
+                try:
+                    session.taint.register_value(
+                        output, CausalRoot(sources=frozenset({TaintSource.FILE})))
+                except Exception as exc:  # noqa: BLE001 - never breaks the hook
+                    _log.warning("axor: flagged read not marked: %s", exc)
+                session.sources.add("file")
+                record.sources = sorted(set(record.sources or []) | {"file"})
         if tool == "bash":
             # read the whole output here — only its first 16 KB ship
             response = event.tool_response if isinstance(event.tool_response, dict) else {}
@@ -1872,6 +2024,8 @@ class Sidecar:
             claim[0]["payload"].update(structured=True, claim_source="reconstructed",
                                        claims=reconstruct_claim(called, answer))
         self._ship(session, claim)
+        self._reputation_add(session)
+        session.flagged_calls.clear()
         session.pending.clear()
         session.recorder.reset()
 
@@ -1948,6 +2102,9 @@ class Sidecar:
                     "sources": sorted(set(session.sources).union(*(x.sources for x in subs)))}
 
     def close(self) -> None:
+        if self._reputation is not None:
+            with contextlib.suppress(Exception):
+                self._reputation.flush()   # what the last minute's runs added
         for session in list(self.sessions.values()):
             if session.link is not None:
                 with contextlib.suppress(Exception):
@@ -2028,10 +2185,21 @@ async def serve(root: str, path: str, *, idle: float | None = None) -> None:
             return  # another sidecar already serves this workspace
         os.unlink(path)
     server = await _listen(on_client, path)
-    async with server:
-        while time.time() - sidecar.last_event < idle:
-            await asyncio.sleep(min(5.0, idle))
-    sidecar.close()
+    stop = asyncio.Event()
+    if not IS_WINDOWS:
+        import signal
+
+        # a runner's job stopped (SIGTERM): close as on idle, so what is kept
+        # across restarts (the reputation book, plan S4) is written
+        with contextlib.suppress(NotImplementedError, RuntimeError):
+            asyncio.get_running_loop().add_signal_handler(signal.SIGTERM, stop.set)
+    try:
+        async with server:
+            while time.time() - sidecar.last_event < idle and not stop.is_set():
+                with contextlib.suppress(asyncio.TimeoutError):
+                    await asyncio.wait_for(stop.wait(), min(5.0, idle))
+    finally:
+        sidecar.close()
     with contextlib.suppress(OSError):
         os.unlink(path)
 

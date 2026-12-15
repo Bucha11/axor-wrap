@@ -80,6 +80,11 @@ remote = [
     "cryptography>=42.0",
     "qrcode>=7.4",
 ]
+# reputation across sessions (axor_wrap.observe.ReputationBook; plan S1–S6):
+# path_roots and WRITE_LOCAL came in axor-sentinel 0.5
+sentinel = [
+    "axor-sentinel>=0.5,<0.6",
+]
 dev = [
     "ruff>=0.5",
     # axor_wrap.plane's tests came over from axor-core with the code, verbatim —
