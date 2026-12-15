@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- **A host the team listed is reached after the session read outside text.** Once a session read anything from outside — a page, even a server's certificate or DNS answer — every command reaching the network was refused as chosen by outside text: `curl` to the team's own test stand, Chrome opening it. A call whose every URL is on a host the team listed (trusted sources, or a "sends to" exception) now goes. Another host on the same line, code written this session, a write outside the repository: refused as before.
+
 ## 0.5.49 — 2026-12-15
 
 ### Fixed

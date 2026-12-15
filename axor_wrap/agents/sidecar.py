@@ -1426,6 +1426,12 @@ class Sidecar:
         if not decision.allowed and _refetch_ok(decision, tool, args, trusted,
                                                 self.fetched, session.sources, session.links):
             decision = _Allowed(decision)
+        if not decision.allowed and tool in ("bash", "mcp_tool") and _outside_only(decision) \
+                and team is not None and _to_listed_hosts(decision, args, policy):
+            # the session read outside text, and the call goes to a host the
+            # team listed (trusted sources, "sends to"): its test stand, its own
+            # server — the host is the team's choice, not the text's
+            decision = _Allowed(decision)
         if not decision.allowed and tool in ("bash", "web_fetch") and _floor_only(decision) \
                 and team is not None and rules.sends_allowed(
                     str(args.get("command") or args.get("url") or ""),
@@ -2024,6 +2030,23 @@ def _refetch_ok(decision: Any, tool: str, args: dict, trusted: str | None,  # no
         return True
     url = str(args.get("url", ""))
     return bool(trusted) or url in links or (url in fetched and not sources)
+
+
+def _to_listed_hosts(decision: Any, args: dict, policy: dict | None) -> bool:  # noqa: ANN401
+    """Every URL the call names is on a host the team listed, and the call
+    neither runs code written this session nor writes outside the repository
+    (what else would make it high-risk)."""
+    n = getattr(decision, "_normalized", None)
+    if n is not None and (getattr(n, "executes_generated_code", False)
+                          or getattr(n, "writes_outside_workdir", False)):
+        return False
+    hosts = rules.floor_hosts(str(args.get("command") or args.get("url") or ""))
+    if not hosts:
+        return False
+    listed = rules.trusted_sources(policy) + [
+        str(e["host"]) for e in rules.team_exceptions(policy)
+        if e.get("rule") == "sends_out" and e.get("host")]
+    return all(any(rules.host_matches(h, entry) for entry in listed) for h in hosts)
 
 
 def _floor_only(decision: Any) -> bool:  # noqa: ANN401
