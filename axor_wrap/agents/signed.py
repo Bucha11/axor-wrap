@@ -243,6 +243,9 @@ class OrgTrust:
         self.state: dict = _empty()
         self.broken = False
         self.broken = not self._read_into(self.state)
+        # node id -> rank of the highest signer that paused or stopped it
+        self._held_by: dict[str, int] = {}
+        self._held_version: dict[str, int] = {}
 
     # ── persistence: merged forward, never back ──────────────────────────────
 
@@ -593,6 +596,85 @@ class OrgTrust:
             return dict(body)
         return None
 
+    def verify_command(self, envelope: Any, node_id: str, version: int,  # noqa: ANN401
+                       delta: dict, namespaces: tuple[str, ...],
+                       now: int | None = None, *, replay: bool = False,
+                       labels: dict | None = None) -> str | None:
+        """None when ``envelope`` — ``{"doc", "chain"}`` — is a command this
+        machine takes for exactly this node, version and delta; else why not.
+
+        Signed under a chain to the pinned root (checked at use: every
+        certificate in date now, none revoked), for one of ``namespaces``.
+        A delta that only narrows may be signed by any role whose certificate
+        may command (an operator, the org's admin, an ops delegate within its
+        selector); anything else only by an operator, and only while the org's
+        word on revocations is fresh — a resume widens — and a resume only by
+        a signer at least as high as the one who paused or stopped the node.
+
+        ``replay``: an entry of a snapshot after a restart or reconnect. A
+        narrowing one holds as signed (past its not_after, its signer since
+        retired): a stop must survive a restart. ``labels``: what this machine
+        knows of the node (its id, its spawn labels) — a signer's selector,
+        swarm or program constraint must match them, never the signer's own
+        word for its target."""
+        try:
+            return self._verify_command(envelope, node_id, version, delta, namespaces,
+                                        int(time.time()) if now is None else now,
+                                        replay, labels or {"node_id": node_id})
+        except Exception:  # noqa: BLE001 - what does not hold is refused
+            return "the command does not hold"
+
+    def _verify_command(self, envelope: Any, node_id: str, version: int,  # noqa: ANN401
+                        delta: dict, namespaces: tuple[str, ...], now: int,
+                        replay: bool, labels: dict) -> str | None:
+        from axor_core.kernel import org as ko
+
+        if not (isinstance(envelope, dict) and _is_doc(envelope.get("doc"))
+                and _is_chain(envelope.get("chain"))):
+            return "the command is not signed under the org root"
+        root = self.root(now)
+        if isinstance(root, ko.Refusal):
+            return root.reason
+        doc = envelope["doc"]
+        body = doc["body"]
+        if body.get("kind") != "command" or body.get("node_id") != node_id \
+                or body.get("version") != version or body.get("delta") != delta:
+            return "the command is not for this node, version and delta"
+        if not any(_within(str(body.get("namespace", "")), ns) for ns in namespaces):
+            return "the command is from outside this machine's namespaces"
+        narrowing, other = command_actions(delta)
+        action = body.get("action")
+        from axor_core.kernel.org import NARROWING_ACTIONS
+
+        if other and action in NARROWING_ACTIONS:
+            return "the command says it narrows and does not"
+        got = ko.chain_valid(root, envelope["chain"], doc, now, self.state["crl"], _fo_verify,
+                             as_signed=replay and not other)
+        if isinstance(got, ko.Refusal):
+            return got.reason
+        unmatched = _constraint_unmatched(got.constraints, labels)
+        if unmatched:
+            return f"the signer is constrained to {unmatched}, which this node is not"
+        rank = _RANK.get(got.role, 0)
+        if other:
+            if got.role != "operator":
+                return f"a {got.role} only narrows"
+            fresh = self.revocation_fresh(now)
+            if fresh is not None:
+                return fresh.reason
+            if ("resume" in other or "unstop" in other) and \
+                    rank < self._held_by.get(node_id, 0):
+                return "the node was held by a higher signer than this one"
+        # who holds the node, in version order: a stale command (one the
+        # session will not apply) moves nothing
+        if version > self._held_version.get(node_id, 0):
+            self._held_version[node_id] = version
+            if narrowing & {"pause", "stop"}:
+                self._held_by[node_id] = max(rank, self._held_by.get(node_id, 0))
+            elif "resume" in other:
+                self._held_by.pop(node_id, None)
+        return None
+
     def _namespace_freshness(self, namespace: str) -> tuple[str | None, dict | None, list]:
         """The freshness of the most specific namespace that covers this one."""
         best = None
@@ -600,6 +682,60 @@ class OrgTrust:
             if _within(namespace, ns) and (best is None or len(ns) > len(best[0])):
                 best = (ns, f)
         return (best[0], best[1]["statement"], best[1]["chain"]) if best else (None, None, [])
+
+
+# who outranks whom for lifting a hold: the org's admin over an operator or a
+# program owner, over an ops delegate (plan O3: a resume needs the pause's
+# signer or above)
+_RANK = {"service:ops_delegate": 1, "operator": 2, "program_owner": 2, "org_admin": 3}
+
+
+def _constraint_unmatched(constraints: dict, labels: dict) -> str:
+    """The first of a signer's constraints this node does not meet, or "".
+    ``selector`` is ``k=v,k=v`` over the node's labels; any other constraint
+    (``swarm``, ``program``, ``repo``…) must equal the label of that name.
+    A node with no such label does not match: constrained means bounded."""
+    for key, want in constraints.items():
+        if key == "namespace":
+            continue
+        if key == "selector":
+            for part in str(want).split(","):
+                k, _, v = part.partition("=")
+                if not k.strip() or k.strip() not in labels \
+                        or str(labels[k.strip()]) != v.strip():
+                    return f"{key} {want}"
+        elif key not in labels or str(labels[key]) != str(want):
+            return f"{key} {want}"
+    return ""
+
+
+def command_actions(delta: dict) -> tuple[set[str], set[str]]:
+    """``(narrowing, other)``: what a command's delta does, read by this
+    machine from the delta itself — never the signer's word for it (plan O3).
+    Narrowing: a stop, a pause, a call cap, a level floor (the session's
+    lattice refuses a cap raised or a floor lowered). Everything else — a
+    resume, an injection, an excision, a replan, an experiment — is not."""
+    narrowing, other = set(), set()
+    for key, value in delta.items():
+        if key == "stopped":
+            (narrowing if value is True else other).add("stop" if value is True else "unstop")
+        elif key == "paused":
+            (narrowing if value is True else other).add("pause" if value is True else "resume")
+        elif key == "budget_cap_calls":
+            narrowing.add("throttle")
+        elif key == "level_floor":
+            narrowing.add("floor")
+        else:
+            other.add(str(key))
+    return narrowing, other
+
+
+def command_namespaces() -> tuple[str, ...]:
+    """Whose commands this machine takes: the org's (an admin's brake), and
+    its owner's — the namespace it takes its coding policy from, when that
+    is an operator's. This machine's config, never the plane's."""
+    ns = policy_namespace()
+    return ("org",) if ns == "org" else ("org", ns)
 
 
 def trusted_policy(trust: OrgTrust, policy: dict | None,

@@ -405,14 +405,17 @@ def test_the_sidecar_shares_one_keyset_with_its_links(monkeypatch, org) -> None:
     seen: dict = {}
 
     class _Link:
-        def __init__(self, url, node_id, operator_keys=None, require_signed=False):
-            seen.update(keys=operator_keys, require=require_signed)
+        def __init__(self, url, node_id, operator_keys=None, require_signed=False,
+                     command_verifier=None):
+            seen.update(keys=operator_keys, require=require_signed, verify=command_verifier)
 
     monkeypatch.setattr("axor_wrap.plane.link.PlaneLink", _Link)
     car = Sidecar("/repo", plane_url="http://plane", org_root=org.enrol())
     car._open_link("n1")
     assert seen["keys"] is car.operator_keys and seen["require"] is True
     assert car.operator_keys == {"op-1": org.op_pk}
+    # with a pinned root a command is checked by chain, never by a bare key
+    assert seen["verify"]({"paused": True}, 1, {"paused": True}) is not None
 
 
 def test_a_blank_or_spaced_root_in_the_environment(monkeypatch) -> None:

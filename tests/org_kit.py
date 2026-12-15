@@ -100,6 +100,19 @@ class OrgKit:
         env = self.policy(body)
         return {**narrow, "signed": env, "org": self.bundle(env)}
 
+    def command(self, node_id: str, version: int, delta: dict, action: str = "pause", *,
+                by: str = "op", not_after: int = 300, chain=None, key=None) -> dict:
+        """A command as the plane carries it (plan O3): signed by the
+        operator (namespace operator/ada) or, ``by="admin"``, the org brake."""
+        now = int(time.time())
+        ns, k, c = (("org/brake", self.admin_sk, [self.admin]) if by == "admin" else
+                    ("operator/ada/machines", self.op_sk, [self.admin, self.op]))
+        doc = fo.sign({"kind": "command", "org": ORG, "doc_id": f"command/{node_id}/{version}",
+                       "seq": version, "issued_at": now - 5, "not_after": now + not_after,
+                       "namespace": ns, "node_id": node_id, "version": version,
+                       "delta": delta, "action": action}, key or k)
+        return {"doc": doc, "chain": chain or c}
+
     def sign_legacy(self, payload: dict) -> dict:
         """A note / allow-once in today's envelope, by the operator cert's key
         (named by its serial) — until O3 makes them chain-signed documents."""

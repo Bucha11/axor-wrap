@@ -611,8 +611,19 @@ class Sidecar:
         try:
             from axor_wrap.plane.link import PlaneLink
 
+            verifier = None
+            if self.org is not None:
+                from axor_wrap.agents.signed import command_namespaces
+
+                org, spaces = self.org, command_namespaces()
+
+                def verifier(command: Any, version: int, delta: dict,  # noqa: ANN401
+                             replay: bool = False) -> str | None:
+                    return org.verify_command(command, node_id, version, delta, spaces,
+                                              replay=replay)
+
             return PlaneLink(self.plane_url, node_id, operator_keys=self.operator_keys,
-                             require_signed=self.signed_posture,
+                             require_signed=self.signed_posture, command_verifier=verifier,
                              **({"ingest_key": key} if key else {}))
         except Exception as exc:  # noqa: BLE001 - a plane outage must not stop the agent
             _log.warning("axor: no Control-Plane link for %s: %s", node_id, exc)

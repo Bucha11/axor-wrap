@@ -98,8 +98,10 @@ def _build_parser() -> argparse.ArgumentParser:
                              "printed kit — never from the plane: with it, the sidecar takes "
                              "as widening only what a certificate chain to that root signed")
     p_conn.add_argument("--policy-namespace", default=None, metavar="NS",
-                        help="where this machine takes its team's coding policy from: 'org' "
-                             "(default, signed by an org admin) or 'operator/<id>'")
+                        help="this machine's owner: 'org' (default: the team policy an org "
+                             "admin signs, and only the org's brake commands it) or "
+                             "'operator/<id>' (that operator's policy, and its commands — "
+                             "a resume needs one)")
     p_conn.add_argument("--no-service", action="store_true",
                         help="do not install the background service (axor-wrap daemon)")
     sub.add_parser("disconnect", help="forget this machine's Control Plane")

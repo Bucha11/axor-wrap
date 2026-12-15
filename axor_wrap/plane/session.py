@@ -22,8 +22,9 @@ to flush (telemetry direction owns durability, protocol section 5).
 """
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
+from typing import Any
 
 from axor_core.kernel.jcs import canonicalize
 from axor_core.kernel.state import Excision, Injection, excision_refused_refs
@@ -73,6 +74,10 @@ class PlaneSession:
     # signed posture even with no key left (every one revoked): then nothing
     # verifies, rather than everything applying unsigned
     require_signed: bool = False
+    # with an org root pinned (plan O3): checks a command — ``{"doc",
+    # "chain"}`` — for this node's version and delta, None when it holds, else
+    # why not. Set, it is the ONLY path: no operator key, no unsigned delta.
+    command_verifier: Callable[[Any, int, dict, bool], str | None] | None = None
     test_bench: bool = False
     local_budget_cap: int | None = None
 
@@ -123,14 +128,38 @@ class PlaneSession:
         With no operator pubkeys configured (the open dev posture, where nothing
         is signed and the deployment is told so loudly), it stays LWW as before.
         """
-        if not self.operator_pubkeys and not self.require_signed:
+        if not self.operator_pubkeys and not self.require_signed \
+                and self.command_verifier is None:
             return self._apply(version, state, signed=False)
 
         verified: list[tuple[int, dict]] = []
+        if self.command_verifier is not None:
+            # in version order: who holds the node is decided as the commands
+            # were given, whatever order the plane lists them in
+            commands = sorted(commands, key=lambda c: c.get("version")
+                              if isinstance(c, dict) and isinstance(c.get("version"), int)
+                              else -1)
         for command in commands:
             # Everything here came off the wire from the party this check
             # exists to distrust, so a command that is not even shaped like one
             # is refused rather than allowed to raise out of the transport.
+            if self.command_verifier is not None:
+                try:
+                    entry_version = command["version"]
+                    delta = command["delta"]
+                    if not isinstance(entry_version, int) or not isinstance(delta, dict):
+                        raise TypeError
+                except (KeyError, TypeError):
+                    effect = AppliedEffect("sig_invalid", "malformed command entry")
+                    self._report(effect, version)
+                    return effect
+                effect = self._verify(entry_version, delta, "", "", "",
+                                      command.get("command"), replay=True)
+                if effect is not None:
+                    self._report(effect, version)
+                    return effect
+                verified.append((entry_version, delta))
+                continue
             try:
                 entry_version = int(command["version"])
                 delta = dict(command["delta"])
@@ -187,20 +216,32 @@ class PlaneSession:
         return applied
 
     def apply_delta(
-        self, version: int, delta: dict, operator: str, timestamp: str, sig: str
+        self, version: int, delta: dict, operator: str, timestamp: str, sig: str,
+        command: Any = None,  # noqa: ANN401
     ) -> AppliedEffect:
-        """A pushed command. Signature is verified against local keys over the
-        canonical (node_id, version, delta, timestamp) — protocol section 6."""
-        rejected = self._verify(version, delta, operator, timestamp, sig)
+        """A pushed command. With an org root pinned, ``command`` is the
+        signed document checked by ``command_verifier``; else the signature is
+        verified against local keys over the canonical (node_id, version,
+        delta, timestamp) — protocol section 6."""
+        rejected = self._verify(version, delta, operator, timestamp, sig, command)
         if rejected is not None:
             self._report(rejected, version)
             return rejected
         return self._apply(version, delta, signed=True)
 
     def _verify(
-        self, version: int, body: dict, operator: str, timestamp: str, sig: str
+        self, version: int, body: dict, operator: str, timestamp: str, sig: str,
+        command: Any = None,  # noqa: ANN401
+        replay: bool = False,
     ) -> AppliedEffect | None:
-        """None when the signature is good (or nothing is signed here)."""
+        """None when the signature is good (or nothing is signed here).
+        ``replay``: a snapshot entry, checked as signed when it narrows."""
+        if self.command_verifier is not None:
+            try:
+                why = self.command_verifier(command, version, body, replay)
+            except Exception:  # noqa: BLE001 - a verifier that fails refuses
+                why = "the command could not be checked"
+            return None if why is None else AppliedEffect("sig_invalid", why)
         if not self.operator_pubkeys and not self.require_signed:
             return None
         pubkey = self.operator_pubkeys.get(operator)
