@@ -53,7 +53,7 @@ def _gate(org: OrgKit, head: str, base: str = MAIN, *, repo: str = REPO, passed=
     doc = fo.sign({"kind": "gate_result", "org": ORG, "doc_id": f"gate/{head}", "seq": 1,
                    "issued_at": now - 5, "not_after": now + 3600, "namespace": NS,
                    "scope": {"repo": repo}, "repo": repo, "head_sha": head,
-                   "base_sha": base, "passed": passed}, sk)
+                   "base_sha": base, "verdict": "pass" if passed else "fail"}, sk)
     return {"doc": doc, "chain": chain}
 
 
@@ -249,3 +249,69 @@ def test_m13_a_restart_keeps_narrowing_attempts_and_sequence(setup, tmp_path):
     merge = {"kind": "merge_order", "repo": REPO, "head_sha": head, "base_sha": MAIN,
              "gate": _gate(org, head)}
     assert "halted" in again.sign(merge)["refused"]
+
+
+def _delegate(org: OrgKit, constraints: dict, *, not_after: int | None = None):
+    sk, pk = fo.new_key()
+    now = int(time.time())
+    cert = fo.sign(fo.cert_body(ORG, "ops-1", "ops-agent", pk, "service", issuer_id="ada",
+                                issuer_serial="op-1", not_before=now - DAY,
+                                not_after=not_after or now + DAY, service_kind="ops_delegate",
+                                constraints=constraints), org.op_sk)
+    return sk, [org.admin, org.op, cert]
+
+
+def _ops_command(sk, chain, action: str, selector: dict, doc: str, scope: dict,
+                 params: dict | None = None) -> dict:
+    now = int(time.time())
+    body = {"kind": "command", "org": ORG, "doc_id": doc, "seq": 1, "issued_at": now - 5,
+            "not_after": now + 300, "namespace": NS, "action": action, "swarm": "bot",
+            "spec_seq": 1, "selector": selector, "scope": scope}
+    if params is not None:
+        body["params"] = params
+    return {"doc": fo.sign(body, sk), "chain": chain}
+
+
+def test_m13b_an_ops_agent_narrows_within_its_delegation(setup):
+    org, _trust, signer, _clock = setup
+    sk, chain = _delegate(org, {"lane": "answers"})
+    scope = {"lane": "answers"}
+    assert signer.take_command(_ops_command(sk, chain, "throttle", {"lane": "answers"}, "o1",
+                                            scope, {"open_prs_per_agent": 0})) is None
+    assert signer.effective.lanes["answers"].open_prs_per_agent == 0
+    # beyond its lane: the whole swarm
+    assert "outside" in signer.take_command(_ops_command(sk, chain, "stop", {}, "o2", scope))
+
+
+def test_m13b_an_ops_agent_widens_nothing(setup):
+    org, _trust, signer, _clock = setup
+    sk, chain = _delegate(org, {"lane": "answers"})
+    scope = {"lane": "answers"}
+    for action in ("resume", "lift_breaker"):
+        assert signer.take_command(_ops_command(sk, chain, action, {"lane": "answers"},
+                                                f"w-{action}", scope)) is not None
+    now = int(time.time())
+    spec = fo.sign({"kind": "spec", "org": ORG, "doc_id": "spec/bot", "seq": 2,
+                    "issued_at": now - 5, "not_after": now + DAY, "namespace": NS,
+                    "scope": scope, **SPEC}, sk)
+    assert signer.take_spec({"doc": spec, "chain": chain}) is not None
+
+
+def test_m13b_an_expired_delegation_signs_nothing(setup):
+    org, _trust, signer, _clock = setup
+    now = int(time.time())
+    sk, chain = _delegate(org, {"lane": "answers"}, not_after=now - 60)
+    cmd = _ops_command(sk, chain, "pause", {"lane": "answers"}, "e1", {"lane": "answers"})
+    assert signer.take_command(cmd) is not None
+    assert not signer.effective.lanes["answers"].paused
+
+
+def test_m13b_a_lane_bound_delegate_reaches_no_further(setup):
+    org, _trust, signer, _clock = setup
+    sk, chain = _delegate(org, {"lane": "answers"})
+    halt = _ops_command(sk, chain, "halt_merge_train", {"lane": "answers"}, "h1",
+                        {"lane": "answers"})
+    assert "whole swarm" in signer.take_command(halt)
+    sk2, chain2 = _delegate(org, {"swarm": "other"})
+    other = _ops_command(sk2, chain2, "pause", {"lane": "answers"}, "h2", {"swarm": "other"})
+    assert "another swarm" in signer.take_command(other)

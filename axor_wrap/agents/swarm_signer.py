@@ -162,9 +162,12 @@ class SwarmSigner:
             self._save()
             return None
 
-    def take_command(self, envelope: Any) -> str | None:  # noqa: ANN401
+    def take_command(self, envelope: Any, *, restoring: bool = False) -> str | None:  # noqa: ANN401
         """Take a signed narrowing command (O3 closed set, M5): one from the
-        swarm's own namespace, or the org's brake."""
+        swarm's own namespace, or the org's brake. An ops agent's key (M13b,
+        ``service:ops_delegate``) signs only narrowing commands, within the
+        selector its certificate constrains it to, while it is in date; one
+        taken before a restart stands again as it was signed."""
         from axor_core.kernel import org as ko
         from axor_core.kernel import swarm as sw
 
@@ -188,9 +191,22 @@ class SwarmSigner:
             if isinstance(root, ko.Refusal):
                 return self._refuse("command", f"no root: {root.reason}")
             got = ko.chain_valid(root, chain, doc, now, self.trust.state["crl"], _fo_verify,
-                                 as_signed=True)
+                                 as_signed=restoring)
             if isinstance(got, ko.Refusal):
                 return self._refuse("command", got.reason)
+            # a constrained signer (its scope, checked against its chain's
+            # constraints) commands only what its scope selects
+            scope = body.get("scope") or {}
+            selector = body.get("selector")
+            if isinstance(scope, dict) and isinstance(selector, dict):
+                if scope.get("swarm", self.swarm) != self.swarm:
+                    return self._refuse("command", "its signer is bound to another swarm")
+                for k, v in scope.items():
+                    if k in sw.SELECTOR_KEYS and selector.get(k) != v:
+                        return self._refuse("command", f"outside its signer's {k}")
+                if set(scope) & sw.SELECTOR_KEYS and body.get("action") == "halt_merge_train":
+                    return self._refuse("command", "the merge train is the whole swarm's: "
+                                        "a signer bound to a selector cannot halt it")
             out = sw.apply_command(self.effective, body)
             if isinstance(out, ko.Refusal):
                 return self._refuse("command", out.reason)
@@ -363,7 +379,7 @@ class SwarmSigner:
             return f"the gate result does not hold: {got.reason}"
         if got.role != "service:gate" or got.constraints.get("repo") != self.repo:
             return "not signed by this repository's gate"
-        if body.get("passed") is not True:
+        if body.get("verdict") != "pass":
             return "the gate did not pass it"
         if body.get("head_sha") != head:
             return "the gate judged another head"
@@ -420,7 +436,7 @@ class SwarmSigner:
         commands = list(body.get("commands") or [])
         if body.get("spec") and self.take_spec(body["spec"], restoring=True) is None:
             for env in commands:
-                self.take_command(env)
+                self.take_command(env, restoring=True)
 
     def _refuse(self, kind: str, why: str, order: dict | None = None) -> str:
         self._record(kind, False, order or {}, why)
