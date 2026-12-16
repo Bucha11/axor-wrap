@@ -114,3 +114,11 @@ def test_a_message_from_the_phone_reads_as_typed_not_with_the_paste_tags() -> No
             "message": {"role": "assistant", "content": '<pasted_content id="x">'}}
     [event] = claude_events(said)
     assert event["text"] == '<pasted_content id="x">'
+
+
+def test_a_long_answer_reaches_the_phone_whole() -> None:
+    text = "Разбор. " * 1200          # ~9600 characters, a long report
+    line = {"type": "assistant", "uuid": "a1", "timestamp": "t",
+            "message": {"role": "assistant", "content": [{"type": "text", "text": text}]}}
+    [event] = claude_events(line)
+    assert event["text"] == text.strip()
