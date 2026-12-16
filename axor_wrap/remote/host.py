@@ -878,8 +878,13 @@ class Host:
         if command.get("new_folder") not in (None, ""):
             # a folder by its name, made here as a tree run's new folder is:
             # no path comes from the phone
+            from axor_wrap.agents.rules import team_repos
             from axor_wrap.folders import FolderError, new_folder
 
+            if team_repos(providers.PLANE.policy()) is not None:
+                # a new folder is no repository the team's list names: not made
+                raise ValueError("a new folder is not among the repositories your team lets its "
+                                 "coding agents work in — pick a folder the team allows")
             try:
                 cwd = str(new_folder(command["new_folder"]))
             except FolderError as exc:
@@ -926,6 +931,12 @@ class Host:
         if accounts_mod.is_home_or_root(cwd):
             raise ValueError(f"{cwd} is not a project folder: pick a project folder — "
                              "Claude Code asks again for the home folder every time")
+        from axor_wrap.agents.repo import repo_identity
+        from axor_wrap.agents.rules import repo_refusal
+
+        why = repo_refusal(providers.PLANE.policy(), *repo_identity(cwd))
+        if why:
+            raise ValueError(f"{why} — pick another folder")
         if agent == "qwen-code" and providers.OPENAI_URL in env:
             # a provider account: its OpenAI-compatible endpoint, whatever
             # sign-in the person's own Qwen Code settings chose

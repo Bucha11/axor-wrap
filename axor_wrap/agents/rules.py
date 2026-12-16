@@ -638,6 +638,31 @@ def team_exceptions(policy: dict | None) -> list[dict]:
             and e.get("rule") != "agent_config"] if isinstance(raw, list) else []
 
 
+def team_repos(policy: dict | None) -> frozenset[str] | None:
+    """The repositories the team lets its coding agents work in, by the opaque
+    id sessions report (axor_wrap.agents.repo) — None: any. The team's list
+    (``rules.repos``) and, with operator keys, what the plane narrowed it to
+    unsigned (``repos``, axor_wrap.agents.signed.trusted_policy): where both
+    name some, only those both name."""
+    team = policy.get("rules") if isinstance(policy, dict) else None
+    lists = [{str(x) for x in raw if isinstance(x, str)}
+             for raw in (team.get("repos") if isinstance(team, dict) else None,
+                         policy.get("repos") if isinstance(policy, dict) else None)
+             if isinstance(raw, list) and raw]
+    return frozenset(set.intersection(*lists)) if lists else None
+
+
+def repo_refusal(policy: dict | None, repo: str, label: str) -> str | None:
+    """Why the team's policy refuses work in this repository, in words; None
+    when it allows it. A folder with no remote is its own repository (a hash
+    of its path): one the list does not name, a new folder too, is refused."""
+    allowed = team_repos(policy)
+    if allowed is None or repo in allowed:
+        return None
+    return (f"{label or 'this folder'} is not among the repositories your team lets its "
+            "coding agents work in")
+
+
 def trusted_sources(policy: dict | None) -> list[str]:
     """Hosts the team reads like its own words (``pypi.org``, ``*.readthedocs.io``)."""
     team = policy.get("rules") if isinstance(policy, dict) else None

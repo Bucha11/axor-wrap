@@ -378,6 +378,8 @@ class _Session:
     provider: str = ""
     region: str = ""
     provider_reported: str = ""
+    # the "not a repository the team allows" incident, sent once
+    repo_reported: str = ""
     # what it spent, per model, read from its transcript as it grows
     usage: Any = None
 
@@ -1203,6 +1205,7 @@ class Sidecar:
                 # ahead of the call itself in the feed
                 self._agent_said(session, event)
             self._provider_check(session, event)
+            self._repo_check(session)
             answer = handler(session, event) if handler else {"allow": True}
             if event.kind in ("session_start", "prompt"):
                 answer = self._with_memory(session, event, answer)
@@ -1298,6 +1301,22 @@ class Sidecar:
             "role": "provider", "provider": session.provider, "region": session.region,
             "reason": why[:300]}}])
 
+    def _repo_refusal(self, session: _Session) -> str | None:
+        """Why the team's policy refuses work in this sidecar's repository
+        (rules.repo_refusal); None when it allows it."""
+        policy, _ = self._policy(session.link)
+        return rules.repo_refusal(policy, self.repo, self.repo_label)
+
+    def _repo_check(self, session: _Session) -> None:
+        """A session in a repository the team's list does not name is an
+        incident on the plane, once per session — enforcing or only observing."""
+        why = self._repo_refusal(session) if session.parent is None else None
+        if not why or session.repo_reported == why:
+            return
+        session.repo_reported = why
+        self._ship(session, [{"kind": "intent", "payload": {
+            "role": "repo", "repo": self.repo, "label": self.repo_label, "reason": why[:300]}}])
+
     def _pre_tool(self, session: _Session, event: HookEvent) -> dict:
         link = session.link
         state, by = self.posture(session)
@@ -1357,6 +1376,11 @@ class Sidecar:
             return self._deny(session, event, f"{provider} — this session talks to it; end "
                               "this turn and start the session on an account the team "
                               "allows", "capability", "provider")
+        repo = self._repo_refusal(top)
+        if repo and enforce:
+            # its incident is the session's own (_repo_check): each call held
+            return self._deny(session, event, f"{repo} — end this turn; an admin adds it under "
+                              "Governance → Policy → Allowed repositories", "capability", "repo")
         skill = rules.skill_refusal(tool, args, off)
         if skill is not None and enforce:
             return self._deny(session, event, skill, "capability")
