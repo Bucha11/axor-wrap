@@ -308,6 +308,35 @@ def test_a_permission_goes_to_the_phone_as_a_prompt_and_away_when_answered() -> 
     assert [f for f in frames if f["type"] == "sessions"][0]["sessions"][0]["prompt"] == ""
 
 
+def test_a_question_of_many_choices_is_sent_from_the_phone_with_its_submit_row() -> None:
+    _record("PreToolUse", tool_name="AskUserQuestion", tool_use_id="q1", tool_input={"questions": [
+        {"question": "Which features do you want to enable?", "header": "Features", "multiSelect": True,
+         "options": [{"label": "Dark mode", "description": "Follow the system theme"},
+                     {"label": "Offline cache", "description": "Keep the last chats"}]}]})
+    _record("Notification", notification_type="elicitation_dialog", message="Claude asks")
+    pane = Pane(screen("claude-ask-multi-submit.txt"))
+    host, phone, plane = _laptop(pane)
+    host.tick()
+    (prompt,) = [f for f in phone.read(plane.posted) if f["type"] == "prompt"]
+    assert prompt["multi"] and prompt["submit"]
+    # the Submit row is not the last option's description
+    assert labels(prompt)[-1] == ("3", "Type something else") and "more" not in prompt["options"][-1]
+    assert [o["checked"] for o in prompt["options"]] == [False, True, False]
+    # the cursor on option 2 of 3: two rows down is Submit
+    assert _answer(host, plane, phone, prompt_id=prompt["id"], choice="submit")["ok"]
+    assert pane.typed == ["key:\x1b[B", "key:\x1b[B", "key:\r"]
+
+
+def test_a_question_with_no_submit_row_refuses_a_submit() -> None:
+    _asking_bash()
+    pane = Pane(screen("claude-permission-bash.txt"))
+    host, phone, plane = _laptop(pane)
+    host.tick()
+    (prompt,) = [f for f in phone.read(plane.posted) if f["type"] == "prompt"]
+    got = _answer(host, plane, phone, prompt_id=prompt["id"], choice="submit")
+    assert not got["ok"] and "no Submit" in got["error"] and pane.typed == []
+
+
 def test_telling_claude_what_to_do_instead_picks_the_option_then_types_it() -> None:
     _asking_bash()
     pane = Pane(screen("claude-permission-bash.txt"))

@@ -1,0 +1,12 @@
+──────────────────────────────────────────────────────────────────────────────────────
+  Ask · Features
+
+  │ Which features do you want to enable?
+    1. [ ] Dark mode
+           Follow the system theme
+  ❯ 2. [✔] Offline cache
+           Keep the last chats
+    3. [ ] Type something else
+       Submit
+
+  ↑/↓ to navigate · space to toggle · esc to cancel
