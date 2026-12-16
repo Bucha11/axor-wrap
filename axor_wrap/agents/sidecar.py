@@ -1907,6 +1907,10 @@ def _open_device_command(message: dict) -> tuple[dict, Any, int] | str:
 
 # ── the socket server ─────────────────────────────────────────────────────────
 
+# One event on the socket, as one line: a tool's whole output rides in a
+# PostToolUse (a web page, a long log), far past asyncio's 64 KiB line default
+EVENT_BYTES = 64 * 1024 * 1024
+
 async def serve(root: str, path: str, *, idle: float | None = None) -> None:
     sidecar = Sidecar(root)
     idle = float(os.environ.get(ENV_IDLE, "1800")) if idle is None else idle
@@ -1929,7 +1933,10 @@ async def serve(root: str, path: str, *, idle: float | None = None) -> None:
                 answer = await asyncio.to_thread(sidecar.handle, HookEvent.from_wire(message))
         except Exception as exc:  # noqa: BLE001 - answer, never hang the agent
             _log.exception("axor sidecar: event failed")
-            answer = {"allow": True, "error": f"{type(exc).__name__}: {exc}"}
+            # let through, never silently: the person sees this call went unchecked
+            answer = {"allow": True, "error": f"{type(exc).__name__}: {exc}",
+                      "user_message": "axor could not check this call "
+                                      f"({type(exc).__name__}); it went ungoverned"}
         writer.write((json.dumps(answer) + "\n").encode())
         with contextlib.suppress(Exception):
             await writer.drain()
@@ -1956,7 +1963,7 @@ async def _listen(on_client: Handler, path: str) -> asyncio.AbstractServer:
     on Windows a 127.0.0.1 port, with the port and a new token written to
     ``path`` (whole or not at all, readable by this user alone)."""
     if not IS_WINDOWS:
-        server = await asyncio.start_unix_server(on_client, path=path)
+        server = await asyncio.start_unix_server(on_client, path=path, limit=EVENT_BYTES)
         os.chmod(path, 0o600)
         return server
     token = secrets.token_hex(32)
@@ -1971,7 +1978,8 @@ async def _listen(on_client: Handler, path: str) -> asyncio.AbstractServer:
             return
         await on_client(reader, writer)
 
-    server = await asyncio.start_server(checked, host="127.0.0.1", port=0)
+    server = await asyncio.start_server(checked, host="127.0.0.1", port=0,
+                                        limit=EVENT_BYTES)
     port = server.sockets[0].getsockname()[1]
     tmp = f"{path}.{os.getpid()}.tmp"
     with open(tmp, "w", encoding="utf-8") as f:
