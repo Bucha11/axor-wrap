@@ -661,6 +661,8 @@ class Sidecar:
 
                 if plane := urlparse(self.plane_url).hostname:
                     hosts.add(plane.lower())
+            # this machine itself: a dev server, a preview, a local API
+            hosts |= LOOPBACK
             self._remote_hosts = hosts
         return self._remote_hosts
 
@@ -1903,6 +1905,11 @@ def _open_device_command(message: dict) -> tuple[dict, Any, int] | str:
     if not isinstance(command, dict) or not device.may(str(command.get("type") or "")):
         return "this device may not do that here — pair it again with control"
     return command, device, n
+
+
+# The machine's own addresses: what a server on them answers is this
+# developer's, not a stranger's page
+LOOPBACK = frozenset({"localhost", "127.0.0.1", "0.0.0.0"})
 
 
 # ── the socket server ─────────────────────────────────────────────────────────
