@@ -130,6 +130,12 @@ def trusted_policy(keys: dict[str, str], policy: dict | None,
     # widens, so what the signed policy turned off stays off until it is signed
     if isinstance(policy.get("providers"), dict):
         out["providers"] = policy["providers"]
+    # the repositories it lists narrow too: kept beside what was signed, and
+    # where both name some only those both name (rules.team_repos) — an
+    # unsigned empty list widens nothing
+    plane_rules = policy.get("rules") if isinstance(policy.get("rules"), dict) else {}
+    if isinstance(plane_rules.get("repos"), list) and plane_rules["repos"]:
+        out["repos"] = [str(x) for x in plane_rules["repos"] if isinstance(x, str)]
     doc = verify(keys, policy.get("signed"))
     if doc is not None and (doc.get("kind") != "coding_policy" or not isinstance(doc.get("seq"), int)):
         doc = None

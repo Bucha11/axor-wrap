@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- **Allowed repositories are enforced.** A team's coding policy may now name the repositories its coding agents work in (the plane's Governance → Policy → Allowed repositories); none named still means any. A session in another repository is an incident on the plane once, and, enforcing, each of its calls is held with a message that says where an admin adds the repository; observing, nothing is held. A session from the phone or a job is not started there at all, and a new folder, which no list names, is not made. A folder with no `origin` remote is its own repository and is refused unless named. With operator keys, the plane's list narrows the signed one, and an unsigned empty list widens nothing.
+
 ## 0.5.59 — 2026-12-16
 
 ### Fixed
