@@ -1910,6 +1910,22 @@ def _open_device_command(message: dict) -> tuple[dict, Any, int] | str:
 # One event on the socket, as one line: a tool's whole output rides in a
 # PostToolUse (a web page, a long log), far past asyncio's 64 KiB line default
 EVENT_BYTES = 64 * 1024 * 1024
+# How often an idle-waiting sidecar looks at what is installed
+CHECK_EVERY = 5.0
+
+
+def _installed() -> tuple[str, str]:
+    """The axor-wrap and axor-core installed now, as read from disk: an
+    upgrade changes it under a running sidecar, which keeps the old code."""
+    from importlib.metadata import PackageNotFoundError, version
+
+    def one(name: str) -> str:
+        try:
+            return version(name)
+        except PackageNotFoundError:
+            return ""
+
+    return one("axor-wrap"), one("axor-core")
 
 async def serve(root: str, path: str, *, idle: float | None = None) -> None:
     sidecar = Sidecar(root)
@@ -1947,9 +1963,15 @@ async def serve(root: str, path: str, *, idle: float | None = None) -> None:
             return  # another sidecar already serves this workspace
         os.unlink(path)
     server = await _listen(on_client, path)
+    running = _installed()
     async with server:
         while time.time() - sidecar.last_event < idle:
-            await asyncio.sleep(min(5.0, idle))
+            await asyncio.sleep(min(CHECK_EVERY, idle))
+            if _installed() != running:
+                # upgraded: step aside, and the agent's next hook starts a
+                # sidecar on the new code (what this one held is not carried)
+                _log.info("axor sidecar: %s replaced by %s, exiting", running, _installed())
+                break
     sidecar.close()
     with contextlib.suppress(OSError):
         os.unlink(path)
