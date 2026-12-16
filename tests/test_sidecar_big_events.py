@@ -48,3 +48,16 @@ def test_an_event_the_sidecar_cannot_check_is_said_to_the_person(
         answer = json.loads(conn.makefile().readline())
     assert answer["allow"] is True and "error" in answer
     assert "went ungoverned" in answer["user_message"]
+
+
+def test_an_upgrade_stops_the_sidecar_running_the_old_code(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    versions = iter([("0.5.61", "0.13.4"), ("0.5.61", "0.13.4")])
+    monkeypatch.setattr(sidecar_mod, "_installed", lambda: next(versions, ("0.5.62", "0.13.5")))
+    monkeypatch.setattr(sidecar_mod, "CHECK_EVERY", 0.05)
+    path = str(tmp_path / "s.sock")
+    monkeypatch.setenv("AXOR_PLANE_URL", "")
+    started = time.time()
+    asyncio.run(asyncio.wait_for(sidecar_mod.serve(str(tmp_path), path, idle=60), 10))
+    assert time.time() - started < 5
+    assert not os.path.exists(path)
