@@ -51,6 +51,9 @@ REQUEST_TTL_S = 10.0      # an older request is not done (nobody waits for it an
 ANSWER_TTL_S = 60.0       # an answer nobody took is removed
 SERVE_POLL_S = 0.02
 OP_TIMEOUT_S = 5.0
+# a request the Windows daemon took is being carried out: its answer is waited
+# for this long — a busy daemon answered late, and the text was typed again
+TAKEN_TIMEOUT_S = 30.0
 SPAWN_TIMEOUT_S = 15.0
 PING_TIMEOUT_S = 1.5
 UP_TTL_S = 30.0           # how long "the Windows daemon answers" (or not) is trusted
@@ -61,7 +64,10 @@ _ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 
 
 class Unanswered(terminal.TerminalError):
-    """The Windows daemon did not answer (not running, too old, or gone quiet)."""
+    """The Windows daemon did not answer (not running, too old, or gone quiet).
+    ``taken``: it took the request first — it may have been carried out."""
+
+    taken = False
 
 
 def _say(text: str) -> None:
@@ -372,10 +378,20 @@ class Client:
                     res.unlink()
                 break
             if self._clock() - start > limit:
-                with contextlib.suppress(OSError):
+                try:
                     req.unlink()          # nobody took it: it goes too
+                    taken = False
+                except FileNotFoundError:
+                    taken = True          # taken: it is being done
+                except OSError:
+                    taken = False
+                if taken and limit < TAKEN_TIMEOUT_S:
+                    limit = TAKEN_TIMEOUT_S
+                    continue
                 self._mark_down()
-                raise Unanswered(f"the Windows daemon did not answer {op!r} in {limit:g} s")
+                late = Unanswered(f"the Windows daemon did not answer {op!r} in {limit:g} s")
+                late.taken = taken
+                raise late
             self._sleep(wait)
             wait = min(wait * 1.5, 0.03)
         try:

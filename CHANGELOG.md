@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- **A message from the phone is typed into a WSL session once.** WSL types into a WezTerm window on Windows through the Windows daemon; a busy daemon answered after the bridge's 5 s, and the WSL side took that as no daemon and typed the text again with `wezterm.exe` — the session got the message twice in one. A request the daemon took is now waited for (up to 30 s), and text it took is never typed a second time.
+
 ## 0.5.57 — 2026-12-16
 
 ### Fixed
