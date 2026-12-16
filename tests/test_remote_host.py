@@ -753,3 +753,35 @@ def test_the_phone_pages_through_a_full_screen_agent() -> None:
     assert [r["ok"] for r in host.poll_inbox()] == [True]
     sent = [argv[2:] for argv, _ in run.calls if argv[0] == "wezterm" and argv[2] == "send-text"]
     assert sent == [["send-text", "--pane-id", "7", "--no-paste", "--", "\x1b[5~\x1b[6~"]]
+
+
+def test_a_watched_screen_goes_out_right_after_the_keys_that_page_it() -> None:
+    """Paging from the phone moved once in two seconds: the new screen waited
+    for a round of every session. It is read and sent with the keys."""
+    registry.record(_event(), ENV)
+    run = _Runner({"get-text": "> the conversation, one page up"})
+    plane = _Plane([{"seq": 1, "type": "screen", "session": "claude-code:s1", "watch": True},
+                    {"seq": 2, "type": "keys", "session": "claude-code:s1", "keys": ["page_up"]}])
+    host = _host(plane, run)
+    host._sleep = lambda s: None
+    host.snapshot()
+    plane.posted.clear()
+    assert [r["ok"] for r in host.poll_inbox()] == [True, True]
+    screens = [f for f in plane.posted if f["type"] == "screen"]
+    assert screens == [{"type": "screen", "session": "claude-code:s1",
+                        "text": "> the conversation, one page up"}]
+    # the round after sends it no second time
+    plane.posted.clear()
+    host.tick()
+    assert [f for f in plane.posted if f["type"] == "screen"] == []
+
+
+def test_keys_on_a_screen_nobody_watches_read_nothing_more() -> None:
+    registry.record(_event(), ENV)
+    run = _Runner({"get-text": "> waiting"})
+    plane = _Plane([{"seq": 1, "type": "keys", "session": "claude-code:s1", "keys": ["esc"]}])
+    host = _host(plane, run)
+    host.snapshot()
+    before = sum(1 for argv, _ in run.calls if argv[2] == "get-text")
+    host.poll_inbox()
+    assert sum(1 for argv, _ in run.calls if argv[2] == "get-text") == before

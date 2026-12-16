@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- **Paging the agent's view from the phone moves at once.** The new screen waited for a round of every session, seconds on a busy laptop: a page up showed once in two seconds. A watched screen is now read and sent right after the keys pressed on it.
+
 ## 0.5.58 — 2026-12-16
 
 ### Fixed
