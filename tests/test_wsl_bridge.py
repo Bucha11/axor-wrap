@@ -381,3 +381,32 @@ def test_a_session_whose_agent_died_unseen_ends_so_it_can_be_resumed(
     assert host.snapshot()[0]["status"] == "working" and ended == []     # it still runs
     monkeypatch.setattr(windows, "_proc_started", lambda pid: None)
     assert host.snapshot()[0]["status"] == "ended" and ended == ["s1"]
+
+
+def test_text_the_windows_daemon_took_is_typed_once_however_late_it_answers(
+        bridge, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:  # noqa: ANN001
+    """Found on a phone: a message went into the session twice in one. The
+    Windows daemon, busy, answered the paste after the bridge's 5 s; the WSL
+    side took that as no daemon and typed the text again with wezterm.exe."""
+    server, _, wez_exe = bridge
+    monkeypatch.setattr(wsl_bridge, "OP_TIMEOUT_S", 0.2)
+    real = server._run
+
+    def slow(argv: list[str], env: dict | None) -> str:
+        if argv[2] == "send-text":
+            time.sleep(0.6)                      # past the bridge's wait, well within the taken one
+        return real(argv, env)
+
+    server._run = slow
+    wez, direct = _wez(monkeypatch, tmp_path, "")
+    pane = terminal.Pane("wezterm", "2")
+    wez.send_text(pane, "go on")
+    assert [c for c in wez_exe.calls if c[2] == "send-text"] == [
+        ["wezterm.exe", "cli", "send-text", "--pane-id", "2", "--", "go on"]]
+    assert direct == []                          # typed once: never again by wezterm.exe
+
+    # taken, and still no answer: said, not typed a second time
+    monkeypatch.setattr(wsl_bridge, "TAKEN_TIMEOUT_S", 0.3)
+    with pytest.raises(terminal.TerminalError, match="took the text"):
+        wez.send_text(pane, "and again")
+    assert direct == []
