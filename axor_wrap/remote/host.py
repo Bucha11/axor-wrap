@@ -547,11 +547,23 @@ class Host:
                 session: dict[str, Any], command: dict[str, Any]) -> None:
         """Pick an option of the dialog on the pane: only while the pane
         still shows the very dialog the phone answers (its id), read now."""
-        found = prompts.build(session["id"], session["agent"], backend.screen(pane),
+        screen = backend.screen(pane)
+        found = prompts.build(session["id"], session["agent"], screen,
                               session.get("_calls") or [], session.get("_asked", ""))
         if found is None or found["id"] != command.get("prompt_id"):
             raise ValueError("the question changed — look again")
         choice = str(command.get("choice") or "")
+        if choice == "submit":
+            # the ticks as they are, sent: down from the cursor to the Submit
+            # row under the options, then Enter
+            menu = prompts.parse_screen(screen, session["agent"])
+            if not found.get("submit") or menu is None:
+                raise ValueError("this question has no Submit to press")
+            # a key a write: a terminal app may read keys sent at once as one
+            for key in ["down"] * (len(found["options"]) - menu["cursor"] + 1) + ["enter"]:
+                backend.send_keys(pane, [key])
+                self._sleep(0.05)
+            return
         option = next((o for o in found["options"] if o["key"] == choice), None)
         if option is None or choice not in terminal.KEY_BYTES:
             raise ValueError("that is not one of the question's options")

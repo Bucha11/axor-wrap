@@ -642,7 +642,8 @@ class Sidecar:
         return not rules.reads_outside(str(args.get("command", "")), self._own_hosts(), trusted)
 
     def _own_hosts(self) -> set[str]:
-        """The hosts of this repository's git remotes (asked once)."""
+        """The hosts of this repository's git remotes and of the Control Plane
+        this machine is connected to (asked once)."""
         if self._remote_hosts is None:
             import subprocess
 
@@ -656,6 +657,12 @@ class Sidecar:
                 url = line.split()[1] if len(line.split()) > 1 else ""
                 if m := (rules.URL_HOST.match(url) or rules.COPY_HOST.match(url)):
                     hosts.add(m.group(1).lower())
+            # the developer's own Control Plane: what it answers is not a stranger's page
+            if self.plane_url:
+                from urllib.parse import urlparse
+
+                if plane := urlparse(self.plane_url).hostname:
+                    hosts.add(plane.lower())
             self._remote_hosts = hosts
         return self._remote_hosts
 
