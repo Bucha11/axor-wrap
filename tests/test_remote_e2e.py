@@ -420,6 +420,31 @@ def test_history_after_a_cursor_reads_only_what_came_after_it(
     assert nothing == {**got, "events": []}
 
 
+def test_a_message_followed_by_megabytes_of_tool_output_still_comes(tmp_path: Path) -> None:
+    """A turn with screenshots writes megabytes of lines that are no events
+    after the person's message: a phone back after it asks from its cursor and
+    gets the message, not only the transcript's last 2 MB (its "sent" bubble
+    never met the message and stayed for good)."""
+    from axor_wrap.remote import transcript
+
+    _session(tmp_path)
+    t = tmp_path / "s.jsonl"
+    with t.open("a") as f:
+        f.write(_line(0))
+    plane = Plane()
+    host, phone = _paired_host(plane)
+    cursor = _history(host, plane, phone)["cursor"]
+    blob = json.dumps({"type": "api-request-blob", "data": "x" * 500_000}) + "\n"
+    with t.open("a") as f:
+        f.write(_line(1))
+        f.writelines([blob] * 6)
+        f.write(_line(2))
+    assert t.stat().st_size - int(cursor.split(":")[0]) > transcript.MAX_READ
+    got = _history(host, plane, phone, cursor)
+    assert not got["reset"]
+    assert [e["text"] for e in got["events"]] == ["message 1", "message 2"]
+
+
 @pytest.mark.parametrize("change", ["rewritten", "shorter", "not a cursor"])
 def test_a_cursor_that_no_longer_fits_the_transcript_starts_over(tmp_path: Path,
                                                                 change: str) -> None:

@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- **A message is not lost behind a turn's screenshots.** A phone back in a chat asks for what came after its cursor; when more than 2 MB had been written since (a turn with screenshots writes megabytes of lines that are no events), the host sent only the transcript's last 2 MB. The person's message from before them was not in it, and its "sent" bubble stayed for good. A cursor is now followed up to 32 MB.
+
 ## 0.5.66 — 2026-12-16
 
 ### Added
