@@ -47,12 +47,12 @@ def _service(org: OrgKit, serial: str, kind: str, constraints=None):
 
 
 def _gate(org: OrgKit, head: str, base: str = MAIN, *, repo: str = REPO, passed=True,
-          gate=None) -> dict:
+          gate=None, lane: str = "answers") -> dict:
     sk, chain = gate or _service(org, "gate-1", "gate", {"repo": repo})
     now = int(time.time())
     doc = fo.sign({"kind": "gate_result", "org": ORG, "doc_id": f"gate/{head}", "seq": 1,
                    "issued_at": now - 5, "not_after": now + 3600, "namespace": NS,
-                   "scope": {"repo": repo}, "repo": repo, "head_sha": head,
+                   "scope": {"repo": repo}, "repo": repo, "lane": lane, "head_sha": head,
                    "base_sha": base, "verdict": "pass" if passed else "fail"}, sk)
     return {"doc": doc, "chain": chain}
 
@@ -99,8 +99,15 @@ def test_m13_a_spawn_outside_the_spec_is_refused_and_logged(setup, over, why):
 def test_m13_merges_only_on_this_repository_s_gate_for_current_main(setup):
     org, _trust, signer, _clock = setup
     head = "b" * 40
-    order = {"kind": "merge_order", "repo": REPO, "head_sha": head, "base_sha": MAIN}
+    signer.sign(_spawn("s0"))
+    order = {"kind": "merge_order", "repo": REPO, "head_sha": head, "base_sha": MAIN,
+             "slot": "s0"}
     assert "signed" in signer.sign({**order, "gate": _gate(org, head)})
+    # judged as another lane's PR (its own deck items would count): refused
+    assert "another lane" in signer.sign({**order, "gate": _gate(org, head,
+                                                                 lane="safety")})["refused"]
+    assert "no slot" in signer.sign({**order, "slot": "s9",
+                                     "gate": _gate(org, head)})["refused"]
     # a "passed" written by an agent's host daemon: a host key, not the gate's
     host = _service(org, "host-1", "host")
     forged = _gate(org, head, gate=host)
@@ -247,7 +254,7 @@ def test_m13_a_restart_keeps_narrowing_attempts_and_sequence(setup, tmp_path):
     assert lease["signed"]["doc"]["body"]["seq"] == 2
     head = "b" * 40
     merge = {"kind": "merge_order", "repo": REPO, "head_sha": head, "base_sha": MAIN,
-             "gate": _gate(org, head)}
+             "slot": "s0", "gate": _gate(org, head)}
     assert "halted" in again.sign(merge)["refused"]
 
 

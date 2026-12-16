@@ -361,7 +361,10 @@ class SwarmSigner:
             return "the plane is unreachable: no merges"
         if order.get("repo") != self.repo:
             return "another repository"
-        head, base = _str(order, "head_sha"), _str(order, "base_sha")
+        head, base, slot = _str(order, "head_sha"), _str(order, "base_sha"), _str(order, "slot")
+        owner = self.attempts.get(slot)
+        if owner is None:
+            return "no slot this signer spawned"
         gate = order.get("gate") or {}
         try:
             doc, chain = gate["doc"], gate["chain"]
@@ -383,10 +386,13 @@ class SwarmSigner:
             return "the gate did not pass it"
         if body.get("head_sha") != head:
             return "the gate judged another head"
+        if body.get("lane") != owner.lane:
+            # the gate scores a PR by its lane (M8b): the slot's, from its spawn
+            return "the gate judged it for another lane than its slot's"
         main = self.main_sha()
         if body.get("base_sha") != main or base != main:
             return "judged against a base that is no longer main"
-        return {"repo": self.repo, "head_sha": head, "base_sha": base,
+        return {"repo": self.repo, "head_sha": head, "base_sha": base, "slot": slot,
                 "gate_doc": str(body.get("doc_id", ""))}
 
     # ── signing, state and the log ───────────────────────────────────────────
