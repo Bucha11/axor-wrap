@@ -29,7 +29,7 @@ import threading
 from dataclasses import dataclass
 from typing import Any
 
-MAX_TEXT = 4000
+MAX_TEXT = 20_000   # a long answer arrives whole (sealed it is a few hundred KB at most)
 MAX_READ = 2 * 1024 * 1024       # a first read takes at most the file's tail
 CURSOR_PROBE = 64                # bytes before a cursor's offset, in its fingerprint
 

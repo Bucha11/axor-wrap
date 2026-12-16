@@ -663,6 +663,8 @@ class Sidecar:
 
                 if plane := urlparse(self.plane_url).hostname:
                     hosts.add(plane.lower())
+            # this machine itself: a dev server, a preview, a local API
+            hosts |= LOOPBACK
             self._remote_hosts = hosts
         return self._remote_hosts
 
@@ -1929,7 +1931,32 @@ def _open_device_command(message: dict) -> tuple[dict, Any, int] | str:
     return command, device, n
 
 
+# The machine's own addresses: what a server on them answers is this
+# developer's, not a stranger's page
+LOOPBACK = frozenset({"localhost", "127.0.0.1", "0.0.0.0"})
+
+
 # ── the socket server ─────────────────────────────────────────────────────────
+
+# One event on the socket, as one line: a tool's whole output rides in a
+# PostToolUse (a web page, a long log), far past asyncio's 64 KiB line default
+EVENT_BYTES = 64 * 1024 * 1024
+# How often an idle-waiting sidecar looks at what is installed
+CHECK_EVERY = 5.0
+
+
+def _installed() -> tuple[str, str]:
+    """The axor-wrap and axor-core installed now, as read from disk: an
+    upgrade changes it under a running sidecar, which keeps the old code."""
+    from importlib.metadata import PackageNotFoundError, version
+
+    def one(name: str) -> str:
+        try:
+            return version(name)
+        except PackageNotFoundError:
+            return ""
+
+    return one("axor-wrap"), one("axor-core")
 
 async def serve(root: str, path: str, *, idle: float | None = None) -> None:
     sidecar = Sidecar(root)
@@ -1953,7 +1980,10 @@ async def serve(root: str, path: str, *, idle: float | None = None) -> None:
                 answer = await asyncio.to_thread(sidecar.handle, HookEvent.from_wire(message))
         except Exception as exc:  # noqa: BLE001 - answer, never hang the agent
             _log.exception("axor sidecar: event failed")
-            answer = {"allow": True, "error": f"{type(exc).__name__}: {exc}"}
+            # let through, never silently: the person sees this call went unchecked
+            answer = {"allow": True, "error": f"{type(exc).__name__}: {exc}",
+                      "user_message": "axor could not check this call "
+                                      f"({type(exc).__name__}); it went ungoverned"}
         writer.write((json.dumps(answer) + "\n").encode())
         with contextlib.suppress(Exception):
             await writer.drain()
@@ -1964,9 +1994,15 @@ async def serve(root: str, path: str, *, idle: float | None = None) -> None:
             return  # another sidecar already serves this workspace
         os.unlink(path)
     server = await _listen(on_client, path)
+    running = _installed()
     async with server:
         while time.time() - sidecar.last_event < idle:
-            await asyncio.sleep(min(5.0, idle))
+            await asyncio.sleep(min(CHECK_EVERY, idle))
+            if _installed() != running:
+                # upgraded: step aside, and the agent's next hook starts a
+                # sidecar on the new code (what this one held is not carried)
+                _log.info("axor sidecar: %s replaced by %s, exiting", running, _installed())
+                break
     sidecar.close()
     with contextlib.suppress(OSError):
         os.unlink(path)
@@ -1980,7 +2016,7 @@ async def _listen(on_client: Handler, path: str) -> asyncio.AbstractServer:
     on Windows a 127.0.0.1 port, with the port and a new token written to
     ``path`` (whole or not at all, readable by this user alone)."""
     if not IS_WINDOWS:
-        server = await asyncio.start_unix_server(on_client, path=path)
+        server = await asyncio.start_unix_server(on_client, path=path, limit=EVENT_BYTES)
         os.chmod(path, 0o600)
         return server
     token = secrets.token_hex(32)
@@ -1995,7 +2031,8 @@ async def _listen(on_client: Handler, path: str) -> asyncio.AbstractServer:
             return
         await on_client(reader, writer)
 
-    server = await asyncio.start_server(checked, host="127.0.0.1", port=0)
+    server = await asyncio.start_server(checked, host="127.0.0.1", port=0,
+                                        limit=EVENT_BYTES)
     port = server.sockets[0].getsockname()[1]
     tmp = f"{path}.{os.getpid()}.tmp"
     with open(tmp, "w", encoding="utf-8") as f:

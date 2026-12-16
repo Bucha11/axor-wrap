@@ -707,7 +707,7 @@ def _url_host(word: str) -> str | None:
     m = _URL_HOST.match(word)
     if m:
         return m.group(1).lower()
-    m = re.match(r"^([\w-]+(?:\.[\w-]+)+)(?::\d+)?(?:/|$)", word)
+    m = re.match(r"^([\w-]+(?:\.[\w-]+)+|localhost)(?::\d+)?(?:/|$)", word, re.I)
     return m.group(1).lower() if m else None
 
 
