@@ -92,6 +92,7 @@ MCP_SETTINGS_S = 60.0
 # is a session late on the phone
 SLOW_ROUND_S = 5.0
 FILES_SETTLE_S = 1.0     # a message with files: its paste settles before Enter
+SCREEN_SETTLE_S = 0.15   # keys pressed: the agent redraws before its screen is read
 TYPED_IDS_KEPT = 500     # the phone's message ids remembered, so a retry types nothing
 GIT_KINDS = {"changes": "", "commit": "Commit", "pr": "Pull request",
              "git_identity": "Git identity", "branch": "New branch", "pull": "Pull"}
@@ -791,6 +792,7 @@ class Host:
             if not keys:
                 raise ValueError("no keys this host knows")
             backend.send_keys(pane, keys)
+            self._screen_now(sid, backend, pane)
         elif kind == "answer":
             self._answer(backend, pane, session, command)
         else:
@@ -818,6 +820,22 @@ class Host:
         with self._lock:
             self.sessions.pop(sid, None)
             self.panes.pop(sid, None)
+
+    def _screen_now(self, sid: str, backend: Any, pane: terminal.Pane) -> None:  # noqa: ANN401
+        """A watched screen, read and sent right after keys pressed on it: a
+        round of every session took seconds, and paging the agent's view from
+        the phone moved once in two."""
+        with self._lock:
+            if sid not in self.watching:
+                return
+        self._sleep(SCREEN_SETTLE_S)
+        try:
+            text = backend.screen(pane)
+        except terminal.TerminalError:
+            return
+        if text != self.screens.get(sid):
+            self.screens[sid] = text
+            self.emit([{"type": "screen", "session": sid, "text": text}])
 
     @staticmethod
     def _agent_runs(backend: Any, pane: terminal.Pane) -> bool:  # noqa: ANN401
