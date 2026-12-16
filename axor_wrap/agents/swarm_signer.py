@@ -104,6 +104,7 @@ class SwarmSigner:
         self.plane_seen_at = clock()
         self._seq = 0
         self._spec_env: dict | None = None
+        self._spawned: dict[str, tuple[tuple, dict]] = {}
         self._commands: list[dict] = []
         self.decisions: list[dict] = []
         self._restore()
@@ -241,6 +242,15 @@ class SwarmSigner:
                      "merge_order": self._merge}.get(str(kind))
             if check is None:
                 return {"refused": self._refuse(str(kind), f"no such order {kind!r}")}
+            slot = order.get("slot") if kind in ("spawn_order", "lease_order") else None
+            again = self._spawned.get(str(slot)) if kind == "spawn_order" else None
+            held = self.attempts.get(str(slot)) if slot is not None else None
+            if again is not None and held is not None and held.live and \
+                    again[0] == (order.get("attempt"), order.get("host"), order.get("lane"),
+                                 order.get("variant")):
+                # the same spawn asked again (its answer was lost): the same
+                # signature, never a second attempt
+                return {"signed": again[1]}
             before = {k: _Attempt(**asdict(v)) for k, v in self.attempts.items()}
             try:
                 checked = check(order)
@@ -249,13 +259,26 @@ class SwarmSigner:
                 envelope = self._sign_body(str(kind), checked)
             except (TypeError, ValueError, KeyError) as exc:
                 self.attempts = before            # nothing taken by a refused order
-                return {"refused": self._refuse(str(kind), str(exc), order)}
+                return self._refused(str(kind), str(exc), order, slot)
             except Exception as exc:  # noqa: BLE001 - a signing failure takes nothing
                 self.attempts = before
-                return {"refused": self._refuse(str(kind), f"could not sign: {exc}", order)}
+                return self._refused(str(kind), f"could not sign: {exc}", order, slot)
+            if kind == "spawn_order":
+                c = checked
+                self._spawned[c["slot"]] = ((c["attempt"], c["host"], c["lane"],
+                                             c["variant"]), envelope)
             self._record(str(kind), True, checked)
             self._save()
             return {"signed": envelope}
+
+    def _refused(self, kind: str, why: str, order: dict, slot: Any) -> dict:  # noqa: ANN401
+        """A refusal, with what this signer holds for the slot: the plane
+        follows it (the last attempt signed, and whether it is live)."""
+        out: dict = {"refused": self._refuse(kind, why, order)}
+        if isinstance(slot, str):
+            a = self.attempts.get(slot)
+            out["held"] = {"attempt": a.attempt if a else 0, "live": bool(a and a.live)}
+        return out
 
     def _offline(self) -> bool:
         return self.clock() - self.plane_seen_at > self.offline_grace
@@ -413,6 +436,7 @@ class SwarmSigner:
             return
         body = json.dumps({"spec": self._spec_env, "commands": self._commands,
                            "attempts": {k: asdict(v) for k, v in self.attempts.items()},
+                           "spawned": {k: [list(v[0]), v[1]] for k, v in self._spawned.items()},
                            "seq": self._seq, "plane_seen_at": self.plane_seen_at})
         self.state_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         fd, tmp = tempfile.mkstemp(dir=self.state_path.parent, prefix=".signer-")
@@ -439,6 +463,8 @@ class SwarmSigner:
         self.plane_seen_at = float(body.get("plane_seen_at") or 0.0)
         self.attempts = {str(k): _Attempt(**v) for k, v in
                          dict(body.get("attempts") or {}).items()}
+        self._spawned = {str(k): (tuple(v[0]), v[1]) for k, v in
+                         dict(body.get("spawned") or {}).items()}
         commands = list(body.get("commands") or [])
         if body.get("spec") and self.take_spec(body["spec"], restoring=True) is None:
             for env in commands:

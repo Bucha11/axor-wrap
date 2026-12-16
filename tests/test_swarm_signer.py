@@ -322,3 +322,12 @@ def test_m13b_a_lane_bound_delegate_reaches_no_further(setup):
     sk2, chain2 = _delegate(org, {"swarm": "other"})
     other = _ops_command(sk2, chain2, "pause", {"lane": "answers"}, "h2", {"swarm": "other"})
     assert "another swarm" in signer.take_command(other)
+
+
+def test_m13_a_spawn_asked_again_gets_the_same_signature(setup):
+    _org, _trust, signer, _clock = setup
+    first = signer.sign(_spawn("s0"))
+    again = signer.sign(_spawn("s0"))
+    assert again["signed"] == first["signed"]
+    out = signer.sign(_spawn("s0", attempt=2, host="h2"))
+    assert out["held"] == {"attempt": 1, "live": True}
