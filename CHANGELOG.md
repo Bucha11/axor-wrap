@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- **A chat opened afresh is a chat, not its last twenty lines.** Opened without a cursor, the host sent what the transcript's last 2 MB held; after a turn of screenshots that was a handful of events. The first read now goes further back (up to 32 MB) until it has 200 events.
+
 ## 0.5.67 — 2026-12-17
 
 ### Fixed
