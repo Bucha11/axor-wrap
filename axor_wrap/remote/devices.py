@@ -21,7 +21,7 @@ from pathlib import Path
 from typing import Any
 
 from axor_wrap.remote import e2e, registry
-from axor_wrap.windows import IS_WINDOWS, protect
+from axor_wrap.windows import IS_WINDOWS, protect, write_private
 
 RIGHTS = ("view", "control")
 _LOCK = threading.Lock()
@@ -32,21 +32,6 @@ def printable(label: str) -> str:
     """A label as the device chose it, without control characters: printed
     raw, an escape sequence in it would reach the owner's terminal."""
     return _CONTROL.sub("", label)
-
-
-def _write_private(path: Path, data: Any) -> None:  # noqa: ANN401 - JSON
-    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".tmp-")
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            json.dump(data, f, indent=1)
-        os.chmod(tmp, 0o600)
-        protect(tmp)
-        os.replace(tmp, path)
-    except BaseException:
-        if os.path.exists(tmp):
-            os.unlink(tmp)
-        raise
 
 
 class HostKey:
@@ -181,7 +166,7 @@ class Devices:
                 os.close(fd)
 
     def save(self, devices: dict[str, Device]) -> None:
-        _write_private(self.path, {"devices": [asdict(d) for d in devices.values()]})
+        write_private(self.path, {"devices": [asdict(d) for d in devices.values()]})
 
     def add(self, device: Device) -> None:
         with self._locked():

@@ -32,7 +32,6 @@ import json
 import logging
 import os
 import time
-import uuid
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
@@ -321,7 +320,7 @@ class OrgTrust:
         state is never overwritten."""
         if self.broken:
             return
-        from axor_wrap.windows import protect
+        from axor_wrap.windows import write_private
 
         with _locked(self.path):
             on_disk = _empty()
@@ -329,12 +328,7 @@ class OrgTrust:
                 self.broken = True
                 return
             self._merge(self.state, on_disk)  # another process may have moved it on
-            tmp = self.path.with_name(f"{self.path.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp")
-            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-            with os.fdopen(fd, "w", encoding="utf-8") as f:
-                json.dump(self.state, f)
-            protect(tmp)
-            os.replace(tmp, self.path)
+            write_private(self.path, self.state)
 
     # ── the root and the CRL ─────────────────────────────────────────────────
 

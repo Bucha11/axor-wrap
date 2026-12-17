@@ -27,7 +27,7 @@ def _docs(swarm: str, peer: str, **lanes) -> dict:
             "template": {"id": "worker", "version": "7"}, "pools": ["laptops"],
             "peers": {peer: {"level": "L1", "public_key": fo.public_of(
                 swarm_run.federation_key(peer)), **lanes}}}
-    return {"spec": {"doc": {"body": body}, "seq": 1}}
+    return {"spec": {"doc": {"body": {**body, "seq": 1}}, "seq": 1}}
 
 
 def test_f2_a_peer_task_reaches_a_lane_s_agent_and_its_result_goes_back(tmp_path, monkeypatch):

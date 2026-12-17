@@ -33,17 +33,16 @@ always fronts it.
 """
 from __future__ import annotations
 
-import contextlib
 import json
 import logging
-import os
-import tempfile
 import threading
 import time
 from collections.abc import Callable
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
+
+from axor_wrap.windows import write_private
 
 log = logging.getLogger("axor.signer")
 _NOT_RUNNING = frozenset({"stop", "pause", "drain"})
@@ -156,7 +155,7 @@ class SwarmSigner:
                                        _fo_verify)
                 if refused is not None:
                     return self._refuse("spec", f"not current: {refused.reason}")
-            spec = sw.parse_spec({k: v for k, v in body.items() if k in sw._SPEC_KEYS}, seq)
+            spec = sw.parse_signed_spec(body, seq)
             if isinstance(spec, ko.Refusal):
                 return self._refuse("spec", spec.reason)
             self._set(sw.effective(spec))
@@ -490,20 +489,11 @@ class SwarmSigner:
     def _save(self) -> None:
         if self.state_path is None:
             return
-        body = json.dumps({"spec": self._spec_env, "commands": self._commands,
-                           "ceiling": self._ceiling_env,
-                           "attempts": {k: asdict(v) for k, v in self.attempts.items()},
-                           "spawned": {k: [list(v[0]), v[1]] for k, v in self._spawned.items()},
-                           "seq": self._seq, "plane_seen_at": self.plane_seen_at})
-        self.state_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        fd, tmp = tempfile.mkstemp(dir=self.state_path.parent, prefix=".signer-")
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                fh.write(body)
-            os.replace(tmp, self.state_path)
-        finally:
-            with contextlib.suppress(FileNotFoundError):
-                os.unlink(tmp)
+        write_private(self.state_path, {
+            "spec": self._spec_env, "commands": self._commands, "ceiling": self._ceiling_env,
+            "attempts": {k: asdict(v) for k, v in self.attempts.items()},
+            "spawned": {k: [list(v[0]), v[1]] for k, v in self._spawned.items()},
+            "seq": self._seq, "plane_seen_at": self.plane_seen_at})
 
     def _restore(self) -> None:
         """What this signer held before a restart: the spec and the commands

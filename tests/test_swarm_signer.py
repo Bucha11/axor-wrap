@@ -310,7 +310,7 @@ def test_m13b_an_expired_delegation_signs_nothing(setup):
     sk, chain = _delegate(org, {"lane": "answers"}, not_after=now - 60)
     cmd = _ops_command(sk, chain, "pause", {"lane": "answers"}, "e1", {"lane": "answers"})
     assert signer.take_command(cmd) is not None
-    assert not signer.effective.lanes["answers"].paused
+    assert "pause" not in signer.effective.lanes["answers"].held
 
 
 def test_m13b_a_lane_bound_delegate_reaches_no_further(setup):

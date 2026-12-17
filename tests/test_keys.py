@@ -57,7 +57,7 @@ def test_a_spec_and_a_command_reach_the_signer_through_the_plane(owner, tmp_path
     plane["commands"] = [pause]
     pump(signer, lambda _p: plane, lambda *_: None)
     pump(signer, lambda _p: plane, lambda *_: None)        # taken once
-    assert signer.effective.lanes["answers"].paused
+    assert "pause" in signer.effective.lanes["answers"].held
     assert signer.effective.applied == [pause["doc"]["body"]["doc_id"]]
 
     # a wider version is taken on the org's word that it is the current one

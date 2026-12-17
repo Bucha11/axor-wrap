@@ -325,7 +325,7 @@ class ProgramService:
     def save(self) -> None:
         if self.state_path is None:
             return
-        from axor_wrap.agents.swarm_run import _write_private
+        from axor_wrap.windows import write_private
 
         with self._lock:
             state = {"gateway": self.pgw.snapshot(), "endpoints": dict(self.endpoints),
@@ -334,7 +334,7 @@ class ProgramService:
                      "pending": {ws: {"result": p["result"], "reviewer": p["reviewer"],
                                       "task": p["task"].as_dict() if p["task"] else None}
                                  for ws, p in self.pending.items()}}
-            _write_private(self.state_path, state)      # one writer at a time
+            write_private(self.state_path, state)      # one writer at a time
 
     def load(self) -> list[str]:
         """Take a kept state back: members whose joins no longer hold must join again."""
@@ -398,7 +398,8 @@ def sign_and_keep(keys: dict, body: dict, seq: int) -> dict:
     from axor_core.kernel import program as pg
 
     from axor_wrap import keys as kk
-    from axor_wrap.agents.swarm_run import _write_private, federation_key
+    from axor_wrap.agents.swarm_run import federation_key
+    from axor_wrap.windows import write_private
 
     program = str((body.get("program") or {}).get("id") or "")
     if not program:
@@ -410,7 +411,7 @@ def sign_and_keep(keys: dict, body: dict, seq: int) -> dict:
     got = pg.parse_program(signed["doc"]["body"])
     if isinstance(got, pg.Refusal):
         raise ValueError(f"the program does not hold: {got.reason}")
-    _write_private(_kept(program), signed)
+    write_private(_kept(program), signed)
     return signed
 
 
@@ -445,16 +446,16 @@ def sign_command(keys: dict, program: str, action: str, selector: dict,
         held = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         held = []
-    from axor_wrap.agents.swarm_run import _write_private
+    from axor_wrap.windows import write_private
 
-    _write_private(path, [*held, signed])
+    write_private(path, [*held, signed])
     return signed
 
 
 def lift_commands(program: str, selector: dict, action: str) -> int:
     """The owner takes back its ``action`` over ``selector``: it is no
     longer handed to members (lifting widens: only the owner, here)."""
-    from axor_wrap.agents.swarm_run import _write_private
+    from axor_wrap.windows import write_private
 
     path = commands_path(program)
     try:
@@ -463,7 +464,7 @@ def lift_commands(program: str, selector: dict, action: str) -> int:
         return 0
     kept = [c for c in held if (c["doc"]["body"].get("selector"),
                                 c["doc"]["body"].get("action")) != (selector, action)]
-    _write_private(path, kept)
+    write_private(path, kept)
     return len(held) - len(kept)
 
 
@@ -529,7 +530,8 @@ def pull_commands(keys: dict, swarm: str, url: str, *, now: int | None = None) -
     from axor_core.kernel import program as pg
     from axor_core.kernel import program_control as pc
 
-    from axor_wrap.agents.swarm_run import PROGRAM_COMMANDS, _write_private, state_dir
+    from axor_wrap.agents.swarm_run import PROGRAM_COMMANDS, state_dir
+    from axor_wrap.windows import write_private
 
     now = int(time.time()) if now is None else now
     root = ko.root_state([keys["genesis"]], keys["pinned"], now, fo.verify, {})
@@ -555,7 +557,7 @@ def pull_commands(keys: dict, swarm: str, url: str, *, now: int | None = None) -
         if not isinstance(body, ko.Refusal):
             out.append({"program": program.id, "action": body["action"],
                         "selector": dict(body["selector"])})
-    _write_private(state_dir(swarm) / PROGRAM_COMMANDS.format(program.id), out)
+    write_private(state_dir(swarm) / PROGRAM_COMMANDS.format(program.id), out)
     return out
 
 

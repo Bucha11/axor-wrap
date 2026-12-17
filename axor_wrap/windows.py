@@ -508,3 +508,23 @@ def user_path_remove(folder: str, key: str = USER_ENV_KEY) -> bool:
     _write_user_path(key, rest if rest.strip(";") else None, kind)
     _broadcast()
     return True
+
+
+def write_private(path: Path, data: Any) -> None:  # noqa: ANN401 - JSON
+    """``data`` as JSON at ``path``, whole or not at all, readable by this
+    user only (0600; on Windows, this user's ACL)."""
+    import json
+    import tempfile
+
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".tmp-")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(data, f)
+        os.chmod(tmp, 0o600)
+        protect(tmp)
+        os.replace(tmp, path)
+    except BaseException:
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(tmp)
+        raise

@@ -36,6 +36,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from axor_wrap.windows import write_private
+
 log = logging.getLogger("axor.swarm")
 
 PASS_S = 5.0
@@ -59,13 +61,6 @@ def state_dir(swarm: str) -> Path:
     return p
 
 
-def _write_private(p: Path, data: dict) -> None:
-    tmp = p.with_suffix(".tmp")
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w", encoding="utf-8") as f:
-        json.dump(data, f)
-    os.replace(tmp, p)
-
 
 # ── the swarm as a federation peer (F1) ─────────────────────────────────────
 
@@ -79,11 +74,7 @@ def federation_key(swarm: str) -> str:
     if path.exists():
         return str(json.loads(path.read_text(encoding="utf-8"))["sk"])
     sk, _pub = fo.new_key()
-    tmp = path.with_suffix(".tmp")
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w", encoding="utf-8") as fh:
-        json.dump({"sk": sk}, fh)
-    os.replace(tmp, path)               # whole or not at all
+    write_private(path, {"sk": sk})
     return sk
 
 
@@ -131,7 +122,7 @@ def signer_identity(keys: dict, swarm: str, *, now: int | None = None) -> tuple[
         not_before=now - 60,
         not_after=now + 90 * 86_400, service_kind="signer"), keys["sk"]["operator"])
     chain = [keys["certs"]["admin"], keys["certs"]["operator"], cert]
-    _write_private(p, {"sk": sk, "chain": chain})
+    write_private(p, {"sk": sk, "chain": chain})
     return sk, chain
 
 
@@ -321,7 +312,7 @@ class SwarmHost:
     def _save(self) -> None:
         if self.cursor_path is not None:
             groups = [a.proc.pid for a in self.agents.values() if getattr(a.proc, "pid", None)]
-            _write_private(self.cursor_path, {"after": self.cursor, "groups": groups})
+            write_private(self.cursor_path, {"after": self.cursor, "groups": groups})
 
     def _documents(self) -> None:
         docs = self.call("GET", f"/v1/swarms/{self.swarm}/documents", None)

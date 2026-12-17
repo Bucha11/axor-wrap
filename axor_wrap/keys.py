@@ -20,7 +20,7 @@ import uuid
 from pathlib import Path
 from typing import Any
 
-from axor_wrap.windows import protect
+from axor_wrap.windows import write_private
 
 YEAR = 365 * 86_400
 DAY = 86_400
@@ -45,14 +45,8 @@ def load(*, pending: bool = False) -> dict:
 
 def _save(data: dict) -> Path:
     p = path()
-    p.parent.mkdir(parents=True, exist_ok=True)
+    write_private(p, data)
     os.chmod(p.parent, 0o700)
-    tmp = p.with_suffix(".tmp")
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w", encoding="utf-8") as f:
-        json.dump(data, f)
-    protect(tmp)
-    os.replace(tmp, p)
     return p
 
 
@@ -345,7 +339,7 @@ def _effective(body: dict | None, seq: int) -> Any:  # noqa: ANN401
 
     if body is None:
         return None
-    spec = sw.parse_spec({k: v for k, v in body.items() if k in sw._SPEC_KEYS}, seq)
+    spec = sw.parse_signed_spec(body, seq)
     if isinstance(spec, ko.Refusal):
         raise SystemExit(f"the spec does not hold: {spec.reason}")
     return sw.effective(spec)
@@ -477,8 +471,10 @@ def _in_force(call: Any, swarm: str) -> tuple[dict | None, list]:  # noqa: ANN40
 
 def _post_spec(call: Any, keys: dict, swarm: str, new: dict, yes: bool) -> bool:  # noqa: ANN401
     """Show a spec version against the one in force, ask, sign, post."""
+    from axor_core.kernel import swarm as sw
+
     old, commands = _in_force(call, swarm)
-    new = {**{k: v for k, v in new.items() if k in _spec_keys()}, "swarm": swarm}
+    new = {**{k: v for k, v in new.items() if k in sw._SPEC_KEYS}, "swarm": swarm}
     if not _confirm([f"swarm {swarm}:", *describe_spec(old, new, commands)], yes):
         return False
     # never behind what this machine signed: a plane that lost the swarm, or
@@ -625,9 +621,3 @@ def run(args: Any) -> int:  # noqa: ANN401
     except WorkerError as exc:
         print(f"error: {exc}")
         return 1
-
-
-def _spec_keys() -> frozenset[str]:
-    from axor_core.kernel import swarm as sw
-
-    return sw._SPEC_KEYS
