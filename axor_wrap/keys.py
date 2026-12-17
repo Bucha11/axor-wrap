@@ -138,7 +138,33 @@ def sign_command(keys: dict, swarm: str, spec_seq: int, action: str, selector: d
             "chain": [keys["certs"]["admin"], keys["certs"]["operator"]]}
 
 
+def sign_ceiling(keys: dict, ceiling: dict, seq: int, *, now: int | None = None) -> dict:
+    """The org ceiling (O2), signed by the org's admin key: ``{doc, chain}``
+    for ``POST /v1/swarms/{swarm}/ceiling``."""
+    now = int(time.time()) if now is None else now
+    body = {"kind": "org_ceiling", "org": keys["org"], "doc_id": "org_ceiling", "seq": seq,
+            "issued_at": now, "not_after": now + YEAR, "namespace": "org", "ceiling": ceiling}
+    return {"doc": _sign(keys, body, "admin"), "chain": [keys["certs"]["admin"]]}
+
+
 # ── in words ─────────────────────────────────────────────────────────────────
+
+def describe_ceiling(old: dict | None, new: dict) -> list[str]:
+    """The org ceiling in words: every cap, and what changed."""
+    names = {"max_replicas_per_lane": "agents per lane", "max_replicas_total": "agents in all",
+             "usd_per_hour": "$ per hour", "usd_total": "$ in all", "runtimes": "runtimes",
+             "providers": "providers", "account_classes": "account classes"}
+    out = []
+    for key, name in names.items():
+        was, now = (old or {}).get(key), new.get(key)
+        if was == now and now is None:
+            continue
+        show = (lambda v: "no cap" if v is None else  # noqa: E731
+                ", ".join(v) if isinstance(v, list) else str(v))
+        out.append(f"  {name}: {show(now)}" + (f" (was {show(was)})" if old and was != now
+                                                 else ""))
+    return out or ["  no caps"]
+
 
 def _effective(body: dict | None, seq: int) -> Any:  # noqa: ANN401
     from axor_core.kernel import org as ko
@@ -287,6 +313,8 @@ def _post_spec(call: Any, keys: dict, swarm: str, new: dict, yes: bool) -> bool:
     last = keys.setdefault("last", {"issued_at": 0, "seq": {}})
     seq = max(old["seq"] if old else 0, last["seq"].get(swarm, 0)) + 1
     now = max(int(time.time()), last["issued_at"] + 1)
+    if keys.get("ceiling"):            # a new swarm is under the org ceiling from its start
+        call("POST", f"/v1/swarms/{swarm}/ceiling", keys["ceiling"])
     call("POST", f"/v1/swarms/{swarm}/spec", sign_spec(keys, swarm, new, seq, now=now))
     last["issued_at"], last["seq"][swarm] = now, seq
     _save(keys)
@@ -309,6 +337,29 @@ def _post_command(call: Any, keys: dict, swarm: str, action: str, selector: Any,
     call("POST", f"/v1/swarms/{swarm}/commands",
          sign_command(keys, swarm, old["seq"], action, selector, params or None))
     print(f"signed and posted: {action}")
+    return True
+
+
+def _post_ceiling(call: Any, keys: dict, new: dict, yes: bool) -> bool:  # noqa: ANN401
+    """Show the org ceiling against the one in force, ask, sign, post it to
+    every swarm of the org (each machine applies it over its spec)."""
+    from axor_core.kernel import org as ko
+    from axor_core.kernel import swarm as sw
+
+    if isinstance(sw.parse_ceiling(new), ko.Refusal):
+        raise SystemExit(sw.parse_ceiling(new).reason)
+    held = keys.get("ceiling")
+    old = held["doc"]["body"]["ceiling"] if held else None
+    if not _confirm(["org ceiling, over every swarm:", *describe_ceiling(old, new)], yes):
+        return False
+    last = keys.setdefault("last", {"issued_at": 0, "seq": {}})
+    now = max(int(time.time()), last["issued_at"] + 1)
+    env = sign_ceiling(keys, new, (held["doc"]["body"]["seq"] if held else 0) + 1, now=now)
+    keys["ceiling"], last["issued_at"] = env, now
+    _save(keys)
+    for swarm in call("GET", "/v1/swarms", None)["swarms"]:
+        call("POST", f"/v1/swarms/{swarm}/ceiling", env)
+    print(f"signed and posted: org ceiling version {env['doc']['body']['seq']}")
     return True
 
 
@@ -365,12 +416,13 @@ def run(args: Any) -> int:  # noqa: ANN401
             if not ok:
                 print("declined")
             return 0 if ok else 1
-        if args.keys_command == "spec":
+        if args.keys_command in ("spec", "ceiling"):
             try:
                 new = json.loads(args.file.read_text(encoding="utf-8"))
             except (OSError, ValueError) as exc:
                 raise SystemExit(f"{args.file}: {exc}") from None
-            ok = _post_spec(call, keys, args.swarm, new, args.yes)
+            ok = (_post_spec(call, keys, args.swarm, new, args.yes)
+                  if args.keys_command == "spec" else _post_ceiling(call, keys, new, args.yes))
         else:
             params = {k: _number(v) for k, v in _pairs(args.param, "--param").items()}
             ok = _post_command(call, keys, args.swarm, args.action,

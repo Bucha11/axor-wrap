@@ -235,3 +235,30 @@ def test_k1_an_absolute_config_folder_is_denied_as_absolute(monkeypatch):
     settings = json.loads(_claude_hooks())
     assert "Read(//srv/seat/**)" in settings["permissions"]["deny"]
     assert settings["sandbox"]["filesystem"]["denyRead"] == ["/srv/seat"]
+
+
+def test_o2_the_org_ceiling_caps_the_swarm_on_the_signer(world, tmp_path):
+    owner, signer, *_ = world
+    ceiling = keys.sign_ceiling(owner, {"max_replicas_per_lane": 1}, 1)
+    # the operator's key is not the org's admin: its ceiling is not the org's
+    body = {**ceiling["doc"]["body"], "seq": 2, "ceiling": {"max_replicas_per_lane": 0}}
+    forged = {"doc": fo.sign(body, owner["sk"]["operator"]),
+              "chain": [owner["certs"]["admin"], owner["certs"]["operator"]]}
+    assert signer.take_ceiling(forged)
+    assert signer.take_ceiling(ceiling) is None
+    assert signer.effective.lanes["answers"].replicas == {"default": 1}
+    assert signer.effective.capped == ["answers/default: 2 → 1 replicas"]
+    assert "signed" in signer.sign(_spawn())
+    assert "beyond replicas" in signer.sign(_spawn("answers/default/1"))["refused"]
+    assert signer.take_ceiling(ceiling)                 # not newer
+    # a restart takes it again, verified
+    again = swarm_run.make_signer(owner, "bot", {"h1": HostInfo("laptops")}, repo="acme/bot",
+                                  main_sha=lambda: "a" * 40)
+    assert again.effective.lanes["answers"].replicas == {"default": 1}
+
+
+def test_o2_keys_shows_the_ceiling_in_words():
+    lines = keys.describe_ceiling({"max_replicas_per_lane": 5},
+                                  {"max_replicas_per_lane": 3, "providers": ["anthropic"]})
+    assert "  agents per lane: 3 (was 5)" in lines
+    assert "  providers: anthropic (was no cap)" in lines

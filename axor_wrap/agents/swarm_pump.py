@@ -32,6 +32,15 @@ def take_documents(signer: SwarmSigner, docs: dict) -> None:
             signer.trust.ingest(docs["org"])
         except Exception:  # noqa: BLE001 - the plane's input never stops a pass
             log.exception("the org's word from the plane could not be taken")
+    ceiling = docs.get("ceiling")
+    if isinstance(ceiling, dict):
+        held = (signer._ceiling_env or {}).get("doc", {}).get("body", {}).get("seq", 0)
+        seq = ceiling.get("doc", {}).get("body", {}).get("seq") \
+            if isinstance(ceiling.get("doc"), dict) else None
+        if isinstance(seq, int) and seq > held:
+            why = signer.take_ceiling(ceiling)
+            if why:
+                log.warning("org ceiling %s not taken: %s", seq, why)
     spec = docs.get("spec")
     try:
         seq = spec["doc"]["body"]["seq"]

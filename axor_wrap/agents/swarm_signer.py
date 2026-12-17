@@ -99,7 +99,12 @@ class SwarmSigner:
         self.log_path = log_path
         self.state_path = state_path
         self._lock = threading.RLock()
+        # what is in force: the spec and its commands (_raw) under the org
+        # ceiling (O2), which applies last
         self.effective: Any = None
+        self._raw: Any = None
+        self._ceiling: Any = None
+        self._ceiling_env: dict | None = None
         self.attempts: dict[str, _Attempt] = {}
         self.plane_seen_at = clock()
         self._seq = 0
@@ -154,7 +159,7 @@ class SwarmSigner:
             spec = sw.parse_spec({k: v for k, v in body.items() if k in sw._SPEC_KEYS}, seq)
             if isinstance(spec, ko.Refusal):
                 return self._refuse("spec", spec.reason)
-            self.effective = sw.effective(spec)
+            self._set(sw.effective(spec))
             self._spec_env = envelope
             self._commands = []
             self._record("spec", True, {"seq": seq})
@@ -206,13 +211,62 @@ class SwarmSigner:
                 if set(scope) & sw.SELECTOR_KEYS and body.get("action") == "halt_merge_train":
                     return self._refuse("command", "the merge train is the whole swarm's: "
                                         "a signer bound to a selector cannot halt it")
-            out = sw.apply_command(self.effective, body)
+            out = sw.apply_command(self._raw, body)
             if isinstance(out, ko.Refusal):
                 return self._refuse("command", out.reason)
-            self.effective = out
+            self._set(out)
             self._commands.append(envelope)
             self._record("command", True, {"action": body.get("action")})
             self._save()
+            return None
+
+    def _set(self, raw: Any) -> None:  # noqa: ANN401
+        from axor_core.kernel import swarm as sw
+
+        self._raw = raw
+        self.effective = sw.cap(raw, self._ceiling)
+
+    def take_ceiling(self, envelope: Any, *, restoring: bool = False) -> str | None:  # noqa: ANN401
+        """Take the org ceiling (O2), signed by an ``org_admin``: a newer one
+        only. It applies at once over the spec and its commands; a lower one
+        narrows what runs, a higher one gives back no more than the spec."""
+        from axor_core.kernel import org as ko
+        from axor_core.kernel import swarm as sw
+
+        from axor_wrap.agents.signed import _fo_verify
+
+        with self._lock:
+            now = int(self.clock())
+            try:
+                doc, chain = envelope["doc"], envelope["chain"]
+                body = doc["body"]
+            except (TypeError, KeyError):
+                return self._refuse("ceiling", "not a signed document")
+            seq = body.get("seq")
+            if body.get("kind") != "org_ceiling" or not isinstance(seq, int) \
+                    or isinstance(seq, bool):
+                return self._refuse("ceiling", "not an org ceiling with its seq")
+            held = (self._ceiling_env or {}).get("doc", {}).get("body", {}).get("seq", 0)
+            if seq <= held:
+                return self._refuse("ceiling", "not newer than the ceiling in force")
+            root = self.trust.root(now)
+            if isinstance(root, ko.Refusal):
+                return self._refuse("ceiling", f"no root: {root.reason}")
+            got = ko.chain_valid(root, chain, doc, now, self.trust.state["crl"], _fo_verify,
+                                 as_signed=restoring)
+            if isinstance(got, ko.Refusal):
+                return self._refuse("ceiling", got.reason)
+            if got.role != "org_admin":
+                return self._refuse("ceiling", "an org ceiling is an org_admin's")
+            ceiling = sw.parse_ceiling(body.get("ceiling"))
+            if isinstance(ceiling, ko.Refusal):
+                return self._refuse("ceiling", ceiling.reason)
+            self._ceiling, self._ceiling_env = ceiling, envelope
+            if self._raw is not None:
+                self._set(self._raw)
+            self._record("ceiling", True, {"seq": seq})
+            if not restoring:              # the spec and commands are not back yet
+                self._save()
             return None
 
     def plane_seen(self) -> None:
@@ -434,6 +488,7 @@ class SwarmSigner:
         if self.state_path is None:
             return
         body = json.dumps({"spec": self._spec_env, "commands": self._commands,
+                           "ceiling": self._ceiling_env,
                            "attempts": {k: asdict(v) for k, v in self.attempts.items()},
                            "spawned": {k: [list(v[0]), v[1]] for k, v in self._spawned.items()},
                            "seq": self._seq, "plane_seen_at": self.plane_seen_at})
@@ -465,6 +520,8 @@ class SwarmSigner:
         self._spawned = {str(k): (tuple(v[0]), v[1]) for k, v in
                          dict(body.get("spawned") or {}).items()}
         commands = list(body.get("commands") or [])
+        if body.get("ceiling"):
+            self.take_ceiling(body["ceiling"], restoring=True)
         if body.get("spec") and self.take_spec(body["spec"], restoring=True) is None:
             for env in commands:
                 self.take_command(env, restoring=True)

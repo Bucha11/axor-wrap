@@ -185,6 +185,12 @@ def _build_parser() -> argparse.ArgumentParser:
     k_spec.add_argument("swarm")
     k_spec.add_argument("file", type=Path)
     k_spec.add_argument("--yes", action="store_true", help="sign without asking")
+    k_ceil = k_sub.add_parser("ceiling", help="sign the org ceiling (JSON: max_replicas_per_lane, "
+                                              "max_replicas_total, usd_per_hour, usd_total, "
+                                              "runtimes, providers, account_classes) over "
+                                              "every swarm")
+    k_ceil.add_argument("file", type=Path)
+    k_ceil.add_argument("--yes", action="store_true", help="sign without asking")
     k_cmd = k_sub.add_parser("command", help="sign a narrowing command and post it")
     k_cmd.add_argument("swarm")
     k_cmd.add_argument("action", choices=["pause", "drain", "stop", "throttle", "quarantine",
