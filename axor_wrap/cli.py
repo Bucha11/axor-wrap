@@ -60,6 +60,7 @@ def main(argv: list[str] | None = None) -> int:
         "session": _cmd_session,
         "provider-exec": _cmd_provider_exec,
         "mcp-gate": _cmd_mcp_gate,
+        "keys": _cmd_keys,
     }[args.command]
     return handler(args)
 
@@ -172,7 +173,35 @@ def _build_parser() -> argparse.ArgumentParser:
                          help="the repository to try it on — a copy is used, never this one")
     p_skill.add_argument("--timeout", type=float, default=900.0)
     p_skill.add_argument("--keep", action="store_true", help="keep the copy the agent worked in")
+    p_keys = sub.add_parser("keys", help="axor Keys: make your org's keys, and sign a swarm's "
+                                         "spec or a command to it")
+    k_sub = p_keys.add_subparsers(dest="keys_command", required=True)
+    k_init = k_sub.add_parser("init", help="a new org on this machine, you its owner")
+    k_init.add_argument("--org", required=True)
+    k_init.add_argument("--operator", required=True, help="your name in the org")
+    k_sub.add_parser("show", help="this machine's org and its root fingerprint")
+    k_spec = k_sub.add_parser("spec", help="sign a swarm's spec (JSON) and post it")
+    k_spec.add_argument("swarm")
+    k_spec.add_argument("file", type=Path)
+    k_spec.add_argument("--yes", action="store_true", help="sign without asking")
+    k_cmd = k_sub.add_parser("command", help="sign a narrowing command and post it")
+    k_cmd.add_argument("swarm")
+    k_cmd.add_argument("action", choices=["pause", "drain", "stop", "throttle", "quarantine",
+                                          "recycle", "scale_down", "halt_merge_train"])
+    k_cmd.add_argument("--select", action="append", default=[], metavar="KEY=VALUE",
+                       help="lane, variant, cohort, template, host or slot; none: the whole "
+                            "swarm")
+    k_cmd.add_argument("--param", action="append", default=[], metavar="KEY=VALUE",
+                       help="scale_down replicas=N; throttle open_prs=N, "
+                            "open_prs_per_agent=N or usd_per_hour=X")
+    k_cmd.add_argument("--yes", action="store_true", help="sign without asking")
     return parser
+
+
+def _cmd_keys(args: argparse.Namespace) -> int:
+    from axor_wrap import keys
+
+    return keys.run(args)
 
 
 def _cmd_hook(args: argparse.Namespace) -> int:
