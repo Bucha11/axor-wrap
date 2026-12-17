@@ -171,10 +171,7 @@ def _accept(keys: dict, inv: dict, pinned: str, now: int | None) -> dict:
                 (name == "operator" and subject.get("id") != keys["operator"]):
             raise SystemExit(f"the invite's {name} certificate is not for the keys made here")
     op = inv["operator"]
-    probe = fo.sign({"kind": "coding_policy", "org": keys["org"], "doc_id": "probe", "seq": 1,
-                     "issued_at": now, "not_after": now + 60,
-                     "namespace": f"operator/{keys['operator']}"}, keys["sk"]["operator"])
-    if not isinstance(ko.chain_valid(root, [inv["admin"], op], probe, now, None, fo.verify),
+    if not isinstance(ko.cert_valid(root, [inv["admin"], op], now, None, fo.verify),
                       ko.Authority):
         raise SystemExit("the invite's certificates do not hold under the org root")
     fresh = fo.sign(fo.cert_body(

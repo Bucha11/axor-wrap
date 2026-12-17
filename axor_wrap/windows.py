@@ -528,3 +528,14 @@ def write_private(path: Path, data: Any) -> None:  # noqa: ANN401 - JSON
         with contextlib.suppress(FileNotFoundError):
             os.unlink(tmp)
         raise
+
+
+def read_list(path: Path) -> list:
+    """The JSON list at ``path``; [] when there is none or it is not one."""
+    import json
+
+    try:
+        got = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    return got if isinstance(got, list) else []

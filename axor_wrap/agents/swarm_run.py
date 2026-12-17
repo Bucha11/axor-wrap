@@ -36,7 +36,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from axor_wrap.windows import write_private
+from axor_wrap.windows import read_list, write_private
 
 log = logging.getLogger("axor.swarm")
 
@@ -269,15 +269,8 @@ class SwarmHost:
     # ── program work (PG7): the owner's commands, verified by `swarm join` ──
 
     def _program_commands(self) -> list[dict]:
-        out: list[dict] = []
-        for path in state_dir(self.swarm).glob(PROGRAM_COMMANDS.format("*")):
-            try:
-                got = json.loads(path.read_text())
-            except (OSError, ValueError):
-                continue
-            if isinstance(got, list):
-                out += [c for c in got if isinstance(c, dict)]
-        return out
+        return [c for path in state_dir(self.swarm).glob(PROGRAM_COMMANDS.format("*"))
+                for c in read_list(path) if isinstance(c, dict)]
 
     def _program_held(self, labels: dict) -> set[str]:
         """The owner's commands holding this program agent: only program work."""

@@ -439,13 +439,7 @@ def _cmd_program(args: argparse.Namespace) -> int:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s")
     k = keys.load()
     if args.program_command == "command":
-        selector = {}
-        for pair in args.select:
-            key, sep, value = pair.partition("=")
-            if not sep or not key or not value:
-                print(f"error: --select {pair!r} is KEY=VALUE", file=sys.stderr)
-                return 2
-            selector[key] = value
+        selector = keys._pairs(args.select, "--select")
         if args.lift:
             n = program_run.lift_commands(args.program, selector, args.action)
             print(f"{n} command(s) over {selector or 'all program work'} lifted")
@@ -496,11 +490,7 @@ def _cmd_program(args: argparse.Namespace) -> int:
     except ValueError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
-    bad = [r for r in args.remote if "=" not in r]
-    if bad:
-        print(f"error: --remote {bad[0]!r} is MEMBER=URL", file=sys.stderr)
-        return 2
-    remotes = dict(r.split("=", 1) for r in args.remote)
+    remotes = keys._pairs(args.remote, "--remote")
     host, _, port = args.listen.rpartition(":")
     gate = ProgramGateRunner(pgw.program, args.checkout,
                              command_check(shlex.split(args.check)), holder=pgw.holder,

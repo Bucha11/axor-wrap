@@ -82,13 +82,9 @@ class ProgramService:
         return f"http://{host}:{port}"
 
     def commands(self) -> list:
-        if self.commands_path is None:
-            return []
-        try:
-            got = json.loads(self.commands_path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            return []
-        return got if isinstance(got, list) else []
+        from axor_wrap.windows import read_list
+
+        return read_list(self.commands_path) if self.commands_path is not None else []
 
     def join(self, request: Any) -> tuple[int, dict]:  # noqa: ANN401
         from axor_core.federation.program_gateway import JoinRefused
@@ -441,27 +437,20 @@ def sign_command(keys: dict, program: str, action: str, selector: dict,
             "issued_at": now, "not_after": now + 30 * 86_400,
             "namespace": f"program/{program}", "scope": {"program": program}}
     signed = {"doc": fo.sign(body, owner["sk"]), "chain": [keys["certs"]["admin"], owner["cert"]]}
-    path = commands_path(program)
-    try:
-        held = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        held = []
-    from axor_wrap.windows import write_private
+    from axor_wrap.windows import read_list, write_private
 
-    write_private(path, [*held, signed])
+    path = commands_path(program)
+    write_private(path, [*read_list(path), signed])
     return signed
 
 
 def lift_commands(program: str, selector: dict, action: str) -> int:
     """The owner takes back its ``action`` over ``selector``: it is no
     longer handed to members (lifting widens: only the owner, here)."""
-    from axor_wrap.windows import write_private
+    from axor_wrap.windows import read_list, write_private
 
     path = commands_path(program)
-    try:
-        held = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return 0
+    held = read_list(path)
     kept = [c for c in held if (c["doc"]["body"].get("selector"),
                                 c["doc"]["body"].get("action")) != (selector, action)]
     write_private(path, kept)

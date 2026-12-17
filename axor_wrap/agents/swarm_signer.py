@@ -270,9 +270,8 @@ class SwarmSigner:
 
     def plane_seen(self) -> None:
         """The plane answered: its word is current."""
-        with self._lock:
+        with self._lock:   # kept with the next save: a restart only waits longer
             self.plane_seen_at = self.clock()
-            self._save()
 
     def fenced(self, slot: str, attempt: int) -> None:
         """The controller fenced an attempt: no lease for it from now on."""
