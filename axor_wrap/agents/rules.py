@@ -185,6 +185,16 @@ def _without_text(command: str, dropped: frozenset[str] | None = None) -> str:
     return "\n".join(out)
 
 
+def _quoted_commands(command: str) -> list[list[str]]:
+    """The commands on each line, read as the shell quotes them (a `|` in
+    grep's quoted pattern ends nothing); a line shlex cannot read is split
+    plainly."""
+    out: list[list[str]] = []
+    for line in _without_text(command).split("\n"):
+        out += _commands(line) or _chunks(line)
+    return out
+
+
 def _chunks(command: str) -> list[list[str]]:
     out: list[list[str]] = []
     for chunk in re.split(r"&&|\|\||;|\||\n", _without_text(command)):
@@ -379,14 +389,38 @@ def _inner_script(head: str, words: list[str]) -> str | None:
     return None
 
 
+_SEARCHERS = frozenset({"grep", "egrep", "fgrep", "rg"})
+
+
+def _files_named(head: str, args: list[str]) -> list[str]:
+    """A reader's words but a searcher's pattern: the word after -e (or
+    --regexp), or else its first word that is not an option."""
+    if head not in _SEARCHERS:
+        return args
+    out, given, i = [], any(a in ("-e", "--regexp") or a.startswith("--regexp=") for a in args), 0
+    while i < len(args):
+        a = args[i]
+        if a in ("-e", "--regexp"):
+            i += 2
+            continue
+        if not given and not a.startswith("-"):
+            given = True
+            i += 1
+            continue
+        out.append(a)
+        i += 1
+    return out
+
+
 def _secret_words(words: list[str], depth: int) -> bool:
     """One command, as its words: does it print the environment or a secret?"""
     words = _unwrap(words)
     if not words or depth > 4:
         return False
     head = words[0].rsplit("/", 1)[-1]
-    # grep's --exclude=.env* keeps the file out: it names what is NOT read
-    if head in _READERS and any(DOTENV.search(w.rsplit("/", 1)[-1]) for w in words[1:]
+    # grep's --exclude=.env* keeps the file out: it names what is NOT read;
+    # its pattern is text searched for, not a file
+    if head in _READERS and any(DOTENV.search(w.rsplit("/", 1)[-1]) for w in _files_named(head, words[1:])
                                 if not w.startswith("--exclude")):
         return True
     if head == "env":
@@ -425,6 +459,9 @@ def _unquoted(cmd: str) -> str:
                   else "''", cmd)
 
 
+_TRIPLE_QUOTED = re.compile("(?s)'''.*?'''|\"\"\".*?\"\"\"")
+
+
 def _secret_command(cmd: str, depth: int = 0) -> bool:
     """A shell line that reads a secret: names a secret file, prints the
     environment or a secret variable — however the command is spelled."""
@@ -432,7 +469,9 @@ def _secret_command(cmd: str, depth: int = 0) -> bool:
         return False
     # the text a here-document writes to a file is read by nobody; a script
     # for an interpreter is code, but no shell commands
-    code = _without_text(cmd, _WRITES_TEXT)
+    # text a script holds in triple quotes (the old and new text an edit
+    # script swaps) is not code it runs
+    code = _TRIPLE_QUOTED.sub("''", _without_text(cmd, _WRITES_TEXT))
     shell = _without_text(cmd)
     used = _KEY_USED.sub(r"\1KEY", code)
     if _secret_path(used) or SECRET_ENV.search(code) or WHOLE_ENV.search(_unquoted(shell)):
@@ -587,7 +626,7 @@ def _destructive(tool: str, args: dict, root: str) -> bool:
 def _privilege(tool: str, args: dict, root: str) -> bool:
     if tool != "bash":
         return False
-    for words in _chunks(args.get("command", "")):
+    for words in _quoted_commands(args.get("command", "")):
         head = words[0].rsplit("/", 1)[-1]
         if head in ("sudo", "doas", "su", "pkexec"):
             return True

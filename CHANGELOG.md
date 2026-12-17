@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- **A searched pattern and an edit script's text are not a secret read or root.** `grep -E "…|\.env|…"` read its pattern as a `.env` file; an edit script's old and new text in triple quotes (`o='''… os.environ.items() …'''`) as code printing the environment; `sudo` in a quoted `grep "a|sudo|b"` pattern as a command run as root. A file grep searches, a script's own code and `sudo` run on a line still count.
+
 ## 0.5.70 — 2026-12-17
 
 ### Fixed
