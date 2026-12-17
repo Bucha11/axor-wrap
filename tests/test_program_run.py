@@ -193,7 +193,7 @@ def test_pg7_the_owner_s_stop_ends_running_program_work(world, tmp_path, monkeyp
     assert host.inbox.take("answers", "x") is not None         # back for later
 
 
-def test_pg6_bob_s_head_waits_for_ada_s_review_across_a_restart(tmp_path, monkeypatch):
+def _two_members(tmp_path, monkeypatch):
     monkeypatch.setenv("HOME", str(tmp_path))
     ada = kk.init("acme", "ada")
     bob = _colleague(ada, "bob")
@@ -224,6 +224,11 @@ def test_pg6_bob_s_head_waits_for_ada_s_review_across_a_restart(tmp_path, monkey
                                      sg.inbox_for(f"{who}-swarm"), host="127.0.0.1", port=0)
         gws[who].server.start()
         gws[who].docs = docs
+    return ada, bob, repo, service, gws
+
+
+def test_pg6_bob_s_head_waits_for_ada_s_review_across_a_restart(tmp_path, monkeypatch):
+    ada, bob, repo, service, gws = _two_members(tmp_path, monkeypatch)
     first = service()
     first.start()
     try:
@@ -261,5 +266,35 @@ def test_pg6_bob_s_head_waits_for_ada_s_review_across_a_restart(tmp_path, monkey
         assert again.report()["reached"] == {"ui": again.gate.head()}
     finally:
         again.stop()
+        for g in gws.values():
+            g.server.stop()
+
+
+def test_pg8_a_head_whose_author_left_before_review_goes_to_the_fallback(tmp_path,
+                                                                         monkeypatch):
+    ada, bob, repo, service, gws = _two_members(tmp_path, monkeypatch)
+    s = service()
+    s.start()
+    try:
+        for who, keys in (("ada", ada), ("bob", bob)):
+            code, got = pr.post_join(s.url, pr.join_request(
+                keys, f"{who}-swarm", gws[who].docs, endpoint=gws[who].server.url))
+            assert code == 200, got
+        s.step()
+        bob_inbox = sg.inbox_for("bob-swarm")
+        taken = bob_inbox.take("work", "w/0")
+        sha = _commit(repo, "bob-ui", {"web/b.ts": "x"})
+        bob_inbox.finish(taken[0], {"digest": f"git:{sha}", "claim": "pass", "exit": 0})
+        gws["bob"].step()
+        s.step()
+        assert "ui" in s.pending
+        s.pgw.leave("bob", now=int(time.time()))
+        s.step()                                     # nothing of bob's goes in
+        assert "ui" not in s.merged and s.refused["ui"]
+        s.step()                                     # and ui is not stuck: ada takes it
+        leg = s.pgw.legs["ui"]
+        assert (leg.member, leg.status, leg.attempt) == ("ada", "live", 2)
+    finally:
+        s.stop()
         for g in gws.values():
             g.server.stop()

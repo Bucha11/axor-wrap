@@ -38,6 +38,8 @@ class ProgramService:
         self.reached: dict[str, str] = {}            # gate -> the head it last passed at
         self.reviews: list[dict] = []                # who reviewed whom (PG6)
         self.pending: dict[str, dict] = {}           # workstream -> its head waiting for review
+        # workstream -> its head on its way into the train (kept: a restart trains it)
+        self.trains: dict[str, dict] = {}
         self.state_path: Any = None                  # kept across a restart, when set
         self.board: Any = None                       # the program's board (PG9), when set
         self._lock = threading.Lock()
@@ -166,22 +168,30 @@ class ProgramService:
     def step(self) -> None:
         """One pass: assign, move lapsed legs, collect results, train them."""
         from axor_core.federation.peer_http import PeerRefused
-        from axor_core.federation.program_gateway import LIVE, Leg
+        from axor_core.federation.program_gateway import DONE, LIVE, Leg
 
         done = []
         with self._lock:
             now = self.clock()
             for ws in sorted(self.pgw.program.workstreams):
                 leg = self.pgw.legs.get(ws)
-                if leg is None:
-                    try:
-                        got = self.pgw.assign(ws, now=now, submit=self._submit)
-                    except (PeerRefused, OSError, ValueError) as exc:
-                        log.warning("%s could not be assigned: %s", ws, exc)
+                member = None
+                if leg is not None:
+                    # a head refused whose going back failed, or whose author left
+                    if leg.status != DONE or ws not in self.refused or ws in self.pending \
+                            or ws in self.trains:
                         continue
-                    if isinstance(got, Leg):
-                        log.info("%s to %s (attempt %d)", ws, got.member, got.attempt)
-            self.pgw.expire(now=now, submit=self._submit)
+                    member = leg.member if leg.member in self.pgw.members \
+                        else self.pgw.next_member(leg)
+                    if member is None:
+                        continue
+                try:
+                    got = self.pgw.assign(ws, now=now, submit=self._submit, member=member)
+                except (PeerRefused, OSError, ValueError) as exc:
+                    log.warning("%s could not be assigned: %s", ws, exc)
+                    continue
+                if isinstance(got, Leg):
+                    log.info("%s to %s (attempt %d)", ws, got.member, got.attempt)
             for leg in list(self.pgw.legs.values()):
                 if leg.status != LIVE or leg.member not in self.pgw.members:
                     continue                 # not in (yet): its lease decides
@@ -201,12 +211,28 @@ class ProgramService:
                                                         "task": None}
                     else:
                         done.append((leg, got[0], ()))
+            # after the results: work finished while this gateway was down counts
+            for leg in self.pgw.expire(now=now, submit=self._submit):
+                if leg.status == LIVE:
+                    log.info("%s moved to %s (attempt %d)", leg.workstream, leg.member,
+                             leg.attempt)
             back = self._reviews(done)
+            for leg, why in back:            # kept: a crash before it goes back retries
+                self.refused[leg.workstream] = why
+            for leg, result, reviewed_by in done:
+                self.trains[leg.workstream] = {"result": result,
+                                               "reviewed_by": list(reviewed_by)}
+        self.save()
         # the gate's checks run outside the lock: a join does not wait on them
-        for leg, result, reviewed_by in done:
-            why = self._train(leg, result, reviewed_by)
-            if why:
-                back.append((leg, why))
+        for ws, item in sorted(self.trains.items()):
+            leg = self.pgw.legs[ws]
+            why = self._train(leg, item["result"], tuple(item["reviewed_by"]))
+            with self._lock:
+                self.trains.pop(ws)
+                if why:
+                    self.refused[ws] = why   # kept: a crash before it goes back retries
+                    back.append((leg, why))
+            self.save()                      # a merge is never forgotten by a crash
         for leg, why in back:
             self._back(leg, why)
         self.save()
@@ -372,6 +398,7 @@ class ProgramService:
             state = {"gateway": self.pgw.snapshot(), "endpoints": dict(self.endpoints),
                      "merged": dict(self.merged), "refused": dict(self.refused),
                      "reached": dict(self.reached), "reviews": list(self.reviews),
+                     "trains": dict(self.trains),
                      "pending": {ws: {"result": p["result"], "reviewer": p["reviewer"],
                                       "task": p["task"].as_dict() if p["task"] else None}
                                  for ws, p in self.pending.items()}}
@@ -392,6 +419,8 @@ class ProgramService:
             for key in ("merged", "refused", "reached"):
                 setattr(self, key, dict(state.get(key) or {}))
             self.reviews = list(state.get("reviews") or [])
+            self.trains = {ws: t for ws, t in (state.get("trains") or {}).items()
+                           if ws in self.pgw.legs}
             for ws, p in (state.get("pending") or {}).items():
                 task = Assignment(**p["task"]) if p.get("task") else None
                 if task is not None and p.get("reviewer") in self.pgw.members:

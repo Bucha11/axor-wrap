@@ -14,6 +14,7 @@ import argparse
 import json
 import os
 import shlex
+import subprocess
 import sys
 from pathlib import Path
 
@@ -294,8 +295,9 @@ def _build_parser() -> argparse.ArgumentParser:
     s_join.add_argument("--endpoint", required=True,
                         help="where the program reaches this swarm's gateway")
     s_join.add_argument("--keep", action="store_true",
-                        help="stay joined: present the card again every 12 hours (it lasts a "
-                             "day) and take the program owner's commands every minute")
+                        help="stay joined: present the card again every 10 minutes (and a "
+                             "minute after a refusal), and take the program owner's commands "
+                             "every minute")
     s_host = s_sub.add_parser("host", help="run the swarm's agents on this machine")
     s_host.add_argument("swarm")
     s_host.add_argument("--name", required=True, help="this machine's name in the swarm")
@@ -313,6 +315,11 @@ def _build_parser() -> argparse.ArgumentParser:
 
 def _cmd_swarm(args: argparse.Namespace) -> int:
     import logging
+
+    # long-running: a line reaches a redirected log as it is printed
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(line_buffering=True)
 
     from axor_wrap import connection, keys
     from axor_wrap.agents import swarm_run
@@ -364,7 +371,9 @@ def _cmd_swarm(args: argparse.Namespace) -> int:
 
         joined_at = 0.0
         while True:
-            if args.keep and time.time() - joined_at < 12 * 3600:
+            # joined again every 10 minutes: a gateway that restarted and lost
+            # this member takes it back at once (a join is idempotent)
+            if args.keep and time.time() - joined_at < 600:
                 try:
                     held = program_run.pull_commands(keys.load(), args.swarm, args.program_url)
                     log_line = f"{len(held)} program command(s) in force"
@@ -389,8 +398,9 @@ def _cmd_swarm(args: argparse.Namespace) -> int:
                       file=sys.stderr)
                 if not args.keep:
                     return 1
-            else:
-                print(f"joined as {body['member']} with swarm {body['swarm']}")
+                time.sleep(60)                              # tried again in a minute
+                continue
+            print(f"joined as {body['member']} with swarm {body['swarm']}")
             if not args.keep:
                 return 0
             joined_at = time.time()
@@ -437,6 +447,11 @@ def _cmd_swarm(args: argparse.Namespace) -> int:
 
 def _cmd_program(args: argparse.Namespace) -> int:
     import logging
+
+    # long-running: a line reaches a redirected log as it is printed
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(line_buffering=True)
 
     from axor_wrap import keys
     from axor_wrap.agents import program_run
@@ -495,7 +510,9 @@ def _cmd_program(args: argparse.Namespace) -> int:
             return input("approve this diff and open the PR? [y/N] ").strip().lower() == "y"
 
         print(program_finish.finish(k, program, args.checkout,
-                                    command_check(shlex.split(args.check)), approve=approve,
+                                    command_check(shlex.split(args.check),
+                                                  sandbox=program.ceiling.sandbox),
+                                    approve=approve,
                                     remote=args.remote, base=args.base))
         return 0
 
@@ -507,9 +524,18 @@ def _cmd_program(args: argparse.Namespace) -> int:
     remotes = keys._pairs(args.remote, "--remote")
     host, _, port = args.listen.rpartition(":")
     gate = ProgramGateRunner(pgw.program, args.checkout,
-                             command_check(shlex.split(args.check)), holder=pgw.holder,
+                             command_check(shlex.split(args.check),
+                                           sandbox=pgw.program.ceiling.sandbox),
+                             holder=pgw.holder,
                              admitted=lambda m: pgw.members[m].spec_digest
                              if m in pgw.members else None)
+    try:
+        gate.head()
+    except (OSError, subprocess.SubprocessError):
+        print(f"error: {args.checkout} has no branch {pgw.program.integration_branch}: "
+              f"create it (git branch {pgw.program.integration_branch} "
+              f"origin/{pgw.program.integration_branch}, or from main) first", file=sys.stderr)
+        return 2
     service = program_run.ProgramService(pgw, host=host or "127.0.0.1", port=int(port),
                                          gate=gate, remotes=remotes)
     service.signed_program = program_run.kept_program(args.program)

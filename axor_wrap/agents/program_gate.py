@@ -72,12 +72,75 @@ def _names(out: str) -> list[str]:
     return [n for n in out.split("\0") if n]
 
 
-def command_check(command: list[str]) -> Check:
-    """A gate is the program's own command, run in the merged tree (its tests)."""
+# what of the owner's home a member's code sees: its toolchains, no other dotfile
+# (keys, sign-ins, credentials, history); and under those, no keyring
+_TOOLCHAINS = (".local", ".cache", ".cargo", ".rustup", ".nvm", ".pyenv", ".rbenv", ".volta",
+               ".bun", ".deno", ".asdf", ".sdkman", ".m2", ".gradle", "go")
+_KEYRINGS = (".local/share/keyrings", ".cargo/credentials", ".cargo/credentials.toml",
+             ".gradle/gradle.properties", ".m2/settings.xml", ".local/share/fish/fish_history")
+# the environment a check runs with: nothing else (no tokens, no AXOR_*, no GIT_*)
+_KEEP_ENV = ("PATH", "HOME", "LANG", "LC_ALL", "LC_CTYPE", "TERM", "VIRTUAL_ENV")
+
+
+def _shown(home: Path) -> list[Path]:
+    return [e for e in sorted(home.iterdir()) if home.is_dir()
+            and (not e.name.startswith(".") or e.name in _TOOLCHAINS)]
+
+
+def sandboxed(command: list[str], tree: Path) -> list[str] | None:
+    """``command`` confined for running a member's code (PG4): the file
+    system read-only but for ``tree`` and a scratch /tmp and home, the
+    owner's dotfiles, sockets and mounted drives hidden, no network. A check
+    runs offline: its toolchain is ready on this machine. None when this
+    machine has no sandbox to do it."""
+    home = Path(os.environ.get("HOME") or Path.home())
+    if shutil.which("bwrap"):
+        argv = ["bwrap", "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc",
+                "--tmpfs", "/tmp", "--tmpfs", "/run", "--unshare-all", "--new-session",
+                "--die-with-parent", "--tmpfs", str(home)]
+        if Path("/var/run").resolve() != Path("/run"):
+            argv += ["--tmpfs", "/var/run"]
+        for mounted in ("/mnt", "/media", "/Volumes"):
+            if Path(mounted).is_dir():
+                argv += ["--tmpfs", mounted]
+        for e in _shown(home):
+            argv += (["--symlink", os.readlink(e), str(e)] if e.is_symlink()
+                     else ["--ro-bind", str(e), str(e)])
+        for k in _KEYRINGS:
+            if (home / k).is_dir():
+                argv += ["--tmpfs", str(home / k)]
+            elif (home / k).exists():
+                argv += ["--ro-bind", "/dev/null", str(home / k)]
+        return [*argv, "--bind", str(tree), str(tree), "--chdir", str(tree), "--", *command]
+    if shutil.which("sandbox-exec"):
+        real, tmp = tree.resolve(), Path(tempfile.gettempdir()).resolve()
+        hidden = [e for e in home.iterdir() if e not in _shown(home)] if home.is_dir() else []
+        hidden += [home / "Library", *(home / k for k in _KEYRINGS), Path("/Volumes")]
+        deny = " ".join(f'(subpath "{h.resolve()}")' for h in hidden)
+        profile = ("(version 1)(allow default)(deny network*)"
+                   f'(deny file-write* (require-not (require-any (subpath "{real}") '
+                   f'(subpath "{tmp}") (subpath "/private/tmp") (subpath "/dev"))))'
+                   f"(deny file-read* {deny})")
+        return ["sandbox-exec", "-p", profile, *command]
+    return None
+
+
+def command_check(command: list[str], *, sandbox: bool = True) -> Check:
+    """A gate is the program's own command, run in the merged tree (its tests):
+    a member's code, so in a sandbox unless the program says otherwise."""
     def check(tree: Path, gate: str) -> tuple[bool, str]:
+        argv = sandboxed(command, tree) if sandbox else list(command)
+        if argv is None:
+            return False, (f"{gate}: no sandbox here (bwrap or sandbox-exec) to run a "
+                           "member's code in; the program's ceiling asks for one")
+        env = {k: v for k, v in os.environ.items() if k in _KEEP_ENV} if sandbox else _env()
+        if sandbox and shutil.which("bwrap"):
+            env["TMPDIR"] = "/tmp"                   # the sandbox's own scratch
+        elif sandbox:
+            env["TMPDIR"] = tempfile.gettempdir()
         try:
-            done = subprocess.run([*command], cwd=tree, capture_output=True, text=True,
-                                  timeout=3600, env=_env())
+            done = subprocess.run(argv, cwd=tree, capture_output=True, text=True,
+                                  timeout=3600, env=env)
         except (OSError, subprocess.SubprocessError) as exc:
             return False, f"{gate}: the check did not run ({exc})"
         tail = (done.stdout + done.stderr).strip().splitlines()[-3:]
@@ -106,7 +169,7 @@ class ProgramGateRunner:
                 out.append(Outcome(c, False, self.head(), [f"the gate failed: {exc}"]))
         return out
 
-    def one(self, c: Candidate) -> Outcome:
+    def one(self, c: Candidate, *, tries: int = 3) -> Outcome:
         from axor_core.kernel import program_gate as rules
 
         head = self.head()
@@ -172,6 +235,8 @@ class ProgramGateRunner:
             # only now, and only if nobody moved it meanwhile
             if _git(self.repo, "update-ref", f"refs/heads/{self.branch}", new, head,
                     check=False).returncode != 0:
+                if tries > 1:                # not the member's doing: on the new head
+                    return self.one(c, tries=tries - 1)
                 out.reasons.append(f"{self.branch} moved while this was checked")
                 return out
             out.merged, out.head = True, new

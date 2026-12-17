@@ -113,6 +113,12 @@ class Inbox:
         with self._held() as items:
             return [(k, dict(v)) for k, v in items.items() if v["status"] == "done"]
 
+    def drop(self, key: str) -> None:
+        """Its peer cancelled it: no agent takes it now."""
+        with self._held() as items:
+            if key in items and items[key]["status"] == "pending":
+                items[key]["status"] = "cancelled"
+
     def reported(self, key: str) -> None:
         with self._held() as items:
             if key in items:
@@ -163,6 +169,9 @@ class GatewayService:
         """Report what the agents here finished to the peers that asked."""
         from axor_core.federation.peer_http import PeerRefused
 
+        for key, task in list(self.tasks.items()):
+            if self.server.cancelled(task):
+                self.inbox.drop(key)
         for key, item in self.inbox.done():
             task = self.tasks.get(key)
             if task is None:
@@ -215,7 +224,7 @@ def ask(gateway: Any, peer: str, url: str, *, from_lane: str, lane: str,  # noqa
                     "result": body, "untrusted": verdict.root.is_tainted,
                     "evidence": list(verdict.evidence)}
         if clock() >= deadline:
-            gateway.fence(task, "timeout")
+            client.cancel(task)          # fenced here, and the peer stops on it
             return {"peer": peer, "task_id": task.task_id, "channel": grant.level,
                     "result": None, "timed_out": True}
         sleep(poll_s)

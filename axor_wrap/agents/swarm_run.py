@@ -137,9 +137,14 @@ def make_signer(keys: dict, swarm: str, hosts: dict, *, repo: str,
                                                          keys["certs"]["operator"]]]})
     sk, chain = signer_identity(keys, swarm)
     d = state_dir(swarm)
-    return SwarmSigner(trust, swarm, namespace(keys, swarm), signer_sk=sk, signer_chain=chain,
-                       repo=repo, hosts=hosts, main_sha=main_sha,
-                       log_path=d / "signer.log", state_path=d / "signer-state.json")
+    signer = SwarmSigner(trust, swarm, namespace(keys, swarm), signer_sk=sk,
+                         signer_chain=chain, repo=repo, hosts=hosts, main_sha=main_sha,
+                         log_path=d / "signer.log", state_path=d / "signer-state.json")
+    held = (signer._ceiling_env or {}).get("doc", {}).get("body", {}).get("seq", 0)
+    if keys.get("ceiling") and keys["ceiling"]["doc"]["body"]["seq"] > held:
+        # the admin's own laptop: its ceiling holds without the plane serving it
+        signer.take_ceiling(keys["ceiling"])
+    return signer
 
 
 def git_main(checkout: Path | None) -> Callable[[], str]:

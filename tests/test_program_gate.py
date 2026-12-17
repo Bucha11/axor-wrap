@@ -2,6 +2,7 @@
 integration branch, one at a time, and it never breaks."""
 from __future__ import annotations
 
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -130,3 +131,31 @@ def test_a_moved_file_shows_both_paths_and_a_flag_in_a_sha_is_refused(gate):
                 Candidate("bob", "ui", sha, fetch="--upload-pack=x",
                           spawn_digests=("sha256:b",))):
         assert "full commit id" in runner.one(bad).reasons[0]
+
+
+@pytest.mark.skipif(not (shutil.which("bwrap") or shutil.which("sandbox-exec")),
+                    reason="no sandbox on this machine")
+def test_pg4_a_member_s_check_never_sees_the_owner_s_keys(tmp_path, monkeypatch):
+    home = tmp_path / "home"
+    (home / ".axor").mkdir(parents=True)
+    (home / ".axor" / "keys.json").write_text("{}")
+    (home / "work").mkdir()
+    (home / ".gitconfig").write_text("[credential]")
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("AXOR_SECRET_TOKEN", "x")
+    tree = tmp_path / "tree"
+    tree.mkdir()
+    probe = ("import os, pathlib, sys\n"
+             "seen = os.path.exists(os.path.expanduser('~/.axor/keys.json'))"
+             " or os.path.exists(os.path.expanduser('~/.gitconfig'))\n"
+             "env = 'AXOR_SECRET_TOKEN' in os.environ\n"
+             "try:\n"
+             f"    pathlib.Path({str(home / 'work' / 'x')!r}).write_text('x'); wrote = True\n"
+             "except OSError:\n"
+             "    wrote = False\n"
+             "pathlib.Path('ok').write_text('x')\n"
+             "sys.exit(1 if seen or env or wrote else 0)\n")
+    assert not command_check([sys.executable, "-c", probe], sandbox=False)(tree, "g")[0]
+    passed, saw = command_check([sys.executable, "-c", probe])(tree, "g")
+    assert passed, saw
+    assert (tree / "ok").exists()

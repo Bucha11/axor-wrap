@@ -474,8 +474,8 @@ class SwarmSigner:
         self._spawned = {str(k): (tuple(v[0]), v[1]) for k, v in
                          dict(body.get("spawned") or {}).items()}
         commands = list(body.get("commands") or [])
-        if body.get("ceiling"):
-            self.take_ceiling(body["ceiling"], restoring=True)
+        if body.get("ceiling") and self.take_ceiling(body["ceiling"], restoring=True):
+            return       # a ceiling that does not hold: no spec runs uncapped, it waits
         if body.get("spec") and self.take_spec(body["spec"], restoring=True) is None:
             for env in commands:
                 self.take_command(env, restoring=True)
