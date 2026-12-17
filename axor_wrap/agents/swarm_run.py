@@ -1,0 +1,350 @@
+"""A swarm running on your own machines (plan U1, minimal; M13).
+
+``axor-wrap swarm signer <swarm>`` runs the client's signer on the laptop
+that holds axor Keys: its own key, generated here and certified by the
+operator's key from Keys, and the pump every few seconds.
+
+``axor-wrap swarm host <swarm>`` makes this machine a host: it reports its
+free slots, takes only the orders the swarm's signer signed for it, and runs
+one agent per signed spawn for as long as its lease lasts. A fence or a
+lapsed lease stops the agent. The agent is the command you give
+(``--agent``), started in a shell with the slot's labels and its lane's focus
+in the environment:
+
+    AXOR_SWARM, AXOR_SLOT, AXOR_LANE, AXOR_VARIANT, AXOR_ATTEMPT, AXOR_FOCUS
+
+Both run until interrupted. Where they keep state: ``~/.axor/swarm/<swarm>/``.
+"""
+from __future__ import annotations
+
+import json
+import logging
+import os
+import signal
+import subprocess
+import time
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+log = logging.getLogger("axor.swarm")
+
+PASS_S = 5.0
+KILL_AFTER_S = 10.0           # a stopped agent's group gets SIGKILL after this
+
+
+def state_dir(swarm: str) -> Path:
+    home = Path(os.environ.get("HOME") or Path.home())
+    p = home / ".axor" / "swarm" / swarm
+    p.mkdir(parents=True, exist_ok=True, mode=0o700)
+    return p
+
+
+def _write_private(p: Path, data: dict) -> None:
+    tmp = p.with_suffix(".tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        json.dump(data, f)
+    os.replace(tmp, p)
+
+
+# ── the signer ───────────────────────────────────────────────────────────────
+
+def signer_identity(keys: dict, swarm: str, *, now: int | None = None) -> tuple[str, list]:
+    """This machine's signer key for the swarm and its chain, made once:
+    the key here, its certificate from the operator's key (axor Keys on
+    this same laptop), renewed when less than a week is left."""
+    from axor_core.federation import org as fo
+
+    now = int(time.time()) if now is None else now
+    p = state_dir(swarm) / "signer.json"
+    try:
+        held = json.loads(p.read_text(encoding="utf-8"))
+        if min(c["body"]["not_after"] for c in held["chain"]) - now > 7 * 86_400 and \
+                held["chain"][:2] == [keys["certs"]["admin"], keys["certs"]["operator"]]:
+            return held["sk"], held["chain"]
+    except (OSError, ValueError, KeyError, IndexError):
+        pass
+    sk, pk = fo.new_key()
+    cert = fo.sign(fo.cert_body(
+        keys["org"], f"signer-{swarm}-{now}", f"{swarm}-signer", pk, "service",
+        issuer_id=keys["operator"], issuer_serial="op-1", not_before=now - 60,
+        not_after=now + 90 * 86_400, service_kind="signer"), keys["sk"]["operator"])
+    chain = [keys["certs"]["admin"], keys["certs"]["operator"], cert]
+    _write_private(p, {"sk": sk, "chain": chain})
+    return sk, chain
+
+
+def make_signer(keys: dict, swarm: str, hosts: dict, *, repo: str,
+                main_sha: Callable[[], str]) -> Any:  # noqa: ANN401
+    from axor_wrap.agents.signed import OrgTrust
+    from axor_wrap.agents.swarm_signer import SwarmSigner
+    from axor_wrap.keys import namespace
+
+    trust = OrgTrust(keys["pinned"])
+    trust.ingest({"root": [keys["genesis"]], "certs": [[keys["certs"]["admin"],
+                                                         keys["certs"]["operator"]]]})
+    sk, chain = signer_identity(keys, swarm)
+    d = state_dir(swarm)
+    return SwarmSigner(trust, swarm, namespace(keys, swarm), signer_sk=sk, signer_chain=chain,
+                       repo=repo, hosts=hosts, main_sha=main_sha,
+                       log_path=d / "signer.log", state_path=d / "signer-state.json")
+
+
+def git_main(checkout: Path | None) -> Callable[[], str]:
+    def main_sha() -> str:
+        if checkout is None:
+            return ""
+        out = subprocess.run(["git", "-C", str(checkout), "rev-parse", "refs/heads/main"],
+                             capture_output=True, text=True, check=False)
+        return out.stdout.strip()
+    return main_sha
+
+
+def run_signer(signer: Any, call: Callable, *, once: bool = False) -> None:  # noqa: ANN401
+    from axor_wrap.agents.swarm_pump import pump
+
+    def get(p: str) -> Any:  # noqa: ANN401
+        return call("GET", p, None)
+
+    def post(p: str, body: dict) -> Any:  # noqa: ANN401
+        return call("POST", p, body)
+
+    while True:
+        try:
+            n = pump(signer, get, post)
+            if n:
+                log.info("answered %d orders", n)
+        except Exception as exc:  # noqa: BLE001 - the plane away is not the end
+            log.warning("pass failed: %s", exc)
+        if once:
+            return
+        time.sleep(PASS_S)
+
+
+# ── a host ───────────────────────────────────────────────────────────────────
+
+@dataclass
+class _Agent:
+    attempt: int
+    until: float
+    proc: Any
+    labels: dict = field(default_factory=dict)
+
+
+class SwarmHost:
+    """One pass at a time (:meth:`step`): verify, start, renew, stop, report.
+
+    ``start(env)`` starts an agent and returns a handle with ``poll()`` and
+    ``terminate()`` (a Popen in real use)."""
+
+    def __init__(self, trust: Any, swarm: str, name: str, pool: str, slots: int,  # noqa: ANN401
+                 call: Callable, start: Callable[[dict], Any],
+                 clock: Callable[[], float] = time.time,
+                 cursor_path: Path | None = None) -> None:
+        self.trust, self.swarm, self.name, self.pool, self.slots = trust, swarm, name, pool, slots
+        self.call, self.start, self.clock = call, start, clock
+        self.cursor_path = cursor_path
+        self.cursor = 0
+        self.agents: dict[str, _Agent] = {}
+        self.focus: dict[str, str] = {}
+        self._dying: list[tuple[Any, float]] = []
+        if cursor_path is not None:
+            try:
+                held = json.loads(cursor_path.read_text())
+                self.cursor = int(held["after"])
+                # agents a host that died left behind: their leases are not
+                # kept by anyone, and the plane will respawn their slots
+                for pgid in held.get("groups", []):
+                    if _ours(int(pgid)):
+                        _killpg(int(pgid), signal.SIGKILL)
+            except (OSError, ValueError, KeyError, TypeError):
+                pass
+
+    def _verify(self, env: Any) -> dict | None:  # noqa: ANN401
+        """The order's body, when the swarm's signer signed it for this host."""
+        from axor_core.kernel import org as ko
+
+        from axor_wrap.agents.signed import _fo_verify
+
+        try:
+            doc, chain = env["doc"], env["chain"]
+            body = doc["body"]
+        except (TypeError, KeyError):
+            return None
+        now = int(self.clock())
+        root = self.trust.root(now)
+        if isinstance(root, ko.Refusal):
+            log.warning("no org root: %s", root.reason)
+            return None
+        got = ko.chain_valid(root, chain, doc, now, self.trust.state["crl"], _fo_verify)
+        if isinstance(got, ko.Refusal):
+            log.warning("an order does not hold: %s", got.reason)
+            return None
+        if got.role != "service:signer" or body.get("swarm") != self.swarm or \
+                body.get("host") != self.name:
+            log.warning("an order not from this swarm's signer, or not for this host")
+            return None
+        return body
+
+    def _stop(self, slot: str, why: str) -> None:
+        a = self.agents.pop(slot, None)
+        if a is not None:
+            log.info("stopping %s (attempt %d): %s", slot, a.attempt, why)
+            self._end(a.proc)
+
+    def _end(self, proc: Any) -> None:  # noqa: ANN401
+        """The whole group, whatever its leader did: SIGTERM now, SIGKILL soon."""
+        proc.terminate()
+        self._dying.append((proc, self.clock() + KILL_AFTER_S))
+
+    def reap(self) -> None:
+        now = self.clock()
+        for proc, at in list(self._dying):
+            if now >= at:
+                proc.kill()
+                self._dying.remove((proc, at))
+
+    def _save(self) -> None:
+        if self.cursor_path is not None:
+            groups = [a.proc.pid for a in self.agents.values() if getattr(a.proc, "pid", None)]
+            _write_private(self.cursor_path, {"after": self.cursor, "groups": groups})
+
+    def _documents(self) -> None:
+        docs = self.call("GET", f"/v1/swarms/{self.swarm}/documents", None)
+        if isinstance(docs.get("org"), dict):
+            try:
+                self.trust.ingest(docs["org"])
+            except Exception:  # noqa: BLE001 - the plane's input never stops a pass
+                log.exception("the org's word from the plane could not be taken")
+        try:
+            lanes = docs["spec"]["doc"]["body"]["lanes"]
+            self.focus = {k: str(v.get("focus", "")) for k, v in lanes.items()}
+        except (TypeError, KeyError, AttributeError):
+            pass
+
+    def step(self) -> None:
+        base = f"/v1/swarms/{self.swarm}"
+        self._documents()
+        got = self.call("GET", f"{base}/hosts/{self.name}/orders?after={self.cursor}", None)
+        for item in got.get("orders") or []:
+            self.cursor = max(self.cursor, int(item.get("pub", 0)))
+            if item.get("kind") == "fence":
+                f = item.get("fence") or {}
+                a = self.agents.get(str(f.get("slot")))
+                if a is not None and a.attempt == f.get("attempt"):
+                    self._stop(str(f.get("slot")), "fenced")
+                continue
+            body = self._verify(item.get("signed"))
+            if body is None:
+                continue
+            slot, attempt = str(body.get("slot")), body.get("attempt")
+            if body["kind"] == "spawn_order":
+                held = self.agents.get(slot)
+                if held is not None and held.attempt >= attempt:
+                    continue
+                if held is not None:
+                    self._stop(slot, "a newer attempt")
+                if len(self.agents) >= self.slots:
+                    log.warning("no free slot for %s", slot)
+                    continue
+                labels = body.get("labels") or {}
+                env = {"AXOR_SWARM": self.swarm, "AXOR_SLOT": slot,
+                       "AXOR_LANE": str(body.get("lane")), "AXOR_VARIANT": str(body.get("variant")),
+                       "AXOR_ATTEMPT": str(attempt),
+                       "AXOR_FOCUS": self.focus.get(str(body.get("lane")), "")}
+                self.agents[slot] = _Agent(attempt, float(body["not_after"]), self.start(env),
+                                           labels)
+                self._save()
+                log.info("started %s (attempt %s)", slot, attempt)
+            elif body["kind"] == "lease_order":
+                a = self.agents.get(slot)
+                if a is not None and a.attempt == attempt:
+                    a.until = max(a.until, float(body.get("until", 0)))
+        now = self.clock()
+        for slot, a in list(self.agents.items()):
+            if now > a.until:
+                self._stop(slot, "its lease lapsed")
+            elif a.proc.poll() is not None:
+                log.info("%s exited (%s)", slot, a.proc.poll())
+                self.agents.pop(slot)
+                self._end(a.proc)              # what it started goes with it
+        self.reap()
+        self._save()
+        self.call("POST", f"{base}/hosts/{self.name}/report", {
+            "pool": self.pool, "free": max(0, self.slots - len(self.agents)), "gate": False,
+            "slots": {s: {"attempt": a.attempt} for s, a in self.agents.items()}})
+
+    def stop_all(self) -> None:
+        for slot in list(self.agents):
+            self._stop(slot, "the host is stopping")
+        for proc, _at in self._dying:
+            proc.kill()
+        self._dying.clear()
+        self._save()
+
+
+def _killpg(pgid: int, sig: int) -> None:
+    try:
+        os.killpg(pgid, sig)
+    except OSError:
+        pass
+
+
+def _ours(pgid: int) -> bool:
+    """Still an agent this host started, not a process that reused its id
+    since (a reboot): its environment names a swarm slot."""
+    try:
+        return b"AXOR_SLOT=" in Path(f"/proc/{pgid}/environ").read_bytes()
+    except OSError:
+        return False
+
+
+class _Group:
+    """An agent's shell and everything it started: stopped together."""
+
+    def __init__(self, proc: subprocess.Popen) -> None:
+        self.proc = proc
+        self.pid = proc.pid           # its own session: the group's id
+
+    def poll(self) -> int | None:
+        return self.proc.poll()
+
+    def terminate(self) -> None:
+        _killpg(self.pid, signal.SIGTERM)
+
+    def kill(self) -> None:
+        _killpg(self.pid, signal.SIGKILL)
+        self.proc.poll()
+
+
+def shell_agent(command: str, workdir: Path) -> Callable[[dict], Any]:
+    def start(env: dict) -> Any:  # noqa: ANN401
+        return _Group(subprocess.Popen(command, shell=True, cwd=workdir,  # noqa: S602 - the operator's own command
+                                       env={**os.environ, **env}, start_new_session=True))
+    return start
+
+
+def run_host(host: SwarmHost) -> None:
+    def bye(*_: Any) -> None:  # noqa: ANN401
+        raise KeyboardInterrupt
+
+    signal.signal(signal.SIGTERM, bye)
+    signal.signal(signal.SIGHUP, bye)            # a closed terminal stops its agents too
+    try:
+        while True:
+            try:
+                host.step()
+            except KeyboardInterrupt:
+                raise
+            except Exception as exc:  # noqa: BLE001 - the plane away is not the end
+                log.warning("pass failed: %s", exc)
+                now = host.clock()
+                for slot, a in list(host.agents.items()):
+                    if now > a.until:
+                        host._stop(slot, "its lease lapsed")
+                host.reap()
+            time.sleep(PASS_S)
+    except KeyboardInterrupt:
+        host.stop_all()

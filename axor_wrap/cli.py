@@ -61,6 +61,7 @@ def main(argv: list[str] | None = None) -> int:
         "provider-exec": _cmd_provider_exec,
         "mcp-gate": _cmd_mcp_gate,
         "keys": _cmd_keys,
+        "swarm": _cmd_swarm,
     }[args.command]
     return handler(args)
 
@@ -202,7 +203,73 @@ def _build_parser() -> argparse.ArgumentParser:
     k_sign.add_argument("swarm")
     k_sign.add_argument("id")
     k_sign.add_argument("--yes", action="store_true", help="sign without asking")
+    p_swarm = sub.add_parser("swarm", help="run a swarm on your own machines: its signer, or "
+                                           "this machine as one of its hosts")
+    s_sub = p_swarm.add_subparsers(dest="swarm_command", required=True)
+    s_signer = s_sub.add_parser("signer", help="sign the swarm's orders on this laptop (it "
+                                               "holds axor Keys)")
+    s_signer.add_argument("swarm")
+    s_signer.add_argument("--host", action="append", default=[], metavar="NAME:POOL[:gate]",
+                          help="a machine the signer may give agents to (repeat)")
+    s_signer.add_argument("--repo", default="", help="owner/name the merge gate guards")
+    s_signer.add_argument("--checkout", type=Path, default=None,
+                          help="a clone whose main is the main merges go onto")
+    s_signer.add_argument("--once", action="store_true", help="one pass, then exit")
+    s_host = s_sub.add_parser("host", help="run the swarm's agents on this machine")
+    s_host.add_argument("swarm")
+    s_host.add_argument("--name", required=True, help="this machine's name in the swarm")
+    s_host.add_argument("--pool", required=True)
+    s_host.add_argument("--slots", type=int, default=2, help="agents at once on this machine")
+    s_host.add_argument("--agent", required=True,
+                        help='the command that runs one agent, e.g. claude -p "$AXOR_FOCUS"')
+    s_host.add_argument("--workdir", type=Path, default=Path.cwd())
     return parser
+
+
+def _cmd_swarm(args: argparse.Namespace) -> int:
+    import logging
+
+    from axor_wrap import connection, keys
+    from axor_wrap.agents import swarm_run
+    from axor_wrap.agents.swarm_signer import HostInfo
+    from axor_wrap.worker import http_client
+
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s")
+    url, key = connection.plane_url(), connection.ingest_key()
+    if not url or not key:
+        print("not connected: run `axor-wrap connect <url> --key <key>` first", file=sys.stderr)
+        return 2
+    call = http_client(url, key)
+    if args.swarm_command == "signer":
+        hosts = {}
+        for h in args.host:
+            name, _, rest = h.partition(":")
+            pool, _, gate = rest.partition(":")
+            if not name or not pool or gate not in ("", "gate"):
+                print(f"error: --host {h!r} is NAME:POOL or NAME:POOL:gate", file=sys.stderr)
+                return 2
+            hosts[name] = HostInfo(pool, gate=gate == "gate")
+        signer = swarm_run.make_signer(keys.load(), args.swarm, hosts, repo=args.repo,
+                                       main_sha=swarm_run.git_main(args.checkout))
+        print(f"signing for swarm {args.swarm}, hosts {sorted(hosts) or 'none'}")
+        try:
+            swarm_run.run_signer(signer, call, once=args.once)
+        except KeyboardInterrupt:
+            pass
+        return 0
+    from axor_wrap.agents.signed import OrgTrust, org_root
+
+    pinned = org_root()
+    if not pinned:
+        print("no org root pinned: run `axor-wrap connect <url> --org-root <fingerprint>` "
+              "(axor-wrap keys show prints it)", file=sys.stderr)
+        return 2
+    host = swarm_run.SwarmHost(OrgTrust(pinned), args.swarm, args.name, args.pool, args.slots,
+                               call, swarm_run.shell_agent(args.agent, args.workdir),
+                               cursor_path=swarm_run.state_dir(args.swarm) / f"host-{args.name}.json")
+    print(f"host {args.name} in pool {args.pool}: up to {args.slots} agents of swarm {args.swarm}")
+    swarm_run.run_host(host)
+    return 0
 
 
 def _cmd_keys(args: argparse.Namespace) -> int:
