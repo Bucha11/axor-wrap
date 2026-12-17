@@ -97,6 +97,15 @@ def _toplevel(cwd: str) -> str:
     return out.stdout.strip() if out.returncode == 0 and out.stdout.strip() else cwd
 
 
+def _egress() -> list[str]:
+    """The hosts the signed spawn order lets this slot reach (``AXOR_EGRESS``),
+    each checked as a host name, so nothing else rides into the settings."""
+    from axor_core.kernel.swarm import _HOST
+
+    raw = os.environ.get("AXOR_EGRESS", "")
+    return sorted({h for h in raw.split(",") if h and _HOST.fullmatch(h)})
+
+
 def _claude_hooks() -> str:
     """The axor hooks as a ``--settings`` JSON string, so a node is governed
     whether or not the workspace has them installed. On a swarm host
@@ -118,7 +127,8 @@ def _claude_hooks() -> str:
                                "allowUnsandboxedCommands": False, "failIfUnavailable": True,
                                "filesystem": {"denyRead": [folder, "~/.axor"]},
                                # the forge, so a lane can push and open its PRs
-                               "network": {"allowedDomains": ["github.com", "api.github.com"]}}
+                               "network": {"allowedDomains": ["github.com", "api.github.com",
+                                                              *_egress()]}}
         settings["permissions"] = {"deny": [f"{verb}({r}/**)" for r in (rule, "~/.axor")
                                             for verb in ("Read", "Edit")]}
     return json.dumps(settings)

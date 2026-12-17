@@ -388,8 +388,11 @@ class SwarmSigner:
         if live + 1 > state.replicas[variant]:
             return f"beyond replicas ({state.replicas[variant]}) for {lane}/{variant}"
         self.attempts[slot] = _Attempt(lane, variant, host, attempt)
+        egress = list(self.effective.spec.egress)
         return {"slot": slot, "lane": lane, "variant": variant, "attempt": attempt,
-                "host": host, "template": order["template"], "labels": labels}
+                "host": host, "template": order["template"], "labels": labels,
+                # the hosts the spec lets its agents reach beyond the forge (PG2)
+                **({"egress": egress} if egress else {})}
 
     def _lease(self, order: dict) -> dict | str:
         from axor_core.kernel import swarm as sw

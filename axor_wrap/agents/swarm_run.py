@@ -321,6 +321,9 @@ class SwarmHost:
                        "AXOR_ATTEMPT": str(attempt),
                        "AXOR_FOCUS": self.focus.get(str(body.get("lane")), ""),
                        **{v: str(labels[k]) for k, v in _LABEL_ENV.items() if labels.get(k)}}
+                egress = body.get("egress")
+                if isinstance(egress, list) and egress:
+                    env["AXOR_EGRESS"] = ",".join(str(h) for h in egress)
                 peer = self.inbox.take(env["AXOR_LANE"], slot) if self.inbox is not None else None
                 if peer is not None:
                     # a peer's task: its text is the focus, and it is from outside

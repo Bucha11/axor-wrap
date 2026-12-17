@@ -284,3 +284,17 @@ def test_f1_the_swarm_s_card_verifies_under_the_key_a_peer_declares(world):
         "public_key": fo.public_of(swarm_run.federation_key("bot"))}}}, 1)
     grant = sc.channel(card, "bot", their.peers, now=time.time())
     assert grant.level == ld.L2 and grant.config_hash == ko.digest(spec["doc"]["body"])
+
+
+def test_pg2_the_signed_spec_s_egress_opens_the_sandbox_to_those_hosts_only(monkeypatch):
+    import json
+
+    from axor_wrap.agents.runners import _claude_hooks
+
+    monkeypatch.setenv("AXOR_SANDBOX", "1")
+    monkeypatch.setenv("AXOR_EGRESS", "pypi.org,*.npmjs.org,evil.com\"],,")
+    allowed = json.loads(_claude_hooks())["sandbox"]["network"]["allowedDomains"]
+    assert allowed == ["github.com", "api.github.com", "*.npmjs.org", "pypi.org"]
+    monkeypatch.delenv("AXOR_EGRESS")
+    assert json.loads(_claude_hooks())["sandbox"]["network"]["allowedDomains"] == \
+        ["github.com", "api.github.com"]
