@@ -83,9 +83,21 @@ def test_changes_in_words():
     new = {"swarm": "bot", **SPEC, "lanes": {"answers": {"replicas": 3},
                                             "review": {"replicas": 1}}, "pools": ["ci"]}
     assert keys.describe_spec(old, new) == [
-        "answers: 2 → 3 agents", "lane review added: 1 agent",
+        "answers: 2 → 3 agents",
+        "lane review added: 1 agent (default 1), open_prs 0, open_prs_per_agent 1",
         'pools: ["laptops"] → ["ci"]']
-    assert keys.describe_spec(None, old) == ["a new swarm", "lane answers: 2 agents (default 2)"]
+    # a new swarm: everything it signs is shown
+    assert keys.describe_spec(None, {**old, "budgets": {"usd_total": 5}}) == [
+        "a new swarm",
+        "lane answers: 2 agents (default 2), open_prs 0, open_prs_per_agent 1",
+        'budgets: {"usd_total": 5}', 'pools: ["laptops"]',
+        'template: {"id": "worker", "version": "7"}']
+    # a lane's task, and the commands a new version ends
+    focused = {**old, "lanes": {"answers": {"replicas": 2, "focus": "fix flaky tests"}}}
+    pause = {"doc": {"body": {"action": "pause", "selector": {"lane": "answers"}}}}
+    assert keys.describe_spec(old, focused, [pause]) == [
+        'lane answers focus: "" → "fix flaky tests"',
+        "ends the command in force: pause on lane=answers"]
     slots = [{"state": "signed", "labels": {"lane": "answers"}},
              {"state": "signed", "labels": {"lane": "review"}},
              {"state": "fenced", "labels": {"lane": "answers"}}]
@@ -128,3 +140,36 @@ def test_keys_spec_signs_the_file_for_the_swarm_named_and_counts_on(owner, tmp_p
     assert two["doc"]["body"]["seq"] == 2
     assert two["org"]["freshness"][1]["statement"]["body"]["issued_at"] > \
         one["org"]["freshness"][1]["statement"]["body"]["issued_at"]
+
+
+def test_keys_signs_what_the_console_asked_or_declines_it(owner, monkeypatch):
+    import argparse
+
+    one = keys.sign_spec(owner, "bot", SPEC, 1)
+    posted = []
+    waiting = [{"id": "r1", "kind": "command", "action": "pause",
+                "selector": {"lane": "answers"}, "params": {}},
+               {"id": "r2", "kind": "spec", "spec": {**SPEC, "lanes": {"answers": {"replicas": 9}}}}]
+
+    def call(method, path, body):
+        if path.endswith("/documents"):
+            return {"spec": one}
+        if method == "GET":
+            return {"slots": [{"state": "signed", "labels": {"lane": "answers"}}],
+                    "requests": waiting}
+        posted.append((path, body))
+        return {}
+
+    monkeypatch.setattr(keys, "_plane", lambda: call)
+    shown = []
+    monkeypatch.setattr("builtins.print", lambda *a, **_: shown.append(" ".join(map(str, a))))
+    answers = iter(["y", "n"])
+    monkeypatch.setattr("builtins.input", lambda _q: next(answers))
+    assert keys.run(argparse.Namespace(keys_command="sign", swarm="bot", id="r1", yes=False)) == 0
+    assert keys.run(argparse.Namespace(keys_command="sign", swarm="bot", id="r2", yes=False)) == 1
+    assert any("reaches 1 of 1 agent running" in line for line in shown)
+    assert any("answers: 2 → 9 agents" in line for line in shown)       # Keys' own words
+    (cmd_path, cmd), (close1, done), (close2, declined) = posted
+    assert cmd_path == "/v1/swarms/bot/commands" and cmd["doc"]["body"]["spec_seq"] == 1
+    assert (close1, done) == ("/v1/swarms/bot/requests/r1/close", {"status": "done"})
+    assert (close2, declined) == ("/v1/swarms/bot/requests/r2/close", {"status": "declined"})

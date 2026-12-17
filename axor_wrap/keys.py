@@ -156,38 +156,57 @@ def _agents(n: int) -> str:
     return f"{n} agent" + ("" if n == 1 else "s")
 
 
-def describe_spec(old: dict | None, new: dict) -> list[str]:
+def _focus(text: str) -> str:
+    return json.dumps(text if len(text) <= 120 else text[:117] + "...")
+
+
+def describe_spec(old: dict | None, new: dict, dropped: list[dict] | None = None) -> list[str]:
     """What a new spec version changes against the one in force, one line
-    per change. Raises SystemExit when the new one does not hold."""
+    per change; for a new swarm, everything it signs. ``dropped``: the
+    commands in force, which a new version ends. Raises SystemExit when the
+    new one does not hold."""
     from axor_core.kernel import swarm as sw
 
     after = _effective(new, 1)
     before = _effective(old, 1) if old is not None else None
-    if before is None:
-        lines = ["a new swarm"]
-        lines += [f"lane {name}: {_agents(sum(st.replicas.values()))} "
-                  f"({', '.join(f'{v} {n}' for v, n in sorted(st.replicas.items()))})"
-                  for name, st in sorted(after.lanes.items())]
-        return lines
-    lines = []
-    for name in sorted(set(before.lanes) | set(after.lanes)):
-        b, a = before.lanes.get(name), after.lanes.get(name)
-        if b is None:
-            lines.append(f"lane {name} added: {_agents(sum(a.replicas.values()))}")
-        elif a is None:
+    lines = [] if before is not None else ["a new swarm"]
+    for name in sorted(set(before.lanes if before else ()) | set(after.lanes)):
+        b = before.lanes.get(name) if before else None
+        a = after.lanes.get(name)
+        spec_b = before.spec.lanes.get(name) if before else None
+        spec_a = after.spec.lanes.get(name)
+        if a is None:
             lines.append(f"lane {name} removed: {_agents(sum(b.replicas.values()))} stop")
-        else:
-            for v in sorted(set(b.replicas) | set(a.replicas)):
-                was, now = b.replicas.get(v, 0), a.replicas.get(v, 0)
-                if was != now:
-                    label = name if v == "default" else f"{name}/{v}"
-                    lines.append(f"{label}: {was} → {_agents(now)}")
-            for key in ("open_prs", "open_prs_per_agent"):
-                if getattr(b, key, None) != getattr(a, key, None):
-                    lines.append(f"{name} {key}: {getattr(b, key)} → {getattr(a, key)}")
+            continue
+        if b is None:
+            mix = ", ".join(f"{v} {n}" for v, n in sorted(a.replicas.items()))
+            lines.append(f"lane {name}{'' if before is None else ' added'}: "
+                         f"{_agents(sum(a.replicas.values()))} ({mix}), open_prs {a.open_prs}, "
+                         f"open_prs_per_agent {a.open_prs_per_agent}")
+            if spec_a.focus:
+                lines.append(f"lane {name} focus: {_focus(spec_a.focus)}")
+            continue
+        for v in sorted(set(b.replicas) | set(a.replicas)):
+            was, now = b.replicas.get(v, 0), a.replicas.get(v, 0)
+            if was != now:
+                label = name if v == "default" else f"{name}/{v}"
+                lines.append(f"{label}: {was} → {_agents(now)}")
+        for key in ("open_prs", "open_prs_per_agent"):
+            if getattr(b, key) != getattr(a, key):
+                lines.append(f"{name} {key}: {getattr(b, key)} → {getattr(a, key)}")
+        if spec_b.focus != spec_a.focus:
+            lines.append(f"lane {name} focus: {_focus(spec_b.focus)} → {_focus(spec_a.focus)}")
     for key in sorted(sw._SPEC_KEYS - {"swarm", "lanes"}):
-        if old.get(key) != new.get(key):
+        if old is None:
+            if key in new:
+                lines.append(f"{key}: {json.dumps(new[key])}")
+        elif old.get(key) != new.get(key):
             lines.append(f"{key}: {json.dumps(old.get(key))} → {json.dumps(new.get(key))}")
+    for env in dropped or []:
+        body = (env.get("doc") or {}).get("body") or {}
+        where = ", ".join(f"{k}={v}" for k, v in sorted((body.get("selector") or {}).items()))
+        lines.append(f"ends the command in force: {body.get('action')} on "
+                     f"{where or 'the whole swarm'}")
     return lines or ["no change"]
 
 
@@ -243,6 +262,60 @@ def _confirm(lines: list[str], yes: bool) -> bool:
     return input("sign? [y/N] ").strip().lower() in ("y", "yes")
 
 
+def _in_force(call: Any, swarm: str) -> tuple[dict | None, list]:  # noqa: ANN401
+    """The spec body in force on the plane (or None) and its commands."""
+    from axor_wrap.worker import WorkerError
+
+    try:
+        held = call("GET", f"/v1/swarms/{swarm}/documents", None)
+    except WorkerError as exc:
+        if exc.status != 404:
+            raise
+        return None, []
+    env = held.get("spec")
+    return (env["doc"]["body"] if env else None), list(held.get("commands") or [])
+
+
+def _post_spec(call: Any, keys: dict, swarm: str, new: dict, yes: bool) -> bool:  # noqa: ANN401
+    """Show a spec version against the one in force, ask, sign, post."""
+    old, commands = _in_force(call, swarm)
+    new = {**{k: v for k, v in new.items() if k in _spec_keys()}, "swarm": swarm}
+    if not _confirm([f"swarm {swarm}:", *describe_spec(old, new, commands)], yes):
+        return False
+    # never behind what this machine signed: a plane that lost the swarm, or
+    # two signatures in one second, would leave it waiting
+    last = keys.setdefault("last", {"issued_at": 0, "seq": {}})
+    seq = max(old["seq"] if old else 0, last["seq"].get(swarm, 0)) + 1
+    now = max(int(time.time()), last["issued_at"] + 1)
+    call("POST", f"/v1/swarms/{swarm}/spec", sign_spec(keys, swarm, new, seq, now=now))
+    last["issued_at"], last["seq"][swarm] = now, seq
+    _save(keys)
+    print(f"signed and posted: spec {swarm} version {seq}")
+    return True
+
+
+def _post_command(call: Any, keys: dict, swarm: str, action: str, selector: Any,  # noqa: ANN401
+                  params: Any, yes: bool) -> bool:  # noqa: ANN401
+    """Show a command and how many agents it reaches, ask, sign, post."""
+    old, _ = _in_force(call, swarm)
+    if old is None:
+        raise SystemExit(f"swarm {swarm} has no spec in force: nothing to command")
+    if not isinstance(selector, dict) or not isinstance(params or {}, dict):
+        raise SystemExit("a command's selector and params are maps")
+    slots = call("GET", f"/v1/swarms/{swarm}", None).get("slots") or []
+    line = describe_command(action, selector, params or None, slots)
+    if not _confirm([f"swarm {swarm}, spec version {old['seq']}:", line], yes):
+        return False
+    call("POST", f"/v1/swarms/{swarm}/commands",
+         sign_command(keys, swarm, old["seq"], action, selector, params or None))
+    print(f"signed and posted: {action}")
+    return True
+
+
+def _requests(call: Any, swarm: str) -> list[dict]:  # noqa: ANN401
+    return call("GET", f"/v1/swarms/{swarm}", None).get("requests") or []
+
+
 def run(args: Any) -> int:  # noqa: ANN401
     from axor_wrap.worker import WorkerError
 
@@ -257,48 +330,54 @@ def run(args: Any) -> int:  # noqa: ANN401
         print(f"org {keys['org']}, operator {keys['operator']}, root {keys['pinned']}")
         return 0
     call = _plane()
-    base = f"/v1/swarms/{args.swarm}"
     try:
-        try:
-            held = call("GET", f"{base}/documents", None)
-        except WorkerError as exc:
-            if exc.status != 404:
-                raise
-            held = {}
-        spec_env = held.get("spec")
-        old = spec_env["doc"]["body"] if spec_env else None
+        if args.keys_command == "requests":
+            swarms = [args.swarm] if args.swarm else call("GET", "/v1/swarms", None)["swarms"]
+            n = 0
+            for swarm in swarms:
+                for r in _requests(call, swarm):
+                    n += 1
+                    what = ("spec version" if r["kind"] == "spec" else
+                            f"{r['action']} {json.dumps(r.get('selector'))}")
+                    print(f"{swarm} {r['id']}: {what}  → axor-wrap keys sign {swarm} {r['id']}")
+            if not n:
+                print("nothing waits for a signature")
+            return 0
+        if args.keys_command == "sign":
+            found = [r for r in _requests(call, args.swarm) if r["id"] == args.id]
+            if not found:
+                raise SystemExit(f"no request {args.id} waits in swarm {args.swarm}")
+            r = found[0]
+            # the request is only what the console composed: shown here in
+            # this machine's own words, against what this machine fetched
+            ok = False
+            try:
+                ok = (_post_spec(call, keys, args.swarm, r.get("spec") or {}, args.yes)
+                      if r["kind"] == "spec" else
+                      _post_command(call, keys, args.swarm, str(r.get("action")),
+                                    r.get("selector"), r.get("params"), args.yes))
+            finally:
+                try:
+                    call("POST", f"/v1/swarms/{args.swarm}/requests/{args.id}/close",
+                         {"status": "done" if ok else "declined"})
+                except WorkerError as exc:
+                    print(f"warning: the request was not closed: {exc}")
+            if not ok:
+                print("declined")
+            return 0 if ok else 1
         if args.keys_command == "spec":
             try:
                 new = json.loads(args.file.read_text(encoding="utf-8"))
             except (OSError, ValueError) as exc:
                 raise SystemExit(f"{args.file}: {exc}") from None
-            new = {**{k: v for k, v in new.items() if k in _spec_keys()}, "swarm": args.swarm}
-            if not _confirm([f"swarm {args.swarm}:", *describe_spec(old, new)], args.yes):
-                print("not signed")
-                return 1
-            # never behind what this machine signed: a plane that lost the
-            # swarm, or two signatures in one second, would leave it waiting
-            last = keys.setdefault("last", {"issued_at": 0, "seq": {}})
-            seq = max(old["seq"] if old else 0, last["seq"].get(args.swarm, 0)) + 1
-            now = max(int(time.time()), last["issued_at"] + 1)
-            call("POST", f"{base}/spec", sign_spec(keys, args.swarm, new, seq, now=now))
-            last["issued_at"], last["seq"][args.swarm] = now, seq
-            _save(keys)
-            print(f"signed and posted: spec {args.swarm} version {seq}")
-            return 0
-        if old is None:
-            raise SystemExit(f"swarm {args.swarm} has no spec in force: nothing to command")
-        selector = _pairs(args.select, "--select")
-        params: dict = {k: _number(v) for k, v in _pairs(args.param, "--param").items()}
-        slots = call("GET", base, None).get("slots") or []
-        line = describe_command(args.action, selector, params or None, slots)
-        if not _confirm([f"swarm {args.swarm}, spec version {old['seq']}:", line], args.yes):
+            ok = _post_spec(call, keys, args.swarm, new, args.yes)
+        else:
+            params = {k: _number(v) for k, v in _pairs(args.param, "--param").items()}
+            ok = _post_command(call, keys, args.swarm, args.action,
+                               _pairs(args.select, "--select"), params, args.yes)
+        if not ok:
             print("not signed")
-            return 1
-        call("POST", f"{base}/commands",
-             sign_command(keys, args.swarm, old["seq"], args.action, selector, params or None))
-        print(f"signed and posted: {args.action}")
-        return 0
+        return 0 if ok else 1
     except WorkerError as exc:
         print(f"error: {exc}")
         return 1
