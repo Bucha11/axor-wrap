@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- **Code and text in a heredoc are not a secret read.** The `secrets` rule read a script given to `python3 -` as shell commands (a variable named `env` was the `env` command) and text written by `cat > file <<EOF` as commands and paths; `env={**os.environ, …}` handed to a child counted as printing the environment. A script is now read as code only, text written to a file is not read, and a spread environment is not printed. `cat <<EOF` that prints an expanded token, `cat <<EOF | sh` and `bash <<EOF` still count.
+- **A download read as data is not run.** `curl … | python3 -c "import json,sys; …"` was "downloads code and runs it"; an interpreter's one-liner reading the download is not, unless it executes it (`exec`, `eval`, `system`…). `| sh -c …` still counts.
+
 ## 0.5.68 — 2026-12-17
 
 ### Fixed
