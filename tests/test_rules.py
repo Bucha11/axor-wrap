@@ -248,3 +248,35 @@ def test_an_upload_written_as_text_or_searched_for_sends_nothing(command):
 ])
 def test_an_upload_a_shell_or_sed_runs_still_sends(command):
     assert _sends_out("bash", {"command": command}, "/r")
+
+
+@pytest.mark.parametrize("command", [
+    # grep's pattern names .env: it is searched for, not read
+    'grep -n -i -E "synth|cdk diff|env-|\\.env|ENVIRONMENT" docs/SYNC.md | head',
+    "rg -e '\\.env' src",
+    # an edit script's old and new text, in triple quotes, is not its code
+    "python3 - <<'EOF'\np='a.py'; s=open(p).read()\n"
+    "o='''        env = {k: v for k, v in os.environ.items() if k in KEEP}'''\n"
+    "s=s.replace(o, o + '\\n'); open(p,'w').write(s)\nEOF",
+])
+def test_a_pattern_or_an_edit_script_s_text_reads_no_secret(command):
+    assert check_call("bash", {"command": command}, "/r") is None
+
+
+@pytest.mark.parametrize("command", [
+    "grep -n TOKEN .env",
+    "grep -e KEY -- .env",
+    "python3 -c 'import os; print(os.environ)'",
+    "python3 - <<'EOF'\nimport os\nprint(dict(os.environ))\nEOF",
+])
+def test_a_searched_file_or_a_script_s_own_code_still_reads_one(command):
+    assert check_call("bash", {"command": command}, "/r") is not None
+
+
+def test_sudo_in_a_quoted_pattern_is_no_privilege_but_sudo_run_is():
+    from axor_wrap.agents.rules import _privilege
+    assert not _privilege("bash", {"command": 'grep -n -E "toLowerCase|sudo|docker ps" check.sh'}, "/r")
+    assert not _privilege("bash", {"command": "python3 - <<'EOF'\ns = 'sudo -n ss -tnp'\nEOF"}, "/r")
+    assert _privilege("bash", {"command": "grep -q x f && sudo systemctl restart nginx"}, "/r")
+    assert _privilege("bash", {"command": "echo hi\nsudo -n ss -tnp"}, "/r")
+    assert _privilege("bash", {"command": "bash <<EOF\nsudo id\nEOF"}, "/r")
