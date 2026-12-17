@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- **An upload written as text is not sent.** The `sends_out` rule read `curl -d @…` in text a heredoc writes to a file or gives `python3 -`, in a pattern given to `grep`/`rg` and in a `sed` script as an upload. Those are text now; a heredoc fed to a shell, a `sed` script that runs a command (`e`, `s///e`) and a `grep … && curl -T …` line still count.
+
 ## 0.5.69 — 2026-12-17
 
 ### Fixed

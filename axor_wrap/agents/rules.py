@@ -444,10 +444,27 @@ def _secret_command(cmd: str, depth: int = 0) -> bool:
     return any(_secret_words(words, depth) for words in commands)
 
 
+# a sed script that runs a command: the `e` command, or an `s///e` flag
+_SED_RUNS = re.compile(r"(?:^|[;\n{}\d$!/])\s*e\b|[^\w\\]\w*e\w*\s*$")
+
+
+def _searched_text(cmd: str) -> str:
+    """The line without the patterns it gives grep or rg and the scripts it
+    gives sed (one that runs nothing): text searched for, not commands."""
+    def strip(m: re.Match) -> str:
+        def quoted(q: re.Match) -> str:
+            body = q.group(0)[1:-1]
+            if m.group(1) == "sed" and _SED_RUNS.search(body):
+                return q.group(0)
+            return "''"
+        return m.group(1) + re.sub(r"'[^']*'", quoted, m.group(2))
+    return re.sub(r"(?<![\w.-])(sed|grep|rg)\b((?:'[^']*'|[^\n|;&'])*)", strip, cmd)
+
+
 def _sends_out(tool: str, args: dict, root: str) -> bool:
     if tool != "bash":
         return False
-    cmd = args.get("command", "")
+    cmd = _searched_text(_without_text(args.get("command", "")))
     return bool(UPLOAD.search(cmd) or NET_PIPE.search(cmd) or REMOTE_COPY.search(cmd))
 
 
