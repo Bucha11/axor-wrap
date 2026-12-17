@@ -221,6 +221,10 @@ def _build_parser() -> argparse.ArgumentParser:
     s_signer.add_argument("--checkout", type=Path, default=None,
                           help="a clone whose main is the main merges go onto")
     s_signer.add_argument("--once", action="store_true", help="one pass, then exit")
+    s_card = s_sub.add_parser("card", help="the swarm's signed federation card, for peer "
+                                           "swarms (they declare its public_key in peers)")
+    s_card.add_argument("swarm")
+    s_card.add_argument("--endpoint", default="", help="where peers reach this swarm's gateway")
     s_host = s_sub.add_parser("host", help="run the swarm's agents on this machine")
     s_host.add_argument("swarm")
     s_host.add_argument("--name", required=True, help="this machine's name in the swarm")
@@ -250,6 +254,15 @@ def _cmd_swarm(args: argparse.Namespace) -> int:
         print("not connected: run `axor-wrap connect <url> --key <key>` first", file=sys.stderr)
         return 2
     call = http_client(url, key)
+    if args.swarm_command == "card":
+        try:
+            print(json.dumps(swarm_run.swarm_card(
+                args.swarm, call("GET", f"/v1/swarms/{args.swarm}/documents", None),
+                endpoint=args.endpoint), indent=2))
+        except ValueError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
+        return 0
     if args.swarm_command == "signer":
         hosts = {}
         for h in args.host:

@@ -262,3 +262,24 @@ def test_o2_keys_shows_the_ceiling_in_words():
                                   {"max_replicas_per_lane": 3, "providers": ["anthropic"]})
     assert "  agents per lane: 3 (was 5)" in lines
     assert "  providers: anthropic (was no cap)" in lines
+
+
+def test_f1_the_swarm_s_card_verifies_under_the_key_a_peer_declares(world):
+    from axor_core.federation import ladder as ld
+    from axor_core.federation import org as fo
+    from axor_core.federation import swarm_card as sc
+    from axor_core.kernel import org as ko
+    from axor_core.kernel import swarm as sw
+
+    owner, *_ = world
+    spec = keys.sign_spec(owner, "bot", {**SPEC, "peers": {"theirs": {
+        "level": "L1", "public_key": "ab" * 32, "receive_lanes": ["answers"]}}}, 2)
+    card = swarm_run.swarm_card("bot", {"spec": spec}, endpoint="https://bot.example")
+    assert card == swarm_run.swarm_card("bot", {"spec": spec}, endpoint="https://bot.example",
+                                        now=card["body"]["issued_at"])   # one key, kept
+    assert card["body"]["entry_points"] == {"answers": {"type": "string"}}
+    their = sw.parse_spec({**SPEC, "swarm": "theirs", "peers": {"bot": {
+        "level": "L2", "governance_attested": True,
+        "public_key": fo.public_of(swarm_run.federation_key("bot"))}}}, 1)
+    grant = sc.channel(card, "bot", their.peers, now=time.time())
+    assert grant.level == ld.L2 and grant.config_hash == ko.digest(spec["doc"]["body"])

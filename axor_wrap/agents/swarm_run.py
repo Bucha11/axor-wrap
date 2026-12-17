@@ -67,6 +67,46 @@ def _write_private(p: Path, data: dict) -> None:
     os.replace(tmp, p)
 
 
+# ── the swarm as a federation peer (F1) ─────────────────────────────────────
+
+def federation_key(swarm: str) -> str:
+    """The swarm's own federation key (its peer identity), made once on this
+    machine and kept beside the signer's (0600). Its public half is what peer
+    swarms declare in their spec's ``peers``."""
+    from axor_core.federation import org as fo
+
+    path = state_dir(swarm) / "federation.json"
+    if path.exists():
+        return str(json.loads(path.read_text(encoding="utf-8"))["sk"])
+    sk, _pub = fo.new_key()
+    tmp = path.with_suffix(".tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        json.dump({"sk": sk}, fh)
+    os.replace(tmp, path)               # whole or not at all
+    return sk
+
+
+def swarm_card(swarm: str, documents: dict, *, endpoint: str = "",
+               now: int | None = None) -> dict:
+    """The swarm's signed card: its spec in force as the attested config
+    hash, its entry lanes (those some peer may send tasks into)."""
+    from importlib.metadata import version
+
+    from axor_core.federation import swarm_card as sc
+    from axor_core.kernel import org as ko
+
+    spec = (documents.get("spec") or {}).get("doc", {}).get("body")
+    if not spec:
+        raise ValueError(f"swarm {swarm} has no spec in force: nothing to attest")
+    entry = sorted({lane for p in (spec.get("peers") or {}).values()
+                    for lane in p.get("receive_lanes", [])})
+    return sc.card(swarm, federation_key(swarm), kernel_version=version("axor-core"),
+                   spec_digest=ko.digest(spec), now=int(time.time()) if now is None else now,
+                   entry_points={lane: {"type": "string"} for lane in entry},
+                   endpoint=endpoint)
+
+
 # ── the signer ───────────────────────────────────────────────────────────────
 
 def signer_identity(keys: dict, swarm: str, *, now: int | None = None) -> tuple[str, list]:
