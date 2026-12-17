@@ -445,6 +445,27 @@ def test_a_message_followed_by_megabytes_of_tool_output_still_comes(tmp_path: Pa
     assert [e["text"] for e in got["events"]] == ["message 1", "message 2"]
 
 
+def test_a_first_read_reaches_back_past_megabytes_of_tool_output(tmp_path: Path) -> None:
+    """Opened without a cursor, the chat is the transcript's tail: when its
+    last 2 MB are screenshots (lines that are no events), the host reads
+    further back for a chat, not the twenty lines those 2 MB held."""
+    from axor_wrap.remote import transcript
+
+    _session(tmp_path)
+    t = tmp_path / "s.jsonl"
+    blob = json.dumps({"type": "api-request-blob", "data": "x" * 500_000}) + "\n"
+    with t.open("a") as f:
+        f.writelines(_line(n) for n in range(300))
+        f.writelines([blob] * 6)
+        f.writelines(_line(n) for n in range(300, 305))
+    plane = Plane()
+    host, phone = _paired_host(plane)
+    got = _history(host, plane, phone)
+    texts = [e["text"] for e in got["events"]]
+    assert len(texts) >= transcript.FIRST_EVENTS
+    assert texts[-1] == "message 304" and "message 299" in texts
+
+
 @pytest.mark.parametrize("change", ["rewritten", "shorter", "not a cursor"])
 def test_a_cursor_that_no_longer_fits_the_transcript_starts_over(tmp_path: Path,
                                                                 change: str) -> None:

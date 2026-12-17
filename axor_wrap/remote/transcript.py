@@ -30,7 +30,8 @@ from dataclasses import dataclass
 from typing import Any
 
 MAX_TEXT = 20_000   # a long answer arrives whole (sealed it is a few hundred KB at most)
-MAX_READ = 2 * 1024 * 1024       # a first read takes at most the file's tail
+MAX_READ = 2 * 1024 * 1024       # a first read takes the file's tail, at least
+FIRST_EVENTS = 200               # ...and further back, until it has this many events
 # a cursor is followed this far: a turn with screenshots writes megabytes of
 # lines that are no events, and a phone back after one still gets what was said
 MAX_CATCHUP = 32 * 1024 * 1024
@@ -444,10 +445,23 @@ class Reader:
         if size < self.offset:            # rewritten (compaction): start over
             self.offset = 0
         if self.offset == 0 and size > MAX_READ:
-            self.offset = size - MAX_READ
-            skip_partial = True
-        else:
-            skip_partial = False
+            return self._first(size)
+        return self._read_from(self.offset, skip_partial=False)
+
+    def _first(self, size: int) -> list[dict[str, Any]]:
+        """The file's tail: 2 MB, and twice as far back while that holds fewer
+        than FIRST_EVENTS (a turn's screenshots are megabytes of lines that
+        are no events: 2 MB of them was a chat of twenty lines)."""
+        back = MAX_READ
+        while True:
+            start = max(0, size - back)
+            events = self._read_from(start, skip_partial=start > 0)
+            if len(events) >= FIRST_EVENTS or start == 0 or back >= MAX_CATCHUP:
+                return events
+            back *= 2
+
+    def _read_from(self, offset: int, *, skip_partial: bool) -> list[dict[str, Any]]:
+        self.offset = offset
         try:
             with open(self.path, "rb") as f:
                 f.seek(self.offset)
