@@ -1,0 +1,132 @@
+"""Plan PG4, PG5 on a laptop: the program gate trains members' heads into the
+integration branch, one at a time, and it never breaks."""
+from __future__ import annotations
+
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+from axor_core.kernel import program as pg
+
+from axor_wrap.agents.program_gate import Candidate, ProgramGateRunner, command_check
+
+PROGRAM = {
+    "kind": "program", "org": "acme", "doc_id": "program/auth", "seq": 1, "issued_at": 1,
+    "not_after": 2**40, "namespace": "program/auth", "scope": {"program": "auth"},
+    "program": {"id": "auth", "feature": "SSO", "repo": "acme/app"},
+    "route": {"route_id": "auth", "version": 1, "gates": [
+        {"id": "api", "world": [{"kind": "tests_pass", "args": {"path": "server"}}]},
+        {"id": "ui", "world": [{"kind": "tests_pass", "args": {"path": "web"}}]},
+        {"id": "ship", "after": ["api", "ui"],
+         "world": [{"kind": "approved_by", "args": {"who": "ada"}}]}]},
+    "ceiling": {"protected_paths": ["check.py"]},
+    "workstreams": {
+        "api": {"paths": ["server/**"], "gates": ["api"], "members": ["ada"],
+                "fallback_member": "bob"},
+        "ui": {"paths": ["web/**"], "gates": ["ui"], "members": ["bob"],
+               "fallback_member": "ada"}},
+    "members": {"ada": {"operator": "ada", "workstreams": ["api"]},
+                "bob": {"operator": "bob", "workstreams": ["ui"]}}}
+# the program's check: server and web must not both turn their flag on
+CHECK = "import os, sys; sys.exit(os.path.exists('server/on') and os.path.exists('web/on'))\n"
+
+
+def _git(repo: Path, *args: str) -> str:
+    return subprocess.run(["git", "-C", str(repo), "-c", "user.name=t", "-c",
+                           "user.email=t@t", *args], capture_output=True, text=True,
+                          check=True).stdout.strip()
+
+
+def _commit(repo: Path, branch: str, files: dict[str, str], start: str = "main") -> str:
+    _git(repo, "checkout", "-q", "-B", branch, start)
+    for name, text in files.items():
+        (repo / name).parent.mkdir(parents=True, exist_ok=True)
+        (repo / name).write_text(text)
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", branch)
+    sha = _git(repo, "rev-parse", "HEAD")
+    _git(repo, "checkout", "-q", "main")
+    return sha
+
+
+@pytest.fixture
+def gate(tmp_path: Path):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _git(repo, "init", "-q", "-b", "main")
+    (repo / "check.py").write_text(CHECK)
+    (repo / "server").mkdir()
+    (repo / "web").mkdir()
+    (repo / "server" / "a.py").write_text("")
+    (repo / "web" / "a.ts").write_text("")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", "base")
+    _git(repo, "branch", "program/auth")
+    program = pg.parse_program(PROGRAM)
+    assert isinstance(program, pg.Program), program
+    holders = {"api": "ada", "ui": "bob"}
+    runner = ProgramGateRunner(program, repo, command_check([sys.executable, "check.py"]),
+                               holder=holders.get,
+                               admitted={"ada": "sha256:a", "bob": "sha256:b"}.get)
+    return repo, runner, holders
+
+
+def test_pg5_2_two_heads_that_break_together_are_caught_and_integration_never_breaks(gate):
+    repo, runner, _ = gate
+    ada = _commit(repo, "ada", {"server/on": "1"})
+    bob = _commit(repo, "bob", {"web/on": "1"})
+    first, second = runner.train([
+        Candidate("ada", "api", ada, spawn_digests=("sha256:a",)),
+        Candidate("bob", "ui", bob, spawn_digests=("sha256:b",), claimed=("ui",))])
+    assert first.merged and not second.merged
+    assert runner.head() == first.head
+    assert second.cases and second.cases[0]["peer"] == "bob"     # bob claimed ui: refuted
+    tree = _git(repo, "ls-tree", "-r", "--name-only", runner.head()).split()
+    assert "server/on" in tree and "web/on" not in tree
+
+
+def test_pg5_1_work_outside_the_workstream_needs_the_owner_s_review(gate):
+    repo, runner, _ = gate
+    sha = _commit(repo, "bob2", {"web/b.ts": "x", "server/b.py": "x"})
+    got = runner.one(Candidate("bob", "ui", sha, spawn_digests=("sha256:b",)))
+    assert not got.merged and got.reasons == ["server/b.py is api's: it needs a review from api"]
+    ok = runner.one(Candidate("bob", "ui", sha, spawn_digests=("sha256:b",),
+                              reviewed_by=("api",)))
+    assert ok.merged
+
+
+def test_pg8_pg2_only_the_leg_s_holder_under_its_admitted_spec_gets_in(gate):
+    repo, runner, holders = gate
+    sha = _commit(repo, "dave", {"web/c.ts": "x"})
+    holders["ui"] = "ada"                                 # bob's leg moved: his push is late
+    assert "does not hold" in runner.one(
+        Candidate("bob", "ui", sha, spawn_digests=("sha256:b",))).reasons[0]
+    holders["ui"] = "bob"
+    assert "not admitted" in runner.one(
+        Candidate("bob", "ui", sha, spawn_digests=("sha256:x",))).reasons[0]
+
+
+def test_pg5_a_conflict_goes_back_naming_the_files(gate):
+    repo, runner, _ = gate
+    one = _commit(repo, "one", {"web/a.ts": "one"})
+    two = _commit(repo, "two", {"web/a.ts": "two"})
+    assert runner.one(Candidate("bob", "ui", one, spawn_digests=("sha256:b",))).merged
+    got = runner.one(Candidate("bob", "ui", two, spawn_digests=("sha256:b",)))
+    assert not got.merged and got.conflicts == ["web/a.ts"]
+    assert not _git(repo, "worktree", "list").count("program-gate-")
+
+
+def test_a_moved_file_shows_both_paths_and_a_flag_in_a_sha_is_refused(gate):
+    repo, runner, _ = gate
+    _git(repo, "checkout", "-q", "-B", "mv", "main")
+    _git(repo, "mv", "server/a.py", "web/moved.py")
+    _git(repo, "commit", "-q", "-m", "mv")
+    sha = _git(repo, "rev-parse", "HEAD")
+    _git(repo, "checkout", "-q", "main")
+    got = runner.one(Candidate("bob", "ui", sha, spawn_digests=("sha256:b",)))
+    assert got.reasons == ["server/a.py is api's: it needs a review from api"]
+    for bad in (Candidate("bob", "ui", "--upload-pack=x", spawn_digests=("sha256:b",)),
+                Candidate("bob", "ui", sha, fetch="--upload-pack=x",
+                          spawn_digests=("sha256:b",))):
+        assert "full commit id" in runner.one(bad).reasons[0]
