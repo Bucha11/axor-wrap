@@ -99,7 +99,9 @@ def _toplevel(cwd: str) -> str:
 
 def _claude_hooks() -> str:
     """The axor hooks as a ``--settings`` JSON string, so a node is governed
-    whether or not the workspace has them installed."""
+    whether or not the workspace has them installed. On a swarm host
+    (``AXOR_SANDBOX=1``, plan K1/H3) also Claude Code's own sandbox, strict,
+    and no tool may read the sign-in's folder."""
     command = hook_command("claude-code")
     hooks: dict = {}
     for event in events_for("claude-code"):
@@ -107,7 +109,18 @@ def _claude_hooks() -> str:
         if event in ("PreToolUse", "PostToolUse", "PostToolUseFailure"):
             entry = {"matcher": "*", **entry}
         hooks[event] = [entry]
-    return json.dumps({"hooks": hooks})
+    settings: dict = {"hooks": hooks}
+    if os.environ.get("AXOR_SANDBOX") == "1":
+        folder = os.environ.get("CLAUDE_CONFIG_DIR") or "~/.claude"
+        # a permission rule's absolute path starts with //; one / is the project's
+        rule = "/" + folder if folder.startswith("/") else folder
+        settings["sandbox"] = {"enabled": True, "autoAllowBashIfSandboxed": True,
+                               "allowUnsandboxedCommands": False, "failIfUnavailable": True,
+                               "filesystem": {"denyRead": [folder]},
+                               # the forge, so a lane can push and open its PRs
+                               "network": {"allowedDomains": ["github.com", "api.github.com"]}}
+        settings["permissions"] = {"deny": [f"Read({rule}/**)", f"Edit({rule}/**)"]}
+    return json.dumps(settings)
 
 
 def qwen_settings(env: dict, context_store: str = "", ask_file: str = "") -> dict:

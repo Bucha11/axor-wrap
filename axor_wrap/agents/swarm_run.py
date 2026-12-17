@@ -7,11 +7,18 @@ operator's key from Keys, and the pump every few seconds.
 ``axor-wrap swarm host <swarm>`` makes this machine a host: it reports its
 free slots, takes only the orders the swarm's signer signed for it, and runs
 one agent per signed spawn for as long as its lease lasts. A fence or a
-lapsed lease stops the agent. The agent is the command you give
-(``--agent``), started in a shell with the slot's labels and its lane's focus
-in the environment:
+lapsed lease stops the agent. The agent is either the command you give
+(``--agent``), started in a shell, or (``--runtimes``, plan H1–H3) the
+variant's own CLI the spec names, run governed as a one-node tree. Either
+way the slot's labels and its lane's focus are in the environment:
 
-    AXOR_SWARM, AXOR_SLOT, AXOR_LANE, AXOR_VARIANT, AXOR_ATTEMPT, AXOR_FOCUS
+    AXOR_SWARM, AXOR_SLOT, AXOR_LANE, AXOR_VARIANT, AXOR_ATTEMPT, AXOR_FOCUS,
+    and when the spec declares the variant AXOR_RUNTIME, AXOR_PROVIDER,
+    AXOR_MODEL, AXOR_ACCOUNT_CLASS
+
+A variant runs only on the seat this machine is signed in with, through the
+official CLI, inside the CLI's own sandbox; API variants wait for the host's
+meter proxy (H3) and are not run here yet.
 
 Both run until interrupted. Where they keep state: ``~/.axor/swarm/<swarm>/``.
 """
@@ -22,6 +29,7 @@ import logging
 import os
 import signal
 import subprocess
+import sys
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -32,6 +40,16 @@ log = logging.getLogger("axor.swarm")
 
 PASS_S = 5.0
 KILL_AFTER_S = 10.0           # a stopped agent's group gets SIGKILL after this
+
+
+# what a host can run itself: the CLIs with a sandbox it can turn on (K1)
+RUNTIMES = ("claude-code", "codex")
+_LABEL_ENV = {"runtime": "AXOR_RUNTIME", "provider": "AXOR_PROVIDER", "model": "AXOR_MODEL",
+              "account_class": "AXOR_ACCOUNT_CLASS"}
+
+
+class CannotRun(Exception):
+    """This host does not run the variant an order names."""
 
 
 def state_dir(swarm: str) -> Path:
@@ -253,9 +271,14 @@ class SwarmHost:
                 env = {"AXOR_SWARM": self.swarm, "AXOR_SLOT": slot,
                        "AXOR_LANE": str(body.get("lane")), "AXOR_VARIANT": str(body.get("variant")),
                        "AXOR_ATTEMPT": str(attempt),
-                       "AXOR_FOCUS": self.focus.get(str(body.get("lane")), "")}
-                self.agents[slot] = _Agent(attempt, float(body["not_after"]), self.start(env),
-                                           labels)
+                       "AXOR_FOCUS": self.focus.get(str(body.get("lane")), ""),
+                       **{v: str(labels[k]) for k, v in _LABEL_ENV.items() if labels.get(k)}}
+                try:
+                    proc = self.start(env)
+                except CannotRun as exc:
+                    log.warning("not starting %s: %s", slot, exc)
+                    continue
+                self.agents[slot] = _Agent(attempt, float(body["not_after"]), proc, labels)
                 self._save()
                 log.info("started %s (attempt %s)", slot, attempt)
             elif body["kind"] == "lease_order":
@@ -326,6 +349,48 @@ def shell_agent(command: str, workdir: Path) -> Callable[[dict], Any]:
     return start
 
 
+def variant_agent(runtimes: tuple[str, ...], workdir: Path) -> Callable[[dict], Any]:
+    """Run the variant the order names: its CLI, on this machine's own
+    sign-in, governed by the axor hooks and inside the CLI's sandbox."""
+    def start(env: dict) -> Any:  # noqa: ANN401
+        runtime = env.get("AXOR_RUNTIME", "")
+        if not runtime:
+            raise CannotRun("the spec names no runtime for this variant; give the host --agent")
+        if env.get("AXOR_ACCOUNT_CLASS") == "api":
+            raise CannotRun("API variants need the host's meter proxy, not here yet")
+        if runtime not in runtimes:
+            raise CannotRun(f"{runtime} is not signed in on this host (--runtimes)")
+        # -P keeps the workdir's own packages off the path; this package's
+        # parent goes on it, as for the sidecar (client._start_sidecar)
+        package_parent = str(Path(__file__).resolve().parents[2])
+        path = os.pathsep.join(p for p in (package_parent, os.environ.get("PYTHONPATH", "")) if p)
+        return _Group(subprocess.Popen(
+            [sys.executable, "-P", "-m", "axor_wrap.agents.swarm_run", "agent"], cwd=workdir,
+            env={**os.environ, **env, "AXOR_SANDBOX": "1", "PYTHONPATH": path},
+            start_new_session=True))
+    return start
+
+
+def _agent_main(workdir: str) -> int:
+    """One slot's agent: its variant's CLI as a one-node tree, so the
+    workspace sidecar and the hooks govern it as any tree node."""
+    import asyncio
+
+    from axor_wrap.agents.tree import NodeSpec, TreeSpec, run_tree
+
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))   # a fence: clean up, then go
+    runtime = os.environ["AXOR_RUNTIME"]
+    if runtime not in RUNTIMES:
+        return 2
+    spec = TreeSpec(task=os.environ.get("AXOR_FOCUS") or "Work on the lane's focus.",
+                    nodes=[NodeSpec(name=os.environ.get("AXOR_SLOT", "agent"), agent=runtime,
+                                    model=os.environ.get("AXOR_MODEL", ""),
+                                    timeout=float(10**7))])
+    run = asyncio.run(run_tree(spec, workdir))
+    print(json.dumps(run.report, ensure_ascii=False))
+    return 0
+
+
 def run_host(host: SwarmHost) -> None:
     def bye(*_: Any) -> None:  # noqa: ANN401
         raise KeyboardInterrupt
@@ -348,3 +413,7 @@ def run_host(host: SwarmHost) -> None:
             time.sleep(PASS_S)
     except KeyboardInterrupt:
         host.stop_all()
+
+
+if __name__ == "__main__" and sys.argv[1:] == ["agent"]:
+    raise SystemExit(_agent_main(os.getcwd()))

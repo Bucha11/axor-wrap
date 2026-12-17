@@ -220,8 +220,12 @@ def _build_parser() -> argparse.ArgumentParser:
     s_host.add_argument("--name", required=True, help="this machine's name in the swarm")
     s_host.add_argument("--pool", required=True)
     s_host.add_argument("--slots", type=int, default=2, help="agents at once on this machine")
-    s_host.add_argument("--agent", required=True,
+    s_host.add_argument("--agent", default="",
                         help='the command that runs one agent, e.g. claude -p "$AXOR_FOCUS"')
+    s_host.add_argument("--runtimes", default="",
+                        help="instead of --agent: the CLIs signed in on this machine "
+                             "(claude-code,codex); each slot runs its variant's CLI, governed "
+                             "and in the CLI's sandbox")
     s_host.add_argument("--workdir", type=Path, default=Path.cwd())
     return parser
 
@@ -264,8 +268,15 @@ def _cmd_swarm(args: argparse.Namespace) -> int:
         print("no org root pinned: run `axor-wrap connect <url> --org-root <fingerprint>` "
               "(axor-wrap keys show prints it)", file=sys.stderr)
         return 2
+    runtimes = tuple(r for r in args.runtimes.split(",") if r)
+    if bool(args.agent) == bool(runtimes) or set(runtimes) - set(swarm_run.RUNTIMES):
+        print(f"error: give either --agent or --runtimes (of {', '.join(swarm_run.RUNTIMES)})",
+              file=sys.stderr)
+        return 2
+    start = (swarm_run.shell_agent(args.agent, args.workdir) if args.agent
+             else swarm_run.variant_agent(runtimes, args.workdir))
     host = swarm_run.SwarmHost(OrgTrust(pinned), args.swarm, args.name, args.pool, args.slots,
-                               call, swarm_run.shell_agent(args.agent, args.workdir),
+                               call, start,
                                cursor_path=swarm_run.state_dir(args.swarm) / f"host-{args.name}.json")
     print(f"host {args.name} in pool {args.pool}: up to {args.slots} agents of swarm {args.swarm}")
     swarm_run.run_host(host)

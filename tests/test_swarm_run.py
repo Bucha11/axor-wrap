@@ -18,6 +18,8 @@ SPEC = {"lanes": {"answers": {"replicas": 2, "focus": "fix the flaky test"}},
 
 
 class Proc:
+    pid = 0
+
     def __init__(self, env: dict) -> None:
         self.env, self.code = env, None
 
@@ -40,13 +42,19 @@ class Clock:
         return self.t
 
 
+MIX = {**SPEC, "lanes": {"answers": {"replicas": {"claude": 1, "gpt": 1}}},
+       "variants": {"claude": {"runtime": "claude-code", "provider": "anthropic",
+                               "model": "claude-sonnet-5-5"},
+                    "gpt": {"runtime": "codex", "provider": "openai", "account_class": "api"}}}
+
+
 @pytest.fixture
-def world(tmp_path, monkeypatch):
+def world(tmp_path, monkeypatch, request):
     monkeypatch.setenv("HOME", str(tmp_path))
     owner = keys.init("acme", "ada")
     signer = swarm_run.make_signer(owner, "bot", {"h1": HostInfo("laptops")}, repo="acme/bot",
                                    main_sha=lambda: "a" * 40)
-    spec = keys.sign_spec(owner, "bot", SPEC, 1)
+    spec = keys.sign_spec(owner, "bot", getattr(request, "param", SPEC), 1)
     docs = {"spec": {"doc": spec["doc"], "chain": spec["chain"]}, "org": spec["org"],
             "commands": []}
     swarm_run.run_signer(signer, lambda m, p, b: {**docs, "orders": []} if m == "GET" else {},
@@ -160,3 +168,70 @@ def test_a_restarted_host_kills_the_agents_it_left_behind(world, tmp_path, monke
     host = swarm_run.SwarmHost(None, "bot", "h1", "laptops", 1, None, None,
                                cursor_path=tmp_path / "left.json")
     assert host.cursor == 7 and killed == [(4242, 9)]
+
+
+@pytest.mark.parametrize("world", [MIX], indirect=True)
+def test_h1_a_variant_s_labels_reach_the_agent_and_one_it_cannot_run_is_skipped(world):
+    _owner, signer, host, plane, started, _clock = world
+    sub = signer.sign({**_spawn("answers/claude/0"), "variant": "claude"})["signed"]
+    api = signer.sign({**_spawn("answers/gpt/0"), "variant": "gpt"})["signed"]
+    assert sub["doc"]["body"]["labels"]["runtime"] == "claude-code"   # the signer's word
+    plane["orders"] = [{"pub": 1, "kind": "spawn_order", "signed": sub},
+                       {"pub": 2, "kind": "spawn_order", "signed": api}]
+    inner = host.start
+
+    def start(env):
+        if env.get("AXOR_ACCOUNT_CLASS") == "api":
+            raise swarm_run.CannotRun("no meter proxy")
+        return inner(env)
+    host.start = start
+    host.step()
+    assert len(started) == 1 and list(host.agents) == ["answers/claude/0"]
+    env = started[0].env
+    assert (env["AXOR_RUNTIME"], env["AXOR_PROVIDER"], env["AXOR_MODEL"],
+            env["AXOR_ACCOUNT_CLASS"]) == ("claude-code", "anthropic", "claude-sonnet-5-5",
+                                           "subscription")
+
+
+def test_h3_the_host_runs_only_a_signed_in_cli_never_an_api_variant(tmp_path, monkeypatch):
+    runs = []
+    monkeypatch.setattr(swarm_run.subprocess, "Popen",
+                        lambda argv, **kw: runs.append((argv, kw)) or Proc(kw["env"]))
+    start = swarm_run.variant_agent(("claude-code",), tmp_path)
+    for env in ({}, {"AXOR_RUNTIME": "codex"},
+                {"AXOR_RUNTIME": "claude-code", "AXOR_ACCOUNT_CLASS": "api"}):
+        with pytest.raises(swarm_run.CannotRun):
+            start(env)
+    start({"AXOR_RUNTIME": "claude-code", "AXOR_ACCOUNT_CLASS": "subscription"})
+    (argv, kw), = runs
+    assert argv[-2:] == ["axor_wrap.agents.swarm_run", "agent"]
+    assert kw["env"]["AXOR_SANDBOX"] == "1" and kw["start_new_session"]
+
+
+def test_k1_a_swarm_agent_s_claude_runs_sandboxed_and_cannot_read_its_sign_in(monkeypatch):
+    import json
+
+    from axor_wrap.agents.runners import _claude_hooks
+
+    monkeypatch.delenv("AXOR_SANDBOX", raising=False)
+    assert "sandbox" not in json.loads(_claude_hooks())       # a laptop session: as before
+    monkeypatch.setenv("AXOR_SANDBOX", "1")
+    monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
+    settings = json.loads(_claude_hooks())
+    assert settings["sandbox"]["enabled"] and not settings["sandbox"]["allowUnsandboxedCommands"]
+    assert settings["sandbox"]["failIfUnavailable"]
+    assert "Read(~/.claude/**)" in settings["permissions"]["deny"]
+    assert settings["sandbox"]["filesystem"]["denyRead"] == ["~/.claude"]
+    assert settings["hooks"]["PreToolUse"]
+
+
+def test_k1_an_absolute_config_folder_is_denied_as_absolute(monkeypatch):
+    import json
+
+    from axor_wrap.agents.runners import _claude_hooks
+
+    monkeypatch.setenv("AXOR_SANDBOX", "1")
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", "/srv/seat")
+    settings = json.loads(_claude_hooks())
+    assert "Read(//srv/seat/**)" in settings["permissions"]["deny"]
+    assert settings["sandbox"]["filesystem"]["denyRead"] == ["/srv/seat"]

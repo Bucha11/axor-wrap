@@ -151,9 +151,7 @@ class SwarmSigner:
                                        _fo_verify)
                 if refused is not None:
                     return self._refuse("spec", f"not current: {refused.reason}")
-            spec = sw.parse_spec({k: v for k, v in body.items() if k in (
-                "swarm", "lanes", "template", "pools", "budgets", "flow", "lifetime",
-                "route_mode", "probe_rate")}, seq)
+            spec = sw.parse_spec({k: v for k, v in body.items() if k in sw._SPEC_KEYS}, seq)
             if isinstance(spec, ko.Refusal):
                 return self._refuse("spec", spec.reason)
             self.effective = sw.effective(spec)
@@ -292,7 +290,8 @@ class SwarmSigner:
         t = self.effective.spec.template
         return {"lane": lane, "variant": variant, "slot": slot, "host": host,
                 "template": f"{t['id']}@{t['version']}", "cohort": "",
-                "attempt": str(attempt)}
+                "attempt": str(attempt),
+                **self.effective.spec.variants.get(variant, {})}
 
     def _spawn(self, order: dict) -> dict | str:
         from axor_core.kernel import swarm as sw
