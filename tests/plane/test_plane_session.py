@@ -48,34 +48,6 @@ def test_stopped_is_absorbing() -> None:
     assert not s.admit_intent()
 
 
-def test_signed_delta_verified_against_local_keys() -> None:
-    key, pub = _keypair()
-    s = PlaneSession(node_id="n0", operator_pubkeys={"op": pub})
-    ts = "2026-07-05T00:00:00Z"
-    sig = _sign(key, "n0", 1, {"paused": True}, ts)
-    assert s.apply_delta(1, {"paused": True}, "op", ts, sig).kind == "applied"
-    assert s.paused
-
-
-def test_forged_delta_dropped_and_reported() -> None:
-    _, pub = _keypair()
-    rogue, _ = _keypair()
-    s = PlaneSession(node_id="n0", operator_pubkeys={"op": pub})
-    ts = "t"
-    sig = _sign(rogue, "n0", 1, {"stopped": True}, ts)
-    effect = s.apply_delta(1, {"stopped": True}, "op", ts, sig)
-    assert effect.kind == "sig_invalid"
-    assert not s.stopped
-    assert any(o["payload"]["result"] == "sig_invalid" for o in s.outbox)
-
-
-def test_unknown_operator_is_sig_invalid() -> None:
-    _, pub = _keypair()
-    s = PlaneSession(node_id="n0", operator_pubkeys={"op": pub})
-    effect = s.apply_delta(1, {"paused": True}, "op_rogue", "t", "00" * 64)
-    assert effect.kind == "sig_invalid"
-
-
 def test_budget_widening_rejected_at_adapter() -> None:
     s = PlaneSession(node_id="n0", local_budget_cap=100)
     assert s.apply_snapshot(1, {"budget_cap_calls": 50}).kind == "applied"

@@ -3,7 +3,7 @@
 Everything that makes a compromised backend harmless lives here, adapter-side
 (protocol sections 3-6, 8):
 
-- Commands are verified end-to-end against operator pubkeys from LOCAL config;
+- Commands are verified end-to-end under the org root pinned in LOCAL config;
   the channel's own auth is irrelevant to integrity. **Snapshots too** (v0.3):
   the snapshot carries the signed command behind each key it asserts, because
   a channel with one verified path and one unverified path has no verified
@@ -26,7 +26,6 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
-from axor_core.kernel.jcs import canonicalize
 from axor_core.kernel.state import Excision, Injection, excision_refused_refs
 
 
@@ -37,13 +36,6 @@ class AppliedEffect:
     kind: str  # applied | noop_absorbed | noop_stale | rejected_widening |
     #            rejected_malformed | sig_invalid
     detail: str = ""
-
-
-def _canonical(value: dict) -> bytes:
-    """RFC 8785 canonical bytes for a signed payload — the one implementation
-    the backend also uses (axor_core.kernel.jcs), so both sides agree byte for
-    byte and floats are rejected consistently."""
-    return canonicalize(value)
 
 
 def _verify_ed25519(pubkey_hex: str, message: bytes, sig_hex: str) -> bool:
@@ -68,15 +60,12 @@ class PlaneSession:
     """Adapter-local plane state for one node."""
 
     node_id: str
-    # Operator pubkeys come from LOCAL adapter config, never over the channel
-    # (protocol section 6) — a compromised backend must not swap keys.
-    operator_pubkeys: dict[str, str] = field(default_factory=dict)
-    # signed posture even with no key left (every one revoked): then nothing
-    # verifies, rather than everything applying unsigned
+    # signed posture with no org root to check by: then nothing verifies,
+    # rather than everything applying unsigned
     require_signed: bool = False
-    # with an org root pinned (plan O3): checks a command — ``{"doc",
-    # "chain"}`` — for this node's version and delta, None when it holds, else
-    # why not. Set, it is the ONLY path: no operator key, no unsigned delta.
+    # the org root pinned from LOCAL config (plan O3), never over the channel
+    # (protocol section 6): checks a command — ``{"doc", "chain"}`` — for this
+    # node's version and delta, None when it holds, else why not
     command_verifier: Callable[[Any, int, dict, bool], str | None] | None = None
     test_bench: bool = False
     local_budget_cap: int | None = None
@@ -125,57 +114,32 @@ class PlaneSession:
         partial apply would be the backend choosing which half of an operator's
         command takes effect.
 
-        With no operator pubkeys configured (the open dev posture, where nothing
-        is signed and the deployment is told so loudly), it stays LWW as before.
+        With no org root pinned (the open dev posture, where nothing is signed
+        and the deployment is told so loudly), it stays LWW as before.
         """
-        if not self.operator_pubkeys and not self.require_signed \
-                and self.command_verifier is None:
+        if self.command_verifier is None and not self.require_signed:
             return self._apply(version, state, signed=False)
 
         verified: list[tuple[int, dict]] = []
-        if self.command_verifier is not None:
-            # in version order: who holds the node is decided as the commands
-            # were given, whatever order the plane lists them in
-            commands = sorted(commands, key=lambda c: c.get("version")
-                              if isinstance(c, dict) and isinstance(c.get("version"), int)
-                              else -1)
+        # in version order: who holds the node is decided as the commands
+        # were given, whatever order the plane lists them in
+        commands = sorted(commands, key=lambda c: c.get("version")
+                          if isinstance(c, dict) and isinstance(c.get("version"), int)
+                          else -1)
         for command in commands:
             # Everything here came off the wire from the party this check
             # exists to distrust, so a command that is not even shaped like one
             # is refused rather than allowed to raise out of the transport.
-            if self.command_verifier is not None:
-                try:
-                    entry_version = command["version"]
-                    delta = command["delta"]
-                    if not isinstance(entry_version, int) or not isinstance(delta, dict):
-                        raise TypeError
-                except (KeyError, TypeError):
-                    effect = AppliedEffect("sig_invalid", "malformed command entry")
-                    self._report(effect, version)
-                    return effect
-                effect = self._verify(entry_version, delta, "", "", "",
-                                      command.get("command"), replay=True)
-                if effect is not None:
-                    self._report(effect, version)
-                    return effect
-                verified.append((entry_version, delta))
-                continue
             try:
-                entry_version = int(command["version"])
-                delta = dict(command["delta"])
-                operator = command["operator"]
-                timestamp = command["timestamp"]
-                sig = command["sig"]
-            except (KeyError, TypeError, ValueError):
+                entry_version = command["version"]
+                delta = command["delta"]
+                if not isinstance(entry_version, int) or not isinstance(delta, dict):
+                    raise TypeError
+            except (KeyError, TypeError):
                 effect = AppliedEffect("sig_invalid", "malformed command entry")
                 self._report(effect, version)
                 return effect
-            if not isinstance(operator, str) or not isinstance(sig, str) \
-                    or not isinstance(timestamp, str):
-                effect = AppliedEffect("sig_invalid", "malformed command entry")
-                self._report(effect, version)
-                return effect
-            effect = self._verify(entry_version, delta, operator, timestamp, sig)
+            effect = self._verify(entry_version, delta, command.get("command"), replay=True)
             if effect is not None:
                 self._report(effect, version)
                 return effect
@@ -215,43 +179,28 @@ class PlaneSession:
         self.applied_version = max(self.applied_version, version)
         return applied
 
-    def apply_delta(
-        self, version: int, delta: dict, operator: str, timestamp: str, sig: str,
-        command: Any = None,  # noqa: ANN401
-    ) -> AppliedEffect:
-        """A pushed command. With an org root pinned, ``command`` is the
-        signed document checked by ``command_verifier``; else the signature is
-        verified against local keys over the canonical (node_id, version,
-        delta, timestamp) — protocol section 6."""
-        rejected = self._verify(version, delta, operator, timestamp, sig, command)
+    def apply_delta(self, version: int, delta: dict,
+                    command: Any = None) -> AppliedEffect:  # noqa: ANN401
+        """A pushed command: ``command`` is the signed document behind it,
+        checked by ``command_verifier`` (protocol section 6)."""
+        rejected = self._verify(version, delta, command)
         if rejected is not None:
             self._report(rejected, version)
             return rejected
         return self._apply(version, delta, signed=True)
 
-    def _verify(
-        self, version: int, body: dict, operator: str, timestamp: str, sig: str,
-        command: Any = None,  # noqa: ANN401
-        replay: bool = False,
-    ) -> AppliedEffect | None:
-        """None when the signature is good (or nothing is signed here).
+    def _verify(self, version: int, body: dict, command: Any,  # noqa: ANN401
+                replay: bool = False) -> AppliedEffect | None:
+        """None when the command holds (or nothing is signed here).
         ``replay``: a snapshot entry, checked as signed when it narrows."""
-        if self.command_verifier is not None:
-            try:
-                why = self.command_verifier(command, version, body, replay)
-            except Exception:  # noqa: BLE001 - a verifier that fails refuses
-                why = "the command could not be checked"
-            return None if why is None else AppliedEffect("sig_invalid", why)
-        if not self.operator_pubkeys and not self.require_signed:
-            return None
-        pubkey = self.operator_pubkeys.get(operator)
-        message = _canonical({
-            "node_id": self.node_id, "version": version,
-            "body": body, "timestamp": timestamp,
-        })
-        if pubkey is None or not _verify_ed25519(pubkey, message, sig):
-            return AppliedEffect("sig_invalid", f"operator={operator!r}")
-        return None
+        if self.command_verifier is None:
+            return AppliedEffect("sig_invalid", "signed posture, and no org root to check by") \
+                if self.require_signed else None
+        try:
+            why = self.command_verifier(command, version, body, replay)
+        except Exception:  # noqa: BLE001 - a verifier that fails refuses
+            why = "the command could not be checked"
+        return None if why is None else AppliedEffect("sig_invalid", why)
 
     def _apply(self, version: int, state: dict, signed: bool) -> AppliedEffect:
         if version <= self.applied_version:

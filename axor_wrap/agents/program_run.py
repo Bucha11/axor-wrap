@@ -39,6 +39,7 @@ class ProgramService:
         self.reviews: list[dict] = []                # who reviewed whom (PG6)
         self.pending: dict[str, dict] = {}           # workstream -> its head waiting for review
         self.state_path: Any = None                  # kept across a restart, when set
+        self.board: Any = None                       # the program's board (PG9), when set
         self._lock = threading.Lock()
         service = self
 
@@ -51,10 +52,12 @@ class ProgramService:
                     return self._send(200, service.signed_program or {})
                 if self.path == "/commands":
                     return self._send(200, {"commands": service.commands()})
+                if self.path.startswith("/board/") and service.board is not None:
+                    return self._send(200, {"posts": service.board.read(self.path[7:])})
                 return self._send(404, {"error": "no such door"})
 
             def do_POST(self) -> None:  # noqa: N802
-                if self.path != "/join":
+                if self.path not in ("/join", "/board"):
                     return self._send(404, {"error": "no such door"})
                 try:
                     n = int(self.headers.get("Content-Length") or 0)
@@ -63,7 +66,8 @@ class ProgramService:
                     request = json.loads(self.rfile.read(n))
                 except (ValueError, OverflowError, RecursionError):
                     return self._send(400, {"error": "a join is one JSON map"})
-                code, body = service.join(request)
+                code, body = (service.join(request) if self.path == "/join"
+                              else service.owner_post(request))
                 self._send(code, body)
 
             def _send(self, code: int, body: dict) -> None:
@@ -85,6 +89,46 @@ class ProgramService:
         from axor_wrap.windows import read_list
 
         return read_list(self.commands_path) if self.commands_path is not None else []
+
+    def use_board(self, path: Any) -> None:  # noqa: ANN401
+        """The program's board (PG9), kept at ``path``: the owner's signed
+        posts, checked on every read, and each member's word on its legs."""
+        from axor_core.kernel import org as ko
+
+        from axor_wrap.agents.board import Board
+        from axor_wrap.agents.program_board import ProgramBoard
+
+        org = self.pgw.org
+        # a post holds as it was signed: a decision does not lapse with its not_after
+        self.board = ProgramBoard(self.pgw.program, Board(path), authority=lambda doc, chain:
+                                  ko.chain_valid(org.root, chain, doc, int(self.clock()),
+                                                 org.crl, org.verify, as_signed=True))
+
+    def owner_post(self, request: Any) -> tuple[int, dict]:  # noqa: ANN401
+        from axor_wrap.agents.board import BoardError
+
+        if self.board is None:
+            return 404, {"error": "this program keeps no board"}
+        try:
+            post = self.board.owner_post(request["doc"], list(request["chain"]))
+        except (BoardError, TypeError, KeyError) as exc:
+            return 409, {"refused": [str(exc)]}
+        return 200, {"post": post}
+
+    def _claim(self, leg: Any, result: Any) -> None:  # noqa: ANN401
+        """A member's word on its leg, in its workstream's channel: its claim."""
+        from axor_wrap.agents.board import BoardError
+
+        if self.board is None:
+            return
+        got = result if isinstance(result, dict) else {}
+        try:
+            self.board.member_post(
+                leg.member, "agent", leg.workstream,
+                f"attempt {leg.attempt}: {str(got.get('claim', '?'))[:40]} at "
+                f"{str(got.get('digest', ''))[:80]}", labels=["status"])
+        except BoardError as exc:
+            log.warning("board: %s", exc)
 
     def join(self, request: Any) -> tuple[int, dict]:  # noqa: ANN401
         from axor_core.federation.program_gateway import JoinRefused
@@ -151,6 +195,7 @@ class ProgramService:
                     self.pgw.renew(leg.workstream, leg.task, now=now)   # it answered
                     continue
                 if self.pgw.finished(leg.workstream, leg.task):
+                    self._claim(leg, got[0])
                     if self._needs_review():
                         self.pending[leg.workstream] = {"result": got[0], "reviewer": None,
                                                         "task": None}
@@ -558,12 +603,31 @@ def clear_commands(swarm: str) -> None:
         path.unlink(missing_ok=True)
 
 
-def post_join(url: str, request: dict, *, timeout: float = 30.0) -> tuple[int, dict]:
+def sign_board_post(keys: dict, program: str, channel: str, text: str, *,
+                    now: int | None = None) -> dict:
+    """The owner's post on the program's board (PG9), signed: ``{doc, chain}``."""
+    import uuid
+
+    from axor_core.federation import org as fo
+
+    from axor_wrap import keys as kk
+
+    owner = kk.program_owner(keys, program)
+    now = int(time.time()) if now is None else now
+    body = {"kind": "board_post", "org": keys["org"], "channel": channel, "text": text,
+            "doc_id": f"board/program/{program}/{uuid.uuid4().hex}", "seq": 1,
+            "issued_at": now, "not_after": now + 86_400,
+            "namespace": f"program/{program}", "scope": {"program": program}}
+    return {"doc": fo.sign(body, owner["sk"]), "chain": [keys["certs"]["admin"], owner["cert"]]}
+
+
+def post_join(url: str, request: dict, *, timeout: float = 30.0,
+              path: str = "/join") -> tuple[int, dict]:
     import urllib.error
     import urllib.request
 
     raw = json.dumps(request).encode()
-    req = urllib.request.Request(url.rstrip("/") + "/join", data=raw, method="POST",
+    req = urllib.request.Request(url.rstrip("/") + path, data=raw, method="POST",
                                  headers={"Content-Type": "application/json"})
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:  # noqa: S310

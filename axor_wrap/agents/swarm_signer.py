@@ -127,11 +127,10 @@ class SwarmSigner:
 
         with self._lock:
             now = int(self.clock())
-            try:
-                doc, chain = envelope["doc"], envelope["chain"]
-                body = doc["body"]
-            except (TypeError, KeyError):
-                return self._refuse("spec", "not a signed document")
+            got = self._verified(envelope, now)
+            if isinstance(got, str):
+                return self._refuse("spec", got)
+            doc, body, root, _auth = got
             seq = body.get("seq")
             if body.get("kind") != "spec" or body.get("swarm") != self.swarm:
                 return self._refuse("spec", "not this swarm's spec")
@@ -139,20 +138,13 @@ class SwarmSigner:
                 return self._refuse("spec", "a spec names its seq")
             if not _within(str(body.get("namespace", "")), self.spec_namespace):
                 return self._refuse("spec", "outside the swarm's namespace")
-            root = self.trust.root(now)
-            if isinstance(root, ko.Refusal):
-                return self._refuse("spec", f"no root: {root.reason}")
-            crl = self.trust.state["crl"]
-            got = ko.chain_valid(root, chain, doc, now, crl, _fo_verify)
-            if isinstance(got, ko.Refusal):
-                return self._refuse("spec", got.reason)
             if self.effective is not None and seq <= self.effective.spec.seq:
                 return self._refuse("spec", "not newer than the version in force")
             if not restoring:
                 _ns, fresh, fchain = self.trust._namespace_freshness(str(body["namespace"]))
                 org_f, org_chain = self.trust._org_freshness()
-                refused = ko.may_widen(root, doc, fresh, fchain, org_f, org_chain, crl, now,
-                                       _fo_verify)
+                refused = ko.may_widen(root, doc, fresh, fchain, org_f, org_chain,
+                                       self.trust.state["crl"], now, _fo_verify)
                 if refused is not None:
                     return self._refuse("spec", f"not current: {refused.reason}")
             spec = sw.parse_signed_spec(body, seq)
@@ -174,29 +166,20 @@ class SwarmSigner:
         from axor_core.kernel import org as ko
         from axor_core.kernel import swarm as sw
 
-        from axor_wrap.agents.signed import _fo_verify, _within
+        from axor_wrap.agents.signed import _within
 
         with self._lock:
             if self.effective is None:
                 return self._refuse("command", "no spec in force")
-            now = int(self.clock())
-            try:
-                doc, chain = envelope["doc"], envelope["chain"]
-                body = doc["body"]
-            except (TypeError, KeyError):
-                return self._refuse("command", "not a signed document")
+            got = self._verified(envelope, int(self.clock()), as_signed=restoring)
+            if isinstance(got, str):
+                return self._refuse("command", got)
+            body = got[1]
             if body.get("kind") != "command":
                 return self._refuse("command", "not a command")
             ns = str(body.get("namespace", ""))
             if not (_within(ns, self.spec_namespace) or _within(ns, "org")):
                 return self._refuse("command", "outside the swarm's namespace")
-            root = self.trust.root(now)
-            if isinstance(root, ko.Refusal):
-                return self._refuse("command", f"no root: {root.reason}")
-            got = ko.chain_valid(root, chain, doc, now, self.trust.state["crl"], _fo_verify,
-                                 as_signed=restoring)
-            if isinstance(got, ko.Refusal):
-                return self._refuse("command", got.reason)
             # a constrained signer (its scope, checked against its chain's
             # constraints) commands only what its scope selects
             scope = body.get("scope") or {}
@@ -232,15 +215,12 @@ class SwarmSigner:
         from axor_core.kernel import org as ko
         from axor_core.kernel import swarm as sw
 
-        from axor_wrap.agents.signed import _fo_verify
 
         with self._lock:
-            now = int(self.clock())
-            try:
-                doc, chain = envelope["doc"], envelope["chain"]
-                body = doc["body"]
-            except (TypeError, KeyError):
-                return self._refuse("ceiling", "not a signed document")
+            got = self._verified(envelope, int(self.clock()), as_signed=restoring)
+            if isinstance(got, str):
+                return self._refuse("ceiling", got)
+            body, auth = got[1], got[3]
             seq = body.get("seq")
             if body.get("kind") != "org_ceiling" or not isinstance(seq, int) \
                     or isinstance(seq, bool):
@@ -248,14 +228,7 @@ class SwarmSigner:
             held = (self._ceiling_env or {}).get("doc", {}).get("body", {}).get("seq", 0)
             if seq <= held:
                 return self._refuse("ceiling", "not newer than the ceiling in force")
-            root = self.trust.root(now)
-            if isinstance(root, ko.Refusal):
-                return self._refuse("ceiling", f"no root: {root.reason}")
-            got = ko.chain_valid(root, chain, doc, now, self.trust.state["crl"], _fo_verify,
-                                 as_signed=restoring)
-            if isinstance(got, ko.Refusal):
-                return self._refuse("ceiling", got.reason)
-            if got.role != "org_admin":
+            if auth.role != "org_admin":
                 return self._refuse("ceiling", "an org ceiling is an org_admin's")
             ceiling = sw.parse_ceiling(body.get("ceiling"))
             if isinstance(ceiling, ko.Refusal):
@@ -426,9 +399,7 @@ class SwarmSigner:
                 "lane": a.lane}
 
     def _merge(self, order: dict) -> dict | str:
-        from axor_core.kernel import org as ko
 
-        from axor_wrap.agents.signed import _fo_verify
 
         if self.effective is None:
             return "no spec in force"
@@ -442,21 +413,12 @@ class SwarmSigner:
         owner = self.attempts.get(slot)
         if owner is None:
             return "no slot this signer spawned"
-        gate = order.get("gate") or {}
-        try:
-            doc, chain = gate["doc"], gate["chain"]
-            body = doc["body"]
-        except (TypeError, KeyError):
-            return "no signed gate result"
+        got = self._verified(order.get("gate"), int(self.clock()))
+        if isinstance(got, str):
+            return f"the gate result does not hold: {got}"
+        body, got = got[1], got[3]
         if body.get("kind") != "gate_result":
             return "not a gate result"
-        now = int(self.clock())
-        root = self.trust.root(now)
-        if isinstance(root, ko.Refusal):
-            return f"no root: {root.reason}"
-        got = ko.chain_valid(root, chain, doc, now, self.trust.state["crl"], _fo_verify)
-        if isinstance(got, ko.Refusal):
-            return f"the gate result does not hold: {got.reason}"
         if got.role != "service:gate" or got.constraints.get("repo") != self.repo:
             return "not signed by this repository's gate"
         if body.get("verdict") != "pass":
@@ -517,6 +479,25 @@ class SwarmSigner:
         if body.get("spec") and self.take_spec(body["spec"], restoring=True) is None:
             for env in commands:
                 self.take_command(env, restoring=True)
+
+    def _verified(self, envelope: Any, now: int, *, as_signed: bool = False) -> Any:  # noqa: ANN401
+        """``(doc, body, root, authority)`` of a signed ``{doc, chain}`` under
+        the org root, or why it does not hold."""
+        from axor_core.kernel import org as ko
+
+        from axor_wrap.agents.signed import _fo_verify
+
+        try:
+            doc, chain = envelope["doc"], envelope["chain"]
+            body = doc["body"]
+        except (TypeError, KeyError):
+            return "not a signed document"
+        root = self.trust.root(now)
+        if isinstance(root, ko.Refusal):
+            return f"no root: {root.reason}"
+        got = ko.chain_valid(root, chain, doc, now, self.trust.state["crl"], _fo_verify,
+                             as_signed=as_signed)
+        return got.reason if isinstance(got, ko.Refusal) else (doc, body, root, got)
 
     def _refuse(self, kind: str, why: str, order: dict | None = None) -> str:
         self._record(kind, False, order or {}, why)

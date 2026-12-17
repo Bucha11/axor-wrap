@@ -226,6 +226,11 @@ def _build_parser() -> argparse.ArgumentParser:
     pr_sign = pr_sub.add_parser("sign", help="sign the program (JSON) and post it to the plane")
     pr_sign.add_argument("file", type=Path)
     pr_sign.add_argument("--seq", type=int, required=True)
+    pr_post = pr_sub.add_parser("post", help="post on the program's board, signed as its owner")
+    pr_post.add_argument("program")
+    pr_post.add_argument("channel", help="program, or a workstream")
+    pr_post.add_argument("text")
+    pr_post.add_argument("--url", required=True, help="the program gateway, http://host:port")
     pr_cmd = pr_sub.add_parser("command", help="hold members' program work (pause, drain, "
                                                "stop, quarantine); --lift takes it back")
     pr_cmd.add_argument("program")
@@ -438,6 +443,15 @@ def _cmd_program(args: argparse.Namespace) -> int:
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s")
     k = keys.load()
+    if args.program_command == "post":
+        code, got = program_run.post_join(
+            args.url, program_run.sign_board_post(k, args.program, args.channel, args.text),
+            path="/board")
+        if code != 200:
+            print(f"error: not posted: {got}", file=sys.stderr)
+            return 1
+        print(f"posted in #{args.channel}")
+        return 0
     if args.program_command == "command":
         selector = keys._pairs(args.select, "--select")
         if args.lift:
@@ -501,6 +515,7 @@ def _cmd_program(args: argparse.Namespace) -> int:
     service.signed_program = program_run.kept_program(args.program)
     service.commands_path = program_run.commands_path(args.program)
     service.state_path = program_run.commands_path(args.program).with_name("state.json")
+    service.use_board(service.state_path.with_name("board.json"))
     for member in service.load():
         print(f"{member} must join again (its join no longer holds)")
     call = keys._plane()

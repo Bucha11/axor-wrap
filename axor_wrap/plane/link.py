@@ -68,7 +68,6 @@ class PlaneLink:
         node_id: str | None = None,
         *,
         ingest_key: str | None = None,
-        operator_keys: dict[str, str] | None = None,
         require_signed: bool = False,
         command_verifier: Any = None,  # noqa: ANN401
         test_bench: bool | None = None,
@@ -91,7 +90,6 @@ class PlaneLink:
         self.connector = PlaneConnector(
             self.url, self.node_id,
             ingest_key=ingest_key or _saved_key(self.url),
-            operator_keys=operator_keys,
             require_signed=require_signed,
             command_verifier=command_verifier,
             test_bench=test_bench,

@@ -520,8 +520,8 @@ class Sidecar:
         pinned = signed.org_root() if org_root is None else org_root
         self.org = signed.OrgTrust(pinned, policy_namespace=signed.policy_namespace()) \
             if pinned else None
-        # ONE dict, shared with every session's plane link: their commands
-        # verify against the operator certificates as they now stand
+        # the operator keys as the certificates now stand: notes and board
+        # posts verify against them (commands go by chain, OrgTrust)
         self.operator_keys: dict[str, str] = self.org.operator_keys() if self.org else {}
         # pinned, always signed: every operator revoked leaves a sidecar that
         # trusts nobody, never one that trusts the plane
@@ -757,7 +757,7 @@ class Sidecar:
                     return org.verify_command(command, node_id, version, delta, spaces,
                                               replay=replay)
 
-            return PlaneLink(self.plane_url, node_id, operator_keys=self.operator_keys,
+            return PlaneLink(self.plane_url, node_id,
                              require_signed=self.signed_posture, command_verifier=verifier,
                              **({"ingest_key": key} if key else {}))
         except Exception as exc:  # noqa: BLE001 - a plane outage must not stop the agent

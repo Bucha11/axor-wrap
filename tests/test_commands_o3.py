@@ -21,7 +21,7 @@ def _session(org, namespaces=OWNED, fresh=True) -> PlaneSession:
 
 
 def _delta(s: PlaneSession, version: int, delta: dict, command) -> str:
-    return s.apply_delta(version, delta, "", "", "", command).kind
+    return s.apply_delta(version, delta, command).kind
 
 
 def test_an_operator_pauses_and_resumes_its_own(org) -> None:
@@ -36,7 +36,7 @@ def test_an_operator_pauses_and_resumes_its_own(org) -> None:
 def test_nothing_unsigned_and_no_legacy_envelope(org) -> None:
     s = _session(org)
     assert _delta(s, 1, {"paused": True}, None) == "sig_invalid"
-    assert s.apply_delta(2, {"paused": True}, "op-1", "t", "00" * 64).kind == "sig_invalid"
+    assert s.apply_delta(2, {"paused": True}).kind == "sig_invalid"
     assert not s.paused
 
 
@@ -127,7 +127,7 @@ def test_a_stop_survives_a_restart_after_its_command_expired(org) -> None:
     s2 = PlaneSession(node_id="n1", require_signed=True,
                       command_verifier=lambda c, v, d, replay=False:
                       trust.verify_command(c, "n1", v, d, OWNED, now=later, replay=replay))
-    assert s2.apply_delta(1, {"stopped": True}, "", "", "", stop).kind == "sig_invalid"
+    assert s2.apply_delta(1, {"stopped": True}, stop).kind == "sig_invalid"
 
 
 def test_an_expired_widening_snapshot_entry_is_not_replayed(org) -> None:
