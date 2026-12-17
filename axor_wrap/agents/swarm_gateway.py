@@ -40,7 +40,9 @@ def make_gateway(swarm: str, documents: dict) -> Any:  # noqa: ANN401
     from axor_wrap.agents.swarm_run import federation_key
 
     body = _spec_body(documents)
-    spec = sw.parse_spec(body, int((documents.get("spec") or {}).get("seq") or 0))
+    # the signed body carries the document's own keys beside the spec's
+    spec = sw.parse_spec({k: v for k, v in body.items() if k in sw._SPEC_KEYS},
+                         int((documents.get("spec") or {}).get("seq") or body.get("seq") or 0))
     if isinstance(spec, sw.Refusal):
         raise ValueError(f"the swarm's spec does not hold: {spec.reason}")
     if spec.swarm != swarm:

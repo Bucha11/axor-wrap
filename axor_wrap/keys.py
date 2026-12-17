@@ -147,6 +147,66 @@ def sign_ceiling(keys: dict, ceiling: dict, seq: int, *, now: int | None = None)
     return {"doc": _sign(keys, body, "admin"), "chain": [keys["certs"]["admin"]]}
 
 
+# ── programs (PG3, PG11) ─────────────────────────────────────────────────────
+
+def swarm_chain(keys: dict, swarm: str, pubkey: str, *, now: int | None = None) -> list:
+    """The chain that makes ``pubkey`` (the swarm's federation key) this
+    operator's swarm: a ``service: swarm`` certificate from the operator."""
+    from axor_core.federation import org as fo
+
+    now = int(time.time()) if now is None else now
+    cert = fo.sign(fo.cert_body(
+        keys["org"], f"swarm-{swarm}-{now}", swarm, pubkey, "service",
+        issuer_id=keys["operator"], issuer_serial=keys["certs"]["operator"]["body"]["serial"],
+        not_before=now - 60, not_after=now + 30 * DAY, service_kind="swarm"),
+        keys["sk"]["operator"])
+    return [keys["certs"]["admin"], keys["certs"]["operator"], cert]
+
+
+def program_owner(keys: dict, program: str, *, now: int | None = None) -> dict:
+    """This operator becomes ``program``'s owner: a key of its own and a
+    ``program_owner`` certificate from the org admin, constrained to the
+    program. Kept with the keys; made once."""
+    from axor_core.federation import org as fo
+
+    held = keys.get("programs", {}).get(program)
+    if held:
+        return held
+    if "admin" not in keys.get("sk", {}):
+        raise SystemExit("only the org's admin issues a program-owner certificate")
+    now = int(time.time()) if now is None else now
+    sk, pk = fo.new_key()
+    cert = fo.sign(fo.cert_body(
+        keys["org"], f"po-{program}", keys["operator"], pk, "program_owner",
+        issuer_id=keys["operator"], issuer_serial=keys["certs"]["admin"]["body"]["serial"],
+        not_before=now - 60, not_after=now + YEAR, constraints={"program": program}),
+        keys["sk"]["admin"])
+    held = {"sk": sk, "cert": cert}
+    keys.setdefault("programs", {})[program] = held
+    _save(keys)
+    return held
+
+
+def sign_program(keys: dict, body: dict, seq: int, *, now: int | None = None) -> dict:
+    """``{doc, chain}``: the program (PG1) as its owner signs it."""
+    program = str((body.get("program") or {}).get("id") or "")
+    if not program:
+        raise SystemExit("a program names its id (program.id)")
+    owner = program_owner(keys, program, now=now)
+    now = int(time.time()) if now is None else now
+    body = {**body, "kind": "program", "org": keys["org"], "doc_id": f"program/{program}",
+            "seq": seq, "issued_at": now, "not_after": now + YEAR,
+            "namespace": f"program/{program}", "scope": {"program": program}}
+    return {"doc": _sign_with(body, owner["sk"]),
+            "chain": [keys["certs"]["admin"], owner["cert"]]}
+
+
+def _sign_with(body: dict, sk: str) -> dict:
+    from axor_core.federation import org as fo
+
+    return fo.sign(body, sk)
+
+
 # ── in words ─────────────────────────────────────────────────────────────────
 
 def describe_ceiling(old: dict | None, new: dict) -> list[str]:

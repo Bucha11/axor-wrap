@@ -13,6 +13,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import shlex
 import sys
 from pathlib import Path
 
@@ -62,6 +63,7 @@ def main(argv: list[str] | None = None) -> int:
         "mcp-gate": _cmd_mcp_gate,
         "keys": _cmd_keys,
         "swarm": _cmd_swarm,
+        "program": _cmd_program,
     }[args.command]
     return handler(args)
 
@@ -209,6 +211,21 @@ def _build_parser() -> argparse.ArgumentParser:
     k_sign.add_argument("swarm")
     k_sign.add_argument("id")
     k_sign.add_argument("--yes", action="store_true", help="sign without asking")
+    p_prog = sub.add_parser("program", help="a program across members' swarms (you its owner)")
+    pr_sub = p_prog.add_subparsers(dest="program_command", required=True)
+    pr_sign = pr_sub.add_parser("sign", help="sign the program (JSON) and post it to the plane")
+    pr_sign.add_argument("file", type=Path)
+    pr_sign.add_argument("--seq", type=int, required=True)
+    pr_gw = pr_sub.add_parser("gateway", help="the program's gateway: members join, legs go "
+                                              "to them, the program gate trains their heads")
+    pr_gw.add_argument("program")
+    pr_gw.add_argument("--listen", default="127.0.0.1:8480", metavar="HOST:PORT")
+    pr_gw.add_argument("--checkout", type=Path, required=True,
+                       help="a clone holding the integration branch program/<id>")
+    pr_gw.add_argument("--check", required=True,
+                       help='the gate command run in the merged tree, e.g. "pytest -q"')
+    pr_gw.add_argument("--remote", action="append", default=[], metavar="MEMBER=URL",
+                       help="where the gate fetches a member's heads by sha (repeat)")
     p_swarm = sub.add_parser("swarm", help="run a swarm on your own machines: its signer, or "
                                            "this machine as one of its hosts")
     s_sub = p_swarm.add_subparsers(dest="swarm_command", required=True)
@@ -239,6 +256,14 @@ def _build_parser() -> argparse.ArgumentParser:
     s_ask.add_argument("--from-lane", required=True,
                        help="our lane it is sent from (one the spec lets send to the peer)")
     s_ask.add_argument("--wait", type=float, default=3600.0, help="seconds to wait for the result")
+    s_join = s_sub.add_parser("join", help="join a program with this swarm (its gateway must "
+                                           "be up at --endpoint)")
+    s_join.add_argument("swarm")
+    s_join.add_argument("--program-url", required=True, help="the program gateway's URL")
+    s_join.add_argument("--endpoint", required=True,
+                        help="where the program reaches this swarm's gateway")
+    s_join.add_argument("--keep", action="store_true",
+                        help="present the card again every 12 hours (it lasts a day)")
     s_host = s_sub.add_parser("host", help="run the swarm's agents on this machine")
     s_host.add_argument("swarm")
     s_host.add_argument("--name", required=True, help="this machine's name in the swarm")
@@ -300,6 +325,31 @@ def _cmd_swarm(args: argparse.Namespace) -> int:
             return 2
         sg.run_gateway(service)
         return 0
+    if args.swarm_command == "join":
+        import time
+
+        from axor_wrap.agents import program_run
+
+        while True:
+            try:
+                request = program_run.join_request(
+                    keys.load(), args.swarm,
+                    call("GET", f"/v1/swarms/{args.swarm}/documents", None),
+                    endpoint=args.endpoint)
+            except ValueError as exc:
+                print(f"error: {exc}", file=sys.stderr)
+                return 2
+            code, body = program_run.post_join(args.program_url, request)
+            if code != 200:
+                print("refused:\n  " + "\n  ".join(body.get("refused") or [str(body)]),
+                      file=sys.stderr)
+                if not args.keep:
+                    return 1
+            else:
+                print(f"joined as {body['member']} with swarm {body['swarm']}")
+            if not args.keep:
+                return 0
+            time.sleep(12 * 3600)
     if args.swarm_command == "signer":
         hosts = {}
         for h in args.host:
@@ -338,6 +388,55 @@ def _cmd_swarm(args: argparse.Namespace) -> int:
                                inbox=inbox_for(args.swarm), workdir=args.workdir)
     print(f"host {args.name} in pool {args.pool}: up to {args.slots} agents of swarm {args.swarm}")
     swarm_run.run_host(host)
+    return 0
+
+
+def _cmd_program(args: argparse.Namespace) -> int:
+    import logging
+
+    from axor_wrap import keys
+    from axor_wrap.agents import program_run
+
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s")
+    k = keys.load()
+    if args.program_command == "sign":
+        try:
+            body = json.loads(args.file.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            print(f"error: {args.file}: {exc}", file=sys.stderr)
+            return 2
+        try:
+            signed = program_run.sign_and_keep(k, body, args.seq)
+        except ValueError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
+        program = signed["doc"]["body"]["program"]["id"]
+        keys._plane()("POST", f"/v1/programs/{program}", signed)
+        print(f"program {program} version {args.seq} signed and posted")
+        return 0
+    from axor_wrap.agents.program_gate import ProgramGateRunner, command_check
+
+    try:
+        pgw = program_run.gateway_for(k, args.program)
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    bad = [r for r in args.remote if "=" not in r]
+    if bad:
+        print(f"error: --remote {bad[0]!r} is MEMBER=URL", file=sys.stderr)
+        return 2
+    remotes = dict(r.split("=", 1) for r in args.remote)
+    host, _, port = args.listen.rpartition(":")
+    gate = ProgramGateRunner(pgw.program, args.checkout,
+                             command_check(shlex.split(args.check)), holder=pgw.holder,
+                             admitted=lambda m: pgw.members[m].spec_digest
+                             if m in pgw.members else None)
+    service = program_run.ProgramService(pgw, host=host or "127.0.0.1", port=int(port),
+                                         gate=gate, remotes=remotes)
+    call = keys._plane()
+    program_run.run_program(
+        service, post=lambda report: call("POST", f"/v1/programs/{args.program}/report",
+                                          report))
     return 0
 
 
