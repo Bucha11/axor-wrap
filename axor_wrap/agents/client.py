@@ -131,7 +131,10 @@ def issue_node(root: str, node_id: str, env: dict) -> None:
         # from the runner — never from the hook's environment (plan B1)
         said = _request(socket_path(root), {"op": "register", "node_id": node_id,
                                             "token": token, "role": env.get("AXOR_ROLE", ""),
-                                            "board": env.get("AXOR_BOARD", "{}")}, 5.0)
+                                            "board": env.get("AXOR_BOARD", "{}"),
+                                            # the runner's word (a peer's task), not the hook's
+                                            **({"task_from": env["AXOR_TASK_FROM"]}
+                                               if env.get("AXOR_TASK_FROM") else {})}, 5.0)
     except (OSError, ValueError):
         return      # no sidecar yet: the run's first event tells it
     if said.get("ok") is False:

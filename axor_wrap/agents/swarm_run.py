@@ -189,6 +189,7 @@ class _Agent:
     until: float
     proc: Any
     labels: dict = field(default_factory=dict)
+    peer_task: str = ""          # the inbox key of a peer's task it works on (F2)
 
 
 class SwarmHost:
@@ -200,8 +201,13 @@ class SwarmHost:
     def __init__(self, trust: Any, swarm: str, name: str, pool: str, slots: int,  # noqa: ANN401
                  call: Callable, start: Callable[[dict], Any],
                  clock: Callable[[], float] = time.time,
-                 cursor_path: Path | None = None) -> None:
+                 cursor_path: Path | None = None, inbox: Any = None,  # noqa: ANN401
+                 workdir: Path | None = None) -> None:
         self.trust, self.swarm, self.name, self.pool, self.slots = trust, swarm, name, pool, slots
+        # peers' tasks the gateway here took into this swarm's lanes (F2)
+        self.inbox, self.workdir = inbox, workdir
+        if inbox is not None:
+            inbox.release_taken()     # what a host before this one left half done
         self.call, self.start, self.clock = call, start, clock
         self.cursor_path = cursor_path
         self.cursor = 0
@@ -251,6 +257,8 @@ class SwarmHost:
         if a is not None:
             log.info("stopping %s (attempt %d): %s", slot, a.attempt, why)
             self._end(a.proc)
+            if a.peer_task and self.inbox is not None:
+                self.inbox.release(a.peer_task)     # another slot may take it
 
     def _end(self, proc: Any) -> None:  # noqa: ANN401
         """The whole group, whatever its leader did: SIGTERM now, SIGKILL soon."""
@@ -313,12 +321,25 @@ class SwarmHost:
                        "AXOR_ATTEMPT": str(attempt),
                        "AXOR_FOCUS": self.focus.get(str(body.get("lane")), ""),
                        **{v: str(labels[k]) for k, v in _LABEL_ENV.items() if labels.get(k)}}
+                peer = self.inbox.take(env["AXOR_LANE"], slot) if self.inbox is not None else None
+                if peer is not None:
+                    # a peer's task: its text is the focus, and it is from outside
+                    env.update({"AXOR_FOCUS": peer[1]["text"],
+                                "AXOR_TASK_FROM": f"peer:{peer[1]['peer']}"})
                 try:
+                    until = float(body["not_after"])
                     proc = self.start(env)
                 except CannotRun as exc:
                     log.warning("not starting %s: %s", slot, exc)
+                    if peer is not None:
+                        self.inbox.release(peer[0])
                     continue
-                self.agents[slot] = _Agent(attempt, float(body["not_after"]), proc, labels)
+                except BaseException:
+                    if peer is not None:
+                        self.inbox.release(peer[0])
+                    raise
+                self.agents[slot] = _Agent(attempt, until, proc, labels,
+                                           peer[0] if peer is not None else "")
                 self._save()
                 log.info("started %s (attempt %s)", slot, attempt)
             elif body["kind"] == "lease_order":
@@ -327,11 +348,15 @@ class SwarmHost:
                     a.until = max(a.until, float(body.get("until", 0)))
         now = self.clock()
         for slot, a in list(self.agents.items()):
-            if now > a.until:
+            if a.proc.poll() is None and now > a.until:
                 self._stop(slot, "its lease lapsed")
             elif a.proc.poll() is not None:
                 log.info("%s exited (%s)", slot, a.proc.poll())
                 self.agents.pop(slot)
+                if a.peer_task and self.inbox is not None:
+                    from axor_wrap.agents.swarm_gateway import checkout_result
+                    self.inbox.finish(a.peer_task, checkout_result(
+                        self.workdir or Path.cwd(), a.proc.poll()))
                 self._end(a.proc)              # what it started goes with it
         self.reap()
         self._save()
@@ -428,7 +453,7 @@ def _agent_main(workdir: str) -> int:
                                     timeout=float(10**7))])
     run = asyncio.run(run_tree(spec, workdir))
     print(json.dumps(run.report, ensure_ascii=False))
-    return 0
+    return 0 if run.report.get("status") == "done" else 1
 
 
 def run_host(host: SwarmHost) -> None:

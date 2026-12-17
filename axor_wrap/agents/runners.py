@@ -101,7 +101,7 @@ def _claude_hooks() -> str:
     """The axor hooks as a ``--settings`` JSON string, so a node is governed
     whether or not the workspace has them installed. On a swarm host
     (``AXOR_SANDBOX=1``, plan K1/H3) also Claude Code's own sandbox, strict,
-    and no tool may read the sign-in's folder."""
+    and no tool may read the sign-in's folder, nor axor's (the swarm's keys)."""
     command = hook_command("claude-code")
     hooks: dict = {}
     for event in events_for("claude-code"):
@@ -116,10 +116,11 @@ def _claude_hooks() -> str:
         rule = "/" + folder if folder.startswith("/") else folder
         settings["sandbox"] = {"enabled": True, "autoAllowBashIfSandboxed": True,
                                "allowUnsandboxedCommands": False, "failIfUnavailable": True,
-                               "filesystem": {"denyRead": [folder]},
+                               "filesystem": {"denyRead": [folder, "~/.axor"]},
                                # the forge, so a lane can push and open its PRs
                                "network": {"allowedDomains": ["github.com", "api.github.com"]}}
-        settings["permissions"] = {"deny": [f"Read({rule}/**)", f"Edit({rule}/**)"]}
+        settings["permissions"] = {"deny": [f"{verb}({r}/**)" for r in (rule, "~/.axor")
+                                            for verb in ("Read", "Edit")]}
     return json.dumps(settings)
 
 

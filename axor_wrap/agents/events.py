@@ -92,6 +92,9 @@ class HookEvent:
     # it — named in AXOR_ISSUED): the sidecar reports the job's sessions with
     # it, not with the machine's. Never printed (repr) and never shipped.
     job_key: str = field(default="", repr=False)
+    # the run's task came from outside (AXOR_TASK_FROM, a peer swarm's): it
+    # can only make the prompt less trusted, never more
+    task_from: str = ""
 
     def to_wire(self) -> dict:
         return dict(self.__dict__)
@@ -147,6 +150,7 @@ def parse_event(agent: str, raw: str | dict, env: dict | None = None) -> HookEve
         **dict(zip(("provider", "region"), _provider(env, agent) or ("", ""), strict=True)),
         runner=env.get("AXOR_RUNNER", "") not in ("", "0"),
         job_key=_job_key(env),
+        task_from=env.get("AXOR_TASK_FROM", "")[:128],
     )
 
 

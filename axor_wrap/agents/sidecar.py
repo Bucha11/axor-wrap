@@ -572,6 +572,9 @@ class Sidecar:
         self._board: Any = None
         self._board_spec_taken = False
         self.node_roles: dict[str, str] = {}
+        # a node whose task came from outside (a peer swarm's, plan F2): its
+        # prompt is that task, so it is registered untrusted, never as the user's
+        self.node_task_from: dict[str, str] = {}
         # every "allow once" taken here, (node, ask id): each is good for one
         # call, however often the plane hands it over
         self._allows_seen: set[tuple[str, int]] = set()
@@ -1138,7 +1141,7 @@ class Sidecar:
     # ── events ────────────────────────────────────────────────────────────────
 
     def register(self, node_id: str, token: str, role: str = "",
-                 board: str | None = None) -> dict:
+                 board: str | None = None, task_from: str = "") -> dict:
         """A run's token, from the process that starts it, before its agent
         runs (plan G6). A node keeps its first token, and its first role (its
         name on the board, plan B1). The first registration with this sidecar
@@ -1151,6 +1154,8 @@ class Sidecar:
             ok = secrets.compare_digest(known, token)
             if ok:
                 self.node_roles.setdefault(node_id, role[:64])
+                if task_from:
+                    self.node_task_from.setdefault(node_id, task_from[:128])
                 if board is not None:
                     self._board_limits(board)
         return {"ok": ok}
@@ -2377,12 +2382,19 @@ class Sidecar:
             # Claude Code's own turn (a background task finished): not the
             # developer's words — no request, no trusted destination, no name
             return {"allow": True}
-        if event.prompt and share_conversation():
+        outside = bool(self.node_task_from.get(session.node_id) or event.task_from)
+        if event.prompt and share_conversation() and not outside:
             # the developer's request opens the turn — in the pair feed too
             session.recorder.last_request = event.prompt
             self._ship(session, [{"kind": "intent", "payload": {
                 "role": "developer", "text": event.prompt[:_SAID_MAX]}}])
-        if event.prompt:
+        if event.prompt and outside:
+            # a task from outside (a peer swarm's): a suggestion, not the user's words
+            from axor_core.contracts.taint import TaintSource
+            from axor_core.taint.causal_root import CausalRoot
+            session.taint.register_value(event.prompt, CausalRoot(
+                sources=frozenset({TaintSource.UNKNOWN_EXTERNAL})))
+        elif event.prompt:
             # the user's own words: a destination they named is not tainted
             session.governor.register_task(event.prompt)
             link = session.link
@@ -2816,7 +2828,8 @@ async def serve(root: str, path: str, *, idle: float | None = None) -> None:
                 answer = sidecar.register(str(message.get("node_id", "")),
                                           str(message.get("token", "")),
                                           str(message.get("role") or ""),
-                                          board if isinstance(board, str) else None)
+                                          board if isinstance(board, str) else None,
+                                          str(message.get("task_from") or ""))
             elif message.get("op") == "pair_call":
                 answer = await asyncio.to_thread(
                     sidecar.pair_call, str(message.get("tool", "")),

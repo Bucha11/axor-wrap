@@ -225,6 +225,20 @@ def _build_parser() -> argparse.ArgumentParser:
                                            "swarms (they declare its public_key in peers)")
     s_card.add_argument("swarm")
     s_card.add_argument("--endpoint", default="", help="where peers reach this swarm's gateway")
+    s_gw = s_sub.add_parser("gateway", help="the swarm's gateway: take peer swarms' tasks "
+                                            "into its entry lanes (agents here work on them)")
+    s_gw.add_argument("swarm")
+    s_gw.add_argument("--listen", default="127.0.0.1:8470", metavar="HOST:PORT")
+    s_gw.add_argument("--endpoint", default="", help="the URL peers reach it at (in the card)")
+    s_ask = s_sub.add_parser("ask", help="send a task to a peer swarm and wait for its result")
+    s_ask.add_argument("swarm")
+    s_ask.add_argument("text")
+    s_ask.add_argument("--peer", required=True, help="the peer swarm, as the spec's peers names it")
+    s_ask.add_argument("--url", required=True, help="the peer's gateway")
+    s_ask.add_argument("--lane", required=True, help="the peer's entry lane")
+    s_ask.add_argument("--from-lane", required=True,
+                       help="our lane it is sent from (one the spec lets send to the peer)")
+    s_ask.add_argument("--wait", type=float, default=3600.0, help="seconds to wait for the result")
     s_host = s_sub.add_parser("host", help="run the swarm's agents on this machine")
     s_host.add_argument("swarm")
     s_host.add_argument("--name", required=True, help="this machine's name in the swarm")
@@ -263,6 +277,29 @@ def _cmd_swarm(args: argparse.Namespace) -> int:
             print(f"error: {exc}", file=sys.stderr)
             return 2
         return 0
+    if args.swarm_command in ("gateway", "ask"):
+        from axor_core.federation.peer_http import PeerRefused
+
+        from axor_wrap.agents import swarm_gateway as sg
+
+        docs = call("GET", f"/v1/swarms/{args.swarm}/documents", None)
+        try:
+            gateway = sg.make_gateway(args.swarm, docs)
+            if args.swarm_command == "ask":
+                print(json.dumps(sg.ask(gateway, args.peer, args.url, from_lane=args.from_lane,
+                                        lane=args.lane, text=args.text, wait_s=args.wait),
+                                 indent=2))
+                return 0
+            host, _, port = args.listen.rpartition(":")
+            service = sg.GatewayService(
+                gateway, sg.inbox_for(args.swarm), host=host or "127.0.0.1", port=int(port),
+                # signed afresh for each peer that asks: a card lasts a day
+                card=lambda: swarm_run.swarm_card(args.swarm, docs, endpoint=args.endpoint))
+        except (ValueError, PeerRefused) as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
+        sg.run_gateway(service)
+        return 0
     if args.swarm_command == "signer":
         hosts = {}
         for h in args.host:
@@ -281,6 +318,7 @@ def _cmd_swarm(args: argparse.Namespace) -> int:
             pass
         return 0
     from axor_wrap.agents.signed import OrgTrust, org_root
+    from axor_wrap.agents.swarm_gateway import inbox_for
 
     pinned = org_root()
     if not pinned:
@@ -296,7 +334,8 @@ def _cmd_swarm(args: argparse.Namespace) -> int:
              else swarm_run.variant_agent(runtimes, args.workdir))
     host = swarm_run.SwarmHost(OrgTrust(pinned), args.swarm, args.name, args.pool, args.slots,
                                call, start,
-                               cursor_path=swarm_run.state_dir(args.swarm) / f"host-{args.name}.json")
+                               cursor_path=swarm_run.state_dir(args.swarm) / f"host-{args.name}.json",
+                               inbox=inbox_for(args.swarm), workdir=args.workdir)
     print(f"host {args.name} in pool {args.pool}: up to {args.slots} agents of swarm {args.swarm}")
     swarm_run.run_host(host)
     return 0

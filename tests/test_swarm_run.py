@@ -221,7 +221,8 @@ def test_k1_a_swarm_agent_s_claude_runs_sandboxed_and_cannot_read_its_sign_in(mo
     assert settings["sandbox"]["enabled"] and not settings["sandbox"]["allowUnsandboxedCommands"]
     assert settings["sandbox"]["failIfUnavailable"]
     assert "Read(~/.claude/**)" in settings["permissions"]["deny"]
-    assert settings["sandbox"]["filesystem"]["denyRead"] == ["~/.claude"]
+    assert settings["sandbox"]["filesystem"]["denyRead"] == ["~/.claude", "~/.axor"]
+    assert {"Read(~/.axor/**)", "Edit(~/.axor/**)"} <= set(settings["permissions"]["deny"])
     assert settings["hooks"]["PreToolUse"]
 
 
@@ -234,7 +235,7 @@ def test_k1_an_absolute_config_folder_is_denied_as_absolute(monkeypatch):
     monkeypatch.setenv("CLAUDE_CONFIG_DIR", "/srv/seat")
     settings = json.loads(_claude_hooks())
     assert "Read(//srv/seat/**)" in settings["permissions"]["deny"]
-    assert settings["sandbox"]["filesystem"]["denyRead"] == ["/srv/seat"]
+    assert settings["sandbox"]["filesystem"]["denyRead"] == ["/srv/seat", "~/.axor"]
 
 
 def test_o2_the_org_ceiling_caps_the_swarm_on_the_signer(world, tmp_path):
