@@ -66,6 +66,7 @@ def test_pg11_a_colleague_joins_takes_a_workstream_and_its_head_trains_in(tmp_pa
 
     body = copy.deepcopy(PROGRAM)
     body["members"]["bob"]["caps"] = {"max_replicas_total": 2}
+    body["ceiling"] = {"cross_member_review": False}      # one member: nobody else reviews
     signed = pr.sign_and_keep(ada, body, 1)
     gateway_key = signed["doc"]["body"]["program"]["gateway"]["key"]
     pgw = pr.gateway_for(ada, "auth")
@@ -175,3 +176,75 @@ def test_pg7_the_owner_s_stop_ends_running_program_work(world, tmp_path, monkeyp
     host.step()
     assert "answers/default/0" not in host.agents
     assert host.inbox.take("answers", "x") is not None         # back for later
+
+
+def test_pg6_bob_s_head_waits_for_ada_s_review_across_a_restart(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    ada = kk.init("acme", "ada")
+    bob = _colleague(ada, "bob")
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _git(repo, "init", "-q", "-b", "main")
+    (repo / "check.py").write_text(CHECK)
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", "base")
+    _git(repo, "branch", "program/auth")
+    signed = pr.sign_and_keep(ada, copy.deepcopy(PROGRAM), 1)
+    gateway_key = signed["doc"]["body"]["program"]["gateway"]["key"]
+
+    def service():
+        pgw = pr.gateway_for(ada, "auth")
+        gate = ProgramGateRunner(pgw.program, repo, command_check([sys.executable, "check.py"]),
+                                 holder=pgw.holder,
+                                 admitted=lambda m: pgw.members[m].spec_digest
+                                 if m in pgw.members else None)
+        s = pr.ProgramService(pgw, gate=gate)
+        s.state_path = tmp_path / "program-state.json"
+        return s
+
+    gws = {}
+    for who, keys in (("ada", ada), ("bob", bob)):
+        docs = _member_docs(keys, f"{who}-swarm", gateway_key)
+        gws[who] = sg.GatewayService(sg.make_gateway(f"{who}-swarm", docs),
+                                     sg.inbox_for(f"{who}-swarm"), host="127.0.0.1", port=0)
+        gws[who].server.start()
+        gws[who].docs = docs
+    first = service()
+    first.start()
+    try:
+        for who, keys in (("ada", ada), ("bob", bob)):
+            code, got = pr.post_join(first.url, pr.join_request(
+                keys, f"{who}-swarm", gws[who].docs, endpoint=gws[who].server.url))
+            assert code == 200, got
+        first.step()
+        assert {ws: leg.member for ws, leg in first.pgw.legs.items()} == \
+            {"api": "ada", "ui": "bob"}
+    finally:
+        first.stop()
+
+    again = service()                                  # the owner's laptop restarted
+    assert again.load() == []
+    again.start()
+    try:
+        bob_inbox = sg.inbox_for("bob-swarm")
+        taken = bob_inbox.take("work", "w/0")
+        sha = _commit(repo, "bob-ui", {"web/b.ts": "x"})
+        bob_inbox.finish(taken[0], {"digest": f"git:{sha}", "claim": "pass", "exit": 0})
+        gws["bob"].step()
+        again.step()                                   # bob's head waits: ada is asked
+        assert "ui" in again.pending and "ui" not in again.merged
+        again.step()
+        ada_inbox = sg.inbox_for("ada-swarm")
+        review = next(t for t in iter(lambda: ada_inbox.take("work", "w/1"), None)
+                      if '"review"' in t[1]["text"])
+        assert json.loads(review[1]["text"])["review"]["author"] == "bob"
+        ada_inbox.finish(review[0], {"digest": "git:x", "claim": "pass", "exit": 0})
+        gws["ada"].step()
+        again.step()
+        assert again.merged["ui"] == again.gate.head()
+        assert again.report()["reviews"] == [{"author": "bob", "reviewer": "ada"}]
+        assert again.report()["reached"] == {"ui": again.gate.head()}
+    finally:
+        again.stop()
+        for g in gws.values():
+            g.server.stop()

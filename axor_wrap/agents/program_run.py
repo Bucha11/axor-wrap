@@ -35,6 +35,10 @@ class ProgramService:
         self.merged: dict[str, str] = {}             # workstream -> integration head
         self.refused: dict[str, list[str]] = {}      # workstream -> why its head did not go in
         self.cases: list[dict] = []
+        self.reached: dict[str, str] = {}            # gate -> the head it last passed at
+        self.reviews: list[dict] = []                # who reviewed whom (PG6)
+        self.pending: dict[str, dict] = {}           # workstream -> its head waiting for review
+        self.state_path: Any = None                  # kept across a restart, when set
         self._lock = threading.Lock()
         service = self
 
@@ -101,7 +105,8 @@ class ProgramService:
                 return 409, {"refused": list(got.reasons)}
             self.endpoints[got.member] = endpoint
             log.info("%s joined with swarm %s", got.member, got.swarm)
-            return 200, {"member": got.member, "swarm": got.swarm, "spec_digest": got.spec_digest}
+        self.save()
+        return 200, {"member": got.member, "swarm": got.swarm, "spec_digest": got.spec_digest}
 
     # ── legs ─────────────────────────────────────────────────────────────────
 
@@ -138,8 +143,8 @@ class ProgramService:
                         log.info("%s to %s (attempt %d)", ws, got.member, got.attempt)
             self.pgw.expire(now=now, submit=self._submit)
             for leg in list(self.pgw.legs.values()):
-                if leg.status != LIVE:
-                    continue
+                if leg.status != LIVE or leg.member not in self.pgw.members:
+                    continue                 # not in (yet): its lease decides
                 swarm = self.pgw.members[leg.member].swarm
                 try:
                     got = self._client(swarm).result(leg.task)
@@ -150,12 +155,98 @@ class ProgramService:
                     self.pgw.renew(leg.workstream, leg.task, now=now)   # it answered
                     continue
                 if self.pgw.finished(leg.workstream, leg.task):
-                    done.append((leg, got[0]))
+                    if self._needs_review():
+                        self.pending[leg.workstream] = {"result": got[0], "reviewer": None,
+                                                        "task": None}
+                    else:
+                        done.append((leg, got[0], ()))
+            back = self._reviews(done)
         # the gate's checks run outside the lock: a join does not wait on them
-        for leg, result in done:
-            why = self._train(leg, result)
+        for leg, result, reviewed_by in done:
+            why = self._train(leg, result, reviewed_by)
             if why:
-                self._back(leg, why)
+                back.append((leg, why))
+        for leg, why in back:
+            self._back(leg, why)
+        self.save()
+
+    # ── PG6: a head is reviewed by another member (another family first) ────
+
+    def _needs_review(self) -> bool:
+        c = self.pgw.program.ceiling
+        return bool(c.cross_member_review or c.cross_family_review)
+
+    def _family(self, member: str) -> str:
+        try:
+            variants = self.pgw.requests[member]["spec"]["doc"]["body"].get("variants") or {}
+        except (KeyError, TypeError, AttributeError):
+            return ""
+        runtimes = sorted({str(v.get("runtime", "")) for v in variants.values()
+                           if isinstance(v, dict)} - {""})
+        return runtimes[0] if runtimes else ""
+
+    def _reviews(self, done: list) -> list:
+        """Ask for each waiting head's review, and take the answers: an
+        approval sends the head to the train, changes asked send the
+        workstream back to its member. Under the lock."""
+        from axor_core.federation.peer_http import PeerRefused
+        from axor_core.federation.program_gateway import PROGRAM_LANE
+        from axor_core.kernel import program_control as pc
+        from axor_core.taint.causal_root import CausalRoot
+
+        back = []
+        for ws, pend in list(self.pending.items()):
+            leg = self.pgw.legs.get(ws)
+            if leg is None or leg.status != "done":
+                self.pending.pop(ws)
+                continue
+            if leg.member not in self.pgw.members:
+                self.pending.pop(ws)         # its author left: unmerged work stays unmerged
+                self.refused[ws] = [f"{leg.member} left before its head was reviewed"]
+                continue
+            sha = str(pend["result"].get("digest", "")) if isinstance(pend["result"], dict) \
+                else ""
+            if pend["reviewer"] not in self.pgw.members:
+                pend["reviewer"], pend["task"] = None, None
+            if pend["task"] is None:
+                live = [pc.Slot(m, a.swarm, self._family(m)) for m, a in self.pgw.members.items()]
+                author = pc.Slot(leg.member, self.pgw.members[leg.member].swarm
+                                 if leg.member in self.pgw.members else "", self._family(leg.member))
+                who = pc.pick_reviewer(self.pgw.program, author, live, sha or ws)
+                if who is None:
+                    log.info("%s waits for a reviewer the program allows", ws)
+                    continue
+                lanes = self.pgw.gateway.entry_lanes(who.slot)
+                text = json.dumps({"program": self.pgw.program.id, "member": who.member,
+                                   "review": {"workstream": ws, "author": leg.member,
+                                              "head": sha}}, sort_keys=True)
+                try:
+                    task = self._client(who.slot).submit(PROGRAM_LANE, lanes[0], text,
+                                                         CausalRoot.constant())
+                except (PeerRefused, OSError, ValueError, IndexError) as exc:
+                    log.warning("review of %s by %s: %s", ws, who.member, exc)
+                    continue
+                pend.update(reviewer=who.member, task=task)
+                continue
+            try:
+                got = self._client(self.pgw.members[pend["reviewer"]].swarm).result(pend["task"])
+            except (PeerRefused, OSError, ValueError) as exc:
+                log.warning("review of %s: %s", ws, exc)
+                continue
+            if got is None:
+                continue
+            self.pending.pop(ws)
+            approved = isinstance(got[0], dict) and got[0].get("claim") == "pass"
+            self.reviews.append({"author": leg.member, "reviewer": pend["reviewer"],
+                                 "workstream": ws, "head": sha,
+                                 "verdict": "approve" if approved else "changes"})
+            del self.reviews[:-2000]
+            if approved:
+                reviewer = self.pgw.program.members[pend["reviewer"]]
+                done.append((leg, pend["result"], tuple(reviewer.workstreams)))
+            else:
+                back.append((leg, [f"{pend['reviewer']} asked for changes in review"]))
+        return back
 
     def _back(self, leg: Any, why: list[str]) -> None:  # noqa: ANN401
         """A head that did not go in goes back to its member, as its next attempt."""
@@ -169,7 +260,7 @@ class ProgramService:
             except (PeerRefused, OSError, ValueError) as exc:
                 log.warning("%s could not go back to %s: %s", leg.workstream, leg.member, exc)
 
-    def _train(self, leg: Any, result: Any) -> list[str]:  # noqa: ANN401
+    def _train(self, leg: Any, result: Any, reviewed_by: tuple = ()) -> list[str]:  # noqa: ANN401
         """Train the leg's head; why it did not go in (empty: it went in)."""
         import subprocess
 
@@ -178,11 +269,13 @@ class ProgramService:
         digest = str(result.get("digest", "")) if isinstance(result, dict) else ""
         if self.gate is None:
             return []
+        if leg.member not in self.pgw.members:
+            return [f"{leg.member} left"]
         if not digest.startswith("git:"):
             return ["the result names no head (git:<sha>)"]
         admitted = self.pgw.members[leg.member]
         c = Candidate(leg.member, leg.workstream, digest[4:],
-                      fetch=self.remotes.get(leg.member, ""),
+                      fetch=self.remotes.get(leg.member, ""), reviewed_by=reviewed_by,
                       spawn_digests=(admitted.spec_digest,),
                       claimed=tuple(self.pgw.program.workstreams[leg.workstream].gates)
                       if result.get("claim") == "pass" else ())
@@ -194,6 +287,8 @@ class ProgramService:
         if out.merged:
             self.merged[leg.workstream] = out.head
             self.refused.pop(leg.workstream, None)
+            for gate in self.pgw.program.workstreams[leg.workstream].gates:
+                self.reached[gate] = out.head
             return []
         return out.reasons or ["the gate refused it"]
 
@@ -221,7 +316,51 @@ class ProgramService:
             except Exception:  # noqa: BLE001 - no integration branch yet
                 head = ""
         return {"integration_head": head, "legs": legs, "members": members,
-                "reached": {}, "reviews": []}
+                "reached": dict(self.reached),
+                "reviews": [{"author": r["author"], "reviewer": r["reviewer"]}
+                            for r in self.reviews]}
+
+    # ── a restart ────────────────────────────────────────────────────────────
+
+    def save(self) -> None:
+        if self.state_path is None:
+            return
+        from axor_wrap.agents.swarm_run import _write_private
+
+        with self._lock:
+            state = {"gateway": self.pgw.snapshot(), "endpoints": dict(self.endpoints),
+                     "merged": dict(self.merged), "refused": dict(self.refused),
+                     "reached": dict(self.reached), "reviews": list(self.reviews),
+                     "pending": {ws: {"result": p["result"], "reviewer": p["reviewer"],
+                                      "task": p["task"].as_dict() if p["task"] else None}
+                                 for ws, p in self.pending.items()}}
+            _write_private(self.state_path, state)      # one writer at a time
+
+    def load(self) -> list[str]:
+        """Take a kept state back: members whose joins no longer hold must join again."""
+        from axor_core.contracts.assignment import Assignment
+
+        try:
+            state = json.loads(self.state_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError, AttributeError):
+            return []
+        with self._lock:
+            lost = self.pgw.restore(state.get("gateway") or {}, now=int(self.clock()))
+            self.endpoints = {m: e for m, e in (state.get("endpoints") or {}).items()
+                              if m in self.pgw.members}
+            for key in ("merged", "refused", "reached"):
+                setattr(self, key, dict(state.get(key) or {}))
+            self.reviews = list(state.get("reviews") or [])
+            for ws, p in (state.get("pending") or {}).items():
+                task = Assignment(**p["task"]) if p.get("task") else None
+                if task is not None and p.get("reviewer") in self.pgw.members:
+                    self.pgw.gateway.adopt(task, self.pgw.members[p["reviewer"]].swarm)
+                else:
+                    task = None
+                self.pending[ws] = {"result": p.get("result"),
+                                    "reviewer": p.get("reviewer") if task else None,
+                                    "task": task}
+        return lost
 
     def start(self) -> None:
         threading.Thread(target=self.server.serve_forever, daemon=True).start()

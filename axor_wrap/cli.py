@@ -234,6 +234,14 @@ def _build_parser() -> argparse.ArgumentParser:
                         help="member, workstream, lane, variant, ...; none: all program work")
     pr_cmd.add_argument("--lift", action="store_true", help="take back the commands over "
                                                             "this selector")
+    pr_fin = pr_sub.add_parser("finish", help="check every gate on the integration head, "
+                                              "approve it, and open the one PR to main")
+    pr_fin.add_argument("program")
+    pr_fin.add_argument("--checkout", type=Path, required=True)
+    pr_fin.add_argument("--check", required=True, help="the gate command, as for the gateway")
+    pr_fin.add_argument("--remote", default="origin")
+    pr_fin.add_argument("--base", default="main")
+    pr_fin.add_argument("--yes", action="store_true", help="approve without asking")
     pr_gw = pr_sub.add_parser("gateway", help="the program's gateway: members join, legs go "
                                               "to them, the program gate trains their heads")
     pr_gw.add_argument("program")
@@ -463,6 +471,26 @@ def _cmd_program(args: argparse.Namespace) -> int:
         return 0
     from axor_wrap.agents.program_gate import ProgramGateRunner, command_check
 
+    if args.program_command == "finish":
+        from axor_wrap.agents import program_finish
+
+        try:
+            program = program_run.gateway_for(k, args.program).program
+        except ValueError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
+
+        def approve(head: str, stat: str) -> bool:
+            print(f"program {args.program}: every gate passed at {head}\n{stat}")
+            if args.yes:
+                return True
+            return input("approve this diff and open the PR? [y/N] ").strip().lower() == "y"
+
+        print(program_finish.finish(k, program, args.checkout,
+                                    command_check(shlex.split(args.check)), approve=approve,
+                                    remote=args.remote, base=args.base))
+        return 0
+
     try:
         pgw = program_run.gateway_for(k, args.program)
     except ValueError as exc:
@@ -482,6 +510,9 @@ def _cmd_program(args: argparse.Namespace) -> int:
                                          gate=gate, remotes=remotes)
     service.signed_program = program_run.kept_program(args.program)
     service.commands_path = program_run.commands_path(args.program)
+    service.state_path = program_run.commands_path(args.program).with_name("state.json")
+    for member in service.load():
+        print(f"{member} must join again (its join no longer holds)")
     call = keys._plane()
     program_run.run_program(
         service, post=lambda report: call("POST", f"/v1/programs/{args.program}/report",
