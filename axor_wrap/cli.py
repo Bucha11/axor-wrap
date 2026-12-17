@@ -14,7 +14,6 @@ import argparse
 import json
 import os
 import shlex
-import subprocess
 import sys
 from pathlib import Path
 
@@ -258,6 +257,19 @@ def _build_parser() -> argparse.ArgumentParser:
                        help='the gate command run in the merged tree, e.g. "pytest -q"')
     pr_gw.add_argument("--remote", action="append", default=[], metavar="MEMBER=URL",
                        help="where the gate fetches a member's heads by sha (repeat)")
+    pr_run = pr_sub.add_parser("run", help="run your program on your own swarm on this "
+                                           "machine, all in one process (what Start runs)")
+    pr_run.add_argument("program")
+    pr_run.add_argument("--swarm", required=True, help="your swarm that works on it")
+    pr_run.add_argument("--checkout", type=Path, default=Path.cwd(),
+                        help="the repository (program/<id> is made from main if missing)")
+    pr_run.add_argument("--check", required=True,
+                        help='the gate command run in the merged tree, e.g. "pytest -q"')
+    pr_run.add_argument("--slots", type=int, default=4, help="agents at once")
+    pr_run.add_argument("--agent", default="", help="run this command per task instead of "
+                                                     "the variant's CLI (tests, other tools)")
+    pr_run.add_argument("--runtimes", default="",
+                        help="the CLIs signed in here, e.g. claude-code,codex")
     p_swarm = sub.add_parser("swarm", help="run a swarm on your own machines: its signer, or "
                                            "this machine as one of its hosts")
     s_sub = p_swarm.add_subparsers(dest="swarm_command", required=True)
@@ -495,8 +507,10 @@ def _cmd_program(args: argparse.Namespace) -> int:
         keys._plane()("POST", f"/v1/programs/{program}", signed)
         print("posted to the plane")
         return 0
-    from axor_wrap.agents.program_gate import ProgramGateRunner, command_check
+    from axor_wrap.agents.program_gate import command_check
 
+    if args.program_command == "run":
+        return _program_run(args, k)
     if args.program_command == "finish":
         from axor_wrap.agents import program_finish
 
@@ -519,38 +533,49 @@ def _cmd_program(args: argparse.Namespace) -> int:
                                     remote=args.remote, base=args.base))
         return 0
 
+    host, _, port = args.listen.rpartition(":")
     try:
-        pgw = program_run.gateway_for(k, args.program)
+        service = program_run.gateway_service(
+            k, args.program, args.checkout, shlex.split(args.check), host=host or "127.0.0.1",
+            port=int(port), remotes=keys._pairs(args.remote, "--remote"))
     except ValueError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
-    remotes = keys._pairs(args.remote, "--remote")
-    host, _, port = args.listen.rpartition(":")
-    gate = ProgramGateRunner(pgw.program, args.checkout,
-                             command_check(shlex.split(args.check),
-                                           sandbox=pgw.program.ceiling.sandbox),
-                             holder=pgw.holder,
-                             admitted=lambda m: pgw.members[m].spec_digest
-                             if m in pgw.members else None)
-    try:
-        gate.head()
-    except (OSError, subprocess.SubprocessError):
-        print(f"error: {args.checkout} has no branch {pgw.program.integration_branch}: "
-              f"create it (git branch {pgw.program.integration_branch} "
-              f"origin/{pgw.program.integration_branch}, or from main) first", file=sys.stderr)
-        return 2
-    service = program_run.ProgramService(pgw, host=host or "127.0.0.1", port=int(port),
-                                         gate=gate, remotes=remotes)
-    service.signed_program = program_run.kept_program(args.program)
-    service.commands_path = program_run.commands_path(args.program)
-    service.state_path = program_run.commands_path(args.program).with_name("state.json")
-    service.use_board(service.state_path.with_name("board.json"))
     for member in service.load():
         print(f"{member} must join again (its join no longer holds)")
     call = keys._plane()
     program_run.run_program(
         service, post=lambda report: call("POST", f"/v1/programs/{args.program}/report",
                                           report))
+    return 0
+
+
+def _program_run(args: argparse.Namespace, k: dict) -> int:
+    from axor_wrap import connection
+    from axor_wrap.agents import swarm_run
+    from axor_wrap.agents.solo import Solo
+    from axor_wrap.worker import http_client
+
+    url, key = connection.plane_url(), connection.ingest_key()
+    if not url or not key:
+        print("not connected: run `axor-wrap connect <url> --key <key>` first", file=sys.stderr)
+        return 2
+    runtimes = tuple(r for r in args.runtimes.split(",") if r)
+    if bool(args.agent) == bool(runtimes) or set(runtimes) - set(swarm_run.RUNTIMES):
+        print(f"error: give either --agent or --runtimes (of {', '.join(swarm_run.RUNTIMES)})",
+              file=sys.stderr)
+        return 2
+    start = (swarm_run.shell_agent(args.agent, args.checkout) if args.agent
+             else swarm_run.variant_agent(runtimes, args.checkout))
+    try:
+        solo = Solo(k, args.program, args.swarm, call=http_client(url, key),
+                    checkout=args.checkout, check=shlex.split(args.check), start=start,
+                    slots=args.slots)
+        print(f"program {args.program} on swarm {args.swarm}: up to {args.slots} agents")
+        solo.run()
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
     return 0
 
 

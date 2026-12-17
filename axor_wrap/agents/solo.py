@@ -1,0 +1,112 @@
+"""A swarm on this machine running a program of its own, in one process.
+
+A single swarm is a program of one member (the operator): the program's
+gateway hands its workstreams to the swarm as tasks, another lane reviews
+each head, the program gate trains them into ``program/<id>``, and
+``program finish`` opens the PR. Here all of it runs together — the swarm's
+signer, its gateway, the program's gateway and the host — talking over
+loopback, the swarm joined to the program without a loop of its own. It is
+what the console's Start runs on the machine (a ``program_run`` job), and
+``axor-wrap program run``.
+"""
+from __future__ import annotations
+
+import logging
+import threading
+import time
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
+
+log = logging.getLogger(__name__)
+REJOIN_S = 600.0
+
+
+class Solo:
+    """The parts, built and joined; :meth:`run` runs them until stopped."""
+
+    def __init__(self, keys: dict, program: str, swarm: str, *, call: Callable,
+                 checkout: Path, check: list[str], start: Callable[[dict], Any],
+                 slots: int = 4, host: str = "local") -> None:
+        from axor_core.kernel import swarm as sw
+
+        from axor_wrap.agents import program_run as pr
+        from axor_wrap.agents import swarm_gateway as sg
+        from axor_wrap.agents import swarm_run
+        from axor_wrap.agents.signed import OrgTrust
+        from axor_wrap.agents.swarm_signer import HostInfo
+
+        self.keys, self.program, self.swarm, self.call = keys, program, swarm, call
+        docs = call("GET", f"/v1/swarms/{swarm}/documents", None)
+        try:
+            spec = sw.parse_signed_spec(docs["spec"]["doc"]["body"])
+        except (KeyError, TypeError):
+            spec = sw.Refusal("no spec")
+        if isinstance(spec, sw.Refusal):
+            raise ValueError(f"swarm {swarm} has no spec in force: {spec.reason}")
+        if not (spec.peers.get(f"program-{program}") or {}).get("receive_lanes"):
+            raise ValueError(f"swarm {swarm}'s spec does not take program {program}'s tasks: "
+                             f"sign it with the peer program-{program} and its lanes")
+        self.service = pr.gateway_service(keys, program, checkout, check,
+                                          branch_from="refs/heads/main")
+        self.gateway = sg.GatewayService(
+            sg.make_gateway(swarm, docs), sg.inbox_for(swarm), host="127.0.0.1", port=0,
+            card=lambda: swarm_run.swarm_card(swarm, docs, endpoint=self.gateway.server.url))
+        self.signer = swarm_run.make_signer(
+            keys, swarm, {host: HostInfo(spec.pools[0])},
+            repo=self.service.pgw.program.repo, main_sha=swarm_run.git_main(checkout))
+        self.host = swarm_run.SwarmHost(
+            OrgTrust(keys["pinned"]), swarm, host, spec.pools[0], slots, call, start,
+            cursor_path=swarm_run.state_dir(swarm) / f"host-{host}.json",
+            inbox=sg.inbox_for(swarm), workdir=checkout)
+        self.docs = docs
+
+    def join(self) -> None:
+        """The swarm joins its own program (again after a restart: idempotent)."""
+        from axor_wrap.agents import program_run as pr
+
+        code, got = self.service.join(pr.join_request(
+            self.keys, self.swarm, self.docs, endpoint=self.gateway.server.url))
+        if code != 200:
+            raise ValueError("the swarm could not join its program: "
+                             + "; ".join(got.get("refused") or [str(got)]))
+
+    def _keep(self, stop: threading.Event) -> None:
+        from axor_wrap.agents import program_run as pr
+
+        while not stop.wait(60.0):
+            try:
+                pr.pull_commands(self.keys, self.swarm, self.service.url)
+            except Exception:  # noqa: BLE001 - the swarm stays in
+                log.exception("the program's commands")
+            if time.time() - self._joined >= REJOIN_S:
+                try:
+                    self.join()
+                    self._joined = time.time()
+                except Exception:  # noqa: BLE001
+                    log.exception("joining again")
+
+    def run(self) -> None:
+        from axor_wrap.agents import program_run as pr
+        from axor_wrap.agents import swarm_gateway as sg
+        from axor_wrap.agents import swarm_run
+
+        for member in self.service.load():
+            log.info("%s joins again", member)
+        stop = threading.Event()
+        threads = [
+            lambda: swarm_run.run_signer(self.signer, self.call),
+            lambda: sg.run_gateway(self.gateway),
+            lambda: pr.run_program(self.service, post=lambda report: self.call(
+                "POST", f"/v1/programs/{self.program}/report", report)),
+        ]
+        for target in threads:
+            threading.Thread(target=target, daemon=True).start()
+        self.join()
+        self._joined = time.time()
+        threading.Thread(target=self._keep, args=(stop,), daemon=True).start()
+        log.info("program %s runs on swarm %s", self.program, self.swarm)
+        try:
+            swarm_run.run_host(self.host)          # until stopped (SIGTERM, Ctrl-C)
+        finally:
+            stop.set()

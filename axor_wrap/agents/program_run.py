@@ -17,6 +17,7 @@ import threading
 import time
 from collections.abc import Callable
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from typing import Any
 
 log = logging.getLogger(__name__)
@@ -468,6 +469,40 @@ class ProgramService:
     def stop(self) -> None:
         self.server.shutdown()
         self.server.server_close()
+
+
+def gateway_service(keys: dict, program: str, checkout: Path, check: list[str], *,
+                    host: str = "127.0.0.1", port: int = 0, remotes: dict | None = None,
+                    branch_from: str = "") -> ProgramService:
+    """This machine's gateway for a program it signed: its gate on
+    ``checkout`` running ``check`` (sandboxed as the program says), its kept
+    state and board. The integration branch must be there, or is made from
+    ``branch_from`` when given."""
+    import subprocess
+
+    from axor_wrap.agents.program_gate import ProgramGateRunner, command_check
+
+    pgw = gateway_for(keys, program)
+    branch = pgw.program.integration_branch
+    gate = ProgramGateRunner(pgw.program, checkout,
+                             command_check(check, sandbox=pgw.program.ceiling.sandbox),
+                             holder=pgw.holder,
+                             admitted=lambda m: pgw.members[m].spec_digest
+                             if m in pgw.members else None)
+    try:
+        gate.head()
+    except (OSError, subprocess.SubprocessError):
+        if not branch_from or subprocess.run(
+                ["git", "-C", str(checkout), "branch", "--", branch, branch_from],
+                capture_output=True, check=False).returncode:
+            raise ValueError(f"{checkout} has no branch {branch}: create it (git branch "
+                             f"{branch} origin/{branch}, or from main) first") from None
+    service = ProgramService(pgw, host=host, port=port, gate=gate, remotes=remotes or {})
+    service.signed_program = kept_program(program)
+    service.commands_path = commands_path(program)
+    service.state_path = commands_path(program).with_name("state.json")
+    service.use_board(service.state_path.with_name("board.json"))
+    return service
 
 
 def run_program(service: ProgramService, *, post: Callable[[dict], None],
