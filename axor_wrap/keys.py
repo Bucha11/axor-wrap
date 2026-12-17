@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import json
 import os
+import sys
 import time
 import uuid
 from pathlib import Path
@@ -31,11 +32,14 @@ def path() -> Path:
     return home / ".axor" / "keys" / "operator.json"
 
 
-def load() -> dict:
+def load(*, pending: bool = False) -> dict:
     try:
         data = json.loads(path().read_text(encoding="utf-8"))
     except (OSError, ValueError):
         raise SystemExit("no keys on this machine: run `axor-wrap keys init` first") from None
+    if data.get("pending") and not pending:
+        raise SystemExit("these keys wait for the org admin's invite: "
+                         "run `axor-wrap keys accept <invite>`")
     return data
 
 
@@ -83,6 +87,113 @@ def init(org: str, operator: str, *, now: int | None = None) -> dict:
             "certs": {"admin": admin, "operator": op, "org_fresh": org_fresh, "fresh": fresh}}
     _save(data)
     return data
+
+
+# ── a colleague joins the org (PG11 step 3) ──────────────────────────────────
+#
+# 1. the colleague: ``keys request`` makes their keys here and prints the
+#    public halves;
+# 2. the org's admin: ``keys invite`` signs their operator certificate (and
+#    the one their keys vouch the org's word with) and prints an invite;
+# 3. the colleague: ``keys accept`` checks the invite is from the root they
+#    were told (its fingerprint), and their keys are whole.
+
+def request(org: str, operator: str) -> dict:
+    """The colleague's side, first: keys made here, kept, waiting for the invite."""
+    from axor_core.federation import org as fo
+
+    if path().exists():
+        raise SystemExit(f"keys already exist at {path()}: not overwriting them")
+    keys = {name: fo.new_key() for name in ("operator", "org_fresh", "fresh")}
+    _save({"org": org, "operator": operator, "pending": True,
+           "sk": {k: v[0] for k, v in keys.items()}})
+    return {"kind": "operator_request", "org": org, "operator": operator,
+            "operator_pub": keys["operator"][1], "org_fresh_pub": keys["org_fresh"][1]}
+
+
+def invite(keys: dict, req: dict, *, now: int | None = None) -> dict:
+    """The admin's side: the colleague's certificates, from this org's admin."""
+    from axor_core.federation import org as fo
+
+    if "admin" not in keys.get("sk", {}):
+        raise SystemExit("only the org's admin invites a colleague")
+    import re
+
+    if not isinstance(req, dict) or req.get("kind") != "operator_request" or \
+            req.get("org") != keys["org"]:
+        raise SystemExit(f"not a request to join org {keys['org']}")
+    name = str(req.get("operator") or "")
+    if not re.fullmatch(r"[a-z0-9][a-z0-9._-]{0,63}", name) or name == keys["operator"]:
+        raise SystemExit("a colleague's request names them (a plain lowercase name), not you")
+    if not all(isinstance(req.get(k), str) and re.fullmatch(r"[0-9a-f]{64}", req[k])
+               for k in ("operator_pub", "org_fresh_pub")):
+        raise SystemExit("a request carries its two public keys (hex)")
+    now = int(time.time()) if now is None else now
+    admin_serial = keys["certs"]["admin"]["body"]["serial"]
+
+    def cert(serial: str, subject: str, pub: str, role: str, kind: str | None = None) -> dict:
+        # a little before now: the colleague's clock may run behind ours
+        return fo.sign(fo.cert_body(
+            keys["org"], serial, subject, str(pub), role, issuer_id=keys["operator"],
+            issuer_serial=admin_serial, not_before=now - 3600, not_after=now + YEAR,
+            service_kind=kind), keys["sk"]["admin"])
+
+    # serials no other certificate has: never one of ours, nor an earlier invite's
+    return {"kind": "operator_invite", "org": keys["org"], "genesis": keys["genesis"],
+            "admin": keys["certs"]["admin"],
+            "operator": cert(f"op-{name}-{now}", name, req["operator_pub"], "operator"),
+            "org_fresh": cert(f"fresh-org-{name}-{now}", f"{name}-keys", req["org_fresh_pub"],
+                              "service", "freshness")}
+
+
+def accept(inv: dict, pinned: str, *, now: int | None = None) -> dict:
+    """The colleague's side, last: the invite holds under the root they were
+    told (``pinned``) and names the keys made here; then they are whole."""
+
+    keys = load(pending=True)
+    if not keys.get("pending"):
+        raise SystemExit("these keys are not waiting for an invite")
+    try:
+        return _accept(keys, inv, pinned, now)
+    except (KeyError, TypeError, AttributeError):
+        raise SystemExit("not an invite: it lacks its root or its certificates") from None
+
+
+def _accept(keys: dict, inv: dict, pinned: str, now: int | None) -> dict:
+    from axor_core.federation import org as fo
+    from axor_core.kernel import org as ko
+
+    if inv.get("kind") != "operator_invite" or inv.get("org") != keys["org"]:
+        raise SystemExit(f"not an invite to org {keys['org']}")
+    if ko.fingerprint(inv["genesis"]) != pinned:
+        raise SystemExit("the invite's org root is not the one you were told")
+    now = int(time.time()) if now is None else now
+    root = ko.root_state([inv["genesis"]], pinned, now, fo.verify, {})
+    if isinstance(root, ko.Refusal):
+        raise SystemExit(f"the org root does not hold: {root.reason}")
+    for name in ("operator", "org_fresh"):
+        subject = inv[name]["body"].get("subject") or {}
+        if subject.get("pubkey") != fo.public_of(keys["sk"][name]) or \
+                (name == "operator" and subject.get("id") != keys["operator"]):
+            raise SystemExit(f"the invite's {name} certificate is not for the keys made here")
+    op = inv["operator"]
+    probe = fo.sign({"kind": "coding_policy", "org": keys["org"], "doc_id": "probe", "seq": 1,
+                     "issued_at": now, "not_after": now + 60,
+                     "namespace": f"operator/{keys['operator']}"}, keys["sk"]["operator"])
+    if not isinstance(ko.chain_valid(root, [inv["admin"], op], probe, now, None, fo.verify),
+                      ko.Authority):
+        raise SystemExit("the invite's certificates do not hold under the org root")
+    fresh = fo.sign(fo.cert_body(
+        keys["org"], f"fresh-{keys['operator']}", f"{keys['operator']}-keys",
+        fo.public_of(keys["sk"]["fresh"]), "service", issuer_id=keys["operator"],
+        issuer_serial=op["body"]["serial"], not_before=now - 3600, not_after=now + YEAR,
+        service_kind="freshness"), keys["sk"]["operator"])
+    keys.pop("pending")
+    keys.update({"pinned": pinned, "genesis": inv["genesis"],
+                 "certs": {"admin": inv["admin"], "operator": op,
+                           "org_fresh": inv["org_fresh"], "fresh": fresh}})
+    _save(keys)
+    return keys
 
 
 def namespace(keys: dict, swarm: str) -> str:
@@ -141,6 +252,8 @@ def sign_command(keys: dict, swarm: str, spec_seq: int, action: str, selector: d
 def sign_ceiling(keys: dict, ceiling: dict, seq: int, *, now: int | None = None) -> dict:
     """The org ceiling (O2), signed by the org's admin key: ``{doc, chain}``
     for ``POST /v1/swarms/{swarm}/ceiling``."""
+    if "admin" not in keys.get("sk", {}):
+        raise SystemExit("only the org's admin signs the org ceiling")
     now = int(time.time()) if now is None else now
     body = {"kind": "org_ceiling", "org": keys["org"], "doc_id": "org_ceiling", "seq": seq,
             "issued_at": now, "not_after": now + YEAR, "namespace": "org", "ceiling": ceiling}
@@ -436,7 +549,26 @@ def run(args: Any) -> int:  # noqa: ANN401
         print(f"root fingerprint: {data['pinned']}")
         print("pin it on every machine: axor-wrap connect <url> --org-root <fingerprint>")
         return 0
+    if args.keys_command == "request":
+        print(json.dumps(request(args.org, args.operator), indent=2))
+        print("send this to your org's admin; they answer with an invite", file=sys.stderr)
+        return 0
+    if args.keys_command == "accept":
+        try:
+            inv = json.loads(args.file.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            raise SystemExit(f"{args.file}: {exc}") from None
+        data = accept(inv, args.org_root)
+        print(f"org {data['org']}, operator {data['operator']}: keys whole in {path()}")
+        return 0
     keys = load()
+    if args.keys_command == "invite":
+        try:
+            req = json.loads(args.file.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            raise SystemExit(f"{args.file}: {exc}") from None
+        print(json.dumps(invite(keys, req), indent=2))
+        return 0
     if args.keys_command == "show":
         print(f"org {keys['org']}, operator {keys['operator']}, root {keys['pinned']}")
         return 0
