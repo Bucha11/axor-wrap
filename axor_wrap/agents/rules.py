@@ -147,10 +147,18 @@ _RUNS_TEXT = frozenset({"sh", "bash", "zsh", "dash", "ksh", "mksh", "ash", "fish
                         "doas", "su", "pkexec", "env", "xargs", "source", "."})
 
 
-def _without_text(command: str) -> str:
+# what only writes a here-document's text to a file, when its output goes to
+# one (`cat > f <<EOF`); without that it prints the text, $GH_TOKEN expanded
+_WRITES_TEXT = frozenset({"cat", "tee"})
+_TO_FILE = re.compile(r"(?<![<>&\d])>{1,2}\s*[^\s&|;>]")
+
+
+def _without_text(command: str, dropped: frozenset[str] | None = None) -> str:
     """The line without the here-documents it writes somewhere (``cat > x.sh
     <<'EOF'``, a script for ``python3 -``): their text is not commands this
-    line runs. One fed to a shell (``bash <<EOF``) stays: it is."""
+    line runs. One fed to a shell (``bash <<EOF``), or piped on (``cat <<EOF |
+    sh``), stays: it is. With ``dropped``, the bodies kept are those of every
+    program but these (a script for python is code that may read a file)."""
     lines, out, i = command.split("\n"), [], 0
     while i < len(lines):
         line = lines[i]
@@ -168,7 +176,11 @@ def _without_text(command: str) -> str:
             if end.strip() == m.group(3):
                 break
             body.append(lines[i - 1])
-        if head in _RUNS_TEXT:
+        if dropped is not None:
+            keep = head not in dropped or not _TO_FILE.search(line)
+        else:
+            keep = head in _RUNS_TEXT
+        if keep or "|" in line[m.end():]:
             out += body
     return "\n".join(out)
 
@@ -200,8 +212,25 @@ def _write_targets(command: str) -> list[str]:
 
 # ── the rules ────────────────────────────────────────────────────────────────
 
+# an interpreter's own one-liner the download is piped into: it is the code's
+# input (`| python3 -c "import json,sys; …"`), unless the code runs it
+_ONE_LINER = re.compile(r"(?:python3?|node|perl|ruby)\s+-(?:c|e|p|ne|pe)\b", re.I)
+_RUNS_INPUT = re.compile(r"\b(?:exec|eval|compile|system|popen|spawn|execSync|Function|"
+                         r"child_process|subprocess|runpy|__import__)\b")
+
+
 def _download_and_run(tool: str, args: dict, root: str) -> bool:
-    return tool == "bash" and bool(DOWNLOAD_AND_RUN.search(args.get("command", "")))
+    if tool != "bash":
+        return False
+    cmd = args.get("command", "")
+    for m in DOWNLOAD_AND_RUN.finditer(cmd):
+        rest = cmd[m.start():].split("\n", 1)[0]
+        if "|" not in m.group(0):
+            return True                     # sh <(curl …), eval "$(curl …)"
+        piped = rest[rest.index("|") + 1:].lstrip()
+        if not (_ONE_LINER.match(piped) and not _RUNS_INPUT.search(piped)):
+            return True
+    return False
 
 
 def _host_dir_named(text: str) -> bool:
@@ -247,7 +276,8 @@ _INTERPRETER = re.compile(r"^(?:python[\d.]*|pypy[\d.]*|node|nodejs|deno|bun|per
 # an interpreter's code that prints the environment whole, or a secret in it
 _ENV_CODE = re.compile(
     # Python: os.environ / environ as a whole (not one variable of it)
-    r"\bos\.environ\b(?!\s*(?:\[|\.get\s*\(|\.setdefault\s*\(|\.pop\s*\(|\.update\s*\(|=[^=]))"
+    # (spread into a child's env={**os.environ, …} it is handed on, not printed)
+    r"(?<!\*\*)\bos\.environ\b(?!\s*(?:\[|\.get\s*\(|\.setdefault\s*\(|\.pop\s*\(|\.update\s*\(|=[^=]))"
     r"|\b(?:print|pprint|dict|str|repr|list|dumps)\s*\(\s*environ\b(?!\s*[\[.])"
     rf"|\b(?:environ\s*\[\s*|environ\.get\s*\(\s*|getenv\s*\(\s*)['\"]{_SECRET_NAME}['\"]"
     # Node, Bun: process.env / Bun.env whole; Deno.env.toObject()
@@ -400,12 +430,16 @@ def _secret_command(cmd: str, depth: int = 0) -> bool:
     environment or a secret variable — however the command is spelled."""
     if depth > 4 or not cmd:
         return False
-    used = _KEY_USED.sub(r"\1KEY", cmd)
-    if _secret_path(used) or SECRET_ENV.search(cmd) or WHOLE_ENV.search(_unquoted(cmd)):
+    # the text a here-document writes to a file is read by nobody; a script
+    # for an interpreter is code, but no shell commands
+    code = _without_text(cmd, _WRITES_TEXT)
+    shell = _without_text(cmd)
+    used = _KEY_USED.sub(r"\1KEY", code)
+    if _secret_path(used) or SECRET_ENV.search(code) or WHOLE_ENV.search(_unquoted(shell)):
         return True
-    commands = _chunks(cmd) + _commands(cmd)
+    commands = _chunks(cmd) + _commands(shell)
     if any(_INTERPRETER.match(_unwrap(words)[0].rsplit("/", 1)[-1] if _unwrap(words) else "")
-           for words in commands) and _ENV_CODE.search(cmd):
+           for words in commands) and _ENV_CODE.search(code):
         return True
     return any(_secret_words(words, depth) for words in commands)
 
