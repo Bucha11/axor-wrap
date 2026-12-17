@@ -16,11 +16,12 @@ from __future__ import annotations
 import contextlib
 import json
 import logging
-import os
 import time
 from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
+
+from axor_wrap.windows import write_private
 
 log = logging.getLogger(__name__)
 POLL_S = 2.0
@@ -70,12 +71,10 @@ class Inbox:
                 items = json.loads(self.path.read_text(encoding="utf-8"))
             except (OSError, ValueError):
                 items = {}
+            before = json.dumps(items)
             yield items
-            tmp = self.path.with_suffix(".tmp")
-            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-            with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                json.dump(items, fh)
-            os.replace(tmp, self.path)
+            if json.dumps(items) != before:      # a read leaves the file alone
+                write_private(self.path, items)
 
     def add(self, key: str, peer: str, lane: str, text: str) -> None:
         with self._held() as items:
