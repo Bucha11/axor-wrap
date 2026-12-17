@@ -31,6 +31,9 @@ from typing import Any
 
 MAX_TEXT = 20_000   # a long answer arrives whole (sealed it is a few hundred KB at most)
 MAX_READ = 2 * 1024 * 1024       # a first read takes at most the file's tail
+# a cursor is followed this far: a turn with screenshots writes megabytes of
+# lines that are no events, and a phone back after one still gets what was said
+MAX_CATCHUP = 32 * 1024 * 1024
 CURSOR_PROBE = 64                # bytes before a cursor's offset, in its fingerprint
 
 
@@ -419,11 +422,11 @@ class Reader:
     @classmethod
     def after(cls, path: str, agent: str, cursor: Any) -> Reader | None:  # noqa: ANN401
         """A reader that starts where ``cursor`` stopped; None when the cursor
-        no longer fits the file, or what came after it is more than a first
-        read takes (the phone starts over from the tail then)."""
+        no longer fits the file, or what came after it is more than
+        :data:`MAX_CATCHUP` (the phone starts over from the tail then)."""
         offset = offset_of(path, cursor)
         try:
-            if offset is None or os.path.getsize(path) - offset > MAX_READ:
+            if offset is None or os.path.getsize(path) - offset > MAX_CATCHUP:
                 return None
         except OSError:
             return None
