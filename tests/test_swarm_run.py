@@ -3,7 +3,9 @@ agent only on an order the swarm's signer signed for it, for as long as its
 lease lasts."""
 from __future__ import annotations
 
+import subprocess
 import time
+from pathlib import Path
 
 import pytest
 from axor_core.federation import org as fo
@@ -11,6 +13,7 @@ from axor_core.federation import org as fo
 from axor_wrap import keys
 from axor_wrap.agents import swarm_run
 from axor_wrap.agents.signed import OrgTrust
+from axor_wrap.agents.swarm_gateway import Inbox
 from axor_wrap.agents.swarm_signer import HostInfo
 
 SPEC = {"lanes": {"answers": {"replicas": 2, "focus": "fix the flaky test"}},
@@ -42,7 +45,7 @@ class Clock:
         return self.t
 
 
-MIX = {**SPEC, "lanes": {"answers": {"replicas": {"claude": 1, "gpt": 1}}},
+MIX = {**SPEC, "lanes": {"answers": {"replicas": {"claude": 1, "gpt": 1}, "focus": "go"}},
        "variants": {"claude": {"runtime": "claude-code", "provider": "anthropic",
                                "model": "claude-sonnet-5-5"},
                     "gpt": {"runtime": "codex", "provider": "openai", "account_class": "api"}}}
@@ -298,3 +301,69 @@ def test_pg2_the_signed_spec_s_egress_opens_the_sandbox_to_those_hosts_only(monk
     monkeypatch.delenv("AXOR_EGRESS")
     assert json.loads(_claude_hooks())["sandbox"]["network"]["allowedDomains"] == \
         ["github.com", "api.github.com"]
+
+
+
+TASKS = {**SPEC, "lanes": {"answers": {"replicas": 2}},
+         "peers": {"program-auth": {"receive_lanes": ["answers"]}}}
+
+
+def _repo(tmp_path):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    git = ["git", "-c", "user.name=t", "-c", "user.email=t@t"]
+    subprocess.run([*git, "init", "-q", "-b", "main", str(repo)], check=True)
+    subprocess.run([*git, "-C", str(repo), "commit", "-q", "--allow-empty", "-m", "base"],
+                   check=True)
+    return repo, git
+
+
+def _head(path):
+    return subprocess.run(["git", "-C", str(path), "rev-parse", "HEAD"], capture_output=True,
+                          text=True, check=True).stdout.strip()
+
+
+@pytest.mark.parametrize("world", [TASKS], indirect=True)
+def test_a_task_lane_runs_an_agent_per_task_each_in_its_own_worktree(world, tmp_path):
+    _owner, signer, host, plane, started, _clock = world
+    repo, git = _repo(tmp_path)
+    host.workdir, host.inbox = repo, Inbox(tmp_path / "inbox.json")
+    plane["orders"] = [{"pub": i + 1, "kind": "spawn_order",
+                        "signed": signer.sign(_spawn(f"answers/default/{i}"))["signed"]}
+                       for i in range(2)]
+    host.step()
+    assert started == [] and len(host.agents) == 2     # no task: the slots wait, run nothing
+    assert plane["reports"][-1]["slots"] == {"answers/default/0": {"attempt": 1},
+                                             "answers/default/1": {"attempt": 1}}
+    for k in ("k1", "k2", "k3"):
+        host.inbox.add(k, "program-auth", "answers", '{"program": "auth", "n": "%s"}' % k)
+    plane["orders"] = []
+    host.step()
+    trees = [Path(p.env["AXOR_WORKTREE"]) for p in started]
+    assert len(started) == 2 and len(set(trees)) == 2 and repo not in trees
+    subprocess.run([*git, "-C", str(trees[0]), "commit", "-q", "--allow-empty", "-m", "w"],
+                   check=True)
+    sha = _head(trees[0])
+    started[0].code = 0
+    host.step()                          # its result, then the next task at once
+    [(key, item)] = host.inbox.done()
+    assert item["result"]["digest"] == f"git:{sha}"
+    assert len(started) == 3 and started[2].env["AXOR_ATTEMPT"] == "1"
+    assert Path(started[2].env["AXOR_WORKTREE"]) not in trees
+    assert not trees[0].exists()                         # its tree goes, its commit stays
+    assert subprocess.run(["git", "-C", str(repo), "cat-file", "-e", sha]).returncode == 0
+    assert _head(repo) != sha                            # the checkout never moves
+
+
+def test_a_focus_lane_runs_its_focus_in_the_checkout_and_is_respawned_after(world, tmp_path):
+    _owner, signer, host, plane, started, _clock = world
+    repo, _ = _repo(tmp_path)
+    host.workdir, host.inbox = repo, Inbox(tmp_path / "inbox.json")
+    plane["orders"] = [{"pub": 1, "kind": "spawn_order", "signed": signer.sign(_spawn())["signed"]}]
+    host.step()
+    assert started[0].env["AXOR_FOCUS"] == "fix the flaky test"
+    assert "AXOR_WORKTREE" not in started[0].env
+    started[0].code = 0
+    plane["orders"] = []
+    host.step()
+    assert host.agents == {}                             # the plane respawns it, as before

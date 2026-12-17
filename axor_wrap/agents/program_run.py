@@ -40,6 +40,7 @@ class ProgramService:
         self.pending: dict[str, dict] = {}           # workstream -> its head waiting for review
         # workstream -> its head on its way into the train (kept: a restart trains it)
         self.trains: dict[str, dict] = {}
+        self.heads: dict[str, str] = {}              # workstream -> the last head delivered
         self.state_path: Any = None                  # kept across a restart, when set
         self.board: Any = None                       # the program's board (PG9), when set
         self._lock = threading.Lock()
@@ -186,7 +187,8 @@ class ProgramService:
                     if member is None:
                         continue
                 try:
-                    got = self.pgw.assign(ws, now=now, submit=self._submit, member=member)
+                    got = self.pgw.assign(ws, now=now, submit=self._submit, member=member,
+                                          previous=self._previous(ws) if leg else None)
                 except (PeerRefused, OSError, ValueError) as exc:
                     log.warning("%s could not be assigned: %s", ws, exc)
                     continue
@@ -206,6 +208,9 @@ class ProgramService:
                     continue
                 if self.pgw.finished(leg.workstream, leg.task):
                     self._claim(leg, got[0])
+                    digest = str(got[0].get("digest", "")) if isinstance(got[0], dict) else ""
+                    if digest.startswith("git:"):
+                        self.heads[leg.workstream] = digest[4:]
                     if self._needs_review():
                         self.pending[leg.workstream] = {"result": got[0], "reviewer": None,
                                                         "task": None}
@@ -243,14 +248,25 @@ class ProgramService:
         c = self.pgw.program.ceiling
         return bool(c.cross_member_review or c.cross_family_review)
 
-    def _family(self, member: str) -> str:
+    def _family(self, member: str, lane: str) -> str:
+        """The runtime a member's lane runs: "" when it mixes runtimes."""
+        from axor_core.kernel import swarm as sw
+
         try:
-            variants = self.pgw.requests[member]["spec"]["doc"]["body"].get("variants") or {}
-        except (KeyError, TypeError, AttributeError):
+            spec = sw.parse_signed_spec(self.pgw.requests[member]["spec"]["doc"]["body"])
+        except (KeyError, TypeError):
             return ""
-        runtimes = sorted({str(v.get("runtime", "")) for v in variants.values()
-                           if isinstance(v, dict)} - {""})
-        return runtimes[0] if runtimes else ""
+        if isinstance(spec, sw.Refusal) or lane not in spec.lanes:
+            return ""
+        runtimes = {(spec.variants.get(v) or {}).get("runtime", "")
+                    for v, n in spec.lanes[lane].replicas.items() if n > 0}
+        return runtimes.pop() if len(runtimes) == 1 else ""
+
+    def _slots(self) -> dict[str, tuple[str, str, str]]:
+        """Every member's entry lane is a slot a review may go to:
+        ``swarm:lane`` -> (member, swarm, lane)."""
+        return {f"{a.swarm}:{lane}": (m, a.swarm, lane) for m, a in self.pgw.members.items()
+                for lane in self.pgw.gateway.entry_lanes(a.swarm)}
 
     def _reviews(self, done: list) -> list:
         """Ask for each waiting head's review, and take the answers: an
@@ -276,24 +292,27 @@ class ProgramService:
             if pend["reviewer"] not in self.pgw.members:
                 pend["reviewer"], pend["task"] = None, None
             if pend["task"] is None:
-                live = [pc.Slot(m, a.swarm, self._family(m)) for m, a in self.pgw.members.items()]
-                author = pc.Slot(leg.member, self.pgw.members[leg.member].swarm
-                                 if leg.member in self.pgw.members else "", self._family(leg.member))
+                slots = self._slots()
+                live = [pc.Slot(m, k, self._family(m, lane)) for k, (m, _, lane) in slots.items()]
+                swarm = self.pgw.members[leg.member].swarm
+                lane = (self.pgw.gateway.entry_lanes(swarm) or ("",))[0]   # where legs go
+                author = pc.Slot(leg.member, f"{swarm}:{lane}", self._family(leg.member, lane))
                 who = pc.pick_reviewer(self.pgw.program, author, live, sha or ws)
                 if who is None:
                     log.info("%s waits for a reviewer the program allows", ws)
                     continue
-                lanes = self.pgw.gateway.entry_lanes(who.slot)
+                _, to_swarm, to_lane = slots[who.slot]
                 text = json.dumps({"program": self.pgw.program.id, "member": who.member,
                                    "review": {"workstream": ws, "author": leg.member,
                                               "head": sha}}, sort_keys=True)
                 try:
-                    task = self._client(who.slot).submit(PROGRAM_LANE, lanes[0], text,
+                    task = self._client(to_swarm).submit(PROGRAM_LANE, to_lane, text,
                                                          CausalRoot.constant())
-                except (PeerRefused, OSError, ValueError, IndexError) as exc:
+                except (PeerRefused, OSError, ValueError) as exc:
                     log.warning("review of %s by %s: %s", ws, who.member, exc)
                     continue
-                pend.update(reviewer=who.member, task=task)
+                pend.update(reviewer=who.member, task=task, slot=who.slot)
+                log.info("%s's head %s to %s for review", ws, sha[:12], who.slot)
                 continue
             try:
                 got = self._client(self.pgw.members[pend["reviewer"]].swarm).result(pend["task"])
@@ -305,6 +324,7 @@ class ProgramService:
             self.pending.pop(ws)
             approved = isinstance(got[0], dict) and got[0].get("claim") == "pass"
             self.reviews.append({"author": leg.member, "reviewer": pend["reviewer"],
+                                 "slot": pend.get("slot", ""),
                                  "workstream": ws, "head": sha,
                                  "verdict": "approve" if approved else "changes"})
             del self.reviews[:-2000]
@@ -315,15 +335,23 @@ class ProgramService:
                 back.append((leg, [f"{pend['reviewer']} asked for changes in review"]))
         return back
 
+    def _previous(self, ws: str) -> dict | None:
+        """What the next attempt starts from: the head that did not go in, and why."""
+        head = self.heads.get(ws, "")
+        why = self.refused.get(ws) or []
+        return {"head": head, "why": [str(w)[:500] for w in why[:10]]} if head or why \
+            else None
+
     def _back(self, leg: Any, why: list[str]) -> None:  # noqa: ANN401
         """A head that did not go in goes back to its member, as its next attempt."""
         from axor_core.federation.peer_http import PeerRefused
 
         self.refused[leg.workstream] = why
+        log.info("%s goes back to %s: %s", leg.workstream, leg.member, "; ".join(why)[:300])
         with self._lock:
             try:
                 self.pgw.assign(leg.workstream, now=self.clock(), submit=self._submit,
-                                member=leg.member)
+                                member=leg.member, previous=self._previous(leg.workstream))
             except (PeerRefused, OSError, ValueError) as exc:
                 log.warning("%s could not go back to %s: %s", leg.workstream, leg.member, exc)
 
@@ -397,9 +425,11 @@ class ProgramService:
         with self._lock:
             state = {"gateway": self.pgw.snapshot(), "endpoints": dict(self.endpoints),
                      "merged": dict(self.merged), "refused": dict(self.refused),
+                     "heads": dict(self.heads),
                      "reached": dict(self.reached), "reviews": list(self.reviews),
                      "trains": dict(self.trains),
                      "pending": {ws: {"result": p["result"], "reviewer": p["reviewer"],
+                                      "slot": p.get("slot", ""),
                                       "task": p["task"].as_dict() if p["task"] else None}
                                  for ws, p in self.pending.items()}}
             write_private(self.state_path, state)      # one writer at a time
@@ -416,7 +446,7 @@ class ProgramService:
             lost = self.pgw.restore(state.get("gateway") or {}, now=int(self.clock()))
             self.endpoints = {m: e for m, e in (state.get("endpoints") or {}).items()
                               if m in self.pgw.members}
-            for key in ("merged", "refused", "reached"):
+            for key in ("merged", "refused", "reached", "heads"):
                 setattr(self, key, dict(state.get(key) or {}))
             self.reviews = list(state.get("reviews") or [])
             self.trains = {ws: t for ws, t in (state.get("trains") or {}).items()
@@ -429,7 +459,7 @@ class ProgramService:
                     task = None
                 self.pending[ws] = {"result": p.get("result"),
                                     "reviewer": p.get("reviewer") if task else None,
-                                    "task": task}
+                                    "task": task, "slot": p.get("slot", "") if task else ""}
         return lost
 
     def start(self) -> None:

@@ -489,8 +489,11 @@ def _cmd_program(args: argparse.Namespace) -> int:
             print(f"error: {exc}", file=sys.stderr)
             return 2
         program = signed["doc"]["body"]["program"]["id"]
+        key = signed["doc"]["body"]["program"]["gateway"]["key"]
+        print(f"program {program} version {args.seq} signed; its gateway is the peer "
+              f'"program-{program}" with public_key {key} (for your swarm spec\'s peers)')
         keys._plane()("POST", f"/v1/programs/{program}", signed)
-        print(f"program {program} version {args.seq} signed and posted")
+        print("posted to the plane")
         return 0
     from axor_wrap.agents.program_gate import ProgramGateRunner, command_check
 
