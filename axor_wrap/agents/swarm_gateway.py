@@ -84,10 +84,11 @@ class Inbox:
             items.setdefault(key, {"peer": peer, "lane": lane, "text": text,
                                    "status": "pending", "slot": "", "result": None})
 
-    def take(self, lane: str, slot: str) -> tuple[str, dict] | None:
+    def take(self, lane: str, slot: str, skip: frozenset[str] = frozenset()
+             ) -> tuple[str, dict] | None:
         with self._held() as items:
             for key, item in items.items():
-                if item["lane"] == lane and item["status"] == "pending":
+                if item["lane"] == lane and item["status"] == "pending" and key not in skip:
                     item["status"], item["slot"] = "taken", slot
                     return key, dict(item)
         return None

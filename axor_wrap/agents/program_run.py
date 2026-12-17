@@ -28,6 +28,8 @@ class ProgramService:
                  gate: Any = None, remotes: dict[str, str] | None = None,  # noqa: ANN401
                  clock: Callable[[], float] = time.time) -> None:
         self.pgw, self.gate, self.clock = pgw, gate, clock
+        self.signed_program: dict | None = None      # {doc, chain}: what members verify
+        self.commands_path: Any = None               # the owner's signed commands, kept here
         self.remotes = dict(remotes or {})
         self.endpoints: dict[str, str] = {}          # member -> its gateway's url
         self.merged: dict[str, str] = {}             # workstream -> integration head
@@ -39,6 +41,13 @@ class ProgramService:
         class Handler(BaseHTTPRequestHandler):
             def log_message(self, *a: Any) -> None:  # noqa: ANN401
                 pass
+
+            def do_GET(self) -> None:  # noqa: N802
+                if self.path == "/program":
+                    return self._send(200, service.signed_program or {})
+                if self.path == "/commands":
+                    return self._send(200, {"commands": service.commands()})
+                return self._send(404, {"error": "no such door"})
 
             def do_POST(self) -> None:  # noqa: N802
                 if self.path != "/join":
@@ -67,6 +76,15 @@ class ProgramService:
     def url(self) -> str:
         host, port = self.server.server_address[:2]
         return f"http://{host}:{port}"
+
+    def commands(self) -> list:
+        if self.commands_path is None:
+            return []
+        try:
+            got = json.loads(self.commands_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return []
+        return got if isinstance(got, list) else []
 
     def join(self, request: Any) -> tuple[int, dict]:  # noqa: ANN401
         from axor_core.federation.program_gateway import JoinRefused
@@ -257,6 +275,59 @@ def sign_and_keep(keys: dict, body: dict, seq: int) -> dict:
     return signed
 
 
+def kept_program(program: str) -> dict:
+    return json.loads(_kept(program).read_text(encoding="utf-8"))
+
+
+def commands_path(program: str) -> Any:  # noqa: ANN401
+    return _kept(program).with_name("commands.json")
+
+
+def sign_command(keys: dict, program: str, action: str, selector: dict,
+                 params: dict | None = None, *, now: int | None = None) -> dict:
+    """The owner's narrowing command over program work (PG7), kept for the
+    gateway to hand to members. ``selector`` may name member and workstream."""
+    import uuid
+
+    from axor_core.federation import org as fo
+
+    from axor_wrap import keys as kk
+
+    owner = kk.program_owner(keys, program)
+    now = int(time.time()) if now is None else now
+    body = {"kind": "command", "org": keys["org"], "program": program, "action": action,
+            "selector": selector, **({"params": params} if params else {}),
+            "doc_id": f"command/program/{program}/{uuid.uuid4().hex}", "seq": 1,
+            "issued_at": now, "not_after": now + 30 * 86_400,
+            "namespace": f"program/{program}", "scope": {"program": program}}
+    signed = {"doc": fo.sign(body, owner["sk"]), "chain": [keys["certs"]["admin"], owner["cert"]]}
+    path = commands_path(program)
+    try:
+        held = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        held = []
+    from axor_wrap.agents.swarm_run import _write_private
+
+    _write_private(path, [*held, signed])
+    return signed
+
+
+def lift_commands(program: str, selector: dict, action: str) -> int:
+    """The owner takes back its ``action`` over ``selector``: it is no
+    longer handed to members (lifting widens: only the owner, here)."""
+    from axor_wrap.agents.swarm_run import _write_private
+
+    path = commands_path(program)
+    try:
+        held = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return 0
+    kept = [c for c in held if (c["doc"]["body"].get("selector"),
+                                c["doc"]["body"].get("action")) != (selector, action)]
+    _write_private(path, kept)
+    return len(held) - len(kept)
+
+
 def gateway_for(keys: dict, program: str, *, now: int | None = None) -> Any:  # noqa: ANN401
     """The program gateway over the program this machine signed and kept."""
     from axor_core.federation import org as fo
@@ -301,6 +372,60 @@ def join_request(keys: dict, swarm: str, documents: dict, *, endpoint: str) -> d
     return {"card": swarm_card(swarm, documents, endpoint=endpoint),
             "spec": {"doc": spec["doc"], "chain": spec.get("chain") or []},
             "swarm_chain": kk.swarm_chain(keys, swarm, fo.public_of(federation_key(swarm)))}
+
+
+def _get(url: str, path: str, timeout: float = 30.0) -> Any:  # noqa: ANN401
+    import urllib.request
+
+    with urllib.request.urlopen(url.rstrip("/") + path, timeout=timeout) as resp:  # noqa: S310
+        return json.loads(resp.read() or b"{}")
+
+
+def pull_commands(keys: dict, swarm: str, url: str, *, now: int | None = None) -> list[dict]:
+    """The program owner's commands, each verified here (the program and the
+    command under the org root this machine pinned), written for the hosts of
+    ``swarm`` to apply to program work. What does not hold is dropped."""
+    from axor_core.federation import org as fo
+    from axor_core.kernel import org as ko
+    from axor_core.kernel import program as pg
+    from axor_core.kernel import program_control as pc
+
+    from axor_wrap.agents.swarm_run import PROGRAM_COMMANDS, _write_private, state_dir
+
+    now = int(time.time()) if now is None else now
+    root = ko.root_state([keys["genesis"]], keys["pinned"], now, fo.verify, {})
+    if isinstance(root, ko.Refusal):
+        raise ValueError(f"the org root does not hold: {root.reason}")
+    signed = _get(url, "/program")
+    try:
+        program = pg.program_from(signed["doc"], ko.chain_valid(
+            root, signed["chain"], signed["doc"], now, None, fo.verify))
+    except (TypeError, KeyError, AttributeError):
+        raise ValueError("the program gateway sent no program") from None
+    if isinstance(program, pg.Refusal):
+        raise ValueError(f"the program does not hold: {program.reason}")
+    got = _get(url, "/commands")
+    listed = got.get("commands") if isinstance(got, dict) else None
+    out = []
+    for c in (listed if isinstance(listed, list) else [])[:500]:
+        try:
+            auth = ko.chain_valid(root, c["chain"], c["doc"], now, None, fo.verify)
+            body = pc.owner_command(program, c["doc"]["body"], auth)
+        except (TypeError, KeyError, AttributeError, ValueError):
+            continue
+        if not isinstance(body, ko.Refusal):
+            out.append({"program": program.id, "action": body["action"],
+                        "selector": dict(body["selector"])})
+    _write_private(state_dir(swarm) / PROGRAM_COMMANDS.format(program.id), out)
+    return out
+
+
+def clear_commands(swarm: str) -> None:
+    """Out of every program here (a join refused, a member gone): no holds stay."""
+    from axor_wrap.agents.swarm_run import PROGRAM_COMMANDS, state_dir
+
+    for path in state_dir(swarm).glob(PROGRAM_COMMANDS.format("*")):
+        path.unlink(missing_ok=True)
 
 
 def post_join(url: str, request: dict, *, timeout: float = 30.0) -> tuple[int, dict]:

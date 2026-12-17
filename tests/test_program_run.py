@@ -4,6 +4,7 @@ it a workstream; its result trains into the integration branch."""
 from __future__ import annotations
 
 import copy
+import json
 import sys
 import time
 
@@ -12,8 +13,13 @@ from axor_core.federation import org as fo
 from axor_wrap import keys as kk
 from axor_wrap.agents import program_run as pr
 from axor_wrap.agents import swarm_gateway as sg
+from axor_wrap.agents import swarm_run
 from axor_wrap.agents.program_gate import ProgramGateRunner, command_check
+from tests import test_swarm_run as tsr
 from tests.test_program_gate import CHECK, PROGRAM, _commit, _git
+from tests.test_swarm_run import _spawn
+
+world = tsr.world      # the fixture
 
 
 def _colleague(owner: dict, name: str) -> dict:
@@ -25,6 +31,7 @@ def _colleague(owner: dict, name: str) -> dict:
                               not_before=now - 60, not_after=now + 86_400),
                  owner["sk"]["admin"])
     return {"org": owner["org"], "operator": name, "sk": {"operator": sk},
+            "genesis": owner["genesis"], "pinned": owner["pinned"],
             "certs": {"admin": owner["certs"]["admin"], "operator": op}}
 
 
@@ -95,6 +102,22 @@ def test_pg11_a_colleague_joins_takes_a_workstream_and_its_head_trains_in(tmp_pa
         report = service.report()
         assert report["integration_head"] == gate.head()
         assert report["members"]["bob"]["state"] in ("asleep", "working")
+        # the owner pauses bob's program work: bob's machine verifies it and keeps it
+        service.signed_program = pr.kept_program("auth")
+        service.commands_path = pr.commands_path("auth")
+        pr.sign_command(ada, "auth", "pause", {"member": "bob"})
+        forged = fo.sign({**pr.kept_program("auth")["doc"]["body"], "kind": "command",
+                          "program": "auth", "action": "stop", "selector": {},
+                          "doc_id": "command/x"}, bob["sk"]["operator"])
+        held = json.loads(service.commands_path.read_text())
+        service.commands_path.write_text(json.dumps(
+            [*held, {"doc": forged, "chain": [bob["certs"]["admin"], bob["certs"]["operator"]]}]))
+        got = pr.pull_commands(bob, "bob-swarm", service.url)
+        assert got == [{"program": "auth", "action": "pause", "selector": {"member": "bob"}}]
+        assert json.loads((swarm_run.state_dir("bob-swarm") / swarm_run.PROGRAM_COMMANDS.format("auth"))
+                          .read_text()) == got
+        assert pr.lift_commands("auth", {"member": "bob"}, "pause") == 1
+        assert pr.pull_commands(bob, "bob-swarm", service.url) == []
         # a swarm over the member's caps is refused, every key named
         pgw.leave("bob", now=int(time.time()))
         wide = _member_docs(bob, "bob-swarm", gateway_key,
@@ -116,3 +139,39 @@ def test_pg11_a_card_without_an_endpoint_is_refused_at_join(tmp_path, monkeypatc
     code, got = service.join({"card": {"body": {"endpoint": ""}}})
     assert code == 409 and "endpoint" in got["refused"][0]
     assert pr.post_join("http://127.0.0.1:9", {})[0] == 0        # nobody there: an answer
+
+
+def _program_task(inbox, member="bob", workstream="ui"):
+    inbox.add("program-auth/t1/1", "program-auth", "answers", json.dumps(
+        {"program": "auth", "member": member, "workstream": workstream}))
+
+
+def test_pg7_the_owner_s_pause_holds_bob_s_program_work_and_nothing_else(world, tmp_path,
+                                                                        monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    _owner, signer, host, plane, started, _clock = world
+    host.inbox = sg.Inbox(tmp_path / "inbox.json")
+    _program_task(host.inbox)
+    host.inbox.add("theirs/t2/1", "theirs", "answers", "another peer's task")
+    (swarm_run.state_dir(host.swarm) / swarm_run.PROGRAM_COMMANDS.format("auth")).write_text(
+        json.dumps([{"program": "auth", "action": "pause", "selector": {"member": "bob"}}]))
+    plane["orders"] = [{"pub": 1, "kind": "spawn_order", "signed": signer.sign(_spawn())["signed"]}]
+    host.step()
+    assert started[0].env["AXOR_TASK_FROM"] == "peer:theirs"   # the next task is taken
+    assert host.inbox.take("answers", "x")[0] == "program-auth/t1/1"   # the held one waits
+
+
+def test_pg7_the_owner_s_stop_ends_running_program_work(world, tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    _owner, signer, host, plane, started, _clock = world
+    host.inbox = sg.Inbox(tmp_path / "inbox.json")
+    _program_task(host.inbox)
+    plane["orders"] = [{"pub": 1, "kind": "spawn_order", "signed": signer.sign(_spawn())["signed"]}]
+    host.step()
+    assert started[0].env["AXOR_TASK_FROM"] == "peer:program-auth"
+    assert host.agents["answers/default/0"].labels["workstream"] == "ui"
+    (swarm_run.state_dir(host.swarm) / swarm_run.PROGRAM_COMMANDS.format("auth")).write_text(
+        json.dumps([{"program": "auth", "action": "stop", "selector": {"workstream": "ui"}}]))
+    host.step()
+    assert "answers/default/0" not in host.agents
+    assert host.inbox.take("answers", "x") is not None         # back for later

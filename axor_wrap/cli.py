@@ -183,6 +183,16 @@ def _build_parser() -> argparse.ArgumentParser:
     k_init.add_argument("--org", required=True)
     k_init.add_argument("--operator", required=True, help="your name in the org")
     k_sub.add_parser("show", help="this machine's org and its root fingerprint")
+    k_rq = k_sub.add_parser("request", help="join a colleague's org: make your keys and "
+                                             "print the request for its admin")
+    k_rq.add_argument("--org", required=True)
+    k_rq.add_argument("--operator", required=True, help="your name in the org")
+    k_inv = k_sub.add_parser("invite", help="(admin) answer a colleague's request")
+    k_inv.add_argument("file", type=Path)
+    k_acc = k_sub.add_parser("accept", help="take the admin's invite")
+    k_acc.add_argument("file", type=Path)
+    k_acc.add_argument("--org-root", required=True,
+                       help="the org root's fingerprint, as the admin told you")
     k_spec = k_sub.add_parser("spec", help="sign a swarm's spec (JSON) and post it")
     k_spec.add_argument("swarm")
     k_spec.add_argument("file", type=Path)
@@ -216,6 +226,14 @@ def _build_parser() -> argparse.ArgumentParser:
     pr_sign = pr_sub.add_parser("sign", help="sign the program (JSON) and post it to the plane")
     pr_sign.add_argument("file", type=Path)
     pr_sign.add_argument("--seq", type=int, required=True)
+    pr_cmd = pr_sub.add_parser("command", help="hold members' program work (pause, drain, "
+                                               "stop, quarantine); --lift takes it back")
+    pr_cmd.add_argument("program")
+    pr_cmd.add_argument("action", choices=["pause", "drain", "stop", "quarantine"])
+    pr_cmd.add_argument("--select", action="append", default=[], metavar="KEY=VALUE",
+                        help="member, workstream, lane, variant, ...; none: all program work")
+    pr_cmd.add_argument("--lift", action="store_true", help="take back the commands over "
+                                                            "this selector")
     pr_gw = pr_sub.add_parser("gateway", help="the program's gateway: members join, legs go "
                                               "to them, the program gate trains their heads")
     pr_gw.add_argument("program")
@@ -263,7 +281,8 @@ def _build_parser() -> argparse.ArgumentParser:
     s_join.add_argument("--endpoint", required=True,
                         help="where the program reaches this swarm's gateway")
     s_join.add_argument("--keep", action="store_true",
-                        help="present the card again every 12 hours (it lasts a day)")
+                        help="stay joined: present the card again every 12 hours (it lasts a "
+                             "day) and take the program owner's commands every minute")
     s_host = s_sub.add_parser("host", help="run the swarm's agents on this machine")
     s_host.add_argument("swarm")
     s_host.add_argument("--name", required=True, help="this machine's name in the swarm")
@@ -330,7 +349,17 @@ def _cmd_swarm(args: argparse.Namespace) -> int:
 
         from axor_wrap.agents import program_run
 
+        joined_at = 0.0
         while True:
+            if args.keep and time.time() - joined_at < 12 * 3600:
+                try:
+                    held = program_run.pull_commands(keys.load(), args.swarm, args.program_url)
+                    log_line = f"{len(held)} program command(s) in force"
+                    print(log_line)
+                except Exception as exc:  # noqa: BLE001 - the loop keeps the member in
+                    print(f"warning: the program's commands: {exc}", file=sys.stderr)
+                time.sleep(60)
+                continue
             try:
                 request = program_run.join_request(
                     keys.load(), args.swarm,
@@ -340,6 +369,8 @@ def _cmd_swarm(args: argparse.Namespace) -> int:
                 print(f"error: {exc}", file=sys.stderr)
                 return 2
             code, body = program_run.post_join(args.program_url, request)
+            if code != 0 and code != 200:
+                program_run.clear_commands(args.swarm)      # not a member: no holds stay
             if code != 200:
                 print("refused:\n  " + "\n  ".join(body.get("refused") or [str(body)]),
                       file=sys.stderr)
@@ -349,7 +380,7 @@ def _cmd_swarm(args: argparse.Namespace) -> int:
                 print(f"joined as {body['member']} with swarm {body['swarm']}")
             if not args.keep:
                 return 0
-            time.sleep(12 * 3600)
+            joined_at = time.time()
     if args.swarm_command == "signer":
         hosts = {}
         for h in args.host:
@@ -399,6 +430,22 @@ def _cmd_program(args: argparse.Namespace) -> int:
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s")
     k = keys.load()
+    if args.program_command == "command":
+        selector = {}
+        for pair in args.select:
+            key, sep, value = pair.partition("=")
+            if not sep or not key or not value:
+                print(f"error: --select {pair!r} is KEY=VALUE", file=sys.stderr)
+                return 2
+            selector[key] = value
+        if args.lift:
+            n = program_run.lift_commands(args.program, selector, args.action)
+            print(f"{n} command(s) over {selector or 'all program work'} lifted")
+            return 0
+        program_run.sign_command(k, args.program, args.action, selector)
+        print(f"{args.action} over {selector or 'all program work'}: signed; members' hosts "
+              "apply it once their `swarm join --keep` takes it (within a minute)")
+        return 0
     if args.program_command == "sign":
         try:
             body = json.loads(args.file.read_text(encoding="utf-8"))
@@ -433,6 +480,8 @@ def _cmd_program(args: argparse.Namespace) -> int:
                              if m in pgw.members else None)
     service = program_run.ProgramService(pgw, host=host or "127.0.0.1", port=int(port),
                                          gate=gate, remotes=remotes)
+    service.signed_program = program_run.kept_program(args.program)
+    service.commands_path = program_run.commands_path(args.program)
     call = keys._plane()
     program_run.run_program(
         service, post=lambda report: call("POST", f"/v1/programs/{args.program}/report",

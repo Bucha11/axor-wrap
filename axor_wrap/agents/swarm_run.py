@@ -127,7 +127,8 @@ def signer_identity(keys: dict, swarm: str, *, now: int | None = None) -> tuple[
     sk, pk = fo.new_key()
     cert = fo.sign(fo.cert_body(
         keys["org"], f"signer-{swarm}-{now}", f"{swarm}-signer", pk, "service",
-        issuer_id=keys["operator"], issuer_serial="op-1", not_before=now - 60,
+        issuer_id=keys["operator"], issuer_serial=keys["certs"]["operator"]["body"]["serial"],
+        not_before=now - 60,
         not_after=now + 90 * 86_400, service_kind="signer"), keys["sk"]["operator"])
     chain = [keys["certs"]["admin"], keys["certs"]["operator"], cert]
     _write_private(p, {"sk": sk, "chain": chain})
@@ -182,6 +183,28 @@ def run_signer(signer: Any, call: Callable, *, once: bool = False) -> None:  # n
 
 
 # ── a host ───────────────────────────────────────────────────────────────────
+
+PROGRAM_COMMANDS = "program-commands-{}.json"       # one per program, by its id
+_NOT_TAKEN = frozenset({"stop", "pause", "drain", "quarantine"})   # no new program work
+_STOPS = frozenset({"stop", "pause", "quarantine"})                 # running work stops
+
+
+def _program_labels(peer: Any) -> dict:  # noqa: ANN401
+    """A program gateway's task names its program, member and workstream (PG8)."""
+    name = str(peer[1].get("peer", "")) if peer is not None else ""
+    if not name.startswith("program-"):
+        return {}
+    try:
+        task = json.loads(peer[1]["text"])
+    except (ValueError, TypeError, KeyError):
+        return {}
+    if not isinstance(task, dict):
+        return {}
+    if task.get("program") != name[len("program-"):]:
+        return {}                        # a program's gateway speaks for its own program only
+    return {k: str(task[k]) for k in ("program", "member", "workstream")
+            if isinstance(task.get(k), str) and task[k]}
+
 
 @dataclass
 class _Agent:
@@ -251,6 +274,29 @@ class SwarmHost:
             log.warning("an order not from this swarm's signer, or not for this host")
             return None
         return body
+
+    # ── program work (PG7): the owner's commands, verified by `swarm join` ──
+
+    def _program_commands(self) -> list[dict]:
+        out: list[dict] = []
+        for path in state_dir(self.swarm).glob(PROGRAM_COMMANDS.format("*")):
+            try:
+                got = json.loads(path.read_text())
+            except (OSError, ValueError):
+                continue
+            if isinstance(got, list):
+                out += [c for c in got if isinstance(c, dict)]
+        return out
+
+    def _program_held(self, labels: dict) -> set[str]:
+        """The owner's commands holding this program agent: only program work."""
+        from axor_core.kernel import swarm as sw
+
+        if not labels.get("program"):
+            return set()
+        return {str(c.get("action")) for c in self._program_commands()
+                if c.get("program") == labels["program"] and
+                isinstance(c.get("selector"), dict) and sw.matches(c["selector"], labels)}
 
     def _stop(self, slot: str, why: str) -> None:
         a = self.agents.pop(slot, None)
@@ -324,7 +370,17 @@ class SwarmHost:
                 egress = body.get("egress")
                 if isinstance(egress, list) and egress:
                     env["AXOR_EGRESS"] = ",".join(str(h) for h in egress)
-                peer = self.inbox.take(env["AXOR_LANE"], slot) if self.inbox is not None else None
+                peer, skipped = None, frozenset()
+                while self.inbox is not None:
+                    peer = self.inbox.take(env["AXOR_LANE"], slot, skipped)
+                    held = self._program_held({**labels, **_program_labels(peer)}) & _NOT_TAKEN
+                    if peer is None or not held:
+                        break
+                    # the program's owner holds this work: it waits, the next is taken
+                    log.info("program work %s held (%s)", peer[0], ", ".join(sorted(held)))
+                    self.inbox.release(peer[0])
+                    skipped, peer = skipped | {peer[0]}, None
+                labels = {**labels, **_program_labels(peer)}
                 if peer is not None:
                     # a peer's task: its text is the focus, and it is from outside
                     env.update({"AXOR_FOCUS": peer[1]["text"],
@@ -351,7 +407,10 @@ class SwarmHost:
                     a.until = max(a.until, float(body.get("until", 0)))
         now = self.clock()
         for slot, a in list(self.agents.items()):
-            if a.proc.poll() is None and now > a.until:
+            held = self._program_held(a.labels) & _STOPS
+            if a.proc.poll() is None and held:
+                self._stop(slot, f"the program's owner: {', '.join(sorted(held))}")
+            elif a.proc.poll() is None and now > a.until:
                 self._stop(slot, "its lease lapsed")
             elif a.proc.poll() is not None:
                 log.info("%s exited (%s)", slot, a.proc.poll())
