@@ -3,6 +3,8 @@ its tasks, the run kept here), the daemon keeps it running until Stop."""
 from __future__ import annotations
 
 import subprocess
+
+import pytest
 from types import SimpleNamespace
 
 from axor_core.kernel import swarm as sw
@@ -142,3 +144,47 @@ def test_the_daemon_s_command_is_one_the_cli_takes():
     got = _build_parser().parse_args(argv[3:])
     assert (got.program, got.swarm, got.check, got.slots, got.runtimes) == (
         "bot", "bot", "pytest -q", 3, "claude-code,codex")
+
+
+def test_the_paired_phone_sees_the_laptop_s_words_and_signs_only_those(tmp_path, monkeypatch):
+    from axor_wrap.remote.devices import Device
+    from axor_wrap.remote.host import Host
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    kk.init("acme", "ada")
+    repo = tmp_path / "app"
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    posted = {}
+    asked = [_launch(repo)]
+
+    def call(method, path, body):
+        if method == "POST":
+            posted[path] = body
+            return {}
+        if path == "/v1/swarms/bot":
+            return {"requests": asked, "slots": []}
+        return {"spec": None, "commands": []}
+
+    host = Host(call, machine="h-test", backends=[], plaintext=True, load_profiles=lambda: None)
+    # in the clear (the plaintext debug mode), never: only sealed, from a paired device
+    assert not host.handle({"type": "sign_show", "swarm": "bot", "request": "r1"})["ok"]
+    shown = host._sign({"type": "sign_show", "swarm": "bot", "request": "r1"})
+    assert "start: swarm bot works on acme/app: SSO" in shown["lines"][0]
+    assert any("program-bot" in line for line in shown["lines"])
+    assert posted == {}                                  # shown: nothing signed, nothing closed
+    # the plane changed the request after the phone looked: not signed, still open
+    asked[0] = {**asked[0], "check": "make test-evil"}
+    with pytest.raises(ValueError, match="look again"):
+        host._sign({"type": "sign", "swarm": "bot", "request": "r1", "digest": shown["digest"]})
+    assert posted == {}
+    again = host._sign({"type": "sign_show", "swarm": "bot", "request": "r1"})
+    assert "make test-evil" in " ".join(again["lines"])
+    got = host._sign({"type": "sign", "swarm": "bot", "request": "r1",
+                      "digest": again["digest"]})
+    assert got["signed"] is True
+    assert "/v1/programs/bot" in posted and ph.entries()[0]["check"] == "make test-evil"
+    assert posted["/v1/swarms/bot/requests/r1/close"] == {"status": "done"}
+    # only a device that may start agents here
+    assert Device(id="d", label="p", pub="k", rights="control", allow_spawn=True).may("sign")
+    assert not Device(id="d", label="p", pub="k", rights="control", allow_spawn=False).may("sign")
+    assert not Device(id="d", label="p", pub="k", rights="view").may("sign_show")

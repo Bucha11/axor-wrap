@@ -108,7 +108,9 @@ class Device:
                        # the team's policy taken here as signed (agents.signed)
                        "policy_approve"):
             return self.rights == "control"
-        if command in ("spawn", "resume", "folder_sessions"):  # start an agent here
+        if command in ("spawn", "resume", "folder_sessions",  # start an agent here
+                       # a swarm's request signed with this laptop's keys (keys.sign_request)
+                       "sign_show", "sign"):
             return self.rights == "control" and self.allow_spawn
         return False
 

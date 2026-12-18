@@ -12,11 +12,13 @@ the org's word that it is current (O1 freshness) and the certificates.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import sys
 import time
 import uuid
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -347,7 +349,8 @@ def _agents(n: int) -> str:
 
 
 def _focus(text: str) -> str:
-    return json.dumps(text if len(text) <= 120 else text[:117] + "...")
+    # whole: it is what the agents are told, and what is signed is what is shown
+    return json.dumps(text)
 
 
 def describe_spec(old: dict | None, new: dict, dropped: list[dict] | None = None) -> list[str]:
@@ -444,7 +447,14 @@ def _plane() -> Any:  # noqa: ANN401
     return http_client(url, key)
 
 
-def _confirm(lines: list[str], yes: bool) -> bool:
+Ask = Callable[[list[str]], bool]
+
+
+def _confirm(lines: list[str], yes: bool | Ask) -> bool:
+    """Ask the person, in this machine's words: here at the terminal, or
+    (``yes`` a callable) through their paired phone (sign_request)."""
+    if callable(yes):
+        return yes(lines)
     for line in lines:
         print(f"  {line}")
     if yes:
@@ -466,7 +476,7 @@ def _in_force(call: Any, swarm: str) -> tuple[dict | None, list]:  # noqa: ANN40
     return (env["doc"]["body"] if env else None), list(held.get("commands") or [])
 
 
-def _post_spec(call: Any, keys: dict, swarm: str, new: dict, yes: bool) -> bool:  # noqa: ANN401
+def _post_spec(call: Any, keys: dict, swarm: str, new: dict, yes: bool | Ask) -> bool:  # noqa: ANN401
     """Show a spec version against the one in force, ask, sign, post."""
     from axor_core.kernel import swarm as sw
 
@@ -489,7 +499,7 @@ def _post_spec(call: Any, keys: dict, swarm: str, new: dict, yes: bool) -> bool:
 
 
 def _post_command(call: Any, keys: dict, swarm: str, action: str, selector: Any,  # noqa: ANN401
-                  params: Any, yes: bool) -> bool:  # noqa: ANN401
+                  params: Any, yes: bool | Ask) -> bool:  # noqa: ANN401
     """Show a command and how many agents it reaches, ask, sign, post."""
     old, _ = _in_force(call, swarm)
     if old is None:
@@ -506,7 +516,7 @@ def _post_command(call: Any, keys: dict, swarm: str, action: str, selector: Any,
     return True
 
 
-def _post_ceiling(call: Any, keys: dict, new: dict, yes: bool) -> bool:  # noqa: ANN401
+def _post_ceiling(call: Any, keys: dict, new: dict, yes: bool | Ask) -> bool:  # noqa: ANN401
     """Show the org ceiling against the one in force, ask, sign, post it to
     every swarm of the org (each machine applies it over its spec)."""
     from axor_core.kernel import org as ko
@@ -529,7 +539,8 @@ def _post_ceiling(call: Any, keys: dict, new: dict, yes: bool) -> bool:  # noqa:
     return True
 
 
-def _post_launch(call: Any, keys: dict, swarm: str, r: dict, yes: bool) -> bool:  # noqa: ANN401
+def _post_launch(call: Any, keys: dict, swarm: str, r: dict,  # noqa: ANN401
+                 yes: bool | Ask) -> bool:
     """Start from the console: the swarm runs a program of its own on this
     machine. Shown in this machine's words, then signed: the swarm's spec
     (shown against the one in force; its one peer the program's gateway,
@@ -552,24 +563,23 @@ def _post_launch(call: Any, keys: dict, swarm: str, r: dict, yes: bool) -> bool:
     runtimes = sorted({str(v.get("runtime")) for v in (spec.get("variants") or {}).values()
                        if isinstance(v, dict)} & set(RUNTIMES))
     if not runtimes:
-        print(f"refused: no lane of {swarm} runs an agent CLI here "
-              f"({', '.join(RUNTIMES)}): give its variants a runtime", file=sys.stderr)
-        return False
+        raise SystemExit(f"refused: no lane of {swarm} runs an agent CLI here "
+                         f"({', '.join(RUNTIMES)}): give its variants a runtime")
     run = programs_here.entry(swarm, r, runtimes=runtimes, now=time.time())
+    # the console names no peer: the swarm's one peer is this program's gateway
+    spec["peers"] = {f"program-{swarm}": {
+        "level": "L2", "public_key": fo.public_of(federation_key(f"program-{swarm}")),
+        "receive_lanes": sorted(spec.get("lanes") or {})}}
+    old, commands = _in_force(call, swarm)
     lines = [f"start: swarm {swarm} works on {task.get('repo')}: {task.get('feature') or ''}",
              *[f"  workstream {ws}: {', '.join(paths)}"
                for ws, paths in (task.get("workstreams") or {}).items()],
              f"  in {run['checkout']}, each head checked by `{run['check']}` (sandboxed), "
              f"reviewed by another lane, merged into program/{swarm}; main only by your PR",
              f"  agents: {', '.join(runtimes)} (these CLIs, signed in on this machine), "
-             f"{run['slots']} at once"]
-    if not _confirm(lines, yes):
-        return False
-    # the console names no peer: the swarm's one peer is this program's gateway
-    spec["peers"] = {f"program-{swarm}": {
-        "level": "L2", "public_key": fo.public_of(federation_key(f"program-{swarm}")),
-        "receive_lanes": sorted(spec.get("lanes") or {})}}
-    if not _post_spec(call, keys, swarm, spec, yes):
+             f"{run['slots']} at once",
+             f"swarm {swarm}:", *describe_spec(old, {**spec, "swarm": swarm}, commands)]
+    if not _confirm(lines, yes) or not _post_spec(call, keys, swarm, spec, True):
         return False
     run["seq"] = seq = max(_program_seq(call, swarm), _kept_seq(swarm)) + 1
     call("POST", f"/v1/programs/{swarm}", pr.sign_and_keep(keys, body, seq))
@@ -597,6 +607,72 @@ def _kept_seq(program: str) -> int:
         return int(pr.kept_program(program)["doc"]["body"]["seq"])
     except (OSError, ValueError, KeyError):
         return 0
+
+
+class Unanswered(Exception):  # noqa: N818 - not an error: the person has not said yet
+    """Asked nothing yet: the request stays open."""
+
+
+class Shown(Unanswered):
+    def __init__(self, lines: list[str]) -> None:
+        super().__init__("shown")
+        self.lines = lines
+
+
+def digest(lines: list[str]) -> str:
+    """What a phone says yes to: exactly these words."""
+    return hashlib.sha256(json.dumps(lines).encode()).hexdigest()
+
+
+def sign_request(call: Any, keys: dict, swarm: str, rid: str,  # noqa: ANN401
+                 yes: bool | Ask, *, closes: bool = True) -> bool:
+    """Sign a request the console composed, shown in this machine's own words
+    against what it fetched itself; closed done or declined (unless asking
+    raised Unanswered, or not ``closes``)."""
+
+    found = [r for r in _requests(call, swarm) if r["id"] == rid]
+    if not found:
+        raise SystemExit(f"no request {rid} waits in swarm {swarm}")
+    r = found[0]
+    ok = False
+    try:
+        ok = (_post_spec(call, keys, swarm, r.get("spec") or {}, yes)
+              if r["kind"] == "spec" else
+              _post_launch(call, keys, swarm, r, yes)
+              if r["kind"] == "launch" else
+              _post_command(call, keys, swarm, str(r.get("action")),
+                            r.get("selector"), r.get("params"), yes))
+    except Unanswered:
+        raise
+    except BaseException:
+        if closes:
+            _close(call, swarm, rid, ok=False)
+        raise
+    if closes:
+        _close(call, swarm, rid, ok=ok)
+    return ok
+
+
+def _close(call: Any, swarm: str, rid: str, *, ok: bool) -> None:  # noqa: ANN401
+    from axor_wrap.worker import WorkerError
+
+    try:
+        call("POST", f"/v1/swarms/{swarm}/requests/{rid}/close",
+             {"status": "done" if ok else "declined"})
+    except WorkerError as exc:
+        print(f"warning: the request was not closed: {exc}")
+
+
+def show_request(call: Any, keys: dict, swarm: str, rid: str) -> list[str]:  # noqa: ANN401
+    """What signing the request would say, signing nothing."""
+    def ask(lines: list[str]) -> bool:
+        raise Shown(lines)
+
+    try:
+        sign_request(call, keys, swarm, rid, ask, closes=False)
+    except Shown as shown:
+        return shown.lines
+    raise SystemExit("nothing was asked")      # not reached: each kind asks or refuses
 
 
 def _requests(call: Any, swarm: str) -> list[dict]:  # noqa: ANN401
@@ -651,26 +727,7 @@ def run(args: Any) -> int:  # noqa: ANN401
                 print("nothing waits for a signature")
             return 0
         if args.keys_command == "sign":
-            found = [r for r in _requests(call, args.swarm) if r["id"] == args.id]
-            if not found:
-                raise SystemExit(f"no request {args.id} waits in swarm {args.swarm}")
-            r = found[0]
-            # the request is only what the console composed: shown here in
-            # this machine's own words, against what this machine fetched
-            ok = False
-            try:
-                ok = (_post_spec(call, keys, args.swarm, r.get("spec") or {}, args.yes)
-                      if r["kind"] == "spec" else
-                      _post_launch(call, keys, args.swarm, r, args.yes)
-                      if r["kind"] == "launch" else
-                      _post_command(call, keys, args.swarm, str(r.get("action")),
-                                    r.get("selector"), r.get("params"), args.yes))
-            finally:
-                try:
-                    call("POST", f"/v1/swarms/{args.swarm}/requests/{args.id}/close",
-                         {"status": "done" if ok else "declined"})
-                except WorkerError as exc:
-                    print(f"warning: the request was not closed: {exc}")
+            ok = sign_request(call, keys, args.swarm, args.id, args.yes)
             if not ok:
                 print("declined")
             return 0 if ok else 1

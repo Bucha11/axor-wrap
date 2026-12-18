@@ -729,6 +729,8 @@ class Host:
         if kind == "mcp_approve":
             self._mcp_approve(command)
             return
+        if kind in ("sign_show", "sign"):
+            raise ValueError("a request is signed only from a paired device, sealed")
         if kind == "policy_approve":
             # a paired device holds no operator key under the org root yet:
             # what widens the team's policy is taken only signed there (plan
@@ -1174,6 +1176,18 @@ class Host:
                        "folder": command.get("folder"), **found}]
         elif kind in GOVERN_KINDS:
             return self._govern(command, envelope, device, seq, echo)
+        elif kind in ("sign_show", "sign"):
+            # a few round trips to the plane: never on this thread, which types
+            # into the sessions; the answer goes out when it is done
+            def job() -> None:
+                try:
+                    got = {"ok": True, "error": None, **self._sign(command)}
+                except ValueError as exc:
+                    got = {"ok": False, "error": str(exc)[:500]}
+                self.emit([{"type": "result", "ref": seq, **echo, **got}], only=device)
+
+            threading.Thread(target=job, name="axor-sign", daemon=True).start()
+            return []
         elif kind in GIT_KINDS:
             # git and gh can take a while (a push): never on this thread, which
             # types into the sessions; the answer goes out when they are done
@@ -1455,6 +1469,37 @@ class Host:
         return out
 
     # ── the MCP gates (axor_wrap.mcp_gate) ───────────────────────────────────
+    def _sign(self, command: dict[str, Any]) -> dict[str, Any]:
+        """A swarm's signing request, from the owner's paired phone: shown in
+        this laptop's own words (sign_show: the words and their digest), then
+        signed here with this laptop's keys only if the phone said yes to
+        exactly those words (sign). The phone holds no key; the laptop signs."""
+        from axor_wrap import keys as kk
+        from axor_wrap.worker import WorkerError
+
+        swarm, rid = str(command.get("swarm") or ""), str(command.get("request") or "")
+        wanted, decline = str(command.get("digest") or ""), command.get("decline") is True
+
+        def ask(lines: list[str]) -> bool:
+            if decline:
+                return False
+            if kk.digest(lines) != wanted:
+                raise kk.Unanswered("what is asked changed since you looked — look again")
+            return True
+
+        try:
+            keys = kk.load()
+            if command.get("type") == "sign_show":
+                lines = kk.show_request(self.http, keys, swarm, rid)
+                return {"lines": lines, "digest": kk.digest(lines)}
+            signed = kk.sign_request(self.http, keys, swarm, rid, ask)
+        except (SystemExit, kk.Unanswered, WorkerError) as exc:
+            raise ValueError(str(exc)) from None
+        except Exception as exc:  # noqa: BLE001 - a request that does not hold: said, not raised
+            raise ValueError(f"this request does not hold: {type(exc).__name__}: {exc}") from None
+        _say(f"swarm {swarm}: request {rid} {'signed' if signed else 'declined'} from a phone")
+        return {"signed": signed}
+
     def _mcp_approve(self, command: dict[str, Any]) -> None:
         """The developer approved a server's changed tools, as the plane showed
         them (its hash): the gates read the pin store and let them through."""
