@@ -181,6 +181,12 @@ def main() -> int:
              f"compare with Settings → runners before accepting a new key there")
     stop = threading.Event()
     threading.Thread(target=_work, args=(worker, stop), name="axor-jobs", daemon=True).start()
+    # the programs this machine signed a Start for, until the console's Stop
+    from axor_wrap.agents import programs_here
+
+    programs = threading.Thread(target=programs_here.run, name="axor-programs", daemon=True,
+                                args=(programs_here.Programs(http), stop))
+    programs.start()
     # the console's "Pair a phone", for the browser on this machine only
     from axor_wrap.remote import local
 
@@ -196,6 +202,7 @@ def main() -> int:
         pass
     finally:
         stop.set()
+        programs.join(timeout=40)      # its runs end with it, not orphaned
         if api is not None:
             api.close()
     return 0

@@ -529,6 +529,76 @@ def _post_ceiling(call: Any, keys: dict, new: dict, yes: bool) -> bool:  # noqa:
     return True
 
 
+def _post_launch(call: Any, keys: dict, swarm: str, r: dict, yes: bool) -> bool:  # noqa: ANN401
+    """Start from the console: the swarm runs a program of its own on this
+    machine. Shown in this machine's words, then signed: the swarm's spec
+    (shown against the one in force; its one peer the program's gateway,
+    taking the program's tasks in every lane), the program (this machine its
+    gateway), and the run kept here for the daemon."""
+    from axor_core.federation import org as fo
+    from axor_core.kernel import program as pg
+    from axor_core.kernel import swarm as sw
+
+    from axor_wrap.agents import program_run as pr
+    from axor_wrap.agents import programs_here
+    from axor_wrap.agents.swarm_run import RUNTIMES, federation_key
+
+    task = r.get("program") or {}
+    spec = {k: v for k, v in (r.get("spec") or {}).items() if k in sw._SPEC_KEYS}
+    body = pg.single_swarm(keys["operator"], swarm, feature=str(task.get("feature", "")),
+                           repo=str(task.get("repo", "")),
+                           workstreams=task.get("workstreams") or {},
+                           egress=spec.get("egress") or ())
+    runtimes = sorted({str(v.get("runtime")) for v in (spec.get("variants") or {}).values()
+                       if isinstance(v, dict)} & set(RUNTIMES))
+    if not runtimes:
+        print(f"refused: no lane of {swarm} runs an agent CLI here "
+              f"({', '.join(RUNTIMES)}): give its variants a runtime", file=sys.stderr)
+        return False
+    run = programs_here.entry(swarm, r, runtimes=runtimes, now=time.time())
+    lines = [f"start: swarm {swarm} works on {task.get('repo')}: {task.get('feature') or ''}",
+             *[f"  workstream {ws}: {', '.join(paths)}"
+               for ws, paths in (task.get("workstreams") or {}).items()],
+             f"  in {run['checkout']}, each head checked by `{run['check']}` (sandboxed), "
+             f"reviewed by another lane, merged into program/{swarm}; main only by your PR",
+             f"  agents: {', '.join(runtimes)} (these CLIs, signed in on this machine), "
+             f"{run['slots']} at once"]
+    if not _confirm(lines, yes):
+        return False
+    # the console names no peer: the swarm's one peer is this program's gateway
+    spec["peers"] = {f"program-{swarm}": {
+        "level": "L2", "public_key": fo.public_of(federation_key(f"program-{swarm}")),
+        "receive_lanes": sorted(spec.get("lanes") or {})}}
+    if not _post_spec(call, keys, swarm, spec, yes):
+        return False
+    run["seq"] = seq = max(_program_seq(call, swarm), _kept_seq(swarm)) + 1
+    call("POST", f"/v1/programs/{swarm}", pr.sign_and_keep(keys, body, seq))
+    programs_here.keep(run)
+    print(f"started: this machine's daemon runs program {swarm} "
+          "(stop it from the console)")
+    return True
+
+
+def _program_seq(call: Any, program: str) -> int:  # noqa: ANN401
+    """The program version the plane holds (0: none)."""
+    from axor_wrap.worker import WorkerError
+
+    try:
+        got = call("GET", f"/v1/programs/{program}", None).get("program") or {}
+    except WorkerError:
+        return 0
+    return int(got.get("seq") or 0)
+
+
+def _kept_seq(program: str) -> int:
+    from axor_wrap.agents import program_run as pr
+
+    try:
+        return int(pr.kept_program(program)["doc"]["body"]["seq"])
+    except (OSError, ValueError, KeyError):
+        return 0
+
+
 def _requests(call: Any, swarm: str) -> list[dict]:  # noqa: ANN401
     return call("GET", f"/v1/swarms/{swarm}", None).get("requests") or []
 
@@ -574,6 +644,7 @@ def run(args: Any) -> int:  # noqa: ANN401
                 for r in _requests(call, swarm):
                     n += 1
                     what = ("spec version" if r["kind"] == "spec" else
+                            "start on this machine" if r["kind"] == "launch" else
                             f"{r['action']} {json.dumps(r.get('selector'))}")
                     print(f"{swarm} {r['id']}: {what}  → axor-wrap keys sign {swarm} {r['id']}")
             if not n:
@@ -590,6 +661,8 @@ def run(args: Any) -> int:  # noqa: ANN401
             try:
                 ok = (_post_spec(call, keys, args.swarm, r.get("spec") or {}, args.yes)
                       if r["kind"] == "spec" else
+                      _post_launch(call, keys, args.swarm, r, args.yes)
+                      if r["kind"] == "launch" else
                       _post_command(call, keys, args.swarm, str(r.get("action")),
                                     r.get("selector"), r.get("params"), args.yes))
             finally:

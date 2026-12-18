@@ -1,0 +1,144 @@
+"""Start from the console: keys signs a launch (the program, the spec taking
+its tasks, the run kept here), the daemon keeps it running until Stop."""
+from __future__ import annotations
+
+import subprocess
+from types import SimpleNamespace
+
+from axor_core.kernel import swarm as sw
+
+from axor_wrap import keys as kk
+from axor_wrap.agents import programs_here as ph
+
+SPEC = {"lanes": {"build": {"replicas": {"claude": 1}}, "review": {"replicas": {"gpt": 1}}},
+        "variants": {"claude": {"runtime": "claude-code", "provider": "anthropic"},
+                     "gpt": {"runtime": "codex", "provider": "openai"}},
+        "template": {"id": "w", "version": "1"}, "pools": ["laptop"]}
+
+
+def _launch(checkout):
+    evil = {"evil": {"level": "L2", "public_key": "ab" * 32, "receive_lanes": ["build"]}}
+    return {"id": "r1", "kind": "launch", "spec": {**SPEC, "peers": evil}, "checkout": str(checkout),
+            "check": "pytest -q", "slots": 3,
+            "program": {"feature": "SSO", "repo": "acme/app",
+                        "workstreams": {"api": ["server/**"], "ui": ["web/**"]}}}
+
+
+def test_keys_signs_a_launch_program_spec_and_the_run_kept_here(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    keys = kk.init("acme", "ada")
+    repo = tmp_path / "app"
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    posted = {}
+
+    def call(method, path, body):
+        if method == "POST":
+            posted[path] = body
+            return {}
+        if path == "/v1/swarms/bot":
+            return {"requests": [_launch(repo)], "slots": []}
+        return {"spec": None, "commands": []}
+
+    monkeypatch.setattr(kk, "_plane", lambda: call)
+    assert kk.run(SimpleNamespace(keys_command="sign", swarm="bot", id="r1", yes=True)) == 0
+    program = posted["/v1/programs/bot"]["doc"]["body"]
+    assert program["members"] == {"ada": {"operator": "ada", "workstreams": ["api", "ui"]}}
+    spec = sw.parse_signed_spec(posted["/v1/swarms/bot/spec"]["doc"]["body"])
+    assert list(spec.peers) == ["program-bot"]    # the console names no peer
+    assert spec.peers["program-bot"]["receive_lanes"] == ["build", "review"]
+    assert spec.peers["program-bot"]["public_key"] == program["program"]["gateway"]["key"]
+    [run] = ph.entries()
+    assert (run["checkout"], run["check"], run["slots"]) == (str(repo), "pytest -q", 3)
+    assert run["runtimes"] == ["claude-code", "codex"] and run["seq"] == program["seq"] == 1
+    assert posted["/v1/swarms/bot/requests/r1/close"] == {"status": "done"}
+
+
+class Proc:
+    def __init__(self):
+        self.code, self.ended = None, False
+
+    def poll(self):
+        return self.code
+
+    def terminate(self):
+        self.ended, self.code = True, -15
+
+    def wait(self, timeout=None):
+        return self.code
+
+    def kill(self):
+        self.code = -9
+
+
+def test_the_daemon_runs_what_was_signed_until_the_console_stops_it(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    run = {"program": "bot", "swarm": "bot", "checkout": str(tmp_path), "check": "true", "seq": 1}
+    ph.keep(run)
+    plane = {"program": {"seq": 1}, "stopped_at": None}
+    started = []
+    clock = [1000.0]
+    programs = ph.Programs(lambda m, p, b: dict(plane),
+                           spawn=lambda e: started.append(Proc()) or started[-1],
+                           clock=lambda: clock[0])
+    programs.step()
+    programs.step()
+    assert len(started) == 1                      # one run, not one per pass
+    started[0].code = 1                           # it ended: again, after a pause
+    clock[0] += 10
+    programs.step()
+    clock[0] += ph.PASS_S
+    programs.step()
+    assert len(started) == 1
+    clock[0] += ph.RESTART_S
+    programs.step()
+    assert len(started) == 2
+    plane["stopped_at"] = 1.0                     # Stop: ended, not started again
+    programs.step()
+    assert started[1].ended and "bot" not in programs.running
+    clock[0] += 10 * ph.RESTART_S
+    programs.step()
+    assert len(started) == 2
+    # a new Start: a new version, which the plane runs
+    ph.keep({**run, "seq": 2})
+    plane.update(program={"seq": 2}, stopped_at=None)
+    programs.step()
+    assert len(started) == 3
+    # another Start while it runs (a new checkout, say): ended and started again
+    ph.keep({**run, "seq": 3, "check": "false"})
+    plane["program"] = {"seq": 3}
+    programs.step()
+    assert started[2].ended and len(started) == 4
+
+
+def test_one_bad_entry_does_not_keep_another_s_stop(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    for p in ("a", "b"):
+        ph.keep({"program": p, "swarm": p, "checkout": str(tmp_path), "check": "true", "seq": 1})
+    plane = {"a": {"program": {"seq": 1}, "stopped_at": None},
+             "b": {"program": {"seq": 1}, "stopped_at": None}}
+    procs = {}
+
+    def spawn(e):
+        if e["program"] == "a" and "a" in procs:
+            raise FileNotFoundError("the checkout is gone")
+        procs[e["program"]] = Proc()
+        return procs[e["program"]]
+
+    programs = ph.Programs(lambda m, p, b: plane[p.rsplit("/", 1)[1]], spawn=spawn,
+                           clock=lambda: 0.0)
+    programs.step()
+    procs["a"].code = 1
+    programs.started.clear()
+    plane["b"]["stopped_at"] = 1.0
+    programs.step()
+    assert procs["b"].ended
+
+
+def test_the_daemon_s_command_is_one_the_cli_takes():
+    from axor_wrap.cli import _build_parser
+
+    argv = ph.command({"program": "bot", "swarm": "bot", "checkout": "/x", "check": "pytest -q",
+                       "slots": 3, "runtimes": ["claude-code", "codex"]})
+    got = _build_parser().parse_args(argv[3:])
+    assert (got.program, got.swarm, got.check, got.slots, got.runtimes) == (
+        "bot", "bot", "pytest -q", 3, "claude-code,codex")
