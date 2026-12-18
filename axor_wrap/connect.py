@@ -421,6 +421,13 @@ class PlaneConnector:
         assert self._client is not None
         return await self._client.get_notes()
 
+    async def get_note_image(self, image_id: int) -> bytes | None:
+        """(PlaneClient.get_note_image)."""
+        if self._client is None:
+            self.connect()
+        assert self._client is not None
+        return await self._client.get_note_image(image_id)
+
     async def get_peers(self) -> list[dict] | None:
         """(PlaneClient.get_peers)."""
         if self._client is None:

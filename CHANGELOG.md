@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.5.74 — 2026-12-19
+
+### Added
+
+- **A pair's note brings its pictures.** They are saved under `~/.axor/uploads/<session>/` and the agent gets their paths, as with a paired phone's attachments. In the signed posture a note with pictures is outside text: the signature is over its words. Needs Control Plane 0.7.104.
+
+### Fixed
+
+- **The agent answers a guest, not about them.** Given a note from outside the team it opened each answer with whose note it was and why answering was safe. It is told to answer directly, and to say so in one sentence only when it will not do something. The note is marked and checked as before.
+
 ## 0.5.73 — 2026-12-18
 
 ### Fixed

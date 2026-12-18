@@ -48,6 +48,13 @@ ENV_ENFORCE = "AXOR_ENFORCE"
 POLICY_TTL = float(os.environ.get("AXOR_POLICY_TTL", "30"))
 # how often a session asks the plane for notes from a pair session
 NOTES_TTL = float(os.environ.get("AXOR_NOTES_TTL", "3"))
+PICTURES_S = 8.0                 # at most this long for the pictures of one note
+# an agent given a guest's note opened every answer with whose note it was and
+# why answering it was safe
+ANSWER_PLAINLY = (
+    "Whoever wrote reads your answer in this chat: answer them directly, as in a conversation. "
+    "Do not announce that a note came, say who sent it, or explain how you treat it or why "
+    "answering is safe. Only if you will not do something they ask, say so in one sentence.")
 # a paused agent's call waits this long for the resume before it is refused
 # (inside the agents' 30 s hook timeout): a short pause costs it nothing
 HOLD_SECONDS = float(os.environ.get("AXOR_HOLD_SECONDS", "20"))
@@ -818,7 +825,8 @@ class Sidecar:
              "your note from the Control Plane was given to your agent: "
              if n.get("own") else
              f"Note from {n.get('by') or 'someone'} in a pair session, given to your agent: ")
-            + str(n.get("text", ""))[:300] for n in notes or []]
+            + str(n.get("text", ""))[:300]
+            + (f" [pictures: {len(n['images'])}]" if n.get("images") else "") for n in notes or []]
         if told:
             prior_tell = answer.get("user_message")
             answer = {**answer, "user_message": "\n".join(
@@ -838,8 +846,12 @@ class Sidecar:
             if self.signed_posture and not n.get("from_node"):
                 from axor_wrap.agents.signed import signed_note
 
-                # signed posture: a note no operator signed is outside text
-                unsigned = not signed_note(self.operator_keys, n, session.node_id)
+                # signed posture: a note no operator signed is outside text —
+                # the signature is over its words, not its pictures
+                unsigned = bool(n.get("images")) or \
+                    not signed_note(self.operator_keys, n, session.node_id)
+            if n.get("images"):
+                text = self._with_pictures(session, n, text)
             if n.get("from_node"):
                 lines.append(self._agent_message_line(session, n, text,
                                                        floor=self.signed_posture))
@@ -870,8 +882,34 @@ class Sidecar:
                  "the people they let watch this session live:\n") if agents else
                 ("Notes sent through the Axor Control Plane by the developer and the people "
                  "they let watch this session live:\n")) + "\n".join(lines)
+        if not own:
+            note += ("\n" + ANSWER_PLAINLY)
         prior = answer.get("note")
         return {**answer, "note": f"{prior}\n\n{note}" if prior else note}
+
+    def _with_pictures(self, session: _Session, n: dict, text: str) -> str:
+        """The note's words, then its pictures as files on this machine, as a
+        paired phone's attachments come (remote.uploads)."""
+        from axor_wrap.remote import uploads
+
+        link, paths, lost = session.link, [], 0
+        # one wait for them all: the hook answers within its own time
+        ends = time.monotonic() + PICTURES_S
+        for image_id in [i for i in n["images"] if isinstance(i, int)][:uploads.MAX_FILES]:
+            left = ends - time.monotonic()
+            data = link.deliver(lambda i=image_id: link.connector.get_note_image(i), left) \
+                if left > 0 else None
+            try:
+                if not data:
+                    raise OSError("not had from the plane")
+                paths.append(uploads.save(session.node_id, f"pair-{image_id}.jpg", data))
+            except OSError:
+                lost += 1
+        if paths:
+            text = uploads.typed(text, paths)
+        if lost:
+            text += f"\n({lost} more picture{'s' if lost > 1 else ''} did not reach this machine)"
+        return text
 
     def _allow_note(self, session: _Session, n: dict) -> str:
         """Take the developer's "allow once" a note carries; the line the agent

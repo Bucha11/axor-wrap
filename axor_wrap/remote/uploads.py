@@ -62,6 +62,18 @@ def image(path: str) -> tuple[str, bytes] | None:
         return None
 
 
+def save(session: str, name: str, data: bytes) -> Path:
+    """A whole file for one session (a picture of a pair's note)."""
+    ups = Uploads()
+    ups.sweep()
+    d = ups._dir(session)
+    part = d / f".{os.urandom(8).hex()}.part"
+    fd = os.open(part, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), 0o600)
+    with os.fdopen(fd, "wb") as f:
+        f.write(data)
+    return ups._place(part, safe_name(name))
+
+
 def safe_name(name: str) -> str:
     """A file name the phone gave, as one plain name: no folders, no `..`,
     nothing but letters, digits, `_`, `-` and `.`; no space either, so a
