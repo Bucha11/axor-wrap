@@ -119,6 +119,13 @@ class Inbox:
             if key in items and items[key]["status"] == "pending":
                 items[key]["status"] = "cancelled"
 
+    def drop_waiting(self) -> None:
+        """The work asked for is another now: what no agent took goes."""
+        with self._held() as items:
+            for item in items.values():
+                if item["status"] == "pending":
+                    item["status"] = "cancelled"
+
     def reported(self, key: str) -> None:
         with self._held() as items:
             if key in items:

@@ -16,6 +16,10 @@ way the slot's labels and its lane's focus are in the environment:
     and when the spec declares the variant AXOR_RUNTIME, AXOR_PROVIDER,
     AXOR_MODEL, AXOR_ACCOUNT_CLASS
 
+On a program's task AXOR_FOCUS is the task in words and AXOR_TASK the task
+itself (JSON); what the agent leaves uncommitted in its workstream's paths is
+committed by the host when it ends.
+
 A variant runs only on the seat this machine is signed in with, through the
 official CLI, inside the CLI's own sandbox; API variants wait for the host's
 meter proxy (H3) and are not run here yet.
@@ -214,6 +218,8 @@ class _Agent:
     env: dict = field(default_factory=dict)          # the slot's own, from its order
     base_labels: dict = field(default_factory=dict)  # the order's labels, no task's
     base_sha: str = ""           # where its worktree started
+    task: dict = field(default_factory=dict)         # the program's task it works on
+    result: Path | None = None   # where its run says more than its exit code
 
 
 class SwarmHost:
@@ -302,6 +308,7 @@ class SwarmHost:
             log.info("stopping %s (attempt %d): %s", slot, a.attempt, why)
             if a.proc is not None:
                 self._end(a.proc)
+            self._commit(a)                         # the next slot on it goes on from here
             if a.peer_task and self.inbox is not None:
                 self.inbox.release(a.peer_task)     # another slot may take it
             self._drop_tree(a)
@@ -313,23 +320,30 @@ class SwarmHost:
                               text=True, timeout=60, check=False)
 
     def _tree(self, a: _Agent, slot: str, key: str, task: dict) -> Path | None:
-        """A detached worktree for one task: at the head a review names or a
-        next attempt starts from, else its program's integration head, else
-        the checkout's HEAD. None off git."""
+        """A detached worktree for one task: at the head a review names, at
+        what a slot stopped on this task left, or at the head a next attempt
+        starts from; else its program's integration head, else the checkout's
+        HEAD. An attempt's own head has the others' merged work brought in.
+        None off git, or when a review's head is not here."""
         if self.workdir is None:
             return None
         review, previous = task.get("review"), task.get("previous")
         named = review.get("head") if isinstance(review, dict) else \
             previous.get("head") if isinstance(previous, dict) else None
         program = a.labels.get("program")
+        merged = f"refs/heads/program/{program}" if program else None
+        mark = hashlib.sha256(key.encode()).hexdigest()[:12]
+        left = None if isinstance(review, dict) else self._git(
+            "for-each-ref", "--sort=-committerdate", "--count=1", "--format=%(objectname)",
+            f"refs/axor/{self.swarm}/*.{mark}").stdout.strip()
         sha = ""
-        for want in (named, f"refs/heads/program/{program}" if program else None, "HEAD"):
+        for want in (named,) if isinstance(review, dict) else (left, named, merged, "HEAD"):
             if isinstance(want, str) and want and not want.startswith("-"):
                 sha = self._git("rev-parse", "--verify", "--quiet",
                                 f"{want}^{{commit}}").stdout.strip()
                 if sha:
                     break
-        name = f"{slot.replace('/', '_')}.{a.attempt}.{hashlib.sha256(key.encode()).hexdigest()[:12]}"
+        name = f"{slot.replace('/', '_')}.{a.attempt}.{mark}"
         tree = state_dir(self.swarm) / "worktrees" / name
         if tree.exists():
             self._git("worktree", "remove", "--force", str(tree))
@@ -337,7 +351,74 @@ class SwarmHost:
                                 sha).returncode:
             return None
         a.base_sha = sha
+        if merged and sha in (left, named) and not isinstance(review, dict) and \
+                self._git("rev-parse", "--verify", "--quiet", merged).returncode == 0 and \
+                self._in(tree, "merge", "--no-edit", "-q", merged).returncode:
+            self._in(tree, "merge", "--abort")
+            self._in(tree, "checkout", "-q", "--detach", merged)
+            a.task["previous"] = {**(previous if isinstance(previous, dict) else {}),
+                                  "head": sha, "conflicts": True}
         return tree
+
+    def _in(self, tree: Path, *args: str, **kw: Any) -> subprocess.CompletedProcess:  # noqa: ANN401
+        """git in an agent's worktree, as its owner: no hook fires."""
+        who = [] if self._ident(tree) else \
+            ["-c", "user.name=axor swarm", "-c", "user.email=swarm@axor.invalid"]
+        return subprocess.run(["git", "-C", str(tree), "-c", "core.hooksPath=/dev/null",
+                               "-c", "commit.gpgsign=false", *who, *args], capture_output=True,
+                              text=True, timeout=120, check=False, **kw)
+
+    @staticmethod
+    def _ident(tree: Path) -> bool:
+        return subprocess.run(["git", "-C", str(tree), "var", "GIT_AUTHOR_IDENT"],
+                              capture_output=True, check=False).returncode == 0
+
+    def _commit(self, a: _Agent) -> None:
+        """What the agent left uncommitted in its workstream's paths becomes a
+        commit: its CLI's sandbox may keep it from the repository's ``.git``.
+        Files outside those paths (a tool's leavings) are left out, but for
+        one its commits already changed: taking that back counts."""
+        from axor_core.kernel.program_gate import matches
+
+        paths = a.task.get("paths")
+        if a.tree is None or not isinstance(paths, list):
+            return
+
+        def git(*args: str, **kw: Any) -> subprocess.CompletedProcess:  # noqa: ANN401
+            return self._in(a.tree, *args, **kw)
+
+        git("reset", "-q")                   # only what is chosen here goes in
+        since = git("merge-base", f"refs/heads/program/{a.task.get('program')}",
+                    "HEAD").stdout.strip() or a.base_sha
+        touched = set(git("diff", "--no-renames", "--name-only", "-z", since,
+                          "HEAD").stdout.split("\0")) if since else set()
+        listed = git("ls-files", "-z", "-m", "-o", "-d", "--exclude-standard").stdout
+        mine = sorted({f for f in listed.split("\0")
+                       if f and (f in touched or matches(f, [str(p) for p in paths]))})
+        if mine:
+            git("--literal-pathspecs", "add", "-A", "--pathspec-from-file=-",
+                "--pathspec-file-nul", input="\0".join(mine))
+        if git("diff", "--cached", "--quiet").returncode == 0:
+            return
+        title = " ".join(str(a.task.get("feature") or "").split())[:60]
+        done = git("commit", "-q", "-m", f"{a.task.get('workstream')}: {title}")
+        if done.returncode:
+            log.warning("its work could not be committed: %s", done.stderr.strip()[:300])
+
+    def _finished(self, a: _Agent, code: int | None) -> dict:
+        """What the run comes to: its commit, its exit code, and what it said."""
+        from axor_wrap.agents.swarm_gateway import checkout_result
+
+        self._commit(a)
+        said: Any = None
+        if a.result is not None:
+            try:
+                said = json.loads(a.result.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                pass
+            a.result.unlink(missing_ok=True)
+        return {**(said if isinstance(said, dict) else {}),
+                **checkout_result(a.tree or self.workdir or Path.cwd(), code)}
 
     def _drop_tree(self, a: _Agent) -> None:
         """Its commit stays reachable (refs/axor/...), its worktree goes."""
@@ -446,9 +527,7 @@ class SwarmHost:
                 log.info("%s exited (%s)", slot, code)
                 self._end(a.proc)              # what it started goes with it
                 if a.peer_task and self.inbox is not None:
-                    from axor_wrap.agents.swarm_gateway import checkout_result
-                    self.inbox.finish(a.peer_task, checkout_result(
-                        a.tree or self.workdir or Path.cwd(), code))
+                    self.inbox.finish(a.peer_task, self._finished(a, code))
                 self._drop_tree(a)
                 if a.env.get("AXOR_LANE") not in self.task_lanes:
                     self.agents.pop(slot)      # its focus run is over: the plane respawns it
@@ -469,7 +548,10 @@ class SwarmHost:
         worktree of its own (off git: in the checkout). With none, a task lane
         (a peer gives it tasks) waits, running nothing; any other lane runs on
         its focus, in the host's checkout."""
+        from axor_wrap.agents.brief import brief, task_of
+
         env = dict(a.env)
+        a.task, a.result = {}, None
         lane = env["AXOR_LANE"]
         peer, skipped = None, frozenset()
         while self.inbox is not None:
@@ -490,11 +572,23 @@ class SwarmHost:
                 # a peer's task: its text is the focus, and it is from outside
                 env.update({"AXOR_FOCUS": peer[1]["text"],
                             "AXOR_TASK_FROM": f"peer:{peer[1]['peer']}"})
-                try:
-                    task = json.loads(peer[1]["text"])
-                except (ValueError, TypeError):
-                    task = {}
-                a.tree = self._tree(a, slot, peer[0], task if isinstance(task, dict) else {})
+                a.task = task_of(peer[1]["text"])
+                if a.task:
+                    # beside the swarm's state, out of the agent's own reach
+                    a.result = state_dir(self.swarm) / "results" / (
+                        hashlib.sha256(f"{slot} {peer[0]}".encode()).hexdigest()[:24] + ".json")
+                    a.result.parent.mkdir(exist_ok=True, mode=0o700)
+                    a.result.unlink(missing_ok=True)
+                    env.update({"AXOR_TASK": peer[1]["text"], "AXOR_RESULT": str(a.result)})
+                a.tree = self._tree(a, slot, peer[0], a.task)
+                if isinstance(a.task.get("review"), dict) and a.tree is None:
+                    self.inbox.finish(peer[0], {"claim": "fail", "verdict": "", "digest": "",
+                                                "why": "the head to review is not in this "
+                                                       "machine's checkout"})
+                    a.labels = dict(a.base_labels)
+                    return
+                if a.task:
+                    env["AXOR_FOCUS"] = brief(a.task, self.focus.get(lane, ""))
                 if a.tree is not None:
                     env["AXOR_WORKTREE"] = str(a.tree)
             a.proc = self.start(env)
@@ -595,8 +689,12 @@ def _agent_main(workdir: str) -> int:
     workspace sidecar and the hooks govern it as any tree node."""
     import asyncio
 
+    from axor_wrap.agents.brief import task_of, verdict_of
+    from axor_wrap.agents.runners import UNAVAILABLE_WORDS
     from axor_wrap.agents.tree import NodeSpec, TreeSpec, run_tree
 
+    task, result = task_of(os.environ.pop("AXOR_TASK", "")), os.environ.pop("AXOR_RESULT", "")
+    review = isinstance(task.get("review"), dict)
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))   # a fence: clean up, then go
     runtime = os.environ["AXOR_RUNTIME"]
     if runtime not in RUNTIMES:
@@ -604,10 +702,44 @@ def _agent_main(workdir: str) -> int:
     spec = TreeSpec(task=os.environ.get("AXOR_FOCUS") or "Work on the lane's focus.",
                     nodes=[NodeSpec(name=os.environ.get("AXOR_SLOT", "agent"), agent=runtime,
                                     model=os.environ.get("AXOR_MODEL", ""),
+                                    access="read" if review else "write",
                                     timeout=float(10**7))])
     run = asyncio.run(run_tree(spec, workdir))
     print(json.dumps(run.report, ensure_ascii=False))
-    return 0 if run.report.get("status") == "done" else 1
+    runs = [r for node in run.report["nodes"].values() for r in node]
+    done = bool(runs) and all(r.get("status") == "ok" for r in runs)
+    if result:
+        answer = "\n".join(str(r.get("output") or "") for r in runs)
+        why = answer.strip()[-1500:] if done else \
+            "; ".join(str(r["reason"]) for r in runs if r.get("reason"))[:500]
+        said: dict = {"why": why or "its run failed"}
+        if not done and any(w in why for w in UNAVAILABLE_WORDS.values()):
+            said["unavailable"] = True       # no work of its own to judge: later again
+        if review:
+            said["verdict"] = verdict_of(answer) if done else ""
+        elif done:
+            said["probe"] = _probe(workdir)
+        write_private(Path(result), said)
+    return 0 if done else 1
+
+
+def _probe(workdir: str) -> dict:
+    """The expectation probe (plan C3): {} when its session could not be asked."""
+    from axor_wrap.agents.brief import PROBE, probe_answer
+    from axor_wrap.agents.runners import CliAgent, ask_again_argv, parse_output
+    from axor_wrap.windows import cli_argv
+
+    agent, session = CliAgent.last_session
+    if not session:
+        return {}
+    try:
+        got = subprocess.run(cli_argv(ask_again_argv(agent, session,
+                                                     os.environ.get("AXOR_MODEL", ""), PROBE)),
+                             cwd=workdir, capture_output=True, text=True, timeout=300,
+                             stdin=subprocess.DEVNULL, check=False)
+    except (OSError, subprocess.SubprocessError):
+        return {}
+    return probe_answer(parse_output(agent, got.stdout)[0]) if got.returncode == 0 else {}
 
 
 def run_host(host: SwarmHost) -> None:

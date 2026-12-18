@@ -93,3 +93,93 @@ def test_a_single_swarm_runs_its_program_build_lane_writes_review_lane_reviews(s
     finally:
         s.service.stop()
         s.gateway.server.stop()
+
+
+def test_a_refused_head_goes_back_with_the_gate_s_facts_until_the_attempts_run_out(solo):
+    make, _ = solo
+    s = make()
+    facts = {"api": {"reached": False, "saw": "api: exit 1", "verdict": "belief_gap"}}
+    s.service.heads["api"], s.service.refused["api"] = "a" * 40, ["api: exit 1"]
+    s.service.facts["api"] = facts
+    got = s.service._previous("api")
+    assert got["head"] == "a" * 40 and got["gates"] == facts
+    facts["api"]["verdict"] = "off_course"           # it lost its task: the next starts clean
+    assert s.service._previous("api")["head"] == ""
+
+    class Leg:
+        workstream, member = "api", "ada"
+
+    sent = []
+    s.service.pgw.assign = lambda ws, **kw: sent.append(ws)
+    for _ in range(6):
+        s.service._back(Leg, ["api: exit 1"])
+    assert sent == ["api"] * 4 and "stopped after" in s.service.refused["api"][-1]
+    s.service.tries["api"] = 5
+    s.service.save()
+    again = make()
+    again.service.load()
+    assert again.service.tries == {"api": 5}         # a restart does not start the count again
+
+
+def test_a_start_with_another_feature_begins_anew_the_same_one_goes_on(solo):
+    make, _ = solo
+    s = make()
+    s.service.merged["api"], s.service.tries["api"] = "a" * 40, 2
+    s.service.save()
+    same = make().service
+    same.load()
+    assert same.merged == {"api": "a" * 40} and not same.renewed
+    text = s.service.state_path.read_text()
+    s.service.state_path.write_text(text.replace('"SSO"', '"billing"'))
+    other = make().service
+    other.load()
+    assert other.renewed and other.merged == other.tries == other.pgw.legs == {}
+
+
+def test_an_agent_out_of_quota_spends_no_attempt_and_the_review_gets_the_real_head(solo):
+    make, repo = solo
+    s = make()
+    now = [1_000_000_000_000.0]
+    import time
+    now[0] = time.time()
+    s.service.clock = lambda: now[0]
+    s.gateway.server.start()
+    s.service.start()
+    inbox = s.gateway.inbox
+
+    def step():
+        s.gateway.step()
+        s.service.step()
+    try:
+        s.join()
+        step()
+        for i in range(2):
+            key, item = inbox.take("build", f"b/{i}")
+            if json.loads(item["text"])["workstream"] == "ui":
+                inbox.finish(key, {"digest": "", "claim": "fail", "unavailable": True,
+                                   "why": "claude-code was out of quota"})
+            else:
+                sha = _commit(repo, "w", {"server/on": "x"}, start="program/auth")
+                inbox.finish(key, {"digest": f"git:{sha}", "claim": "pass", "exit": 0})
+        step()
+        step()
+        assert "out of quota" in s.service.refused["ui"][0] and s.service.tries == {}
+        assert inbox.take("build", "b/3") is None            # not at once
+        key, item = inbox.take("review", "r/0")
+        assert json.loads(item["text"])["review"]["head"] == sha
+        inbox.finish(key, {"digest": "", "claim": "fail", "verdict": "", "unavailable": True,
+                           "why": "codex was out of quota"})
+        step()
+        assert inbox.take("review", "r/0") is None and s.service.pending.keys() == {"api"}
+        now[0] += pr.RETRY_S + 1
+        step()
+        step()
+        assert inbox.take("build", "b/4") is not None
+        key, _ = inbox.take("review", "r/1")
+        inbox.finish(key, {"digest": "", "claim": "pass", "verdict": "approve"})
+        step()
+        step()
+        assert "api" in s.service.merged and s.service.tries == {}
+    finally:
+        s.service.stop()
+        s.gateway.server.stop()

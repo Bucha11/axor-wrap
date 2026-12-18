@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import json
 import logging
+import shlex
 import threading
 import time
 from collections.abc import Callable
@@ -22,6 +23,8 @@ from typing import Any
 
 log = logging.getLogger(__name__)
 JOIN_MAX_BYTES = 256_000
+RETRY_S = 900.0               # an agent out of quota or signed out is tried again after
+REVIEW_ASKS = 2               # times more a review is asked for when none came
 
 
 class ProgramService:
@@ -42,6 +45,11 @@ class ProgramService:
         # workstream -> its head on its way into the train (kept: a restart trains it)
         self.trains: dict[str, dict] = {}
         self.heads: dict[str, str] = {}              # workstream -> the last head delivered
+        # workstream -> gate -> what the gate last saw there (the digest, C6)
+        self.facts: dict[str, dict[str, dict]] = {}
+        self.tries: dict[str, int] = {}              # workstream -> heads refused, this version
+        self.waits: dict[str, float] = {}            # workstream -> not asked again before
+        self.renewed = False                         # load() found another feature's state
         self.state_path: Any = None                  # kept across a restart, when set
         self.board: Any = None                       # the program's board (PG9), when set
         self._lock = threading.Lock()
@@ -181,7 +189,8 @@ class ProgramService:
                 if leg is not None:
                     # a head refused whose going back failed, or whose author left
                     if leg.status != DONE or ws not in self.refused or ws in self.pending \
-                            or ws in self.trains:
+                            or ws in self.trains or self._spent(ws) \
+                            or now < self.waits.get(ws, 0.0):
                         continue
                     member = leg.member if leg.member in self.pgw.members \
                         else self.pgw.next_member(leg)
@@ -209,10 +218,16 @@ class ProgramService:
                     continue
                 if self.pgw.finished(leg.workstream, leg.task):
                     self._claim(leg, got[0])
+                    self.facts.pop(leg.workstream, None)     # an earlier head's
                     digest = str(got[0].get("digest", "")) if isinstance(got[0], dict) else ""
                     if digest.startswith("git:"):
                         self.heads[leg.workstream] = digest[4:]
-                    if self._needs_review():
+                    if isinstance(got[0], dict) and got[0].get("unavailable") is True:
+                        # no head to judge, no attempt spent: asked again later
+                        self.refused[leg.workstream] = [str(got[0].get("why"))[:500]]
+                        self.waits[leg.workstream] = now + RETRY_S
+                    elif self._needs_review() and not (
+                            self.gate is not None and self.gate.has(digest[4:])):
                         self.pending[leg.workstream] = {"result": got[0], "reviewer": None,
                                                         "task": None}
                     else:
@@ -293,6 +308,8 @@ class ProgramService:
             if pend["reviewer"] not in self.pgw.members:
                 pend["reviewer"], pend["task"] = None, None
             if pend["task"] is None:
+                if self.clock() < self.waits.get(ws, 0.0):
+                    continue
                 slots = self._slots()
                 live = [pc.Slot(m, k, self._family(m, lane)) for k, (m, _, lane) in slots.items()]
                 swarm = self.pgw.members[leg.member].swarm
@@ -303,9 +320,13 @@ class ProgramService:
                     log.info("%s waits for a reviewer the program allows", ws)
                     continue
                 _, to_swarm, to_lane = slots[who.slot]
+                head = sha.removeprefix("git:")
+                notes = self.gate.notes(head) if self.gate is not None else []
                 text = json.dumps({"program": self.pgw.program.id, "member": who.member,
+                                   "feature": self.pgw.program.feature,
                                    "review": {"workstream": ws, "author": leg.member,
-                                              "head": sha}}, sort_keys=True)
+                                              "head": head, "notes": notes}},
+                                  sort_keys=True)
                 try:
                     task = self._client(to_swarm).submit(PROGRAM_LANE, to_lane, text,
                                                          CausalRoot.constant())
@@ -322,8 +343,21 @@ class ProgramService:
                 continue
             if got is None:
                 continue
+            said = got[0] if isinstance(got[0], dict) else {}
+            # a reviewer that says its verdict (an agent CLI's run) is taken at it;
+            # a plain command's is its exit code
+            approved = said.get("verdict", "approve") == "approve" and said.get("claim") == "pass"
+            if said.get("unavailable") is True:
+                pend.update(reviewer=None, task=None)
+                self.waits[ws] = self.clock() + RETRY_S
+                log.warning("review of %s waits: %s", ws, str(said.get("why"))[:200])
+                continue
+            if said.get("verdict") == "" and pend.get("asked", 0) < REVIEW_ASKS:
+                log.warning("%s gave no verdict on %s (%s): asked again", pend["reviewer"], ws,
+                            str(said.get("why"))[:200])
+                pend.update(reviewer=None, task=None, asked=pend.get("asked", 0) + 1)
+                continue
             self.pending.pop(ws)
-            approved = isinstance(got[0], dict) and got[0].get("claim") == "pass"
             self.reviews.append({"author": leg.member, "reviewer": pend["reviewer"],
                                  "slot": pend.get("slot", ""),
                                  "workstream": ws, "head": sha,
@@ -333,22 +367,42 @@ class ProgramService:
                 reviewer = self.pgw.program.members[pend["reviewer"]]
                 done.append((leg, pend["result"], tuple(reviewer.workstreams)))
             else:
-                back.append((leg, [f"{pend['reviewer']} asked for changes in review"]))
+                asked = f"{pend['reviewer']} asked for changes in review" \
+                    if said.get("verdict") != "" else "no reviewer gave a verdict"
+                why = str(said.get("why") or "")[-1500:]
+                back.append((leg, [f"{asked}: {why}" if why else asked]))
         return back
 
     def _previous(self, ws: str) -> dict | None:
         """What the next attempt starts from: the head that did not go in, and why."""
         head = self.heads.get(ws, "")
         why = self.refused.get(ws) or []
-        return {"head": head, "why": [str(w)[:500] for w in why[:10]]} if head or why \
-            else None
+        facts = self.facts.get(ws) or {}
+        if any(f["verdict"] == "off_course" for f in facts.values()):
+            head = ""                        # it lost its task: the next starts clean
+        return {"head": head, "why": [str(w)[:1600] for w in why[:10]],
+                **({"gates": facts} if facts else {})} if head or why else None
+
+    def _spent(self, ws: str) -> bool:
+        """As many heads refused as the route allows: it waits for its owner."""
+        route = self.pgw.program.route
+        return self.tries.get(ws, 0) >= max(
+            (route.gate(g).max_attempts for g in self.pgw.program.workstreams[ws].gates), default=1)
 
     def _back(self, leg: Any, why: list[str]) -> None:  # noqa: ANN401
         """A head that did not go in goes back to its member, as its next attempt."""
         from axor_core.federation.peer_http import PeerRefused
 
-        self.refused[leg.workstream] = why
-        log.info("%s goes back to %s: %s", leg.workstream, leg.member, "; ".join(why)[:300])
+        ws = leg.workstream
+        with self._lock:
+            self.tries[ws] = self.tries.get(ws, 0) + 1
+            self.refused[ws] = why
+            if self._spent(ws):
+                why.append(f"stopped after {self.tries[ws]} attempts: start the program again "
+                           "to go on")
+                log.warning("%s: %s", ws, why[-1])
+                return
+        log.info("%s goes back to %s: %s", ws, leg.member, "; ".join(why)[:300])
         with self._lock:
             try:
                 self.pgw.assign(leg.workstream, now=self.clock(), submit=self._submit,
@@ -358,8 +412,6 @@ class ProgramService:
 
     def _train(self, leg: Any, result: Any, reviewed_by: tuple = ()) -> list[str]:  # noqa: ANN401
         """Train the leg's head; why it did not go in (empty: it went in)."""
-        import subprocess
-
         from axor_wrap.agents.program_gate import Candidate
 
         digest = str(result.get("digest", "")) if isinstance(result, dict) else ""
@@ -370,23 +422,32 @@ class ProgramService:
         if not digest.startswith("git:"):
             return ["the result names no head (git:<sha>)"]
         admitted = self.pgw.members[leg.member]
+        probe = result.get("probe")
+        asked = isinstance(probe, dict) and isinstance(probe.get("passes"), bool)
         c = Candidate(leg.member, leg.workstream, digest[4:],
                       fetch=self.remotes.get(leg.member, ""), reviewed_by=reviewed_by,
                       spawn_digests=(admitted.spec_digest,),
                       claimed=tuple(self.pgw.program.workstreams[leg.workstream].gates)
-                      if result.get("claim") == "pass" else ())
+                      if result.get("claim") == "pass" else (),
+                      believes=probe["passes"] if asked else None,
+                      on_course=probe.get("workstream") == leg.workstream if asked else None)
         try:
             [out] = self.gate.train([c])
-        except (OSError, subprocess.SubprocessError) as exc:
+        except Exception as exc:  # noqa: BLE001 - one head never holds the train
+            log.exception("the gate failed on %s", leg.workstream)
             return [f"the gate failed: {exc}"]
         self.cases.extend(out.cases)
+        if out.gates:
+            self.facts[leg.workstream] = out.gates
         if out.merged:
             self.merged[leg.workstream] = out.head
             self.refused.pop(leg.workstream, None)
             for gate in self.pgw.program.workstreams[leg.workstream].gates:
                 self.reached[gate] = out.head
             return []
-        return out.reasons or ["the gate refused it"]
+        why = str(result.get("why") or "")[:500] if result.get("claim") != "pass" else ""
+        return [*(out.reasons or ["the gate refused it"]),
+                *([f"its agent's run failed: {why}"] if why else [])]
 
     # ── PG10 ─────────────────────────────────────────────────────────────────
 
@@ -413,6 +474,7 @@ class ProgramService:
                 head = ""
         return {"integration_head": head, "legs": legs, "members": members,
                 "reached": dict(self.reached),
+                "gates": {g: dict(f) for facts in self.facts.values() for g, f in facts.items()},
                 "reviews": [{"author": r["author"], "reviewer": r["reviewer"]}
                             for r in self.reviews]}
 
@@ -426,11 +488,13 @@ class ProgramService:
         with self._lock:
             state = {"gateway": self.pgw.snapshot(), "endpoints": dict(self.endpoints),
                      "merged": dict(self.merged), "refused": dict(self.refused),
-                     "heads": dict(self.heads),
+                     "heads": dict(self.heads), "facts": dict(self.facts),
+                     "tries": dict(self.tries), "seq": self.pgw.program.seq,
+                     "feature": self.pgw.program.feature,
                      "reached": dict(self.reached), "reviews": list(self.reviews),
                      "trains": dict(self.trains),
                      "pending": {ws: {"result": p["result"], "reviewer": p["reviewer"],
-                                      "slot": p.get("slot", ""),
+                                      "slot": p.get("slot", ""), "asked": p.get("asked", 0),
                                       "task": p["task"].as_dict() if p["task"] else None}
                                  for ws, p in self.pending.items()}}
             write_private(self.state_path, state)      # one writer at a time
@@ -443,12 +507,18 @@ class ProgramService:
             state = json.loads(self.state_path.read_text(encoding="utf-8"))
         except (OSError, ValueError, AttributeError):
             return []
+        self.renewed = state.get("feature", "") != self.pgw.program.feature
+        if self.renewed:                     # other work: only who joined, and where
+            state = {"gateway": {"requests": (state.get("gateway") or {}).get("requests")},
+                     "endpoints": state.get("endpoints")}
         with self._lock:
             lost = self.pgw.restore(state.get("gateway") or {}, now=int(self.clock()))
             self.endpoints = {m: e for m, e in (state.get("endpoints") or {}).items()
                               if m in self.pgw.members}
-            for key in ("merged", "refused", "reached", "heads"):
+            for key in ("merged", "refused", "reached", "heads", "facts", "tries"):
                 setattr(self, key, dict(state.get(key) or {}))
+            if state.get("seq") != self.pgw.program.seq:
+                self.tries = {}              # a new version: its owner said go on
             self.reviews = list(state.get("reviews") or [])
             self.trains = {ws: t for ws, t in (state.get("trains") or {}).items()
                            if ws in self.pgw.legs}
@@ -460,7 +530,8 @@ class ProgramService:
                     task = None
                 self.pending[ws] = {"result": p.get("result"),
                                     "reviewer": p.get("reviewer") if task else None,
-                                    "task": task, "slot": p.get("slot", "") if task else ""}
+                                    "task": task, "slot": p.get("slot", "") if task else "",
+                                    "asked": int(p.get("asked") or 0)}
         return lost
 
     def start(self) -> None:
@@ -483,6 +554,7 @@ def gateway_service(keys: dict, program: str, checkout: Path, check: list[str], 
     from axor_wrap.agents.program_gate import ProgramGateRunner, command_check
 
     pgw = gateway_for(keys, program)
+    pgw.check = shlex.join(check)
     branch = pgw.program.integration_branch
     gate = ProgramGateRunner(pgw.program, checkout,
                              command_check(check, sandbox=pgw.program.ceiling.sandbox),
@@ -497,6 +569,8 @@ def gateway_service(keys: dict, program: str, checkout: Path, check: list[str], 
                 capture_output=True, check=False).returncode:
             raise ValueError(f"{checkout} has no branch {branch}: create it (git branch "
                              f"{branch} origin/{branch}, or from main) first") from None
+    if branch_from and gate.behind(branch_from):
+        gate.forward(branch_from)            # its earlier work is in main: go on from there
     service = ProgramService(pgw, host=host, port=port, gate=gate, remotes=remotes or {})
     service.signed_program = kept_program(program)
     service.commands_path = commands_path(program)

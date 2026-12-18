@@ -93,6 +93,8 @@ class Solo:
 
         for member in self.service.load():
             log.info("%s joins again", member)
+        if self.service.renewed:
+            self.gateway.inbox.drop_waiting()
         stop = threading.Event()
         threads = [
             lambda: swarm_run.run_signer(self.signer, self.call),

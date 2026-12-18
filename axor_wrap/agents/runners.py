@@ -258,6 +258,33 @@ def parse_output(agent: str, stdout: str, last_message: str = "") -> tuple[str, 
     return text, usage
 
 
+def session_of(agent: str, stdout: str) -> str:
+    """The id of the session a run was, to resume it by; "" when it said none."""
+    for line in [stdout] if agent == "claude-code" else stdout.splitlines():
+        try:
+            data = json.loads(line)
+        except ValueError:
+            continue
+        got = data.get("session_id" if agent == "claude-code" else "thread_id") \
+            if isinstance(data, dict) else None
+        if isinstance(got, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}", got):
+            return got
+    return ""
+
+
+def ask_again_argv(agent: str, session: str, model: str, question: str) -> list[str]:
+    """One question to a finished session, in a copy of it where the CLI makes
+    one, with nothing it can change: Claude Code with no tools (so no hook has
+    anything to govern), Codex in its read-only sandbox."""
+    if agent == "claude-code":
+        return ["claude", "-p", question, "--resume", session, "--fork-session",
+                "--output-format", "json", "--tools", "", "--strict-mcp-config",
+                "--settings", json.dumps({"disableAllHooks": True}),
+                *(["--model", model] if model else [])]
+    return ["codex", "exec", "--json", "--skip-git-repo-check", "--sandbox", "read-only",
+            *(["-m", model] if model else []), "resume", session, question]
+
+
 def _qwen_result(stdout: str) -> dict | None:
     """The ``result`` message of ``qwen -p --output-format json``, if any."""
     try:
@@ -421,6 +448,10 @@ class CliAgent(Invokable):
         self._env = env
         self._reports: dict[str, dict] = {}
 
+    # the last session a run here was (agent, its id): a swarm's slot runs one
+    # agent in a process of its own and asks it once more when it is done
+    last_session: tuple[str, str] = ("", "")
+
     @property
     def label(self) -> str:
         return f"{self.agent}/{self.model}" if self.model else self.agent
@@ -477,6 +508,7 @@ class CliAgent(Invokable):
                     last = fh.read()
                 stdout, stderr = out.decode(errors="replace"), err.decode(errors="replace")
                 text, usage = parse_output(who, stdout, last)
+                CliAgent.last_session = (who, session_of(who, stdout))
                 why = unavailable(who, proc.returncode or 0, stdout, stderr)
                 if proc.returncode != 0 and not text.strip():
                     text = f"{EXITED} — {label} exited {proc.returncode}: {last_lines(stderr)}]"
