@@ -39,9 +39,14 @@ from axor_wrap.remote import e2e, past, profiles, prompts, providers, registry, 
 from axor_wrap.remote import transcript as transcript_mod
 from axor_wrap.remote import uploads as uploads_mod
 from axor_wrap.remote.transcript import Reader
-from axor_wrap.windows import host_name, machine_traits
+from axor_wrap.windows import host_name, host_slug, machine_traits
 
 HEARTBEAT_S = 15.0
+# a pair's note to a session whose turn is over: asked about this often, and
+# the words that start its turn (the prompt hook gives it the notes themselves)
+NOTES_WAKE_S = 10.0
+NOTE_WAKE_TEXT = "Axor: a note from the pair session is waiting for you."
+NOTE_WAKE_AGENTS = ("claude-code", "codex", "qwen-code")
 HEARTBEAT_RETRY_S = 5.0     # after a heartbeat the plane did not take
 ALIVE_TTL_S = 10.0     # how long "this pane still answers" is trusted
 ACCOUNTS_S = 30.0      # how long the accounts found on disk are trusted
@@ -167,6 +172,8 @@ class Host:
         # out again at the next tick
         self._boot: str | None = None
         self._stale = False
+        self._notes_asked = 0.0
+        self._woken: dict[str, int] = {}
         # the status each session had at the last tick: a push goes out when
         # one turns to asks / permission, or from working to done; not while it stays
         self._statuses: dict[str, str] | None = None
@@ -462,6 +469,7 @@ class Host:
             self.prompts.clear()
         self._seen_devices = paired
         self._notify_turns(sessions)
+        self._wake_for_notes(sessions)
         asked, seen = self._look_for_prompts(sessions)
         wire = [{k: v for k, v in s.items() if not k.startswith("_")} for s in sessions]
         terminals = self.terminals()
@@ -597,6 +605,43 @@ class Host:
             if not profiles.notify_now(s.get("_notify"), self._local_minutes()):
                 continue                    # the profile's quiet hours
             self.notify(s, status)
+
+    def _wake_for_notes(self, sessions: list[dict[str, Any]]) -> None:
+        """A session whose turn is over takes a pair's notes only at its next
+        step, and none comes: the note waited ("waiting for the agent's next
+        step") until the developer typed something. Asked of the plane every
+        NOTES_WAKE_S for the sessions idle here, a new note starts a turn with
+        these fixed words — never the note's text: the agent's own prompt hook
+        gives it the notes, a guest's as outside text, as at any step."""
+        now = self._clock()
+        if now - self._notes_asked < NOTES_WAKE_S:
+            return
+        idle = {f"{s['agent']}-{host_slug()}-{s['session_id'][:8]}": s for s in sessions
+                if s["status"] == "done" and s.get("controllable") and s.get("session_id")
+                and s["agent"] in NOTE_WAKE_AGENTS}
+        if not idle:
+            return
+        self._notes_asked = now
+        try:
+            got = self.http("POST", f"/v1/remote/hosts/{self.machine}/notes-waiting",
+                            {"nodes": sorted(idle)})
+        except Exception:  # noqa: BLE001 - a plane that cannot say waits for the next look
+            return
+        waiting = got.get("waiting") if isinstance(got, dict) else None
+        for node, newest in (waiting or {}).items():
+            s = idle.get(node)
+            if s is None or not isinstance(newest, int) or self._woken.get(node, 0) >= newest:
+                continue
+            with self._lock:
+                pane = self.panes.get(s["id"])
+            if pane is None:
+                continue
+            backend = self._backend(pane)
+            if not self._agent_runs(backend, pane):
+                continue
+            self._woken[node] = newest
+            backend.send_text(pane, NOTE_WAKE_TEXT)
+            backend.send_keys(pane, ["enter"])
 
     def notify(self, session: dict[str, Any], status: str) -> int:
         """Ask the plane to push to each paired device; what session it is

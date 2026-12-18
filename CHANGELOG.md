@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- **A pair's note reaches a session whose turn is over.** The note waited "for the agent's next step" and an idle session takes none. The host now asks the plane every 10 s which of its idle sessions (turn over, typed into from here) have a note waiting, and starts the turn with fixed words ("Axor: a note from the pair session is waiting for you."), once a note; the prompt hook gives the agent the notes themselves, a guest's as outside text. Never a working or asking session, never the note's text. Needs Control Plane 0.7.101.
+
 ## 0.5.71 — 2026-12-18
 
 ### Fixed
