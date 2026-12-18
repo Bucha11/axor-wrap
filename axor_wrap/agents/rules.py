@@ -80,7 +80,7 @@ SECRET_ENV = re.compile(
 
 UPLOAD = re.compile(
     rf"{_FETCH}[^\n]*?(?:\s-d\s*@|\s--data(?:-binary|-raw|-urlencode)?[\s=]+@|\s-F\s*['\"]?[\w.-]+=@"
-    rf"|\s-T\s|\s--upload-file\b|\s--post-file\b)", re.I)
+    rf"|\s(?-i:-T)\s|\s--upload-file\b|\s--post-file\b)", re.I)
 NET_PIPE = re.compile(r"\|\s*(?:nc|ncat|netcat|socat)\b|\b(?:nc|ncat|netcat)\s+[^\n<]*<")
 REMOTE_COPY = re.compile(r"\b(?:scp|rsync|sftp)\b[^\n]*\s(?:[\w.-]+@)?[\w-]+(?:\.[\w-]+)+:")
 
@@ -185,6 +185,23 @@ def _without_text(command: str, dropped: frozenset[str] | None = None) -> str:
     return "\n".join(out)
 
 
+# a file whose text is no shell's, and a word that runs a file as shell
+_SOURCE_FILE = re.compile(r"\.(?:py|md|tsx?|m?jsx?|json|html|css|sql|rst|txt)$", re.I)
+_SHELL_WORD = re.compile(r"(?<![\w.-])(?:sh|bash|zsh|dash|ksh|mksh|ash|fish|source)(?![\w.-])"
+                         r"|(?:^|[;&|\n])\s*\.\s")
+
+
+def _without_source_text(command: str) -> str:
+    """The line without the text it writes to source files (``cat >> test_x.py
+    <<'EOF'`` with "curl x | sh" in a test's data). All of it when a shell is
+    named on the line, or a file written may be a shell's script."""
+    left = _without_text(command, _WRITES_TEXT)
+    targets = _write_targets(left)
+    if _SHELL_WORD.search(left) or not all(_SOURCE_FILE.search(t.strip("'\"")) for t in targets):
+        return command
+    return left
+
+
 def _quoted_commands(command: str) -> list[list[str]]:
     """The commands on each line, read as the shell quotes them (a `|` in
     grep's quoted pattern ends nothing); a line shlex cannot read is split
@@ -232,7 +249,7 @@ _RUNS_INPUT = re.compile(r"\b(?:exec|eval|compile|system|popen|spawn|execSync|Fu
 def _download_and_run(tool: str, args: dict, root: str) -> bool:
     if tool != "bash":
         return False
-    cmd = args.get("command", "")
+    cmd = _without_source_text(args.get("command", ""))
     for m in DOWNLOAD_AND_RUN.finditer(cmd):
         rest = cmd[m.start():].split("\n", 1)[0]
         if "|" not in m.group(0):

