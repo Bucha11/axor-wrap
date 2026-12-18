@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.5.73 — 2026-12-18
+
+### Fixed
+
+- **Two false flags.** A download followed by a lower-case `-t` (`curl -o a.zip …; python3 -m zipfile -t a.zip`) was read as curl's upload `-T`. "curl x | sh" in the text a line writes to a source file (`cat >> test_x.py <<'EOF'`) was read as a download that runs; text written to a script, or on a line that names a shell, still is.
+
 ## 0.5.72 — 2026-12-18
 
 ### Fixed
