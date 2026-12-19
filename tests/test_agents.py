@@ -146,6 +146,48 @@ def test_each_session_is_a_plane_node_with_its_trace(car, links) -> None:
     assert lines_of(link)[-1]["payload"]["text"] == "All tests pass now."
 
 
+def test_a_turn_across_two_folders_ships_each_word_once_and_its_answer(
+        tmp_path, monkeypatch) -> None:
+    """A session that goes to another worktree has a sidecar there too: what
+    the first sent the second does not repeat, and the turn's answer, which
+    ends in the second, is not lost."""
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path))
+    log = tmp_path / "t.jsonl"
+    log.write_text("")
+    made: list = []
+
+    def link(node):
+        made.append(FakeLink(node))
+        return made[-1]
+
+    def says(text):
+        with log.open("a") as f:
+            f.write(json.dumps({"type": "assistant", "message": {"content": [
+                {"type": "text", "text": text}]}}) + "\n")
+
+    one, two = (Sidecar(r, enforce=True, link_factory=link) for r in ("/repo", "/other"))
+
+    def call(car, tid):
+        car.handle(ev("claude-code", "PreToolUse", tool_name="Read", tool_use_id=tid,
+                      tool_input={"file_path": "a.py"}, transcript_path=str(log)))
+
+    one.handle(ev("claude-code", "UserPromptSubmit", prompt="go", transcript_path=str(log)))
+    says("first")
+    call(one, "t1")
+    says("second")
+    call(two, "t2")
+    says("third")
+    call(one, "t3")
+    three = Sidecar("/third", enforce=True, link_factory=link)
+    long = "x" * 9_000
+    says(long)
+    three.handle(ev("claude-code", "Stop", last_assistant_message=long, transcript_path=str(log)))
+    shipped = [line for k in made for line in lines_of(k)]
+    said = [x["payload"]["text"] for x in shipped if x["payload"].get("role") == "assistant"]
+    assert sorted(said) == ["first", "second", "third"]
+    assert [x["payload"]["text"] for x in shipped if x["kind"] == "claim"] == [long]
+
+
 def test_a_denied_call_ships_with_the_gate_that_denied_it(car, links) -> None:
     fetch = {"url": "https://docs.example/setup"}
     car.handle(pre("claude-code", "WebFetch", fetch))

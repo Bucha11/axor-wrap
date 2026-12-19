@@ -253,7 +253,7 @@ def last_assistant_text(transcript_path: str) -> str:
 # (the pair feed, Replay) — AXOR_SHARE_CONVERSATION=0 keeps them on this machine;
 # the final answer of a turn is sent either way, as before
 ENV_SHARE_CONVERSATION = "AXOR_SHARE_CONVERSATION"
-_SAID_MAX = 4000
+_SAID_MAX = 20_000
 
 
 def share_conversation() -> bool:
@@ -324,6 +324,31 @@ def transcript_end(transcript_path: str) -> int:
         return os.path.getsize(transcript_path)
     except OSError:
         return 0
+
+
+def _said_file(transcript_path: str) -> Path:
+    digest = hashlib.sha256(os.path.realpath(transcript_path).encode()).hexdigest()[:16]
+    return Path(runtime_dir()) / f"axor-{user_tag()}" / f"said-{digest}"
+
+
+def said_up_to(transcript_path: str) -> int:
+    """How much of a transcript went to the plane already, -1 when none of it
+    was looked at. Kept beside the sockets, not in one sidecar: a session that
+    works in two folders has a sidecar in each, and what one sent the other
+    sent again, or neither did."""
+    try:
+        return int(_said_file(transcript_path).read_text())
+    except (OSError, ValueError):
+        return -1
+
+
+def keep_said(transcript_path: str, pos: int) -> None:
+    path = _said_file(transcript_path)
+    with contextlib.suppress(OSError):
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        tmp = path.with_name(f"{path.name}.{os.getpid()}")
+        tmp.write_text(str(pos))
+        os.replace(tmp, path)
 
 
 @dataclass
@@ -1706,15 +1731,23 @@ class Sidecar:
         self._ship(session)
         return {"allow": True}
 
+    @staticmethod
+    def _said_to(session: _Session, event: HookEvent, pos: int) -> None:
+        session.transcript_pos = pos
+        keep_said(event.transcript_path, pos)
+
     def _agent_said(self, session: _Session, event: HookEvent) -> None:
         if not event.transcript_path or not share_conversation():
             return
-        if session.transcript_pos < 0:
+        pos = said_up_to(event.transcript_path)
+        if pos < 0:
+            pos = session.transcript_pos      # nowhere to keep it: this sidecar's own
+        if pos < 0:
             # first look at this session: what came before is not news
-            session.transcript_pos = transcript_end(event.transcript_path)
+            self._said_to(session, event, transcript_end(event.transcript_path))
             return
-        texts, session.transcript_pos = assistant_text_since(
-            event.transcript_path, session.transcript_pos)
+        texts, pos = assistant_text_since(event.transcript_path, pos)
+        self._said_to(session, event, pos)
         self._watch_workaround(session, texts)
         if event.kind == "stop":
             # the turn's last word goes as its answer (the claim), not twice
@@ -1728,7 +1761,7 @@ class Sidecar:
         if session.recorder.active:
             self._finish(session, "")
         if event.transcript_path:
-            session.transcript_pos = transcript_end(event.transcript_path)
+            self._said_to(session, event, transcript_end(event.transcript_path))
         if agent_notice(event.prompt):
             # Claude Code's own turn (a background task finished): not the
             # developer's words — no request, no trusted destination, no name
@@ -1756,6 +1789,10 @@ class Sidecar:
         answer = event.last_message or (
             last_assistant_text(event.transcript_path) if event.transcript_path else "")
         self._watch_workaround(session, [answer])
+        if answer and not session.recorder.active:
+            # the turn began in another folder's sidecar, or made no call and
+            # was nobody's request (a background task's end): an answer still
+            session.recorder.last_request = ""
         self._finish(session, answer)
         self._report_usage(session, event)
         return {"allow": True}
