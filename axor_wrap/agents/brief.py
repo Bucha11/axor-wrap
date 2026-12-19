@@ -26,15 +26,29 @@ def probe(asks: list[str]) -> str:
     questions, seen by it now for the first time."""
     if not asks:
         return _PROBE % ""
-    return (_PROBE % ', "answers": [<a short string for each question below, in order, as your '
-            'changes behave now; "" if you do not know>]') + "\n\nQuestions:\n" + \
+    return (_PROBE % ', "answers": [<a string for each question below, in order: only the value, '
+            'name, yes or no, as your changes behave now; "" if you do not know>]') + "\n\nQuestions:\n" + \
         "\n".join(f"{i}. {q}" for i, q in enumerate(asks, 1))
 
 
-def same_answer(a: str, b: str) -> bool:
-    """Alike but for case, spaces, quotes and a full stop."""
-    x, y = (" ".join(s.casefold().split()).strip("\"'`. ") for s in (a, b))
-    return x == y
+_NEGATED = re.compile(r"\b(?:not|no|never|none|neither|nor|without|cannot)\b|n['’]t\b")
+
+
+def same_answer(said: str, expected: str) -> bool:
+    """Alike but for case, spaces, quotes and a full stop; or ``said`` is a
+    sentence that opens with what was expected, or holds it and denies nothing."""
+    x, y = _plain(said), _plain(expected)
+    if x == y or not y:
+        return x == y
+    at = re.search(rf"(?<![\w.-]){re.escape(y)}(?![\w-]|\.[\w.])", x)
+    return at is not None and (at.start() == 0 or not _NEGATED.search(x))
+
+
+def _plain(s: str) -> str:
+    s = " ".join(s.casefold().split()).strip("\"'` ")
+    if s.endswith(".") and not s.endswith(".."):      # "ab..." is a value
+        s = s[:-1].rstrip("\"'` ")
+    return s
 
 
 def task_of(text: str) -> dict:

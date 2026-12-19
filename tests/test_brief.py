@@ -265,4 +265,10 @@ def test_the_program_s_questions_are_asked_after_the_work_and_never_in_the_brief
         "workstream": "api", "passes": True, "answers": dict(zip(asks, ("no", "10"), strict=True))}
     assert "answers" not in probe_answer(
         '{"workstream": "api", "passes": true, "answers": ["no"]}', asks)
-    assert same_answer(" `No`.", "no") and not same_answer("-1", "1")
+    for said, expected in ((" `No`.", "no"), ("From the full s.", "the full s"), ("Yes, it does not matter", "yes"),
+                           ("words (text/words.py), called as text.words.words", "text.words.words"),
+                           ("`ab...`", "ab..."), ("3.", "3")):
+        assert same_answer(said, expected), (said, expected)
+    for said, expected in (("-1", "1"), ("3.5", "3"), ("13", "3"), ("ab", "ab..."), ("", "..."), ("", "3"),
+                           ("the clipped text, not the full s", "the full s"), ("yes, with no copy", "no")):
+        assert not same_answer(said, expected), (said, expected)
