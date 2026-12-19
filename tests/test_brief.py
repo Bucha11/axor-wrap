@@ -247,3 +247,8 @@ def test_the_reviewer_is_told_of_changes_around_the_tests(tmp_path):
     notes = runner.notes(sha)
     assert notes == ["tests/conftest.py: test support changed"]
     assert notes[0] in brief({**TASK, "review": {"workstream": "api", "notes": notes}})
+
+
+def test_a_reviewer_is_told_that_it_only_reads_and_the_gate_runs_the_tests():
+    said = brief({"program": "auth", "feature": "f", "review": {"workstream": "api"}})
+    assert "You can only read" in said and "Do not run the tests" in said

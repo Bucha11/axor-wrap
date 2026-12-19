@@ -40,6 +40,9 @@ def brief(task: dict, focus: str = "") -> str:
             f"Review another agent's change: workstream {review.get('workstream')!r} of the "
             f"feature below. It is checked out here; see it with "
             f"`git diff program/{task['program']}...HEAD`. Change nothing.",
+            "You can only read: open files with your file tools, one plain command at a time in "
+            "the shell. Do not run the tests: the gate runs them after you, and not having run "
+            "them is no reason to ask for changes.",
             f"The feature:\n{feature}",
             *(["Look closely at these: code around the tests can hide one that fails.\n"
                + "\n".join(f"- {n}" for n in review["notes"])] if review.get("notes") else []),
