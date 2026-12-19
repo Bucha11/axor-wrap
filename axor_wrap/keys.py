@@ -452,7 +452,9 @@ Ask = Callable[[list[str]], bool]
 
 def _confirm(lines: list[str], yes: bool | Ask) -> bool:
     """Ask the person, in this machine's words: here at the terminal, or
-    (``yes`` a callable) through their paired phone (sign_request)."""
+    (``yes`` a callable) through their paired phone (sign_request). What a
+    terminal would act on (an escape, a line break) is shown, never sent to it."""
+    lines = ["".join(c if c.isprintable() else repr(c)[1:-1] for c in line) for line in lines]
     if callable(yes):
         return yes(lines)
     for line in lines:
@@ -556,16 +558,13 @@ def _post_launch(call: Any, keys: dict, swarm: str, r: dict,  # noqa: ANN401
 
     task = r.get("program") or {}
     spec = {k: v for k, v in (r.get("spec") or {}).items() if k in sw._SPEC_KEYS}
-    after = task.get("after") or {}
-    why = pg.single_swarm_holds(swarm, feature=str(task.get("feature", "")),
-                                repo=str(task.get("repo", "")),
-                                workstreams=task.get("workstreams"), after=after)
+    work = {"feature": str(task.get("feature", "")), "repo": str(task.get("repo", "")),
+            **{k: task.get(k) or {} for k in ("workstreams", "after", "checks", "asks")}}
+    why = pg.single_swarm_holds(swarm, **work)
     if why:
         raise SystemExit(f"refused: {why}")
-    body = pg.single_swarm(keys["operator"], swarm, feature=str(task.get("feature", "")),
-                           repo=str(task.get("repo", "")),
-                           workstreams=task.get("workstreams") or {},
-                           egress=spec.get("egress") or (), after=after)
+    body = pg.single_swarm(keys["operator"], swarm, **work, egress=spec.get("egress") or ())
+    merged = pr.merged_here(swarm, work["feature"])
     runtimes = sorted({str(v.get("runtime")) for v in (spec.get("variants") or {}).values()
                        if isinstance(v, dict)} & set(RUNTIMES))
     if not runtimes:
@@ -578,9 +577,13 @@ def _post_launch(call: Any, keys: dict, swarm: str, r: dict,  # noqa: ANN401
         "receive_lanes": sorted(spec.get("lanes") or {})}}
     old, commands = _in_force(call, swarm)
     lines = [f"start: swarm {swarm} works on {task.get('repo')}: {task.get('feature') or ''}",
-             *[f"  workstream {ws}: {', '.join(paths)}"
-               + (f" (after {', '.join(after[ws])})" if after.get(ws) else "")
-               for ws, paths in (task.get("workstreams") or {}).items()],
+             *[line for ws, paths in work["workstreams"].items() for line in (
+                 f"  workstream {ws}: {', '.join(paths)}"
+                 + (f" (after {', '.join(work['after'][ws])})" if work["after"].get(ws) else "")
+                 + (" - already merged: nothing runs on it again" if ws in merged else ""),
+                 *(f"    its gate also runs `{c}` (sandboxed)" for c in work["checks"].get(ws, [])),
+                 *(f"    its author is asked: {q['q']} Expected: {q['a']}"
+                   for q in work["asks"].get(ws, [])))],
              f"  in {run['checkout']}, each head checked by `{run['check']}` (sandboxed), "
              f"reviewed by another lane, merged into program/{swarm}; main only by your PR",
              f"  agents: {', '.join(runtimes)} (these CLIs, signed in on this machine), "

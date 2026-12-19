@@ -27,6 +27,7 @@ import asyncio
 import logging
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import tempfile
@@ -232,6 +233,14 @@ class ProgramGateRunner:
         and what was seen."""
         saw = []
         for p in self.program.route.gate(gate_id).world:
+            if p.kind == "tests_pass" and p.args.get("check"):
+                said = str(p.args["check"])      # the owner's own, held out from the author
+                holds, why = command_check(shlex.split(said), sandbox=self.program.ceiling.sandbox
+                                           )(tree, gate_id)
+                if not holds:
+                    return False, f"{why} (the owner's check: {said[:300]})"
+                saw.append("the owner's check passes")
+                continue
             own = p.kind == "tests_pass" and not p.args.get("command")
             holds, why = self.check(tree, gate_id) if own else (True, "")
             if holds:

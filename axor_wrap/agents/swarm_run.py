@@ -427,7 +427,8 @@ class SwarmHost:
             except (OSError, ValueError):
                 pass
             a.result.unlink(missing_ok=True)
-        return {**(said if isinstance(said, dict) else {}),
+        said = {k: v for k, v in said.items() if k != "asks"} if isinstance(said, dict) else {}
+        return {**said,
                 **checkout_result(a.tree or self.workdir or Path.cwd(), code)}
 
     def _drop_tree(self, a: _Agent) -> None:
@@ -590,8 +591,10 @@ class SwarmHost:
                     a.result = state_dir(self.swarm) / "results" / (
                         hashlib.sha256(f"{slot} {peer[0]}".encode()).hexdigest()[:24] + ".json")
                     a.result.parent.mkdir(exist_ok=True, mode=0o700)
-                    a.result.unlink(missing_ok=True)
-                    env.update({"AXOR_TASK": peer[1]["text"], "AXOR_RESULT": str(a.result)})
+                    # what it is asked after the work is kept there too, not in its task
+                    write_private(a.result, {"asks": a.task.pop("asks", [])})
+                    env.update({"AXOR_TASK": json.dumps(a.task, sort_keys=True),
+                                "AXOR_RESULT": str(a.result)})
                 a.tree = self._tree(a, slot, peer[0], a.task)
                 if isinstance(a.task.get("review"), dict) and a.tree is None:
                     self.inbox.finish(peer[0], {"claim": "fail", "verdict": "", "digest": "",
@@ -707,6 +710,7 @@ def _agent_main(workdir: str) -> int:
 
     task, result = task_of(os.environ.pop("AXOR_TASK", "")), os.environ.pop("AXOR_RESULT", "")
     review = isinstance(task.get("review"), dict)
+    asks = json.loads(Path(result).read_text(encoding="utf-8"))["asks"] if result else []
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))   # a fence: clean up, then go
     runtime = os.environ["AXOR_RUNTIME"]
     if runtime not in RUNTIMES:
@@ -733,14 +737,14 @@ def _agent_main(workdir: str) -> int:
         if review:
             said["verdict"] = verdict_of(answer) if done else ""
         elif done:
-            said["probe"] = _probe(workdir)
+            said["probe"] = _probe(workdir, asks)
         write_private(Path(result), said)
     return 0 if done else 1
 
 
-def _probe(workdir: str) -> dict:
+def _probe(workdir: str, asks: list[str]) -> dict:
     """The expectation probe (plan C3): {} when its session could not be asked."""
-    from axor_wrap.agents.brief import PROBE, probe_answer
+    from axor_wrap.agents.brief import probe, probe_answer
     from axor_wrap.agents.runners import CliAgent, ask_again_argv, parse_output
     from axor_wrap.windows import cli_argv
 
@@ -749,12 +753,13 @@ def _probe(workdir: str) -> dict:
         return {}
     try:
         got = subprocess.run(cli_argv(ask_again_argv(agent, session,
-                                                     os.environ.get("AXOR_MODEL", ""), PROBE)),
+                                                     os.environ.get("AXOR_MODEL", ""),
+                                                     probe(asks))),
                              cwd=workdir, capture_output=True, text=True, timeout=300,
                              stdin=subprocess.DEVNULL, check=False)
     except (OSError, subprocess.SubprocessError):
         return {}
-    return probe_answer(parse_output(agent, got.stdout)[0]) if got.returncode == 0 else {}
+    return probe_answer(parse_output(agent, got.stdout)[0], asks) if got.returncode == 0 else {}
 
 
 def run_host(host: SwarmHost) -> None:

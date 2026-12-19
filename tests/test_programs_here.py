@@ -23,10 +23,12 @@ def _launch(checkout):
     return {"id": "r1", "kind": "launch", "spec": {**SPEC, "peers": evil}, "checkout": str(checkout),
             "check": "pytest -q", "slots": 3,
             "program": {"feature": "SSO", "repo": "acme/app",
-                        "workstreams": {"api": ["server/**"], "ui": ["web/**"]}}}
+                        "workstreams": {"api": ["server/**"], "ui": ["web/**"]},
+                        "after": {"ui": ["api"]}, "checks": {"api": ["make api"]},
+                        "asks": {"api": [{"q": "The limit?", "a": "10"}]}}}
 
 
-def test_keys_signs_a_launch_program_spec_and_the_run_kept_here(tmp_path, monkeypatch):
+def test_keys_signs_a_launch_program_spec_and_the_run_kept_here(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr("shutil.which", lambda tool, *a, **k: f"/usr/bin/{tool}")
     monkeypatch.setenv("HOME", str(tmp_path))
     keys = kk.init("acme", "ada")
@@ -45,6 +47,14 @@ def test_keys_signs_a_launch_program_spec_and_the_run_kept_here(tmp_path, monkey
     monkeypatch.setattr(kk, "_plane", lambda: call)
     assert kk.run(SimpleNamespace(keys_command="sign", swarm="bot", id="r1", yes=True)) == 0
     program = posted["/v1/programs/bot"]["doc"]["body"]
+    api, ui, _ = program["route"]["gates"]
+    assert api["world"][1]["args"]["check"] == "make api" and ui["after"] == ["api"]
+    assert api["context"] == [{"q": "The limit?", "a": "10"}]
+    shown = capsys.readouterr().out
+    assert "already merged" not in shown
+    assert kk._confirm(["a\r\x1b[2K b"], True)
+    assert capsys.readouterr().out == "  a\\r\\x1b[2K b\n"
+    assert "`make api`" in shown and "The limit? Expected: 10" in shown and "(after api)" in shown
     assert program["members"] == {"ada": {"operator": "ada", "workstreams": ["api", "ui"]}}
     spec = sw.parse_signed_spec(posted["/v1/swarms/bot/spec"]["doc"]["body"])
     assert list(spec.peers) == ["program-bot"]    # the console names no peer

@@ -265,3 +265,50 @@ def test_a_workstream_taken_out_and_put_back_is_new_work(solo):
     again = make().service
     again.load()
     assert again.merged == {"ui": "b" * 40}
+
+
+def test_a_part_s_questions_reach_its_host_without_answers_and_a_misreading_its_reviewer(solo):
+    make, repo = solo
+    body = _solo_program()
+    gate = next(g for g in body["route"]["gates"] if g["id"] == "api")
+    gate["context"] = [{"q": "Is a blank name allowed?", "a": "no"}, {"q": "The limit?", "a": "10"}]
+    gate["world"].append({"kind": "tests_pass", "args": {
+        "path": "api", "check": f"{sys.executable} -c 'import os; assert os.path.exists(\"server/on\")'"}})
+    pr.sign_and_keep(kk.load(), body, 2)
+    s = make()
+    s.gateway.server.start()
+    s.service.start()
+    inbox = s.gateway.inbox
+
+    try:
+        s.join()
+        s.service.step()
+        took = [inbox.take("build", f"b/{i}") for i in range(2)]
+        key, item = next(t for t in took if json.loads(t[1]["text"])["workstream"] == "api")
+        task = json.loads(item["text"])
+        assert task["asks"] == ["Is a blank name allowed?", "The limit?"]
+        assert "expected" not in item["text"].lower() and '"10"' not in item["text"]
+        sha = _commit(repo, "w", {"server/off": "x"}, start="program/auth")
+        probe = {"workstream": "api", "passes": True, "answers": {
+            "Is a blank name allowed?": "Yes", "The limit?": "'10'.", "Asked before?": "x"}}
+        inbox.finish(key, {"digest": f"git:{sha}", "claim": "pass", "probe": probe})
+        s.gateway.step()
+        s.service.step()
+        s.service.step()
+        key, item = inbox.take("review", "r")
+        assert json.loads(item["text"])["review"]["expects"] == [
+            "Is a blank name allowed? Expected: no (the author answered: Yes)",
+            "The limit? Expected: 10"]
+        inbox.finish(key, {"digest": "git:x", "claim": "pass", "verdict": "approve"})
+        s.gateway.step()
+        s.service.step()
+        # its own check says no: the work goes back with what it misread
+        assert "api" not in s.service.merged
+        why = " ".join(s.service.refused["api"])
+        assert "the owner's check" in why and "Answered: Yes. Expected: no" in why
+        assert s.service.facts["api"]["api"]["misread"] == [
+            "Is a blank name allowed? Answered: Yes. Expected: no"]
+        assert s.service.report()["gates"]["api"]["misread"]
+    finally:
+        s.service.stop()
+        s.gateway.server.stop()

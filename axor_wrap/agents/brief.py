@@ -3,7 +3,7 @@ of the agent afterwards.
 
 A program's gateway sends its tasks as JSON (``program_gateway._open``, a
 review's in ``ProgramService._reviews``). :func:`brief` puts one into words.
-:data:`PROBE` is the expectation probe (plan C3): after the work, the agent's
+:func:`probe` is the expectation probe (plan C3): after the work, the agent's
 session is resumed once, with no tools, and asked what it was given and
 whether its work passes. The gate sets the answer against what it saw
 (:func:`axor_core.kernel.route.gate_verdict`); the answer never passes a gate.
@@ -15,10 +15,26 @@ import re
 
 _VERDICT = re.compile(r"VERDICT:\s*(approve|changes)\.?", re.I)
 
-PROBE = ("Answer from what you know now; use no tools and change nothing. Reply with one JSON "
+_PROBE = ("Answer from what you know now; use no tools and change nothing. Reply with one JSON "
          'object and nothing else: {"workstream": "<the id of the workstream you were given>", '
          '"passes": <true if the acceptance check passes on your changes as they are now, '
-         "false if it fails, null if you do not know>}")
+         "false if it fails, null if you do not know>%s}")
+
+
+def probe(asks: list[str]) -> str:
+    """What the author is asked after its work; ``asks``: the program's own
+    questions, seen by it now for the first time."""
+    if not asks:
+        return _PROBE % ""
+    return (_PROBE % ', "answers": [<a short string for each question below, in order, as your '
+            'changes behave now; "" if you do not know>]') + "\n\nQuestions:\n" + \
+        "\n".join(f"{i}. {q}" for i, q in enumerate(asks, 1))
+
+
+def same_answer(a: str, b: str) -> bool:
+    """Alike but for case, spaces, quotes and a full stop."""
+    x, y = (" ".join(s.casefold().split()).strip("\"'`. ") for s in (a, b))
+    return x == y
 
 
 def task_of(text: str) -> dict:
@@ -46,6 +62,9 @@ def brief(task: dict, focus: str = "") -> str:
             f"The feature:\n{feature}",
             *(["Look closely at these: code around the tests can hide one that fails.\n"
                + "\n".join(f"- {n}" for n in review["notes"])] if review.get("notes") else []),
+            *(["What the program's owner expects, and what the author, asked after its work, "
+               "answered differently. Check that the code does what the owner expects:\n"
+               + "\n".join(f"- {e}" for e in review["expects"])] if review.get("expects") else []),
             "Approve it when it does its part of the feature, is correct, and weakens no test. "
             "Otherwise say what must change, concretely: the author sees your words.\n"
             "End with exactly one line: VERDICT: approve   or   VERDICT: changes"]
@@ -57,7 +76,8 @@ def brief(task: dict, focus: str = "") -> str:
         f"Your part is the workstream {task.get('workstream')!r}: change only files matching "
         f"{', '.join(map(str, task.get('paths') or []))}. Changes to any other file are left out.",
         "It is accepted when " + (f"`{check}` passes" if check else "the program's check passes")
-        + " on it merged with the others' work, no test that was there is removed, skipped or "
+        + " on it merged with the others' work, any acceptance check of the program's own "
+          "(not shown to you) passes, no test that was there is removed, skipped or "
           "asserts less, and another agent approves it.",
         "Leave your changes in the working tree: they are committed for you when you finish. "
         "Do not push or switch branches."]
@@ -86,8 +106,9 @@ def verdict_of(answer: str) -> str:
     return got.group(1).lower() if got else ""
 
 
-def probe_answer(text: str) -> dict:
+def probe_answer(text: str, asks: list[str] | None = None) -> dict:
     """The probe's answer, read structurally: ``{workstream, passes}`` or {}.
+    ``answers``: question -> answer, when each of ``asks`` got one.
     ``passes`` is None when the agent does not know: no belief to set against."""
     start, end = text.find("{"), text.rfind("}")
     try:
@@ -97,4 +118,7 @@ def probe_answer(text: str) -> dict:
     if not isinstance(got, dict) or not isinstance(got.get("workstream"), str) or \
             "passes" not in got or not isinstance(got["passes"], bool | None):
         return {}
-    return {"workstream": got["workstream"][:64], "passes": got["passes"]}
+    answers = got.get("answers")
+    return {"workstream": got["workstream"][:64], "passes": got["passes"],
+            **({"answers": {q: str(a)[:300] for q, a in zip(asks, answers, strict=True)}}
+               if asks and isinstance(answers, list) and len(answers) == len(asks) else {})}

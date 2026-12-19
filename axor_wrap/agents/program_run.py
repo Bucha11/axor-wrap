@@ -324,10 +324,15 @@ class ProgramService:
                 _, to_swarm, to_lane = slots[who.slot]
                 head = sha.removeprefix("git:")
                 notes = self.gate.notes(head) if self.gate is not None else []
+                expects = [f"{c.question} Expected: {c.answer}"
+                           + (f" (the author answered: {said or 'it does not know'})"
+                              if off else "")
+                           for _, c, said, off in self._asked(ws, pend["result"])]
                 text = json.dumps({"program": self.pgw.program.id, "member": who.member,
                                    "feature": self.pgw.program.feature,
                                    "review": {"workstream": ws, "author": leg.member,
-                                              "head": head, "notes": notes}},
+                                              "head": head, "notes": notes,
+                                              "expects": expects}},
                                   sort_keys=True)
                 try:
                     task = self._client(to_swarm).submit(PROGRAM_LANE, to_lane, text,
@@ -372,8 +377,28 @@ class ProgramService:
                 asked = f"{pend['reviewer']} asked for changes in review" \
                     if said.get("verdict") != "" else "no reviewer gave a verdict"
                 why = str(said.get("why") or "")[:4000]
-                back.append((leg, [f"{asked}: {why}" if why else asked]))
+                back.append((leg, [f"{asked}: {why}" if why else asked,
+                                   *self._misread(ws, pend["result"])]))
         return back
+
+    def _asked(self, ws: str, result: Any) -> list[tuple[str, Any, str, bool]]:  # noqa: ANN401
+        """The program's questions on ``ws`` against what its author, asked
+        after the work, said: (gate, question, the answer, whether it differs).
+        Nothing differs when the author could not be asked."""
+        from axor_wrap.agents.brief import same_answer
+
+        probe = result.get("probe") if isinstance(result, dict) else None
+        said = probe.get("answers") if isinstance(probe, dict) else None
+        said = said if isinstance(said, dict) else {}
+        # by the question: a new Start may have changed them since
+        return [(g, c, str(said.get(c.question, "")),
+                 c.question in said and not same_answer(str(said[c.question]), c.answer))
+                for g in self.pgw.program.workstreams[ws].gates
+                for c in self.pgw.program.route.gate(g).context]
+
+    def _misread(self, ws: str, result: Any, gate: str = "") -> list[str]:  # noqa: ANN401
+        return [f"{c.question} Answered: {said or 'does not know'}. Expected: {c.answer}"
+                for g, c, said, off in self._asked(ws, result) if off and gate in ("", g)]
 
     def _previous(self, ws: str) -> dict | None:
         """What the next attempt starts from: the head that did not go in, and why."""
@@ -453,7 +478,9 @@ class ProgramService:
             return [f"the gate failed: {exc}"]
         self.cases.extend(out.cases)
         if out.gates:
-            self.facts[leg.workstream] = out.gates
+            self.facts[leg.workstream] = {
+                g: {**f, "misread": self._misread(leg.workstream, result, g)}
+                for g, f in out.gates.items()}
         if out.merged:
             self.merged[leg.workstream] = out.head
             self.refused.pop(leg.workstream, None)
@@ -462,7 +489,8 @@ class ProgramService:
             return []
         why = str(result.get("why") or "")[:500] if result.get("claim") != "pass" else ""
         return [*(out.reasons or ["the gate refused it"]),
-                *([f"its agent's run failed: {why}"] if why else [])]
+                *([f"its agent's run failed: {why}"] if why else []),
+                *self._misread(leg.workstream, result)]
 
     # ── PG10 ─────────────────────────────────────────────────────────────────
 
@@ -640,6 +668,15 @@ def sign_and_keep(keys: dict, body: dict, seq: int) -> dict:
         raise ValueError(f"the program does not hold: {got.reason}")
     write_private(_kept(program), signed)
     return signed
+
+
+def merged_here(program: str, feature: str) -> set[str]:
+    """The workstreams a Start with this feature finds merged already."""
+    try:
+        state = json.loads(_kept(program).with_name("state.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return set()
+    return set(state.get("merged") or {}) if state.get("feature") == feature else set()
 
 
 def kept_program(program: str) -> dict:

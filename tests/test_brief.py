@@ -12,7 +12,7 @@ import pytest
 from axor_core.kernel import program as pg
 
 from axor_wrap.agents import swarm_run
-from axor_wrap.agents.brief import brief, probe_answer, task_of, verdict_of
+from axor_wrap.agents.brief import brief, probe, probe_answer, same_answer, task_of, verdict_of
 from axor_wrap.agents.program_gate import Candidate, ProgramGateRunner, command_check
 from axor_wrap.agents.runners import ask_again_argv, session_of
 from tests.test_program_gate import _commit, _git
@@ -54,7 +54,8 @@ import json, pathlib, sys
 argv = sys.argv[1:]
 prompt = argv[argv.index("-p") + 1]
 if "--resume" in argv:
-    said = json.dumps({{"workstream": "api", "passes": True}})
+    assert "1. The limit?" in prompt
+    said = json.dumps({{"workstream": "api", "passes": True, "answers": ["10"]}})
 elif "VERDICT" in prompt:
     said = "the limit is off by one\\nVERDICT: changes"
 else:
@@ -86,6 +87,7 @@ def test_a_slot_s_agent_works_from_the_brief_is_asked_after_and_its_work_committ
     if review:
         task.pop("paths")
     result = tmp_path / "result.json"
+    result.write_text(json.dumps({"asks": ["The limit?"]}))
     root = str(Path(swarm_run.__file__).resolve().parents[2])
     env = {k: v for k, v in os.environ.items() if not k.startswith(("AXOR_", "GIT_"))}
     ran = subprocess.run(
@@ -106,7 +108,7 @@ def test_a_slot_s_agent_works_from_the_brief_is_asked_after_and_its_work_committ
         assert got["verdict"] == "changes" and "off by one" in got["why"]
         assert got["digest"] == f"git:{base}"
         return
-    assert got["probe"] == {"workstream": "api", "passes": True}
+    assert got["probe"] == {"workstream": "api", "passes": True, "answers": {"The limit?": "10"}}
     assert got["digest"] != f"git:{base}"
     assert _git(repo, "diff", "--name-only", base, "HEAD") == "server/login.py"
 
@@ -252,3 +254,15 @@ def test_the_reviewer_is_told_of_changes_around_the_tests(tmp_path):
 def test_a_reviewer_is_told_that_it_only_reads_and_the_gate_runs_the_tests():
     said = brief({"program": "auth", "feature": "f", "review": {"workstream": "api"}})
     assert "You can only read" in said and "Do not run the tests" in said
+
+
+def test_the_program_s_questions_are_asked_after_the_work_and_never_in_the_brief():
+    asks = ["Is a blank name allowed?", "The limit?"]
+    assert "blank name" not in brief({**TASK, "asks": asks})
+    assert "1. Is a blank name allowed?" in probe(asks) and '"answers"' in probe(asks)
+    assert '"answers"' not in probe([])
+    assert probe_answer('{"workstream": "api", "passes": true, "answers": ["no", 10]}', asks) == {
+        "workstream": "api", "passes": True, "answers": dict(zip(asks, ("no", "10"), strict=True))}
+    assert "answers" not in probe_answer(
+        '{"workstream": "api", "passes": true, "answers": ["no"]}', asks)
+    assert same_answer(" `No`.", "no") and not same_answer("-1", "1")
