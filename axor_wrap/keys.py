@@ -556,10 +556,16 @@ def _post_launch(call: Any, keys: dict, swarm: str, r: dict,  # noqa: ANN401
 
     task = r.get("program") or {}
     spec = {k: v for k, v in (r.get("spec") or {}).items() if k in sw._SPEC_KEYS}
+    after = task.get("after") or {}
+    why = pg.single_swarm_holds(swarm, feature=str(task.get("feature", "")),
+                                repo=str(task.get("repo", "")),
+                                workstreams=task.get("workstreams"), after=after)
+    if why:
+        raise SystemExit(f"refused: {why}")
     body = pg.single_swarm(keys["operator"], swarm, feature=str(task.get("feature", "")),
                            repo=str(task.get("repo", "")),
                            workstreams=task.get("workstreams") or {},
-                           egress=spec.get("egress") or ())
+                           egress=spec.get("egress") or (), after=after)
     runtimes = sorted({str(v.get("runtime")) for v in (spec.get("variants") or {}).values()
                        if isinstance(v, dict)} & set(RUNTIMES))
     if not runtimes:
@@ -573,6 +579,7 @@ def _post_launch(call: Any, keys: dict, swarm: str, r: dict,  # noqa: ANN401
     old, commands = _in_force(call, swarm)
     lines = [f"start: swarm {swarm} works on {task.get('repo')}: {task.get('feature') or ''}",
              *[f"  workstream {ws}: {', '.join(paths)}"
+               + (f" (after {', '.join(after[ws])})" if after.get(ws) else "")
                for ws, paths in (task.get("workstreams") or {}).items()],
              f"  in {run['checkout']}, each head checked by `{run['check']}` (sandboxed), "
              f"reviewed by another lane, merged into program/{swarm}; main only by your PR",

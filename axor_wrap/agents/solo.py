@@ -20,6 +20,7 @@ from typing import Any
 
 log = logging.getLogger(__name__)
 REJOIN_S = 600.0
+POLL_S = 5.0                  # its one member is in this process: asked often
 
 
 class Solo:
@@ -101,7 +102,7 @@ class Solo:
             lambda: sg.run_gateway(self.gateway),
             # after the join: what it kept names this gateway's earlier address
             lambda: pr.run_program(self.service, post=lambda report: self.call(
-                "POST", f"/v1/programs/{self.program}/report", report)),
+                "POST", f"/v1/programs/{self.program}/report", report), poll_s=POLL_S),
         ]
         self.join()
         for target in threads:

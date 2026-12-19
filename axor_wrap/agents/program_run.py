@@ -186,6 +186,8 @@ class ProgramService:
             for ws in sorted(self.pgw.program.workstreams):
                 leg = self.pgw.legs.get(ws)
                 member = None
+                if leg is None and self._early(ws):
+                    continue
                 if leg is not None:
                     # a head refused whose going back failed, or whose author left
                     if leg.status != DONE or ws not in self.refused or ws in self.pending \
@@ -383,6 +385,18 @@ class ProgramService:
         return {"head": head, "why": [str(w)[:4200] for w in why[:10]],
                 **({"gates": facts} if facts else {})} if head or why else None
 
+    def _early(self, ws: str) -> bool:
+        """The work before it is not merged yet: each of its gates comes after
+        a gate of a workstream still to merge."""
+        p = self.pgw.program
+
+        def waits(gate: str) -> bool:
+            return any(any(a in w.gates and w.id != ws and w.id not in self.merged
+                           for w in p.workstreams.values()) or waits(a)
+                       for a in p.route.gate(gate).after)
+
+        return all(waits(g) for g in p.workstreams[ws].gates)
+
     def _spent(self, ws: str) -> bool:
         """As many heads refused as the route allows: it waits for its owner."""
         route = self.pgw.program.route
@@ -518,6 +532,9 @@ class ProgramService:
                               if m in self.pgw.members}
             for key in ("merged", "refused", "reached", "heads", "facts", "tries"):
                 setattr(self, key, dict(state.get(key) or {}))
+            # a workstream taken out of the program: put back, it is new work
+            self.merged = {ws: h for ws, h in self.merged.items()
+                           if ws in self.pgw.program.workstreams}
             if state.get("seq") != self.pgw.program.seq:
                 self.tries = {}              # a new version: its owner said go on
             self.reviews = list(state.get("reviews") or [])

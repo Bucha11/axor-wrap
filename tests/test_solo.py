@@ -217,3 +217,51 @@ def test_a_restart_goes_on_with_tasks_running_and_results_not_read(solo):
     finally:
         again.service.stop()
         again.gateway.server.stop()
+
+
+def test_a_workstream_starts_once_all_the_work_before_it_is_merged(solo):
+    make, _ = solo
+    ada = kk.load()
+    body = _solo_program()
+    first = next(g for g in body["route"]["gates"] if g["id"] == "api")
+    ui = next(g for g in body["route"]["gates"] if g["id"] == "ui")
+    ui["after"] = ["contract"]               # a gate no workstream owns: seen through
+    body["route"]["gates"].insert(1, {**first, "id": "contract", "after": ["api"]})
+    body["workstreams"]["db"] = {"paths": ["db/**"], "gates": ["api"], "members": ["ada"]}
+    body["members"]["ada"]["workstreams"].append("db")
+    pr.sign_and_keep(ada, body, 2)
+    s = make()
+    s.gateway.server.start()
+    s.service.start()
+    try:
+        s.join()
+        s.service.step()
+        assert set(s.service.pgw.legs) == {"api", "db"}
+        s.service.merged["api"] = "a" * 40   # db shares its gate and is still to merge
+        s.service.step()
+        assert "ui" not in s.service.pgw.legs
+        s.service.merged["db"] = "b" * 40
+        s.service.step()
+        assert "ui" in s.service.pgw.legs
+    finally:
+        s.service.stop()
+        s.gateway.server.stop()
+
+
+def test_a_workstream_taken_out_and_put_back_is_new_work(solo):
+    make, _ = solo
+    ada = kk.load()
+    s = make()
+    s.service.merged.update(api="a" * 40, ui="b" * 40)
+    s.service.save()
+    body = _solo_program()
+    del body["workstreams"]["api"]
+    body["members"]["ada"]["workstreams"] = ["ui"]
+    pr.sign_and_keep(ada, body, 2)
+    without = make().service
+    without.load()
+    without.save()
+    pr.sign_and_keep(ada, _solo_program(), 3)
+    again = make().service
+    again.load()
+    assert again.merged == {"ui": "b" * 40}
