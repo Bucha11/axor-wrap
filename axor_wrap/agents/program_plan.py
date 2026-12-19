@@ -20,6 +20,7 @@ from typing import Any
 from axor_wrap.agents.recipe_draft import DraftError, ask_once, forget_sessions_in, json_object
 
 MAX_EACH = 3
+MAX_CHECK = 2000
 
 PROMPT = """\
 Other agents will build the feature below in this repository, each its own part. \
@@ -33,7 +34,8 @@ not build the feature. Answer only with one JSON object, nothing before or after
 For each part, at most {each} of each:
 - "checks": commands that exit 0 only when the part does what the feature asks. \
 Each runs from the repository's root, offline, without a shell (no pipes, && or \
-redirects), on this part merged with the parts it waits for, and no other. Use \
+redirects), on this part merged with the parts it waits for, and no other. Write it \
+on one line of at most {longest} characters: a longer one is dropped. Use \
 the interpreter or tool of the command that checks everything: {check}. Check only \
 behaviour the feature states, by the names it states; never a name, message or \
 format the author is free to choose.
@@ -79,7 +81,7 @@ def _list(v: object) -> list:
 
 def _command(c: object) -> bool:
     # one line: the form shows a command on each
-    if not isinstance(c, str) or len(c) > 1000 or "\n" in c.strip():
+    if not isinstance(c, str) or len(c) > MAX_CHECK or "\n" in c.strip():
         return False
     try:
         return bool(shlex.split(c))
@@ -100,7 +102,7 @@ def draft_plan(spec: dict[str, Any], root: Path, *, agent: str = "claude-code") 
                               capture_output=True, text=True, check=False)
         if made.returncode:
             raise DraftError(f"{root} has no branch main to read: {made.stderr.strip()[:200]}")
-        answer = ask_once(agent, PROMPT.format(each=MAX_EACH, check=spec["check"], parts=listed,
+        answer = ask_once(agent, PROMPT.format(each=MAX_EACH, longest=MAX_CHECK, check=spec["check"], parts=listed,
                                                feature=spec["feature"]), work, role="program-plan")
     finally:
         subprocess.run([*git, "remove", "--force", str(work)], capture_output=True, check=False)
