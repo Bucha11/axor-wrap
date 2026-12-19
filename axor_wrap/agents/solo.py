@@ -99,12 +99,13 @@ class Solo:
         threads = [
             lambda: swarm_run.run_signer(self.signer, self.call),
             lambda: sg.run_gateway(self.gateway),
+            # after the join: what it kept names this gateway's earlier address
             lambda: pr.run_program(self.service, post=lambda report: self.call(
                 "POST", f"/v1/programs/{self.program}/report", report)),
         ]
+        self.join()
         for target in threads:
             threading.Thread(target=target, daemon=True).start()
-        self.join()
         self._joined = time.time()
         threading.Thread(target=self._keep, args=(stop,), daemon=True).start()
         log.info("program %s runs on swarm %s", self.program, self.swarm)

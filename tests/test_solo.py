@@ -183,3 +183,37 @@ def test_an_agent_out_of_quota_spends_no_attempt_and_the_review_gets_the_real_he
     finally:
         s.service.stop()
         s.gateway.server.stop()
+
+
+def test_a_restart_goes_on_with_tasks_running_and_results_not_read(solo):
+    make, repo = solo
+    s = make()
+    s.gateway.server.start()
+    s.service.start()
+    try:
+        s.join()
+        s.service.step()
+        a, b = (s.gateway.inbox.take("build", f"b/{i}") for i in range(2))
+        sha = _commit(repo, "w", {"server/on": "x"}, start="program/auth")
+        s.gateway.inbox.finish(a[0], {"digest": f"git:{sha}", "claim": "pass", "exit": 0})
+        s.gateway.step()                         # answered, and nobody read it yet
+    finally:
+        s.service.stop()
+        s.gateway.server.stop()
+    again = make()
+    again.gateway.server.start()
+    again.service.start()
+    try:
+        assert again.service.load() == []
+        again.join()
+        again.service.step()
+        ws = json.loads(a[1]["text"])["workstream"]
+        assert again.service.heads == {ws: sha}
+        assert again.gateway.inbox.take("build", "b/9")[0] == b[0]   # its agent is gone: again
+        again.gateway.inbox.finish(b[0], {"digest": f"git:{sha}", "claim": "pass"})
+        again.gateway.step()
+        again.service.step()
+        assert len(again.service.heads) == 2 and again.service.pgw.legs[ws].attempt == 1
+    finally:
+        again.service.stop()
+        again.gateway.server.stop()

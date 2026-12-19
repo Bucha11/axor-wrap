@@ -369,7 +369,7 @@ class ProgramService:
             else:
                 asked = f"{pend['reviewer']} asked for changes in review" \
                     if said.get("verdict") != "" else "no reviewer gave a verdict"
-                why = str(said.get("why") or "")[-1500:]
+                why = str(said.get("why") or "")[:4000]
                 back.append((leg, [f"{asked}: {why}" if why else asked]))
         return back
 
@@ -380,7 +380,7 @@ class ProgramService:
         facts = self.facts.get(ws) or {}
         if any(f["verdict"] == "off_course" for f in facts.values()):
             head = ""                        # it lost its task: the next starts clean
-        return {"head": head, "why": [str(w)[:1600] for w in why[:10]],
+        return {"head": head, "why": [str(w)[:4200] for w in why[:10]],
                 **({"gates": facts} if facts else {})} if head or why else None
 
     def _spent(self, ws: str) -> bool:
@@ -423,14 +423,15 @@ class ProgramService:
             return ["the result names no head (git:<sha>)"]
         admitted = self.pgw.members[leg.member]
         probe = result.get("probe")
-        asked = isinstance(probe, dict) and isinstance(probe.get("passes"), bool)
+        asked = isinstance(probe, dict) and isinstance(probe.get("workstream"), str)
         c = Candidate(leg.member, leg.workstream, digest[4:],
                       fetch=self.remotes.get(leg.member, ""), reviewed_by=reviewed_by,
                       spawn_digests=(admitted.spec_digest,),
                       claimed=tuple(self.pgw.program.workstreams[leg.workstream].gates)
                       if result.get("claim") == "pass" else (),
-                      believes=probe["passes"] if asked else None,
-                      on_course=probe.get("workstream") == leg.workstream if asked else None)
+                      believes=probe.get("passes") if asked and isinstance(
+                          probe.get("passes"), bool) else None,
+                      on_course=probe["workstream"] == leg.workstream if asked else None)
         try:
             [out] = self.gate.train([c])
         except Exception as exc:  # noqa: BLE001 - one head never holds the train

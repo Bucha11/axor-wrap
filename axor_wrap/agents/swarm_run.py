@@ -32,6 +32,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import signal
 import subprocess
 import sys
@@ -53,6 +54,11 @@ KILL_AFTER_S = 10.0           # a stopped agent's group gets SIGKILL after this
 RUNTIMES = ("claude-code", "codex")
 _LABEL_ENV = {"runtime": "AXOR_RUNTIME", "provider": "AXOR_PROVIDER", "model": "AXOR_MODEL",
               "account_class": "AXOR_ACCOUNT_CLASS"}
+
+
+# what running a project's code leaves behind, in a repository that ignores none of it
+_LEAVINGS = ("__pycache__/", "*.py[co]", ".pytest_cache/", ".mypy_cache/", ".ruff_cache/",
+             ".coverage", "node_modules/", ".DS_Store")
 
 
 class CannotRun(Exception):
@@ -245,6 +251,7 @@ class SwarmHost:
         self.focus: dict[str, str] = {}
         self.task_lanes: set[str] = set()
         self._dying: list[tuple[Any, float]] = []
+        self._fresh = True           # until the plane heard that this host started
         if workdir is not None:              # trees an earlier host here left behind
             subprocess.run(["git", "-C", str(workdir), "worktree", "prune"],
                            capture_output=True, check=False)
@@ -344,7 +351,9 @@ class SwarmHost:
                 if sha:
                     break
         name = f"{slot.replace('/', '_')}.{a.attempt}.{mark}"
-        tree = state_dir(self.swarm) / "worktrees" / name
+        # not under ~/.axor: the agent's sandbox may read nothing there
+        tree = Path(os.environ.get("HOME") or Path.home()) / ".cache" / "axor" / \
+            "worktrees" / self.swarm / name
         if tree.exists():
             self._git("worktree", "remove", "--force", str(tree))
         if not sha or self._git("worktree", "add", "--force", "--detach", str(tree),
@@ -392,7 +401,8 @@ class SwarmHost:
                     "HEAD").stdout.strip() or a.base_sha
         touched = set(git("diff", "--no-renames", "--name-only", "-z", since,
                           "HEAD").stdout.split("\0")) if since else set()
-        listed = git("ls-files", "-z", "-m", "-o", "-d", "--exclude-standard").stdout
+        listed = git("ls-files", "-z", "-m", "-o", "-d", "--exclude-standard",
+                     *(f"--exclude={x}" for x in _LEAVINGS)).stdout
         mine = sorted({f for f in listed.split("\0")
                        if f and (f in touched or matches(f, [str(p) for p in paths]))})
         if mine:
@@ -541,7 +551,9 @@ class SwarmHost:
         self._save()
         self.call("POST", f"{base}/hosts/{self.name}/report", {
             "pool": self.pool, "free": max(0, self.slots - len(self.agents)), "gate": False,
+            **({"fresh": True} if self._fresh else {}),
             "slots": {s: {"attempt": a.attempt} for s, a in self.agents.items()}})
+        self._fresh = False
 
     def _run(self, slot: str, a: _Agent) -> None:
         """Start the slot's agent on the next task its lane holds, in a
@@ -700,7 +712,9 @@ def _agent_main(workdir: str) -> int:
     if runtime not in RUNTIMES:
         return 2
     spec = TreeSpec(task=os.environ.get("AXOR_FOCUS") or "Work on the lane's focus.",
-                    nodes=[NodeSpec(name=os.environ.get("AXOR_SLOT", "agent"), agent=runtime,
+                    # a node's name is a plain identifier: build/c/0 is build_c_0
+                    nodes=[NodeSpec(name=re.sub(r"[^A-Za-z0-9_]", "_", os.environ.get(
+                                        "AXOR_SLOT", "agent")), agent=runtime,
                                     model=os.environ.get("AXOR_MODEL", ""),
                                     access="read" if review else "write",
                                     timeout=float(10**7))])
@@ -710,7 +724,8 @@ def _agent_main(workdir: str) -> int:
     done = bool(runs) and all(r.get("status") == "ok" for r in runs)
     if result:
         answer = "\n".join(str(r.get("output") or "") for r in runs)
-        why = answer.strip()[-1500:] if done else \
+        # a review's words go to the author whole, as far as they fit
+        why = (answer.strip()[:4000] if review else answer.strip()[-1500:]) if done else \
             "; ".join(str(r["reason"]) for r in runs if r.get("reason"))[:500]
         said: dict = {"why": why or "its run failed"}
         if not done and any(w in why for w in UNAVAILABLE_WORDS.values()):

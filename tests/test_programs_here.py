@@ -27,6 +27,7 @@ def _launch(checkout):
 
 
 def test_keys_signs_a_launch_program_spec_and_the_run_kept_here(tmp_path, monkeypatch):
+    monkeypatch.setattr("shutil.which", lambda tool, *a, **k: f"/usr/bin/{tool}")
     monkeypatch.setenv("HOME", str(tmp_path))
     keys = kk.init("acme", "ada")
     repo = tmp_path / "app"
@@ -147,6 +148,7 @@ def test_the_daemon_s_command_is_one_the_cli_takes():
 
 
 def test_the_paired_phone_sees_the_laptop_s_words_and_signs_only_those(tmp_path, monkeypatch):
+    monkeypatch.setattr("shutil.which", lambda tool, *a, **k: f"/usr/bin/{tool}")
     from axor_wrap.remote.devices import Device
     from axor_wrap.remote.host import Host
 
@@ -188,3 +190,13 @@ def test_the_paired_phone_sees_the_laptop_s_words_and_signs_only_those(tmp_path,
     assert Device(id="d", label="p", pub="k", rights="control", allow_spawn=True).may("sign")
     assert not Device(id="d", label="p", pub="k", rights="control", allow_spawn=False).may("sign")
     assert not Device(id="d", label="p", pub="k", rights="view").may("sign_show")
+
+
+def test_a_start_says_at_once_that_the_sandbox_lacks_a_tool(tmp_path, monkeypatch):
+    (tmp_path / ".git").mkdir()
+    monkeypatch.setattr("sys.platform", "linux")
+    monkeypatch.setattr("shutil.which", lambda tool: None)
+    request = {"checkout": str(tmp_path), "check": "pytest"}
+    with pytest.raises(SystemExit, match="apt install bubblewrap socat"):
+        ph.entry("s", request, runtimes=["claude-code"], now=0.0)
+    assert ph.entry("s", request, runtimes=["codex"], now=0.0)["program"] == "s"

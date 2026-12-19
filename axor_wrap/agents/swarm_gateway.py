@@ -76,9 +76,15 @@ class Inbox:
             if json.dumps(items) != before:      # a read leaves the file alone
                 write_private(self.path, items)
 
-    def add(self, key: str, peer: str, lane: str, text: str) -> None:
+    def all(self) -> list[tuple[str, dict]]:
+        with self._held() as items:
+            return [(k, dict(v)) for k, v in items.items()]
+
+    def add(self, key: str, peer: str, lane: str, text: str,
+            envelope: dict | None = None) -> None:
         with self._held() as items:
             items.setdefault(key, {"peer": peer, "lane": lane, "text": text,
+                                   "envelope": envelope,
                                    "status": "pending", "slot": "", "result": None})
 
     def take(self, lane: str, slot: str, skip: frozenset[str] = frozenset()
@@ -165,31 +171,55 @@ class GatewayService:
         self.gateway, self.inbox = gateway, inbox
         self.tasks: dict[str, Any] = {}
         self.server = PeerTaskServer(gateway, self._take, host=host, port=port, card=card)
+        self._resume()
+
+    def _resume(self) -> None:
+        """The tasks taken before a restart: their peers ask about them still,
+        also about a result they had not read yet."""
+        from axor_core.policy.gates import GateDecision
+
+        for key, item in self.inbox.all():
+            if not item.get("envelope") or item["status"] == "cancelled":
+                continue
+            try:
+                task = self.server.resume(item["envelope"])
+            except ValueError:
+                continue
+            if isinstance(task, GateDecision):
+                log.warning("%s is not taken up again: %s", key, task.reason)
+                continue
+            self.tasks[key] = task
+            if item["status"] == "reported" and item.get("result") is not None:
+                self._answer(key, task, item["result"])
+
+    def _answer(self, key: str, task: Any, result: dict) -> None:  # noqa: ANN401
+        from axor_core.federation.peer_http import PeerRefused
+
+        try:
+            self.server.finish(task, result, task.verdict.root)
+        except PeerRefused as exc:
+            log.warning("a result for %s could not go back: %s", key, exc)
 
     def _take(self, task: Any) -> None:  # noqa: ANN401
         key = task_key(task)
         self.tasks[key] = task
-        self.inbox.add(key, task.peer, task.lane, str(task.text))
+        self.inbox.add(key, task.peer, task.lane, str(task.text),
+                       self.server.envelope(task))
         log.info("a task from %s for lane %s (%s)", task.peer, task.lane, task.verdict.level)
 
     def step(self) -> None:
         """Report what the agents here finished to the peers that asked."""
-        from axor_core.federation.peer_http import PeerRefused
-
         for key, task in list(self.tasks.items()):
             if self.server.cancelled(task):
                 self.inbox.drop(key)
         for key, item in self.inbox.done():
             task = self.tasks.get(key)
             if task is None:
-                continue        # taken before this gateway started: its peer re-asks
+                continue        # kept by a version before it kept envelopes
             if self.server.cancelled(task):
                 self.inbox.reported(key)
                 continue
-            try:
-                self.server.finish(task, item["result"], task.verdict.root)
-            except PeerRefused as exc:
-                log.warning("a result for %s could not go back: %s", key, exc)
+            self._answer(key, task, item["result"])
             self.inbox.reported(key)
 
 

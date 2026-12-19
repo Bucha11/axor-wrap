@@ -18,7 +18,7 @@ _VERDICT = re.compile(r"VERDICT:\s*(approve|changes)\.?", re.I)
 PROBE = ("Answer from what you know now; use no tools and change nothing. Reply with one JSON "
          'object and nothing else: {"workstream": "<the id of the workstream you were given>", '
          '"passes": <true if the acceptance check passes on your changes as they are now, '
-         "false if it fails or you do not know>}")
+         "false if it fails, null if you do not know>}")
 
 
 def task_of(text: str) -> dict:
@@ -84,13 +84,14 @@ def verdict_of(answer: str) -> str:
 
 
 def probe_answer(text: str) -> dict:
-    """The probe's answer, read structurally: ``{workstream, passes}`` or {}."""
+    """The probe's answer, read structurally: ``{workstream, passes}`` or {}.
+    ``passes`` is None when the agent does not know: no belief to set against."""
     start, end = text.find("{"), text.rfind("}")
     try:
         got = json.loads(text[start:end + 1])
     except ValueError:
         return {}
     if not isinstance(got, dict) or not isinstance(got.get("workstream"), str) or \
-            not isinstance(got.get("passes"), bool):
+            "passes" not in got or not isinstance(got["passes"], bool | None):
         return {}
     return {"workstream": got["workstream"][:64], "passes": got["passes"]}

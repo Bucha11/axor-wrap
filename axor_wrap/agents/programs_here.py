@@ -11,6 +11,7 @@ takes a new signature (a new version, which the plane runs).
 from __future__ import annotations
 
 import logging
+import shutil
 import subprocess
 import sys
 import threading
@@ -141,6 +142,12 @@ def entry(swarm: str, request: dict, *, runtimes: list[str], now: float) -> dict
     checkout = Path(request["checkout"]).expanduser()
     if not (checkout / ".git").exists():
         raise SystemExit(f"{checkout} is not a git checkout on this machine")
+    missing = [t for t in ("bwrap", "socat") if not shutil.which(t)] \
+        if sys.platform == "linux" and "claude-code" in runtimes else []
+    if missing:                        # it would refuse to start, attempt after attempt
+        raise SystemExit("Claude Code's sandbox needs a tool this machine does not have: "
+                         f"install it first (apt install {' '.join(missing)})"
+                         .replace("apt install bwrap", "apt install bubblewrap"))
     return {"program": swarm, "swarm": swarm, "checkout": str(checkout),
             "check": str(request["check"]), "slots": int(request.get("slots", 4)),
             "runtimes": runtimes, "signed_at": now}

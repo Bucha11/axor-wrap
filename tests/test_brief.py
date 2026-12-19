@@ -39,6 +39,8 @@ def test_answers_are_read_structurally():
     assert verdict_of("VERDICT: approve\nbut on second thought") == ""
     assert probe_answer('```json\n{"workstream": "api", "passes": true}\n```') == {
         "workstream": "api", "passes": True}
+    assert probe_answer('{"workstream": "api", "passes": null}') == {
+        "workstream": "api", "passes": None}
     assert probe_answer('{"workstream": "api", "passes": "yes"}') == {} == probe_answer("yes")
     assert session_of("codex", '{"type":"thread.started","thread_id":"t-1"}\n{}') == "t-1"
     assert session_of("claude-code", '{"session_id": "--evil"}') == ""
@@ -92,6 +94,7 @@ def test_a_slot_s_agent_works_from_the_brief_is_asked_after_and_its_work_committ
         env={**env, "PATH": f"{bins}{os.pathsep}{os.environ['PATH']}", "PYTHONPATH": root,
              "AXOR_STATE_DIR": str(tmp_path / "st"), "AXOR_RUNTIME": "claude-code",
              "AXOR_CONNECTION_FILE": str(tmp_path / "none.json"), "AXOR_SANDBOX": "1",
+             "AXOR_SLOT": "build/c/0",
              "AXOR_FOCUS": brief(task), "AXOR_TASK": json.dumps(task),
              "AXOR_RESULT": str(result)})
     assert ran.returncode == 0, ran.stdout + ran.stderr
@@ -215,10 +218,13 @@ def test_worktrees_review_the_named_head_resume_stopped_work_and_bring_in_merged
     a = agent(dict(TASK), "t1")
     (a.tree / "server" / "half.py").write_text("x")
     (a.tree / "stray.txt").write_text("x")
+    (a.tree / "server" / "__pycache__").mkdir()
+    (a.tree / "server" / "__pycache__" / "a.cpython-313.pyc").write_text("x")
     _git(a.tree, "add", "-A")
     host.agents["build/0"] = a
     host._stop("build/0", "its lease lapsed")
     b = agent(dict(TASK), "t1")
+    assert not (b.tree / "server" / "__pycache__").exists()
     assert (b.tree / "server" / "half.py").exists() and not (b.tree / "stray.txt").exists()
     # a next attempt has the others' merged work; a stray it committed can be taken back
     strayed = _commit(repo, "strayed", {"server/c.py": "1\n", "stray.txt": "x"})
