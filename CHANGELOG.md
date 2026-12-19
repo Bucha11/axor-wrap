@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.5.75 — 2026-12-20
+
+### Fixed
+
+- **An answer is not lost when the agent changes folders.** A session that goes to another worktree in the middle of a turn has a sidecar in each folder. The turn's answer, ending in the second, was dropped, and what was said on the way went twice or not at all. How far the conversation was sent is shared between them now, and a turn's answer always goes. A long message is kept up to 20,000 characters, not 4,000.
+
 ## 0.5.74 — 2026-12-19
 
 ### Added
