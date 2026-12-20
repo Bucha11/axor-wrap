@@ -56,3 +56,15 @@ def test_a_running_finished_program_goes_on(tmp_path, monkeypatch):
     body.update(DONE, reported_ago=10)
     programs.step()
     assert len(started) == 1 and "bot" in programs.running
+
+
+def test_the_plane_shape_gates_as_a_list(tmp_path, monkeypatch):
+    started = []
+    plane = {"reported_ago": 10, "workstreams": [{"id": "api", "gates": ["api"]},
+                                                  {"id": "ui", "gates": ["ui"]}],
+             "gates": [{"id": "api", "after": [], "reached": "abc"},
+                       {"id": "ui", "after": ["api"], "reached": "abc"},
+                       {"id": "ship", "after": ["ui"], "reached": None}]}
+    programs, _ = _programs(tmp_path, monkeypatch, plane, started, signed_at=1000.0)
+    programs.step()
+    assert started == []
