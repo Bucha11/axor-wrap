@@ -96,6 +96,7 @@ class ToolRecord:
     # observe-only (enforcement off): what WOULD have been refused, and why
     would_deny: dict | None = None
     reason: str = ""           # why it was denied, when it was
+    why: dict | None = None    # what made the kernel read it as outside text
     # a check command (tests, build, lint, typecheck) and what it found
     # (axor_wrap.agents.checks) — the plane holds the agent's last word to it
     check: dict | None = None
@@ -197,6 +198,8 @@ class RunRecorder:
                     line.update(verdict="deny", gate=rec.gate or "budget")
                     if rec.reason:
                         call["reason"] = rec.reason
+                    if rec.why:
+                        call["why"] = dict(rec.why)
                 lines.append(line)
             if not rec.finished or rec.sent:
                 continue

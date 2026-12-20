@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.5.76 — 2026-12-20
+
+### Added
+
+- **A call flagged as built from outside text says why.** The record (`would_deny.why`, or `why` on a refused call) names the piece that matched and where it was seen. When nothing matched, it names what first brought outside text into the session and what is risky in the line (it runs code written this session or fetched by name, it talks to an outside address). A secret's text is never named.
+
+### Changed
+
+- **An upload to this machine is not sending out.** `curl -d @file http://127.0.0.1:…` (`localhost`, `127.x.x.x`) no longer meets the "sends out" rule. The address must be written out: one in a variable, a proxy, `-L`, or another destination on the line still counts.
+
 ## 0.5.75 — 2026-12-20
 
 ### Fixed
