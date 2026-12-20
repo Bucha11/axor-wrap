@@ -21,10 +21,12 @@ policy on the Control Plane allows a rule there (``.axor/rules.json``
 """
 from __future__ import annotations
 
+import ast
 import json
 import os
 import re
 import shlex
+import warnings
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -272,6 +274,125 @@ _ENV_CODE = re.compile(
     r"|\bgetenv\s*\(\s*\)|\$_(?:ENV|SERVER)\b")
 
 
+# a here-document whose text the shell leaves as written: its opening and mark
+_AS_WRITTEN = re.compile(r"<<-?[ \t]*(?:(['\"])([\w.-]+)\1|\\([\w.-]+))")
+# names that can run text as code: where the code uses one, its text counts too
+_EVALUATES = re.compile(r"(?:exec\w*|create_subprocess\w*|eval|compile|system|popen\w*|Popen|subprocess|spawn\w*|runpy|pty"
+                        r"|importlib|__import__|Interactive\w+)$")
+_PYTHON_HEAD = re.compile(r"python[\d.]*(?:\.exe)?$")
+_STARTS_PROGRAM = frozenset({"run", "Popen", "call", "check_call", "check_output"})
+
+
+class _ShowsNothing(ast.NodeTransformer):
+    """Takes out of Python code the uses of the environment that show none of
+    it: the text of other code, its length, a test for a name, and passing it
+    on to a program that is started."""
+
+    def __init__(self, *, text_runs: bool) -> None:
+        self.text_runs = text_runs
+
+    def visit_Constant(self, node: ast.Constant) -> ast.AST:  # noqa: N802 - ast's name
+        if isinstance(node.value, str) and not self.text_runs and _ENV_CODE.search(node.value):
+            return ast.Constant("")
+        return node
+
+    def visit_Call(self, node: ast.Call) -> ast.AST:  # noqa: N802 - ast's name
+        name = getattr(node.func, "attr", getattr(node.func, "id", ""))
+        if name == "len" and len(node.args) == 1 and _is_environ(node.args[0]):
+            return ast.Constant(0)
+        if name in _STARTS_PROGRAM and not re.search(r"\b(?:print)?env\b", "".join(ast.unparse(a) for a in node.args[:1])):
+            node.keywords = [k for k in node.keywords if k.arg != "env"]
+        return self.generic_visit(node)
+
+    def visit_Compare(self, node: ast.Compare) -> ast.AST:  # noqa: N802 - ast's name
+        if len(node.ops) == 1 and isinstance(node.ops[0], (ast.In, ast.NotIn)) \
+                and _is_environ(node.comparators[0]):
+            return self.visit(node.left)
+        return self.generic_visit(node)
+
+
+def _is_environ(node: ast.AST) -> bool:
+    return getattr(node, "attr", getattr(node, "id", "")) == "environ"
+
+
+def _runs_text(tree: ast.AST) -> bool:
+    """Whether code uses a name that can run text as code (``re.compile`` cannot)."""
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Attribute) and node.attr == "compile" and getattr(node.value, "id", "") == "re":
+            continue
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            names = [a.name for a in node.names] + [getattr(node, "module", None) or ""]
+        else:
+            names = [getattr(node, "attr", getattr(node, "id", ""))]
+        if any(_EVALUATES.match(n) for name in names for n in name.split(".")):
+            return True
+    return False
+
+
+def _python_shows(code: str, ran: set[str]) -> str:
+    """Python code without what shows nothing of the environment; code that
+    does not parse stays as it is. ``ran``: the files the line runs; code that
+    names one may be writing it, so its text counts."""
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            tree = ast.parse(code)
+        text_runs = _runs_text(tree) or any(name in code for name in ran)
+        return ast.unparse(_ShowsNothing(text_runs=text_runs).visit(tree))
+    except (SyntaxError, ValueError, RecursionError, MemoryError):
+        return code
+
+
+def _files_run(commands: list[list[str]]) -> set[str]:
+    """The names of the files a line runs: ``python3 a.py``, ``bash x.sh``,
+    ``./x.sh``, ``. x.sh`` — not ``python3 -m pytest t.py``."""
+    out = set()
+    for words in map(_unwrap, commands):
+        head = words[0].rsplit("/", 1)[-1] if words else ""
+        if _INTERPRETER.match(head) or head in _SHELLS or head in ("source", "."):
+            arg = next((w for w in words[1:] if w in ("-m", "-c") or not w.startswith("-")), "")
+            if not arg.startswith("-"):
+                out.add(arg.rsplit("/", 1)[-1])
+        elif "/" in (words[0] if words else ""):
+            out.add(head)
+    return out - {""}
+
+
+def _code_run(cmd: str, commands: list[list[str]]) -> str:
+    """The line as _ENV_CODE reads it: without text that only goes to a file,
+    and with Python code reduced to what can show the environment."""
+    ran = _files_run(commands)
+    for words in map(_unwrap, commands):
+        if words and _PYTHON_HEAD.match(words[0].rsplit("/", 1)[-1]) and "-c" in words[:-1]:
+            code = words[words.index("-c") + 1]
+            cmd = cmd.replace(code, _python_shows(code, ran)) if code else cmd
+    lines, out, i = cmd.split("\n"), [], 0
+    while i < len(lines):
+        line = lines[i]
+        out.append(line)
+        i += 1
+        m = _AS_WRITTEN.search(line)
+        if m is None:
+            continue
+        mark = m.group(2) or m.group(3)
+        end = next((n for n in range(i, len(lines)) if lines[n].strip() == mark), None)
+        if end is None:
+            return "\n".join(out + lines[i:])      # never closed: the rest is its text
+        body = "\n".join(lines[i:end])
+        before = re.split(r"&&|\|\||;|\|", line[:m.start()])[-1]
+        after = re.split(r"&&|;", line[m.end():])[0]
+        head = (before.split() or [""])[0].rsplit("/", 1)[-1]
+        targets = {t.strip("'\"").rsplit("/", 1)[-1] for t in
+                   _write_targets(before + " " + after.partition("|")[0])}
+        if _PYTHON_HEAD.match(head) or any(t.endswith(".py") for t in targets & ran):
+            body = _python_shows(body, ran)
+        elif head in ("cat", "tee") and targets and "|" not in after and not targets & ran:
+            body = ""
+        out += [body, mark]
+        i = end + 1
+    return "\n".join(out)
+
+
 def _commands(command: str) -> list[list[str]]:
     """The commands on a shell line, each as its words, read as the shell
     quotes them: ``sh -c 'env | grep X'`` keeps its quoted script one word.
@@ -415,7 +536,7 @@ def _secret_command(cmd: str, depth: int = 0) -> bool:
         return True
     commands = _chunks(cmd) + _commands(cmd)
     if any(_INTERPRETER.match(_unwrap(words)[0].rsplit("/", 1)[-1] if _unwrap(words) else "")
-           for words in commands) and _ENV_CODE.search(cmd):
+           for words in commands) and _ENV_CODE.search(cmd) and _ENV_CODE.search(_code_run(cmd, commands)):
         return True
     return any(_secret_words(words, depth) for words in commands)
 

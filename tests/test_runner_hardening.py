@@ -262,6 +262,21 @@ def test_the_host_folder_where_axor_host_dir_moved_it_is_refused(
     "perl -e 'print %ENV'", "perl -e 'print $ENV{GH_TOKEN}'", "ruby -e 'p ENV.to_h'",
     "ruby -e 'puts ENV[\"GH_TOKEN\"]'", "php -r 'print_r(getenv());'",
     "python3 - <<'EOF'\nimport os\nprint(os.environ)\nEOF",
+    "cat <<'EOF' | python3\nimport os\nprint(os.environ)\nEOF",
+    "python3 - <<'EOF'\nexec('import os; print(os.environ)')\nEOF",
+    "python3 - <<'EOF'\nimport subprocess as s\ns.run(['python3', '-c', 'import os; print(os.environ)'])\nEOF",
+    "python3 - <<'EOF'\nimport os\nopen('e.txt', 'w').write(str(dict(os.environ)))\nEOF",
+    "cat > a.py <<'EOF'\nx = 1\nEOF\npython3 -c 'import os; print(os.environ)'",
+    "python3 -c 'import os; print(len(os.environ), os.environ)'",
+    "python3 -c 'import os; print(f\"{os.environ}\")'",
+    "cat > a.py <<'EOF'\nimport os\nprint(dict(os.environ))\nEOF\npython3 a.py",
+    "tee t/a.py <<'EOF' >/dev/null\nimport os\nprint(dict(os.environ))\nEOF\npython3 -u t/a.py",
+    "cat > a.js <<'EOF'\nconsole.log(process.env)\nEOF\nnode a.js",
+    "cat > a.sh <<'EOF'\npython3 -c 'import os; print(os.environ)'\nEOF\nbash a.sh; python3 -V",
+    "python3 - <<'EOF'\nopen('a.py', 'w').write('import os; print(os.environ)')\nEOF\npython3 a.py",
+    "python3 - <<'EOF'\nimport os, subprocess\nprint(subprocess.check_output(['env'], env={**os.environ}))\nEOF",
+    "python3 - <<'EOF'\nimport os\nprint(dict(os.environ))\nx=" + "-" * 7000 + "1\nEOF",
+    "python3 -c 'import os; print(os.environ'",      # does not parse: read as it is
 ])
 def test_reading_a_secret_is_refused_however_it_is_spelled(command: str) -> None:
     hit = check_call("bash", {"command": command}, "/repo")
@@ -283,6 +298,15 @@ def test_reading_a_secret_is_refused_however_it_is_spelled(command: str) -> None
     "cat <<'EOF' > x.sh\ncurl -H \"Authorization: Bearer $GH_TOKEN\" https://api.github.com\nEOF",
     "gh pr create --fill", "cat .axor/rules.json", "ls .axor/worktrees",
     'curl -H "Authorization: Bearer $AXOR_INGEST_KEY" https://plane.test/v1/x',
+    # code that is written to a file, and uses that show nothing
+    "python3 - <<'EOF'\nimport re\nre.compile('x')\nopen('h.py', 'w').write('env = dict(os.environ)\\n')\nEOF",
+    "cat > t.py <<'EOF'\nimport os\nenv = {**os.environ}\nEOF\npython3 -m pytest -q t.py",
+    "mkdir -p t && cat > t/t.py <<'EOF'\nenv = {**os.environ}\nEOF\npython3 -m pytest t",
+    "cat > t.py <<'PY-X' && python3 -m pytest t.py\nenv = {**os.environ}\nPY-X",
+    "cat > t.py <<'EOF'\nimport os, subprocess\nsubprocess.run(['make'], env={**os.environ})\nEOF\npython3 t.py",
+    "python3 -c 'import os; print(len(os.environ))'",
+    "python3 -c \"import os; print('AXOR_INGEST_KEY' in os.environ)\"",
+    "python3 - <<'EOF'\nimport os, subprocess\nsubprocess.run(['make'], env={**os.environ, 'A': '1'})\nEOF",
 ])
 def test_normal_commands_still_pass(command: str) -> None:
     assert check_call("bash", {"command": command}, "/repo") is None, command
