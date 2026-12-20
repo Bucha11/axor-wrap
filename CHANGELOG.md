@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.5.81 — 2026-12-20
+
+### Changed
+
+- **Everyone the workspace lets use its runners chats with one, with nothing to pair.** The plane names their devices to a machine connected as a runner, and takes them back when the permission goes. A laptop never takes a device from the plane: there a person pairs each one. This replaces 0.5.80's code in the install command.
+- On a runner a message says who wrote it, and only those who wrote in a session are pushed when it waits or finishes.
+
 ## 0.5.80 — 2026-12-20
 
 ### Added

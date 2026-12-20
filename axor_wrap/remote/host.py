@@ -35,10 +35,9 @@ from axor_wrap.machine import machine_id  # noqa: F401 - this machine's one id, 
 from axor_wrap.remote import accounts as accounts_mod
 from axor_wrap.remote import devices as devices_mod
 from axor_wrap.remote import changes as changes_mod
-from axor_wrap.remote import e2e, past, profiles, prompts, providers, registry, spawn, terminal
+from axor_wrap.remote import e2e, past, profiles, prompts, providers, registry, spawn, team, terminal
 from axor_wrap.remote import transcript as transcript_mod
 from axor_wrap.remote import uploads as uploads_mod
-from axor_wrap.remote.invite import Invites
 from axor_wrap.remote.transcript import Reader
 from axor_wrap.windows import host_name, host_slug, machine_traits
 
@@ -154,7 +153,6 @@ class Host:
         # (docs/remote-sessions-e2e-v0.1.md); the clear protocol is a dev mode
         self.devices = devices or devices_mod.Devices()
         self.host_key = host_key or devices_mod.HostKey()
-        self.invites = Invites()
         self.plaintext = bool(spawn.settings_root().get("plaintext")) if plaintext is None \
             else plaintext
         self._keys: dict[tuple[str, str], bytes] = {}     # (device id, pub) -> pair key
@@ -169,6 +167,9 @@ class Host:
         self._last_devices: tuple[bool, list[dict[str, Any]]] | None = None
         self._devices_at = 0.0
         self._seen_devices: set[str] = set()
+        # a team runner's: who wrote what, and who takes part in a session
+        self.authors = team.Authors()
+        self._taking_part: dict[str, set[str]] = {}
         # the plane keeps what it was told in memory: when it restarted (a new
         # `boot` in its answer) or a post did not go through, everything goes
         # out again at the next tick
@@ -228,6 +229,7 @@ class Host:
             "accounts": accounts_mod.report(), "seal_key": seal_key,
             "providers": providers.public(), **machine_traits()})
         providers.PLANE.on_heartbeat(answer)
+        team.take(answer, self.devices)
 
     def post(self, frames: list[dict[str, Any]]) -> None:
         """In requests of at most MAX_FRAMES frames and BATCH_BYTES bytes."""
@@ -489,7 +491,7 @@ class Host:
                 reader = self.readers[s["id"]] = Reader(s["_transcript"], s["agent"])
             events = reader.read()
             if events or first:
-                fit = _fit(events, TAIL_BYTES if first else CHAT_BYTES)
+                fit = self._signed(s["id"], _fit(events, TAIL_BYTES if first else CHAT_BYTES))
                 # cut short: the phone starts over from these, with no gap
                 frames.append({"type": "chat", "session": s["id"], "events": fit,
                                "reset": first or len(fit) < len(events),
@@ -661,6 +663,8 @@ class Host:
                  "tag": tag}
         sent = 0
         for device in self._paired().values():
+            if device.person and device.person not in self._taking_part.get(session["id"], ()):
+                continue        # a runner's session of someone else's: not their business
             # sealed as h2p, not h2d: the plane cannot pass a notice off as a feed frame
             sealed = e2e.seal(self._pair_key(device), e2e.H2P, self.machine, device.id,
                               self._counter.next(), inner)
@@ -672,6 +676,15 @@ class Host:
             except Exception as exc:  # noqa: BLE001 - a push is never worth stopping for
                 _say(f"push to {devices_mod.printable(device.label) or device.id}: {exc}")
         return sent
+
+    def _signed(self, sid: str, events: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """A chat's events with who wrote them, where it is known: on a team
+        runner. Whoever wrote in a session hears when it waits."""
+        out = self.authors.sign(sid, events)
+        people = {e["by"] for e in out if e.get("by")}
+        if people:
+            self._taking_part.setdefault(sid, set()).update(people)
+        return out
 
     # ── who may see it ───────────────────────────────────────────────────────
     def _paired(self) -> dict[str, devices_mod.Device]:
@@ -1187,6 +1200,9 @@ class Host:
         for command in got.get("commands") or []:
             if command.get("type") == "sealed":
                 results += self._sealed_command(command)
+            elif command.get("type") == "people":
+                # someone's device was added (a team runner): its answer names it
+                self.heartbeat()
             elif self.plaintext:
                 results.append(self.handle(command))
             # else: a clear command while encrypting — the plane should not
@@ -1233,10 +1249,7 @@ class Host:
                        "sessions": [{k: v for k, v in s.items() if not k.startswith("_")}
                                     for s in self.snapshot()]},
                       *[{"type": "prompt", "session": sid, **p} for sid, p in list(self.prompts.items())],
-                      *[{"type": "invite", "code": c} for c in self.invites.of(device.id)],
                       {"type": "result", "ref": seq, **echo, "ok": True, "error": None}]
-        elif kind == "invite":
-            return self._invite(command, device, seq, echo)
         elif kind == "history":
             # the chat answering it names the command too: the phone tells it
             # from the tick's chat frames, which it holds until the answer is in
@@ -1281,7 +1294,15 @@ class Host:
                              name=f"axor-git-{kind}", daemon=True).start()
             return []
         else:
+            if device.person and kind in ("text", "spawn"):
+                # before it is typed: the next look at the transcript may have it
+                self.authors.wrote(str(command.get("session") or "") if kind == "text" else "",
+                                   str(command.get("text" if kind == "text" else "prompt") or ""),
+                                   device.person)
             frames = [{**self.handle({**command, "seq": seq}), **echo}]
+            if device.person and frames[0].get("typed"):     # with its files' paths
+                self.authors.wrote(str(command.get("session") or ""), frames[0]["typed"],
+                                   device.person)
         return self.emit(frames, only=device)
 
     def _govern(self, command: dict[str, Any], envelope: dict[str, Any],
@@ -1414,25 +1435,6 @@ class Host:
             _say(f"audit of {kind}: {exc}")
         return sent
 
-    def _invite(self, command: dict[str, Any], device: devices_mod.Device, seq: int,
-                echo: dict[str, Any]) -> list[dict[str, Any]]:
-        """A paired device sets up a new machine: it gets the keys of the
-        devices paired here that may do all it may, and they get its code
-        (axor_wrap.remote.invite) — now, and with each sync for a while."""
-        trusted = [d for d in self._paired().values() if d.may("invite")]
-        try:
-            self.invites.add(command.get("code"), [d.id for d in trusted])
-        except ValueError as exc:
-            return self.emit([{"type": "result", "ref": seq, **echo, "ok": False,
-                               "error": str(exc)}], only=device)
-        sent = self.emit([{"type": "result", "ref": seq, **echo, "ok": True, "error": None,
-                           "devices": [{"id": d.id, "pub": d.pub, "label": d.label}
-                                       for d in trusted]}], only=device)
-        for other in trusted:
-            if other.id != device.id:
-                sent += self.emit([{"type": "invite", "code": command["code"]}], only=other)
-        return sent
-
     def _rights(self, command: dict[str, Any], seq: int) -> dict[str, Any]:
         target = str(command.get("device") or "")
         allow_spawn = command.get("allow_spawn", False)
@@ -1553,7 +1555,7 @@ class Host:
             if reader is None:
                 reader = Reader(path, session["agent"])
             events = reader.read()
-            fit = _fit(events)
+            fit = self._signed(sid, _fit(events))
             out.append({"type": "chat", "session": sid, "events": fit,
                         "reset": reset or len(fit) < len(events), "cursor": reader.cursor()})
         if pane is not None:

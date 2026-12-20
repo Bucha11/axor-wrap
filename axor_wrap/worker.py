@@ -755,7 +755,7 @@ class Worker:
         """``sessions``: the host's working sessions, when the daemon beats for
         it (a lone worker leaves the plane's last count)."""
         extra = {} if sessions is None else {"sessions": sessions}
-        from axor_wrap.remote import providers
+        from axor_wrap.remote import providers, team
 
         answer = self.http("POST", "/v1/machines/heartbeat", {
             "machine_id": self.machine, "host": host_name(), **extra,
@@ -765,6 +765,8 @@ class Worker:
             "providers": providers.public(), **machine_traits()})
         # provider accounts held for this machine: fetched again when they changed
         providers.PLANE.on_heartbeat(answer)
+        # a team runner: the devices of the people who may chat with it
+        team.take(answer)
 
     def repo_for(self, spec: dict) -> Path:
         """Where a job runs: a new folder it asks for, made here; the
