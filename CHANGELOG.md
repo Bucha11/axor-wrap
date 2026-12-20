@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.5.78 — 2026-12-20
+
+### Fixed
+
+- **A key used after a here-document is not read as being in it.** `python3 - <<E … E` followed by a request with `$…_KEY` in its header met the "secrets" rule: the here-document was read past its closing line. A key inside the here-document still counts.
+
 ## 0.5.77 — 2026-12-20
 
 ### Fixed
