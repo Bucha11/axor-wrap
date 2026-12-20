@@ -60,6 +60,7 @@ class Programs:
         self.spawn = spawn or _spawn
         self.running: dict[str, tuple[Any, dict]] = {}     # program -> (process, its entry)
         self.started: dict[str, float] = {}                # program -> last start
+        self.finished: dict[str, bool] = {}                # program -> all its work merged
 
     def _runs(self, entry: dict) -> bool | None:
         """Whether the plane lets this signed version run (None: no word).
@@ -68,8 +69,33 @@ class Programs:
             got = self.call("GET", f"/v1/programs/{entry['program']}", None)
         except Exception:  # noqa: BLE001 - the plane away: keep what runs as it is
             return None
+        self.finished[entry["program"]] = self._done(entry, got)
         seq = (got.get("program") or {}).get("seq")
         return got.get("stopped_at") is None and seq == entry.get("seq")
+
+    def _done(self, entry: dict, got: dict) -> bool:
+        """All its work merged: every gate a workstream names is reached, in a
+        report that came after this version was signed."""
+        try:
+            signed, ago = entry.get("signed_at"), got.get("reported_ago")
+            if not isinstance(signed, (int, float)) or not isinstance(ago, (int, float)) \
+                    or isinstance(ago, bool) or self.clock() - ago <= signed:
+                return False
+            streams = got.get("workstreams")
+            streams = list(streams.values()) if isinstance(streams, dict) else streams
+            gates = got.get("gates")
+            if isinstance(gates, list):          # the plane's own shape: [{"id", "reached"}]
+                gates = {g["id"]: g for g in gates if isinstance(g, dict) and "id" in g}
+            if not streams or not isinstance(gates, dict):
+                return False
+            for ws in streams:
+                for gate in (ws.get("gates") or []):
+                    reached = gates.get(gate)
+                    if not isinstance(reached, dict) or reached.get("reached") is None:
+                        return False
+            return True
+        except Exception:  # noqa: BLE001 - a report not understood is not a finished one
+            return False
 
     def step(self) -> None:
         wanted = {e["program"]: e for e in entries()}
@@ -98,7 +124,7 @@ class Programs:
         if proc is not None:
             log.warning("program %s ended (%s)", program, proc.poll())
             self.running.pop(program)
-        if runs is None or self.clock() - self.started.get(program, -RESTART_S) < RESTART_S:
+        if runs is None or self.finished.get(program) or self.clock() - self.started.get(program, -RESTART_S) < RESTART_S:
             return                           # no word, or it ended just now: not in a loop
         log.info("program %s starts on swarm %s", program, entry["swarm"])
         self.started[program] = self.clock()
