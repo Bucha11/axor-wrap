@@ -84,6 +84,8 @@ class Programs:
             streams = got.get("workstreams")
             streams = list(streams.values()) if isinstance(streams, dict) else streams
             gates = got.get("gates")
+            if isinstance(gates, list):          # the plane's own shape: [{"id", "reached"}]
+                gates = {g["id"]: g for g in gates if isinstance(g, dict) and "id" in g}
             if not streams or not isinstance(gates, dict):
                 return False
             for ws in streams:
