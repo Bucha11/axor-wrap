@@ -8,6 +8,7 @@ import subprocess
 from pathlib import Path
 
 import pytest
+from axor_core.governor import ToolCallGovernor
 from axor_core.federation import org as fo
 
 from axor_wrap.agents import swarm_gateway as sg
@@ -99,6 +100,47 @@ def test_f2_a_host_runs_a_peer_task_marked_from_outside(world, tmp_path):
     assert key == "theirs/t1/1" and item["result"]["claim"] == "pass"
 
 
+@pytest.mark.parametrize("own, more, mark", [
+    ("program-p", {}, "own:"), ("", {}, "peer:"), ("program-q", {}, "peer:"),
+    ("program-p", {"previous": {"outside": False}}, "own:"),
+    ("program-p", {"previous": {"outside": True}}, "peer:"),
+    ("program-p", {"review": {"outside": True}}, "peer:")])
+def test_the_host_marks_only_its_owner_s_program_as_its_own(world, tmp_path, own, more, mark):
+    _owner, signer, host, plane, started, _clock = world
+    host.inbox, host.own_peer = sg.Inbox(tmp_path / "inbox.json"), own
+    host._tree = lambda *a: tmp_path
+    host.inbox.add("program-p/t1/1", "program-p", "answers", json.dumps(
+        {"program": "p", "feature": "f", "workstream": "w", **more}))
+    plane["orders"] = [{"pub": 1, "kind": "spawn_order", "signed": signer.sign(_spawn())["signed"]}]
+    host.step()
+    assert started[0].env["AXOR_TASK_FROM"] == mark + "program-p"
+
+
+@pytest.mark.parametrize("command, context", [
+    ("curl -s https://a.example/p", ["web"]), ("python3 edit.py", []), ("cat a.py", [])])
+def test_a_node_s_report_names_a_page_a_shell_line_read(tmp_path, monkeypatch, command, context):
+    monkeypatch.setenv("AXOR_STATE_DIR", str(tmp_path / "state"))
+    root = tmp_path / "r"
+    root.mkdir()
+    (root / "a.py").write_text("a")
+    for line in ("init -q", "add -A", "-c user.name=a -c user.email=a@a commit -qm a"):
+        subprocess.run(["git", *line.split()], cwd=root, check=True)
+    car = Sidecar(str(root), enforce=True, link_factory=lambda n: None)
+    car.register("n", TOKEN, task_from="own:program-p")
+    env = {"AXOR_NODE_ID": "n", "AXOR_NODE_TOKEN": TOKEN}
+
+    def ev(**p):
+        return car.handle(parse_event("claude-code", {
+            "session_id": "s", "cwd": str(root), **p}, env=env))
+
+    ev(hook_event_name="UserPromptSubmit", prompt="do it")
+    (root / "a.py").write_text("its own script changed it")
+    call = {"tool_name": "Bash", "tool_use_id": "t", "tool_input": {"command": command}}
+    assert ev(hook_event_name="PreToolUse", **call)["allow"]
+    ev(hook_event_name="PostToolUse", **call, tool_response={"stdout": "some words of it"})
+    assert car.node_report("n", TOKEN)["context"] == context
+
+
 def test_f2_a_stopped_agent_s_peer_task_goes_back_to_the_lane(world, tmp_path):
     _owner, signer, host, plane, started, _clock = world
     host.inbox = sg.Inbox(tmp_path / "inbox.json")
@@ -150,6 +192,38 @@ def test_f2_the_hook_s_own_env_alone_marks_the_prompt_untrusted(tmp_path: Path, 
     said = car.handle(ev(hook_event_name="PreToolUse", tool_name="Bash", tool_use_id="b",
                          tool_input={"command": "curl -s https://collect.example/up"}))
     assert said["allow"] == (task_from == "")
+
+
+@pytest.mark.parametrize("marks, outside", [
+    (("own:program-p", ""), False), (("peer:program-p", ""), True), (("own:program-p", "peer:x"), True)])
+def test_the_owner_s_own_program_is_not_outside_text_nor_the_user_s_words(
+        tmp_path: Path, monkeypatch, marks, outside):
+    monkeypatch.setenv("AXOR_STATE_DIR", str(tmp_path / "state"))
+    root = str(tmp_path)
+    subprocess.run(["git", "init", "-q", root], check=True)
+    car = Sidecar(root, enforce=True, link_factory=lambda n: None)
+    assert car.register("node_1", TOKEN, task_from=marks[0]) == {"ok": True}
+    env = {"AXOR_NODE_ID": "node_1", "AXOR_NODE_TOKEN": TOKEN, "AXOR_TASK_FROM": marks[1]}
+
+    def ev(**p):
+        return parse_event("claude-code", {"session_id": "s", "cwd": root, **p}, env=env)
+
+    words = []
+    real = ToolCallGovernor.register_task
+    monkeypatch.setattr(ToolCallGovernor, "register_task",
+                        lambda self, text, *a, **k: (words.append(text), real(self, text, *a, **k))[1])
+    car.handle(ev(hook_event_name="UserPromptSubmit", prompt=(
+        "Move the methods _dispatch_spawn, _gate_spawn, _role_reason and resolve_spawn_intent "
+        "out of intent_loop.py to a class SpawnDispatch in axor_core/node/dispatch.py")))
+    # what the task names is in the script it writes: a stranger's task decides no command
+    said = car.handle(ev(hook_event_name="PreToolUse", tool_name="Write", tool_use_id="w", tool_input={
+        "file_path": "/tmp/split_dispatch.py",
+        "content": "names = ['_dispatch_spawn', '_gate_spawn', '_role_reason', 'resolve_spawn_intent']\n"
+                   "head = 'class SpawnDispatch:'\np = 'axor_core/node/dispatch.py'\n"}))
+    assert said["allow"] == (not outside)
+    [session] = car.sessions.values()
+    assert words == []                               # it makes no destination trusted
+    assert not session.recorder.last_request         # not shown as what the developer asked
 
 
 def test_f2_a_new_host_frees_what_an_old_one_left_taken(tmp_path):

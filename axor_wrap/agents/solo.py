@@ -60,7 +60,20 @@ class Solo:
             OrgTrust(keys["pinned"]), swarm, host, spec.pools[0], slots, call, start,
             cursor_path=swarm_run.state_dir(swarm) / f"host-{host}.json",
             inbox=sg.inbox_for(swarm), workdir=checkout)
+        self.peer = spec.peers[f"program-{program}"]
         self.docs = docs
+
+    def own(self) -> None:
+        """The program's tasks are the owner's own when nobody else ever was a
+        member of this work (asked once its state is loaded), and its gateway's
+        key is this machine's."""
+        from axor_core.federation import org as fo
+
+        from axor_wrap.agents.swarm_run import federation_key
+
+        name = f"program-{self.program}"
+        mine = self.peer.get("public_key") == fo.public_of(federation_key(name))
+        self.host.own_peer = name if mine and len(self.service.known) == 1 else ""
 
     def join(self) -> None:
         """The swarm joins its own program (again after a restart: idempotent)."""
@@ -94,6 +107,7 @@ class Solo:
 
         for member in self.service.load():
             log.info("%s joins again", member)
+        self.own()
         if self.service.renewed:
             self.gateway.inbox.drop_waiting()
         stop = threading.Event()

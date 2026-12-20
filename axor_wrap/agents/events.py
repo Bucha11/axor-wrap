@@ -39,6 +39,12 @@ _KINDS = {
 }
 
 
+# AXOR_TASK_FROM of a program one owner signed and runs on their own machine:
+# its task is not outside text, nor the user's words (it carries what their
+# agents answered) — it names no trusted destination. Any other mark is a peer's.
+OWN_PROGRAM = "own:"
+
+
 @dataclass
 class HookEvent:
     agent: str

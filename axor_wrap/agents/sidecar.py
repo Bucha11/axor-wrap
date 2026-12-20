@@ -38,7 +38,7 @@ from typing import Any
 
 from axor_wrap.agents import checks, own_rules, rules, taxonomy, team_skills
 from axor_wrap.agents.repo import repo_identity
-from axor_wrap.agents.events import CLAUDE_LIKE, HookEvent
+from axor_wrap.agents.events import CLAUDE_LIKE, OWN_PROGRAM, HookEvent
 from axor_wrap.windows import IS_WINDOWS, host_slug, protect, runtime_dir, user_tag
 
 _log = logging.getLogger("axor.wrap.agents.sidecar")
@@ -2382,8 +2382,9 @@ class Sidecar:
             # Claude Code's own turn (a background task finished): not the
             # developer's words — no request, no trusted destination, no name
             return {"allow": True}
-        outside = bool(self.node_task_from.get(session.node_id) or event.task_from)
-        if event.prompt and share_conversation() and not outside:
+        marks = {m for m in (self.node_task_from.get(session.node_id), event.task_from) if m}
+        outside = any(not m.startswith(OWN_PROGRAM) for m in marks)
+        if event.prompt and share_conversation() and not marks:
             # the developer's request opens the turn — in the pair feed too
             session.recorder.last_request = event.prompt
             self._ship(session, [{"kind": "intent", "payload": {
@@ -2394,7 +2395,7 @@ class Sidecar:
             from axor_core.taint.causal_root import CausalRoot
             session.taint.register_value(event.prompt, CausalRoot(
                 sources=frozenset({TaintSource.UNKNOWN_EXTERNAL})))
-        elif event.prompt:
+        elif event.prompt and not marks:
             # the user's own words: a destination they named is not tainted
             session.governor.register_task(event.prompt)
             link = session.link
@@ -2765,7 +2766,10 @@ class Sidecar:
             return {"known": True,
                     "calls": [list(c) for x in (session, *subs) for c in x.executed],
                     "refused": [list(r) for x in (session, *subs) for r in x.refused],
-                    "sources": sorted(set(session.sources).union(*(x.sources for x in subs)))}
+                    "sources": sorted(set(session.sources).union(*(x.sources for x in subs))),
+                    # what it has in its context, a page a shell line fetched too
+                    "context": sorted({str(getattr(s, "value", s)) for x in (session, *subs)
+                                       for s in x.taint.context_root().sources})}
 
     def close(self) -> None:
         with contextlib.suppress(Exception):

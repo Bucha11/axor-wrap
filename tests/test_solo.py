@@ -54,6 +54,45 @@ def solo(tmp_path, monkeypatch):
     return make, repo
 
 
+def test_only_a_program_nobody_else_was_ever_in_is_the_owner_s_own(solo):
+    make, _ = solo
+    s = make()
+    assert s.host.own_peer == ""                     # not before its state is loaded
+    s.service.load()
+    s.own()
+    assert s.host.own_peer == "program-auth"
+    s.service.known.add("bob")                       # a member, until this version
+    s.service.save()
+    s = make()
+    s.service.load()
+    s.own()
+    assert s.host.own_peer == ""
+    s.service.known = {"ada"}
+    s.peer = {**s.peer, "public_key": "00" * 32}     # another gateway under the name
+    s.own()
+    assert s.host.own_peer == ""
+
+
+def test_words_of_a_run_that_read_outside_text_mark_the_next_attempt(solo):
+    from types import SimpleNamespace
+
+    make, _ = solo
+    s = make()
+    leg = SimpleNamespace(workstream="api", member="ada", status="done")
+    s.service.pgw.legs["api"] = leg
+    s.service.pgw.members["ada"] = SimpleNamespace(swarm="ada-swarm")
+    s.service.refused["api"] = ["changes"]
+    for author, reviewer, outside in ((False, False, False), (False, True, True),
+                                      (True, False, True), (None, False, True)):
+        said = {"digest": "git:" + "a" * 40, "claim": "pass",
+                **({} if author is None else {"outside": author})}
+        s.service.pending["api"] = {"result": said, "reviewer": "ada", "task": object()}
+        s.service._client = lambda swarm, v=reviewer: SimpleNamespace(result=lambda t: (
+            {"verdict": "changes", "claim": "pass", "why": "w", "outside": v},))
+        assert len(s.service._reviews([])) == 1
+        assert s.service._previous("api")["outside"] is outside
+
+
 def test_a_swarm_whose_spec_takes_no_program_tasks_is_told_so(solo):
     make, _ = solo
     with pytest.raises(ValueError, match="peer program-auth"):

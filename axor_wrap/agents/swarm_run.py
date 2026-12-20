@@ -42,6 +42,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from axor_wrap.agents.events import OWN_PROGRAM
 from axor_wrap.windows import read_list, write_private
 
 log = logging.getLogger("axor.swarm")
@@ -238,7 +239,9 @@ class SwarmHost:
                  call: Callable, start: Callable[[dict], Any],
                  clock: Callable[[], float] = time.time,
                  cursor_path: Path | None = None, inbox: Any = None,  # noqa: ANN401
-                 workdir: Path | None = None) -> None:
+                 workdir: Path | None = None, own_peer: str = "") -> None:
+        # the gateway of the program this machine's owner signed and runs alone
+        self.own_peer = own_peer
         self.trust, self.swarm, self.name, self.pool, self.slots = trust, swarm, name, pool, slots
         # peers' tasks the gateway here took into this swarm's lanes (F2)
         self.inbox, self.workdir = inbox, workdir
@@ -582,10 +585,16 @@ class SwarmHost:
         env["AXOR_FOCUS"] = self.focus.get(lane, "")
         try:
             if peer is not None:
-                # a peer's task: its text is the focus, and it is from outside
-                env.update({"AXOR_FOCUS": peer[1]["text"],
-                            "AXOR_TASK_FROM": f"peer:{peer[1]['peer']}"})
+                # a peer's task: its text is the focus, and it is from outside —
+                # but for the owner's own program (events.OWN_PROGRAM), unless it
+                # carries words of a run that read outside text
                 a.task = task_of(peer[1]["text"])
+                own = peer[1]["peer"] == self.own_peer and a.task and not any(
+                    isinstance(a.task.get(k), dict) and a.task[k].get("outside")
+                    for k in ("previous", "review"))
+                env.update({"AXOR_FOCUS": peer[1]["text"],
+                            "AXOR_TASK_FROM": (OWN_PROGRAM if own else "peer:")
+                            + peer[1]["peer"]})
                 if a.task:
                     # beside the swarm's state, out of the agent's own reach
                     a.result = state_dir(self.swarm) / "results" / (
@@ -704,6 +713,7 @@ def _agent_main(workdir: str) -> int:
     workspace sidecar and the hooks govern it as any tree node."""
     import asyncio
 
+    from axor_wrap.agents import client
     from axor_wrap.agents.brief import task_of, verdict_of
     from axor_wrap.agents.runners import UNAVAILABLE_WORDS
     from axor_wrap.agents.tree import NodeSpec, TreeSpec, run_tree
@@ -722,7 +732,13 @@ def _agent_main(workdir: str) -> int:
                                     model=os.environ.get("AXOR_MODEL", ""),
                                     access="read" if review else "write",
                                     timeout=float(10**7))])
-    run = asyncio.run(run_tree(spec, workdir))
+    reports: list[dict] = []
+
+    def report(node_id: str) -> dict:
+        reports.append(client.node_report(client.workspace_root(workdir), node_id))
+        return reports[-1]
+
+    run = asyncio.run(run_tree(spec, workdir, report=report))
     print(json.dumps(run.report, ensure_ascii=False))
     runs = [r for node in run.report["nodes"].values() for r in node]
     done = bool(runs) and all(r.get("status") == "ok" for r in runs)
@@ -731,7 +747,13 @@ def _agent_main(workdir: str) -> int:
         # a review's words go to the author whole, as far as they fit
         why = (answer.strip()[:4000] if review else answer.strip()[-1500:]) if done else \
             "; ".join(str(r["reason"]) for r in runs if r.get("reason"))[:500]
-        said: dict = {"why": why or "its run failed"}
+        said: dict = {"why": why or "its run failed",
+                      # its words may be a page's: nobody's own task carries them
+                      "outside": not reports or any(
+                          not r.get("known") or r.get("context")
+                          # a file its own script changed is not a page
+                          or set(r.get("sources") or ()) - {"unknown_external"}
+                          for r in reports)}
         if not done and any(w in why for w in UNAVAILABLE_WORDS.values()):
             said["unavailable"] = True       # no work of its own to judge: later again
         if review:

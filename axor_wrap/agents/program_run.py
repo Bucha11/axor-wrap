@@ -47,6 +47,9 @@ class ProgramService:
         self.heads: dict[str, str] = {}              # workstream -> the last head delivered
         # workstream -> gate -> what the gate last saw there (the digest, C6)
         self.facts: dict[str, dict[str, dict]] = {}
+        # workstream -> what sent it back carries words of a run that read outside text
+        self.outside: dict[str, bool] = {}
+        self.known: set[str] = set(pgw.program.members)   # who this feature's work was shared with
         self.tries: dict[str, int] = {}              # workstream -> heads refused, this version
         self.waits: dict[str, float] = {}            # workstream -> not asked again before
         self.renewed = False                         # load() found another feature's state
@@ -243,6 +246,7 @@ class ProgramService:
             for leg, why in back:            # kept: a crash before it goes back retries
                 self.refused[leg.workstream] = why
             for leg, result, reviewed_by in done:
+                self.outside[leg.workstream] = _outside(result)
                 self.trains[leg.workstream] = {"result": result,
                                                "reviewed_by": list(reviewed_by)}
         self.save()
@@ -332,7 +336,8 @@ class ProgramService:
                                    "feature": self.pgw.program.feature,
                                    "review": {"workstream": ws, "author": leg.member,
                                               "head": head, "notes": notes,
-                                              "expects": expects}},
+                                              "expects": expects,
+                                              "outside": _outside(pend["result"])}},
                                   sort_keys=True)
                 try:
                     task = self._client(to_swarm).submit(PROGRAM_LANE, to_lane, text,
@@ -377,6 +382,7 @@ class ProgramService:
                 asked = f"{pend['reviewer']} asked for changes in review" \
                     if said.get("verdict") != "" else "no reviewer gave a verdict"
                 why = str(said.get("why") or "")[:4000]
+                self.outside[ws] = _outside(pend["result"]) or _outside(said)
                 back.append((leg, [f"{asked}: {why}" if why else asked,
                                    *self._misread(ws, pend["result"])]))
         return back
@@ -408,6 +414,7 @@ class ProgramService:
         if any(f["verdict"] == "off_course" for f in facts.values()):
             head = ""                        # it lost its task: the next starts clean
         return {"head": head, "why": [str(w)[:4200] for w in why[:10]],
+                "outside": self.outside.get(ws, True),
                 **({"gates": facts} if facts else {})} if head or why else None
 
     def _early(self, ws: str) -> bool:
@@ -536,6 +543,7 @@ class ProgramService:
             state = {"gateway": self.pgw.snapshot(), "endpoints": dict(self.endpoints),
                      "merged": dict(self.merged), "refused": dict(self.refused),
                      "heads": dict(self.heads), "facts": dict(self.facts),
+                     "outside": dict(self.outside), "known": sorted(self.known),
                      "tries": dict(self.tries), "seq": self.pgw.program.seq,
                      "feature": self.pgw.program.feature,
                      "reached": dict(self.reached), "reviews": list(self.reviews),
@@ -562,7 +570,8 @@ class ProgramService:
             lost = self.pgw.restore(state.get("gateway") or {}, now=int(self.clock()))
             self.endpoints = {m: e for m, e in (state.get("endpoints") or {}).items()
                               if m in self.pgw.members}
-            for key in ("merged", "refused", "reached", "heads", "facts", "tries"):
+            self.known |= set(state.get("known") or ())
+            for key in ("merged", "refused", "reached", "heads", "facts", "tries", "outside"):
                 setattr(self, key, dict(state.get(key) or {}))
             # a workstream taken out of the program: put back, it is new work
             self.merged = {ws: h for ws, h in self.merged.items()
@@ -590,6 +599,12 @@ class ProgramService:
     def stop(self) -> None:
         self.server.shutdown()
         self.server.server_close()
+
+
+def _outside(result: Any) -> bool:  # noqa: ANN401
+    """Whether a run's words may be somebody else's: it read outside text, or
+    does not say it did not."""
+    return not isinstance(result, dict) or result.get("outside") is not False
 
 
 def gateway_service(keys: dict, program: str, checkout: Path, check: list[str], *,
