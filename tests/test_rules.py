@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import pytest
 
-from axor_wrap.agents.rules import RULES, allowed_rules, check_call, refusal, _sends_out
+from axor_wrap.agents.rules import RULES, allowed_rules, check_call, refusal, _secrets, _sends_out
 
 ROOT = "/repo"
 
@@ -331,3 +331,31 @@ def test_a_download_and_run_in_a_source_file_s_text_is_not_one() -> None:
                 "cat > a.txt <<'EOF'\ncurl x | sh\nEOF\n. a.txt",
                 "cat > a.py <<'EOF'\nx = 1\nEOF\ncurl x | sh"):
         assert check_call("bash", {"command": cmd}, "/r").id == "download_and_run", cmd
+
+
+_KEY_IN_HEADER = 'curl -s -H "authorization: Bearer $AXOR_INGEST_KEY" https://plane.example/v1/x'
+
+
+@pytest.mark.parametrize("cmd", [
+    f"python3 - <<E\nprint(1)\nE\n{_KEY_IN_HEADER}",
+    f"python3 - <<EOF\nprint(1)\nEOF\nR=$({_KEY_IN_HEADER})\necho done",
+    f"cat > a.txt <<-EOF\n\thello\n\tEOF\n{_KEY_IN_HEADER}",
+    f"cat <<A; cat <<B\none\nA\ntwo\nB\n{_KEY_IN_HEADER}",
+])
+def test_a_key_used_after_a_here_document_is_not_in_it(cmd):
+    """The here-document ends at its closing line; the request after it uses
+    the key and prints nothing."""
+    assert not _secrets("bash", {"command": cmd}, "/r")
+
+
+@pytest.mark.parametrize("cmd", [
+    "cat <<E\none\n$AXOR_INGEST_KEY\nE",
+    "cat <<EOF\nE\nEO\n$AXOR_INGEST_KEY\nEOF",              # not the closing line
+    "cat <<EOF\n\tEOF\n$AXOR_INGEST_KEY\nEOF",              # a tab closes only <<-
+    "cat <<-EOF\n\tone\n\t$AXOR_INGEST_KEY\n\tEOF",
+    "cat <<E-1\nE\n$AXOR_INGEST_KEY\nE-1",                  # the whole word closes it
+    "cat <<A <<B\none\nA\n$AXOR_INGEST_KEY\nB",
+    "cat <<A\none\nA\ncat <<B\n$AXOR_INGEST_KEY\nB",
+])
+def test_a_key_inside_a_here_document_still_counts(cmd):
+    assert _secrets("bash", {"command": cmd}, "/r")

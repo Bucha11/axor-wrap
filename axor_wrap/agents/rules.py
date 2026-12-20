@@ -72,8 +72,10 @@ SECRET_ENV = re.compile(
     # a process's environment, read from /proc
     rf"|{PROC_ENVIRON.pattern}"
     # a here-string or an unquoted here-document that holds a secret variable
+    # (up to the line that closes it: what follows is another command)
     rf"|<<<\s*[\"']?\$\{{?{_SECRET_NAME}"
-    rf"|<<-?\s*[A-Za-z_]\w*[^\n]*\n(?:.*\n)*?.*\$\{{?{_SECRET_NAME}"
+    r"|<<(?P<dash>-)?[ \t]*(?P<tag>[A-Za-z_][^\s;&|<>()'\"\\]*)(?=[\s;&|<>()'\"\\])[^\n]*\n"
+    rf"(?:(?!(?(dash)\t*)(?P=tag)$).*\n)*?(?!(?(dash)\t*)(?P=tag)$).*\$\{{?{_SECRET_NAME}"
     # PowerShell and cmd
     rf"|(?i:\b(?:echo|Write-Output|Write-Host|printf)\b[^\n|;]*(?:\$env:{_SECRET_NAME}|%{_SECRET_NAME}%))"
     r"|(?i:\b(?:gci|ls|dir|Get-ChildItem|Get-Item)\s+env:(?:\s|$|\||;|\*))", re.M)
@@ -170,10 +172,12 @@ def _without_text(command: str, dropped: frozenset[str] | None = None) -> str:
         before = re.split(r"&&|\|\||;|\|", line[:m.start()])[-1].split()
         head = before[0].rsplit("/", 1)[-1] if before else ""
         body: list[str] = []
+        closing: list[str] = []      # kept: what follows it is not in the text
         while i < len(lines):
             end = lines[i].lstrip("\t") if m.group(1) else lines[i]
             i += 1
             if end.strip() == m.group(3):
+                closing = [lines[i - 1]]
                 break
             body.append(lines[i - 1])
         if dropped is not None:
@@ -182,6 +186,7 @@ def _without_text(command: str, dropped: frozenset[str] | None = None) -> str:
             keep = head in _RUNS_TEXT
         if keep or "|" in line[m.end():]:
             out += body
+        out += closing
     return "\n".join(out)
 
 
