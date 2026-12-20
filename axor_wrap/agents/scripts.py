@@ -367,8 +367,20 @@ def _package(b: str, args: list[str], where: str, cache: dict) -> list[str]:
             break
     if not cmd:
         return []
+    rest: list[str] = []
+    while i < n and args[i] != "--":
+        a = args[i]
+        i += 1
+        if a in ("--prefix", "--dir", "--cwd", "-C") and i < n:
+            where = _abs(where, args[i])
+            i += 1
+        elif a.startswith(("--prefix=", "--dir=", "--cwd=")):
+            where = _abs(where, a.split("=", 1)[1])
+        elif a in ("-w", "--workspace", "--filter", "-F") and i < n:
+            i += 1
+        elif not a.startswith("-"):
+            rest.append(a)
     if cmd in ("run", "run-script", "rum", "urn"):
-        rest = [a for a in args[i:] if not a.startswith("-")]
         name = rest[0] if rest else ""
     elif b == "npm":
         name = "test" if cmd in ("test", "t", "tst") else "start" if cmd == "start" else ""

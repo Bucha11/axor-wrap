@@ -79,6 +79,18 @@ def test_package_folder_forms(tmp_path):
     assert target_lines("cd w && npm run t", d) == ["echo w"]
 
 
+def test_package_folder_after_subcommand(tmp_path):
+    (tmp_path / "w").mkdir()
+    (tmp_path / "w" / "package.json").write_text(
+        '{"scripts": {"t": "echo w", "test": "echo tw"}}')
+    d = str(tmp_path)
+    assert target_lines("npm run t --prefix w", d) == ["echo w"]
+    assert target_lines("npm test --prefix w", d) == ["echo tw"]
+    assert target_lines("npm run --prefix w t", d) == ["echo w"]
+    assert target_lines("npm run t --prefix=w", d) == ["echo w"]
+    assert target_lines("npm run t -- --prefix w", d) == []
+
+
 def test_unreadable_files_give_nothing(tmp_path):
     (tmp_path / "package.json").write_text("{not json")
     (tmp_path / "Makefile").mkdir()
