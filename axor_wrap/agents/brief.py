@@ -76,8 +76,9 @@ def brief(task: dict, focus: str = "", runtime: str = "") -> str:
             "You can only read: open files with your file tools, one plain command at a time in "
             "the shell. Do not run the tests: the gate runs them after you, and not having run "
             "them is no reason to ask for changes.",
-            *(["To see what the code does, run a script like this, spelled exactly so and alone in "
-               "its shell call. It runs on a copy, offline and without git, and changes nothing here:\n"
+            *(["Before your verdict, run what the change does at least once, on the cases you doubt, and "
+               "say what you saw. Run a script like this, spelled exactly so and alone in its shell "
+               "call. It runs on a copy, offline and without git, and changes nothing here:\n"
                f"{try_out.COMMAND} <<'END'\npython3 -c 'print(1 + 1)'\nEND"] if try_out.available() and runtime != "codex" else []),
             f"The feature:\n{feature}",
             *(["Look closely at these: code around the tests can hide one that fails.\n"
