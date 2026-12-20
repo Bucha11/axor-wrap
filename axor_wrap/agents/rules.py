@@ -523,23 +523,26 @@ def _sends_out(tool: str, args: dict, root: str) -> bool:
     cmd = _searched_text(_without_text(args.get("command", "")))
     if NET_PIPE.search(cmd) or REMOTE_COPY.search(cmd):
         return True
-    return bool(UPLOAD.search(cmd)) and not _uploads_stay_here(cmd)
+    return bool(UPLOAD.search(cmd)) and not _uploads_stay_here(args["command"], cmd)
 
 
 _LOOPBACK = re.compile(r"localhost|127(?:\.\d{1,3}){3}")
 _CAPTURED = re.compile(r"^(?:\w+=)?\$\(")
 
 
-def _uploads_stay_here(cmd: str) -> bool:
+def _uploads_stay_here(command: str, shell: str) -> bool:
     """Every upload on the line is a curl or wget to this machine's own
     address, written out (a server under test). An address in a variable, a
-    proxy, a redirect followed (``-L``) or a place this cannot read is not."""
-    if re.search(r"proxy|`", cmd, re.I):
+    proxy, a redirect followed (``-L``) or a place this cannot read is not.
+    ``shell``: the line without the text it holds."""
+    if re.search(r"proxy|`", shell, re.I):
         return False
     found = False
-    for words in _chunks(cmd):
-        if _CAPTURED.match(words[0]) and words[-1].endswith(")"):    # R=$(curl …)
-            words = [_CAPTURED.sub("", words[0]), *words[1:-1], words[-1][:-1]]
+    # the line as written: _chunks drops the here-documents itself, and read
+    # twice their openings take the rest of the line for text
+    for words in _chunks(command):
+        if _CAPTURED.match(words[0]):    # R=$(curl …), R=$(curl … | jq .id)
+            words = [_CAPTURED.sub("", words[0]), *words[1:-1], words[-1].removesuffix(")")]
         words = _unwrap(words)
         if not UPLOAD.search(" ".join(words)):
             continue
