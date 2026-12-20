@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.5.80 — 2026-12-20
+
+### Added
+
+- **A team runner knows its owner's devices from the install command.** `connect` with a key that ends in `+<code>` pairs the devices of the person who added the runner, with nothing to scan; each of them proves the runner's key with the same code. The code stays on the machine: it is not sent to the control plane, nor kept in the saved connection, and a command cut short is refused before anything is sent. Starting a session on the runner from the phone needs `tmux` there.
+- A paired device that may start sessions can ask for the other such devices of this machine and pass them a new machine's code (a sealed `invite` command).
+
 ## 0.5.79 — 2026-12-20
 
 ### Changed

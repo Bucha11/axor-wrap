@@ -296,3 +296,40 @@ def test_a_team_runner_offers_no_phone_to_pair(
         assert "scan with your phone" not in out and "pair your phone later" not in out
     finally:
         srv.shutdown()
+
+
+def test_a_runners_command_pairs_the_phone_and_never_sends_the_code(
+        home: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    pytest.importorskip("cryptography")
+    from axor_wrap.remote.devices import Devices
+
+    v = json.loads((Path(__file__).parent / "fixtures" / "invite-v1.json").read_text(encoding="utf-8"))
+    monkeypatch.setenv("AXOR_HOST_DIR", str(home / "host"))
+    seen: list[str] = []
+    answers = {"/v1/coding/policy": {}, "/v1/auth/status": {"runner": True},
+               "/v1/runners/invite": {"box": v["box"]}}
+
+    class H(http.server.BaseHTTPRequestHandler):
+        def do_GET(self) -> None:  # noqa: N802
+            seen.append(f"{self.path} {self.headers.get('Authorization')}")
+            self.send_response(200 if self.path in answers else 404)
+            self.end_headers()
+            self.wfile.write(json.dumps(answers.get(self.path, {})).encode())
+
+        def log_message(self, *a: object) -> None:
+            pass
+
+    srv = http.server.HTTPServer(("127.0.0.1", 0), H)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    url = f"http://127.0.0.1:{srv.server_port}"
+    try:
+        assert main(["connect", url, "--key", f"good+{v['code'][:-1]}"]) != 0      # cut short
+        assert not seen and connection.plane_url() is None
+        assert main(["connect", url, "--key", f"good+{v['code']}"]) == 0
+    finally:
+        srv.shutdown()
+    assert connection.ingest_key() == "good"
+    assert list(Devices().load()) == [v["devices"][0]["id"]]
+    assert "chats with" in capsys.readouterr().out
+    assert any("/v1/runners/invite Bearer good" in s for s in seen)
+    assert not any(v["code"][:8] in s for s in seen)

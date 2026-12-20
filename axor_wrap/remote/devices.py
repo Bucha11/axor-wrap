@@ -107,6 +107,9 @@ class Device:
     kind: str = "browser"
     created: float = field(default_factory=time.time)
     last_n: int = 0
+    # paired by the install command (axor_wrap.remote.invite): this machine's
+    # key with its proof, for the device to take — until it first writes
+    welcome: dict[str, str] | None = None
 
     def may(self, command: str) -> bool:
         if command in ("sync", "history", "screen", "changes", "image"):
@@ -123,14 +126,17 @@ class Device:
                        # the team's policy taken here as signed (agents.signed)
                        "policy_approve"):
             return self.rights == "control"
-        if command in ("spawn", "resume", "folder_sessions"):  # start an agent here
+        if command in ("spawn", "resume", "folder_sessions",  # start an agent here
+                       "invite"):      # tell a new machine of the devices paired here
             return self.rights == "control" and self.allow_spawn
         return False
 
     def public(self) -> dict[str, Any]:
-        """What the plane may know: no key."""
+        """What the plane may know: no key but this machine's own public one,
+        for a device that has not written yet (``welcome``)."""
         return {"id": self.id, "label": self.label, "rights": self.rights,
-                "allow_spawn": self.allow_spawn, "kind": self.kind}
+                "allow_spawn": self.allow_spawn, "kind": self.kind,
+                **({"welcome": self.welcome} if self.welcome and not self.last_n else {})}
 
 
 class Devices:

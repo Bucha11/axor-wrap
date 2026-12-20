@@ -38,6 +38,7 @@ from axor_wrap.remote import changes as changes_mod
 from axor_wrap.remote import e2e, past, profiles, prompts, providers, registry, spawn, terminal
 from axor_wrap.remote import transcript as transcript_mod
 from axor_wrap.remote import uploads as uploads_mod
+from axor_wrap.remote.invite import Invites
 from axor_wrap.remote.transcript import Reader
 from axor_wrap.windows import host_name, host_slug, machine_traits
 
@@ -153,6 +154,7 @@ class Host:
         # (docs/remote-sessions-e2e-v0.1.md); the clear protocol is a dev mode
         self.devices = devices or devices_mod.Devices()
         self.host_key = host_key or devices_mod.HostKey()
+        self.invites = Invites()
         self.plaintext = bool(spawn.settings_root().get("plaintext")) if plaintext is None \
             else plaintext
         self._keys: dict[tuple[str, str], bytes] = {}     # (device id, pub) -> pair key
@@ -1231,7 +1233,10 @@ class Host:
                        "sessions": [{k: v for k, v in s.items() if not k.startswith("_")}
                                     for s in self.snapshot()]},
                       *[{"type": "prompt", "session": sid, **p} for sid, p in list(self.prompts.items())],
+                      *[{"type": "invite", "code": c} for c in self.invites.of(device.id)],
                       {"type": "result", "ref": seq, **echo, "ok": True, "error": None}]
+        elif kind == "invite":
+            return self._invite(command, device, seq, echo)
         elif kind == "history":
             # the chat answering it names the command too: the phone tells it
             # from the tick's chat frames, which it holds until the answer is in
@@ -1407,6 +1412,25 @@ class Host:
                 self.post([{"type": "audit", "act": kind, "ok": ok, "device": device.id}])
         except Exception as exc:  # noqa: BLE001 - the act is done; its record is said, not fatal
             _say(f"audit of {kind}: {exc}")
+        return sent
+
+    def _invite(self, command: dict[str, Any], device: devices_mod.Device, seq: int,
+                echo: dict[str, Any]) -> list[dict[str, Any]]:
+        """A paired device sets up a new machine: it gets the keys of the
+        devices paired here that may do all it may, and they get its code
+        (axor_wrap.remote.invite) — now, and with each sync for a while."""
+        trusted = [d for d in self._paired().values() if d.may("invite")]
+        try:
+            self.invites.add(command.get("code"), [d.id for d in trusted])
+        except ValueError as exc:
+            return self.emit([{"type": "result", "ref": seq, **echo, "ok": False,
+                               "error": str(exc)}], only=device)
+        sent = self.emit([{"type": "result", "ref": seq, **echo, "ok": True, "error": None,
+                           "devices": [{"id": d.id, "pub": d.pub, "label": d.label}
+                                       for d in trusted]}], only=device)
+        for other in trusted:
+            if other.id != device.id:
+                sent += self.emit([{"type": "invite", "code": command["code"]}], only=other)
         return sent
 
     def _rights(self, command: dict[str, Any], seq: int) -> dict[str, Any]:
