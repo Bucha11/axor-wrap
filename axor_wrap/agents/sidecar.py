@@ -2357,30 +2357,28 @@ class Sidecar:
                 if infected(path):
                     with open(path, encoding="utf-8", errors="replace") as fh:
                         found.append((path, rules._shell_lines(fh.read(1_000_000))))
-            # make / npm targets: judge each segment of the line by itself, so a
-            # clean Makefile is never judged for an infected package.json's sake
-            here = cwd
-            for seg in re.split(r"&&|\|\||;|\n", command):
-                words = seg.split()
-                if not words:
+            # make / npm targets: judge each invocation by itself (behind any
+            # wrapper, as scripts.py reads the line), so a clean Makefile is
+            # never judged for an infected package.json's sake
+            import shlex
+
+            from axor_wrap.agents.scripts import _abs, _walk
+
+            for argv, here, _stdin in _walk(command, cwd):
+                prog = os.path.basename(argv[0])
+                names = (("Makefile", "makefile", "GNUmakefile") if prog in ("make", "gmake")
+                         else ("package.json",) if prog in ("npm", "pnpm", "yarn") else ())
+                if not names:
                     continue
-                if words[0] == "cd" and len(words) > 1:
-                    here = os.path.normpath(os.path.join(here, words[1].strip("'\"")))
-                    continue
-                folder = here
-                for i, w in enumerate(words):
-                    if w in ("-C", "--prefix") and i + 1 < len(words):
-                        folder = os.path.normpath(os.path.join(here, words[i + 1].strip("'\"")))
-                    elif w.startswith("--prefix="):
-                        folder = os.path.normpath(os.path.join(here, w[9:].strip("'\"")))
-                    elif w.startswith("-C") and len(w) > 2:
-                        folder = os.path.normpath(os.path.join(here, w[2:].strip("'\"")))
-                names = (("Makefile", "makefile", "GNUmakefile") if os.path.basename(words[0]) == "make"
-                         else ("package.json",) if words[0] in ("npm", "pnpm", "yarn") else ())
+                named = [_abs(here, w.split("=", 1)[-1] if w.startswith("--prefix=")
+                              else w[2:] if w.startswith("-C") and len(w) > 2 else w)
+                         for w in argv[1:] if not w.startswith("-") or w.startswith(("-C", "--prefix="))]
+                folders = [d for d in named if os.path.isdir(d)] or [here]
                 for n in names:
-                    path = os.path.join(folder, n)
-                    if os.path.isfile(path) and infected(path):
-                        found.append((path, target_lines(seg, here)))
+                    if any(os.path.isfile(os.path.join(d, n)) and infected(os.path.join(d, n))
+                           for d in folders):
+                        found.append((os.path.join(folders[0], n),
+                                      target_lines(shlex.join(argv), here)))
                         break
             for path, lines in found:
                 for line in dict.fromkeys(ln.strip() for ln in lines):

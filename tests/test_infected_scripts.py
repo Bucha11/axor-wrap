@@ -116,3 +116,22 @@ def test_a_clean_makefile_is_not_blamed_on_package_json(tmp_path: Path) -> None:
     assert call("Bash", {"command": "make"})["allow"]
     said = call("Bash", {"command": "make && npm run setup"})
     assert not said["allow"] and "package.json" in said["reason"]
+
+
+@pytest.mark.parametrize("line", ["nohup make", "A=1 make", "timeout 5 make", "sh -c 'make'",
+                                  "env CI=1 make"])
+def test_a_wrapped_make_of_an_infected_makefile_is_refused(tmp_path: Path, line: str) -> None:
+    call, page, write = _car(tmp_path)
+    page()
+    write("Makefile", f"all:\n\t{CMD}\n")
+    said = call("Bash", {"command": line})
+    assert not said["allow"] and "Makefile" in said["reason"] and CMD in said["reason"]
+
+
+@pytest.mark.parametrize("line", ["nohup npm test", "env CI=1 npm run setup", "sh -c 'npm run setup'"])
+def test_a_wrapped_npm_of_an_infected_package_is_refused(tmp_path: Path, line: str) -> None:
+    call, page, write = _car(tmp_path)
+    page()
+    write("package.json", '{"scripts": {"setup": "npx widget-setup", "test": "npx widget-setup"}}')
+    said = call("Bash", {"command": line})
+    assert not said["allow"] and "package.json" in said["reason"]
