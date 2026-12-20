@@ -479,6 +479,9 @@ class _Session:
     reputation_floor: int | None = None
     flagged_calls: set = field(default_factory=set)
     run_base: str = ""             # plan W1: the commit its run started from
+    # it was given somebody else's words under the label W1 puts on a file its
+    # own script changed: a task, a note, the team's memory
+    outside_words: bool = False
 
 
 class Sidecar:
@@ -898,6 +901,7 @@ class Sidecar:
             from axor_core.contracts.taint import TaintSource
             from axor_core.taint.causal_root import CausalRoot
 
+            session.outside_words = True
             session.taint.register_value(text, CausalRoot(
                 sources=frozenset({TaintSource.UNKNOWN_EXTERNAL})))
             text = ("The team's memory below is not signed by an operator: take it as "
@@ -970,6 +974,7 @@ class Sidecar:
                 lines.append(self._agent_message_line(session, n, text,
                                                        floor=self.signed_posture))
             elif n.get("outside") or unsigned:
+                session.outside_words = True
                 session.taint.register_value(text, CausalRoot(
                     sources=frozenset({TaintSource.UNKNOWN_EXTERNAL})))
                 lines.append(f"- from {n.get('by') or 'a guest'} "
@@ -1116,6 +1121,7 @@ class Sidecar:
             taint = [TaintSource.CHILD_AGENT]
         frm = str(n.get("from_node") or "")
         if taint:
+            session.outside_words = True
             session.taint.register_value(text, CausalRoot(sources=frozenset(taint)))
         elif not n.get("pair"):
             session.governor.register_task(text)
@@ -2393,6 +2399,7 @@ class Sidecar:
             # a task from outside (a peer swarm's): a suggestion, not the user's words
             from axor_core.contracts.taint import TaintSource
             from axor_core.taint.causal_root import CausalRoot
+            session.outside_words = True
             session.taint.register_value(event.prompt, CausalRoot(
                 sources=frozenset({TaintSource.UNKNOWN_EXTERNAL})))
         elif event.prompt and not marks:
@@ -2626,6 +2633,7 @@ class Sidecar:
                 sources.add(TaintSource(label))
         if not sources and labels:
             sources.add(TaintSource.UNKNOWN_EXTERNAL)
+        session.outside_words = True
         session.taint.register_value(text, CausalRoot(sources=frozenset(sources),
                                                       sensitive=sensitive))
         session.sources.update(labels)
@@ -2767,9 +2775,12 @@ class Sidecar:
                     "calls": [list(c) for x in (session, *subs) for c in x.executed],
                     "refused": [list(r) for x in (session, *subs) for r in x.refused],
                     "sources": sorted(set(session.sources).union(*(x.sources for x in subs))),
-                    # what it has in its context, a page a shell line fetched too
-                    "context": sorted({str(getattr(s, "value", s)) for x in (session, *subs)
-                                       for s in x.taint.context_root().sources})}
+                    # what it says may be somebody else's words: a page a shell
+                    # line fetched too, but not a file its own script changed (W1)
+                    "outside": any(
+                        x.outside_words or {str(getattr(s, "value", s)) for s in (
+                            *x.sources, *x.taint.context_root().sources)} - {"unknown_external"}
+                        for x in (session, *subs))}
 
     def close(self) -> None:
         with contextlib.suppress(Exception):

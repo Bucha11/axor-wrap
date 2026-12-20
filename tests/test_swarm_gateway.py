@@ -116,9 +116,11 @@ def test_the_host_marks_only_its_owner_s_program_as_its_own(world, tmp_path, own
     assert started[0].env["AXOR_TASK_FROM"] == mark + "program-p"
 
 
-@pytest.mark.parametrize("command, context", [
-    ("curl -s https://a.example/p", ["web"]), ("python3 edit.py", []), ("cat a.py", [])])
-def test_a_node_s_report_names_a_page_a_shell_line_read(tmp_path, monkeypatch, command, context):
+@pytest.mark.parametrize("mark, command, outside", [
+    ("own:", "curl -s https://a.example/p", True), ("own:", "python3 edit.py", False),
+    ("own:", "cat a.py", False), ("peer:", "cat a.py", True)])
+def test_a_node_s_report_says_whether_it_holds_outside_words(tmp_path, monkeypatch, mark,
+                                                             command, outside):
     monkeypatch.setenv("AXOR_STATE_DIR", str(tmp_path / "state"))
     root = tmp_path / "r"
     root.mkdir()
@@ -126,8 +128,8 @@ def test_a_node_s_report_names_a_page_a_shell_line_read(tmp_path, monkeypatch, c
     for line in ("init -q", "add -A", "-c user.name=a -c user.email=a@a commit -qm a"):
         subprocess.run(["git", *line.split()], cwd=root, check=True)
     car = Sidecar(str(root), enforce=True, link_factory=lambda n: None)
-    car.register("n", TOKEN, task_from="own:program-p")
-    env = {"AXOR_NODE_ID": "n", "AXOR_NODE_TOKEN": TOKEN}
+    car.register("n", TOKEN, task_from=mark + "program-p")
+    env = {"AXOR_NODE_ID": "n", "AXOR_NODE_TOKEN": TOKEN, "AXOR_RUN_BASE": "HEAD"}
 
     def ev(**p):
         return car.handle(parse_event("claude-code", {
@@ -138,7 +140,10 @@ def test_a_node_s_report_names_a_page_a_shell_line_read(tmp_path, monkeypatch, c
     call = {"tool_name": "Bash", "tool_use_id": "t", "tool_input": {"command": command}}
     assert ev(hook_event_name="PreToolUse", **call)["allow"]
     ev(hook_event_name="PostToolUse", **call, tool_response={"stdout": "some words of it"})
-    assert car.node_report("n", TOKEN)["context"] == context
+    report = car.node_report("n", TOKEN)
+    assert report["outside"] is outside
+    # the gates still take the changed file as unknown; only its words are its own
+    assert ("unknown_external" in report["sources"]) == (command == "cat a.py")
 
 
 def test_f2_a_stopped_agent_s_peer_task_goes_back_to_the_lane(world, tmp_path):

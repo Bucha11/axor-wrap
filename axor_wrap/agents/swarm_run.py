@@ -750,10 +750,7 @@ def _agent_main(workdir: str) -> int:
         said: dict = {"why": why or "its run failed",
                       # its words may be a page's: nobody's own task carries them
                       "outside": not reports or any(
-                          not r.get("known") or r.get("context")
-                          # a file its own script changed is not a page
-                          or set(r.get("sources") or ()) - {"unknown_external"}
-                          for r in reports)}
+                          not r.get("known") or r.get("outside") is not False for r in reports)}
         if not done and any(w in why for w in UNAVAILABLE_WORDS.values()):
             said["unavailable"] = True       # no work of its own to judge: later again
         if review:
