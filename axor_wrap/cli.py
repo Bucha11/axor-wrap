@@ -412,7 +412,7 @@ def _install_hooks() -> None:
             print("Codex runs new hooks only after you review and trust them: run /hooks in codex.")
         if agent == "claude-code":
             _gate_mcp_servers(others)
-    _install_windows_shims(found)
+    _install_shims(found)
     if not found:
         print("none of claude, codex, qwen is on PATH: install one, then run this again")
 
@@ -431,26 +431,24 @@ def _gate_mcp_servers(others: list[dict]) -> None:
                   f"{mcp_gate.claude_json(folder)}: {exc}")
 
 
-def _install_windows_shims(agents: list[str]) -> None:
-    """On Windows, the shim too: an agent started in any terminal is one the
-    phone can type into (WezTerm aside, nothing else there can be typed into),
-    so connecting once is all the laptop needs."""
-    from axor_wrap.windows import IS_WINDOWS
-
-    if not IS_WINDOWS or not agents:
-        return
+def _install_shims(agents: list[str]) -> None:
+    """The shim too: an agent started in any terminal (an IDE's included) is
+    one the phone can type into, so connecting once is all the laptop needs.
+    Connecting never fails on it."""
     from axor_wrap.remote import shim
 
     wrote = False
     for agent in agents:
         try:
             done = shim.install(agent)
-        except (FileExistsError, FileNotFoundError) as exc:
+        except OSError as exc:
             print(f"{agent}: shim not written: {exc}")
             continue
         wrote = True
         print(f"{agent}: shim in {done['shim']} — started in a new terminal, it can be "
               "typed into from the phone (AXOR_SHIM=0 skips it for one command)")
+        for rc in done.get("rc", []):
+            print(f"put ~/.axor/bin first on PATH in {rc}")
     if wrote:
         print("open a new terminal for it to take effect")
 

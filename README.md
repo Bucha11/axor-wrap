@@ -175,6 +175,10 @@ done from the Control Plane's console (a phone will do):
 
 - the axor hooks (and `axor_pair`) user-wide, for `claude` and `codex` —
   whichever is on PATH (Codex still asks you to trust them with `/hooks`);
+- the shim for each of them: `~/.axor/bin/claude` first on PATH (a line in your
+  shell's rc files), so plain `claude` in a new terminal, an IDE's included, is
+  one the phone can type into; `axor-wrap agents uninstall claude-code --shim`
+  takes it away;
 - `axor-wrap daemon` as your background service, started now and at every
   login: a systemd user unit (`~/.config/systemd/user/axor-wrap.service`) on
   Linux, a LaunchAgent (`~/Library/LaunchAgents/net.useaxor.axor-wrap.plist`)

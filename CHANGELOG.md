@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.5.79 — 2026-12-20
+
+### Changed
+
+- **`axor-wrap connect` installs the shim on Linux and macOS too**, as on Windows. Plain `claude` (`codex`, `qwen`) in a new terminal, an IDE's included, is one the phone can type into. It writes `~/.axor/bin/<agent>` and a PATH line in the shell's rc files; `axor-wrap agents uninstall <agent> --shim` takes both away, `AXOR_SHIM=0` skips it for one command.
+
+### Fixed
+
+- **The shim is found first in a login shell.** Where `~/.profile` puts `~/.local/bin` before what `~/.bashrc` added, the agent's own binary ran instead.
+- **The agent starts when axor-wrap is gone.** A shim left behind after axor-wrap was removed runs the agent itself.
+
 ## 0.5.78 — 2026-12-20
 
 ### Fixed
