@@ -49,6 +49,7 @@ def test_the_agent_reads_main_in_a_worktree_of_its_own(tmp_path, monkeypatch):
     assert seen["files"] == [".git", "a"] and not seen["work"].exists()
     assert "- ui: web/** (after api)" in seen["prompt"] and "pytest -q" in seen["prompt"]
     assert f"at most {program_plan.MAX_CHECK} characters" in seen["prompt"]
+    assert "without git" in seen["prompt"]           # the gate's sandbox has none
     assert len(_git(repo, "worktree", "list").splitlines()) == 1
 
 

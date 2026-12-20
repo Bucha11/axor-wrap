@@ -34,7 +34,7 @@ not build the feature. Answer only with one JSON object, nothing before or after
 For each part, at most {each} of each:
 - "checks": commands that exit 0 only when the part does what the feature asks. \
 Each runs from the repository's root, offline, without a shell (no pipes, && or \
-redirects), on this part merged with the parts it waits for, and no other. Write it \
+redirects) and without git (the files are there, their history is not), on this part merged with the parts it waits for, and no other. Write it \
 on one line of at most {longest} characters: a longer one is dropped. Use \
 the interpreter or tool of the command that checks everything: {check}. Check only \
 behaviour the feature states, by the names it states; never a name, message or \
