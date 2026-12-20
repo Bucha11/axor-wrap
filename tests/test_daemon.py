@@ -211,3 +211,22 @@ def test_each_line_of_the_daemons_log_says_when() -> None:
                               "2026-12-08 16:56:30 Traceback (most recent call last):\n"
                               "2026-12-08 16:56:30   File x\n")
     log.flush()
+
+
+def test_a_term_ends_the_daemon_through_its_finally(tmp_path: Path) -> None:
+    """kill (TERM) runs the daemon's finally, as Ctrl+C does: its programs end with it."""
+    import signal
+    import sys
+
+    done = tmp_path / "done"
+    code = ("import time\nfrom axor_wrap import daemon\ndaemon._stop_on_term()\n"
+            f"try:\n    print('up', flush=True)\n    time.sleep(30)\nexcept KeyboardInterrupt:\n    pass\n"
+            f"finally:\n    open({str(done)!r}, 'w').close()\n")
+    proc = subprocess.Popen([sys.executable, "-c", code], stdout=subprocess.PIPE)
+    try:
+        assert proc.stdout.readline() == b"up\n"
+        proc.send_signal(signal.SIGTERM)
+        assert proc.wait(10) == 0 and done.exists()
+    finally:
+        proc.kill()
+        proc.wait()
