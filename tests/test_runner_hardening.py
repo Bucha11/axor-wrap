@@ -400,7 +400,8 @@ def test_the_jobs_processes_are_found_by_its_mark_and_ended() -> None:
             time.sleep(0.05)
         found = w.job_processes("job-x")
         assert len(found) == 3 and mine.pid in found and other.pid not in found
-        assert w.stop_job_processes("job-x", grace=2.0) == 3
+        # the shell may end by itself once its child is stopped, before its own signal
+        assert w.stop_job_processes("job-x", grace=2.0) in (2, 3)
         assert mine.wait(5) is not None and shell.wait(5) is not None
         assert w.job_processes("job-x") == []
         assert other.poll() is None
