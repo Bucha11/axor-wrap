@@ -95,6 +95,22 @@ def test_a_single_swarm_runs_its_program_build_lane_writes_review_lane_reviews(s
         s.gateway.server.stop()
 
 
+def test_an_author_that_changed_nothing_is_heard(solo):
+    from types import SimpleNamespace
+
+    make, _ = solo
+    s = make()
+    said = {"digest": "git:" + "a" * 40, "claim": "pass", "why": "A hook refused my command."}
+    s.service.pgw.members["ada"] = SimpleNamespace(spec_digest="d")
+    leg = SimpleNamespace(workstream="api", member="ada")
+    reasons = ["no change was made"]
+    s.service.gate = SimpleNamespace(train=lambda cs: [SimpleNamespace(
+        cases=[], gates={}, merged=False, reasons=list(reasons))])
+    assert s.service._train(leg, said) == [*reasons, "its agent said: A hook refused my command."]
+    reasons = ["api: exit 1"]                        # the gate's own facts say it
+    assert s.service._train(leg, said) == reasons
+
+
 def test_a_refused_head_goes_back_with_the_gate_s_facts_until_the_attempts_run_out(solo):
     make, _ = solo
     s = make()

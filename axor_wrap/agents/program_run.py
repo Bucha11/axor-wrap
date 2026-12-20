@@ -487,9 +487,13 @@ class ProgramService:
             for gate in self.pgw.program.workstreams[leg.workstream].gates:
                 self.reached[gate] = out.head
             return []
-        why = str(result.get("why") or "")[:500] if result.get("claim") != "pass" else ""
+        why = str(result.get("why") or "")
+        failed = result.get("claim") != "pass"
         return [*(out.reasons or ["the gate refused it"]),
-                *([f"its agent's run failed: {why}"] if why else []),
+                *([f"its agent's run failed: {why[:500]}"] if why and failed else []),
+                # a run that changed nothing says why: a command refused, a question
+                *([f"its agent said: {why[:1500]}"] if why and not failed
+                  and out.reasons == ["no change was made"] else []),
                 *self._misread(leg.workstream, result)]
 
     # ── PG10 ─────────────────────────────────────────────────────────────────
