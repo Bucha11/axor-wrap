@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.5.77 — 2026-12-20
+
+### Fixed
+
+- **An upload to this machine after a here-document is read too.** `python3 - <<'E' … E` followed by `curl -d @file http://127.0.0.1:…` still met the "sends out" rule: the rest of the line was taken for the here-document's text. So is one whose answer goes on through a pipe inside `$(…)`.
+
 ## 0.5.76 — 2026-12-20
 
 ### Added
