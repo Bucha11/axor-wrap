@@ -2217,7 +2217,7 @@ def _why_outside(session: _Session, decision: Any, args: dict) -> tuple[dict, st
         seg, root = max(hits, key=lambda h: len(h[0]))
         sources = sorted(getattr(s, "value", str(s)) for s in root.sources)
         return ({"matched": seg[:120], "sources": sources},
-                f"it contains “{seg[:120]}”, seen in {', '.join(sources)}")
+                f"it contains '{seg[:120]}', seen in {', '.join(sources)}")
     why: dict = {}
     first = (session.parent or session).outside_first
     said = "no piece of it matches outside text, but this session has read some"
