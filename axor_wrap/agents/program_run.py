@@ -444,8 +444,8 @@ class ProgramService:
             self.tries[ws] = self.tries.get(ws, 0) + 1
             self.refused[ws] = why
             if self._spent(ws):
-                why.append(f"stopped after {self.tries[ws]} attempts: start the program again "
-                           "to go on")
+                why.append(f"stopped after {self.tries[ws]} attempts: press Start in the console and "
+                           "sign it to go on")
                 log.warning("%s: %s", ws, why[-1])
                 return
         log.info("%s goes back to %s: %s", ws, leg.member, "; ".join(why)[:300])

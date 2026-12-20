@@ -6,7 +6,7 @@ import json
 
 import pytest
 
-from axor_wrap.agents import program_plan
+from axor_wrap.agents import program_plan, try_out
 from axor_wrap.agents.recipe_draft import DraftError
 from tests.test_program_gate import _git
 
@@ -27,6 +27,35 @@ def test_only_what_the_form_can_hold_is_taken_from_the_answer():
     for answer in ("no", json.dumps({"parts": {}}), json.dumps({"parts": []})):
         with pytest.raises(DraftError):
             program_plan.read_plan(answer, SPEC["workstreams"])
+
+
+@pytest.mark.skipif(not try_out.available(), reason="no sandbox here")
+def test_the_agent_sees_what_its_checks_said_and_corrects_them(tmp_path, monkeypatch):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _git(repo, "init", "-q", "-b", "main")
+    (repo / "a").write_text("1")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", "base")
+    wrong, right = "sh -c 'echo no such tool: Bash; exit 3'", "test -f b"
+    answers = [{"checks": [wrong], "asks": [{"q": "x?", "a": "y"}]}, {"checks": [right]}]
+    prompts = []
+
+    def ask(agent, prompt, work, *, role):
+        prompts.append(prompt)
+        got = answers[len(prompts) - 1]
+        return json.dumps({"parts": {"api": got}}) if got else "no"
+
+    monkeypatch.setattr(program_plan, "ask_once", ask)
+    assert program_plan.draft_plan(SPEC, repo)["checks"] == {"api": [right]}
+    assert "exit 3: no such tool: Bash" in prompts[1] and "such tool" not in prompts[0]
+    assert program_plan._corrected(
+        {"checks": {"api": ["true"], "ui": ["test -f u"]}, "asks": {"api": [{"q": "x?", "a": "y"}]}},
+        json.dumps({"parts": {"api": {"checks": [right], "asks": []}}}), SPEC["workstreams"]) == {
+            "checks": {"api": [right], "ui": ["test -f u"]}, "asks": {}}
+    prompts.clear()
+    answers[1] = None                    # the second answer is no plan: the first stays
+    assert program_plan.draft_plan(SPEC, repo)["checks"] == {"api": [wrong]}
 
 
 def test_the_agent_reads_main_in_a_worktree_of_its_own(tmp_path, monkeypatch):

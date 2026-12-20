@@ -166,6 +166,10 @@ def read_only_command(command: str) -> bool:
     read are refused; anything unparseable is refused."""
     import shlex
 
+    from axor_wrap.agents.try_out import is_try_out
+
+    if is_try_out(command):
+        return True             # on a copy, in the gate's sandbox
     if re.search(r"(^|[^<>&0-9])>{1,2}(?!&)", command.replace("2>&1", "").replace(">/dev/null", "")):
         return False
     if "$(" in command or "`" in command:

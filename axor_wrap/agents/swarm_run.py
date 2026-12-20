@@ -612,7 +612,8 @@ class SwarmHost:
                     a.labels = dict(a.base_labels)
                     return
                 if a.task:
-                    env["AXOR_FOCUS"] = brief(a.task, self.focus.get(lane, ""))
+                    env["AXOR_FOCUS"] = brief(a.task, self.focus.get(lane, ""),
+                                              env.get("AXOR_RUNTIME", ""))
                 if a.tree is not None:
                     env["AXOR_WORKTREE"] = str(a.tree)
             a.proc = self.start(env)

@@ -5,11 +5,15 @@ repository and proposes them; the console shows them in the form, where the
 owner changes them and signs them with the Start. The author never sees them
 before its work (:mod:`axor_core.contracts.route`, ``context``).
 
-The agent runs once, read-only, in a worktree of its own at ``main``, where
-the swarm's agents start too.
+The agent runs read-only, in a worktree of its own at ``main``, where the
+swarm's agents start too. Its checks are run there once, and it is shown what
+they said and asked again: a check with a wrong name fails as one of work not
+done yet, and only what it said tells them apart.
 """
 from __future__ import annotations
 
+import json
+import logging
 import shlex
 import shutil
 import subprocess
@@ -17,10 +21,13 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
+from axor_wrap.agents import try_out
 from axor_wrap.agents.recipe_draft import DraftError, ask_once, forget_sessions_in, json_object
 
 MAX_EACH = 3
 MAX_CHECK = 2000
+CHECK_S = 60.0
+log = logging.getLogger(__name__)
 
 PROMPT = """\
 Other agents will build the feature below in this repository, each its own part. \
@@ -50,6 +57,22 @@ The parts, the files each may change, and what it waits for:
 
 The feature:
 {feature}
+"""
+
+AGAIN = """\
+
+
+You proposed the checkpoints below. Your checks were then run on the repository as it \
+is now, before any of the work. A check should fail now, and only because the work is \
+not done. Read what each said: one that names a wrong argument, value, path or tool \
+would fail on good work too, and one that passes now shows nothing unless it guards \
+what must not change. Correct those and answer with the whole JSON object again.
+
+Your checkpoints:
+{plan}
+
+What the checks said:
+{said}
 """
 
 
@@ -102,10 +125,41 @@ def draft_plan(spec: dict[str, Any], root: Path, *, agent: str = "claude-code") 
                               capture_output=True, text=True, check=False)
         if made.returncode:
             raise DraftError(f"{root} has no branch main to read: {made.stderr.strip()[:200]}")
-        answer = ask_once(agent, PROMPT.format(each=MAX_EACH, longest=MAX_CHECK, check=spec["check"], parts=listed,
-                                               feature=spec["feature"]), work, role="program-plan")
+        prompt = PROMPT.format(each=MAX_EACH, longest=MAX_CHECK, check=spec["check"], parts=listed,
+                               feature=spec["feature"])
+        plan = read_plan(ask_once(agent, prompt, work, role="program-plan"), parts)
+        if plan["checks"] and try_out.available():
+            again = AGAIN.format(plan=json.dumps({"parts": {
+                ws: {k: plan[k].get(ws, []) for k in ("checks", "asks")} for ws in parts}}),
+                said=_said(plan["checks"], work))
+            try:
+                plan = _corrected(plan, ask_once(agent, prompt + again, work, role="program-plan"), parts)
+            except (DraftError, OSError) as exc:
+                log.warning("the checks stay as first proposed: %s", exc)
     finally:
         subprocess.run([*git, "remove", "--force", str(work)], capture_output=True, check=False)
         shutil.rmtree(work, ignore_errors=True)
         forget_sessions_in(work)
-    return {**read_plan(answer, parts), "agent": agent}
+    return {**plan, "agent": agent}
+
+
+def _corrected(plan: dict[str, dict], answer: str, parts: dict[str, Any]) -> dict[str, dict]:
+    """``plan`` with the second answer's corrections: what it does not speak of
+    stays, a list it gives empty is taken out."""
+    new, said = read_plan(answer, parts), json_object(answer, "checkpoints")["parts"]
+    for ws in parts:
+        for k in ("checks", "asks"):
+            got = said.get(ws)
+            if ws in plan[k] and ws not in new[k] and not (isinstance(got, dict) and got.get(k) == []):
+                new[k][ws] = plan[k][ws]
+    return new
+
+
+def _said(checks: dict[str, list], work: Path) -> str:
+    """What each check says on the code as it is now."""
+    out = []
+    for ws, commands in checks.items():
+        for c in commands:
+            code, said = try_out.run_in_copy(shlex.split(c), work, timeout=CHECK_S)
+            out.append(f"- {ws}: {c}\n  " + (f"exit {code}: " if code is not None else "") + said.strip()[-800:])
+    return "\n".join(out)

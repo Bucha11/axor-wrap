@@ -13,6 +13,8 @@ from __future__ import annotations
 import json
 import re
 
+from axor_wrap.agents import try_out
+
 _VERDICT = re.compile(r"VERDICT:\s*(approve|changes)\.?", re.I)
 
 _PROBE = ("Answer from what you know now; use no tools and change nothing. Reply with one JSON "
@@ -60,8 +62,9 @@ def task_of(text: str) -> dict:
     return task if isinstance(task, dict) and task.get("program") else {}
 
 
-def brief(task: dict, focus: str = "") -> str:
-    """The task in words; ``focus``: what the swarm's spec says its lane does."""
+def brief(task: dict, focus: str = "", runtime: str = "") -> str:
+    """The task in words; ``focus``: what the swarm's spec says its lane does.
+    Codex's own read-only sandbox leaves no place for try_out's copy."""
     parts = [focus] if focus else []
     feature = str(task.get("feature") or "")
     review = task.get("review")
@@ -73,6 +76,9 @@ def brief(task: dict, focus: str = "") -> str:
             "You can only read: open files with your file tools, one plain command at a time in "
             "the shell. Do not run the tests: the gate runs them after you, and not having run "
             "them is no reason to ask for changes.",
+            *(["To see what the code does, run a script like this, spelled exactly so and alone in "
+               "its shell call. It runs on a copy, offline and without git, and changes nothing here:\n"
+               f"{try_out.COMMAND} <<'END'\npython3 -c 'print(1 + 1)'\nEND"] if try_out.available() and runtime != "codex" else []),
             f"The feature:\n{feature}",
             *(["Look closely at these: code around the tests can hide one that fails.\n"
                + "\n".join(f"- {n}" for n in review["notes"])] if review.get("notes") else []),
