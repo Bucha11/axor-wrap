@@ -2247,6 +2247,15 @@ class Sidecar:
             # `gh pr checks <the PR it made>` and `npx playwright test <a spec>`
             # were refused as built from outside text
             decision = _Allowed(decision)
+        judged, whose = args, ""
+        if decision.allowed and tool == "bash":
+            # what the line runs: a script an outside page's text was written
+            # into, a make or npm target of such a file — each command in it
+            # is judged as if the agent had typed it here
+            hit = self._script_hit(str(args.get("command", "")), event.cwd or self.root,
+                                   policy, session.governor)
+            if hit is not None:
+                decision, judged, whose = hit
         if not decision.allowed and tool == "write" and args.get("path") \
                 and rules.memory_file(rules.resolve(str(args["path"]), self.root), memory):
             # a note in Claude Code's own auto-memory: its path is the agent's
@@ -2282,14 +2291,14 @@ class Sidecar:
             why, because = {}, ""
             if any(w in gate for w in ("taint", "carrier")):
                 with contextlib.suppress(Exception):   # an explanation, never a refusal
-                    why, because = _why_outside(session, decision, args)
+                    why, because = _why_outside(session, decision, judged)
             if enforce:
                 said, asked = self._ask(
                     session, tool, args, "outside_text",
                     "is built from text that came from outside",
-                    _plain_refusal(str(decision.reason), gate, args, session.sources))
+                    whose + _plain_refusal(str(decision.reason), gate, judged, session.sources))
                 return self._deny(session, event, said, gate, asked=asked, why=why)
-            reason = f"{decision.reason} — {because}" if because else str(decision.reason)
+            reason = whose + (f"{decision.reason} — {because}" if because else str(decision.reason))
             note = f"axor (observe only) would deny this call: {reason}"
             would = {"gate": gate, "reason": reason, **({"why": why} if why else {})}
         else:
@@ -2325,6 +2334,55 @@ class Sidecar:
             decision, record, tool, args, trusted)
         self._ship(session)
         return {"allow": True, "note": note}
+
+    def _script_hit(self, command: str, cwd: str, policy: Any,  # noqa: ANN401
+                    governor: Any) -> tuple[Any, dict, str] | None:  # noqa: ANN401
+        """(the kernel's refusal, the command judged, the words naming the file
+        and the command) for a command in a file this line runs that was
+        written while its writer had read outside text, and that the kernel
+        would refuse typed on the line; None when nothing it runs would be."""
+        try:
+            from axor_wrap.agents.scripts import files_run, target_lines
+
+            def infected(path: str) -> bool:
+                blob = _blob_id(path)
+                entry = self.blobs.get(blob) if blob else None
+                return entry is not None and entry[1].is_tainted
+
+            found: list[tuple[str, list[str]]] = []
+            for path in files_run(command, cwd)[:20]:
+                if infected(path):
+                    with open(path, encoding="utf-8", errors="replace") as fh:
+                        found.append((path, rules._shell_lines(fh.read(1_000_000))))
+            words = command.split()
+            folders = {cwd}
+            for i, w in enumerate(words):
+                if w in ("-C", "--prefix", "cd") and i + 1 < len(words):
+                    folders.add(words[i + 1].strip("'\""))
+                elif w.startswith(("--prefix=", "-C")) and len(w) > 2:
+                    folders.add(w.split("=", 1)[-1] if "=" in w else w[2:])
+            files = [p for f in folders
+                     for n in ("Makefile", "makefile", "GNUmakefile", "package.json")
+                     if os.path.isfile(p := os.path.normpath(os.path.join(cwd, f, n)))
+                     and infected(p)]
+            if files:
+                found.append((files[0], target_lines(command, cwd)))
+            for path, lines in found:
+                for line in lines[:500]:
+                    line = line.strip()
+                    if not line or line.startswith("#"):
+                        continue
+                    sub = {"command": line}
+                    decision = governor.evaluate("bash", sub)
+                    if decision.allowed:
+                        continue
+                    if _outside_only(decision) and rules.local_tool_line(
+                            line, self._own_hosts(), rules.trusted_sources(policy), cwd):
+                        continue
+                    return decision, sub, f"{path} runs `{line[:200]}`: "
+        except Exception as exc:  # noqa: BLE001 - a check beside the call, never a crash
+            _log.warning("axor: scripts not judged: %s", exc)
+        return None
 
     def _chaos(self, session: _Session, event: HookEvent) -> dict | None:
         """A chaos test armed from the plane (QA-500): taken at the first call
