@@ -3057,6 +3057,9 @@ async def serve(root: str, path: str, *, idle: float | None = None) -> None:
                     # sidecar on the new code (what this one held is not carried)
                     _log.info("axor sidecar: %s replaced by %s, exiting", running, _installed())
                     break
+                if not os.path.isdir(root):
+                    _log.info("axor sidecar: workspace %s is gone, exiting", root)
+                    break
     finally:
         sidecar.close()
     with contextlib.suppress(OSError):
