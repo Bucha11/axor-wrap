@@ -2002,7 +2002,8 @@ class Sidecar:
         answer: dict = {"allow": False, "reason": f"axor: {reason}"}
         if not control:
             # a refusal, not a hold: the agent must not hand it to its person
-            answer["reason"] += f" {rules.NO_WORKAROUND}"
+            if rules.NO_WORKAROUND_FILE not in reason:
+                answer["reason"] += f" {rules.NO_WORKAROUND}"
             what = refused_target(event.tool_input)
             if what:
                 session.refused_calls = [*session.refused_calls[-(_REFUSED_KEPT - 1):],
@@ -2159,7 +2160,9 @@ class Sidecar:
                                         event.protected_root or self.root,
                                         event.cwd or self.root)
         if guarded is not None:
-            out = self._deny(session, event, guarded + ". " + rules.NO_WORKAROUND, "capability")
+            said = (rules.NO_WORKAROUND_FILE if "write the code to a file and run it" in guarded
+                    else rules.NO_WORKAROUND)
+            out = self._deny(session, event, guarded + ". " + said, "capability")
             # plan S6: P1 on the protected files it would have written — only those
             from axor_wrap.observe import file_accesses
 
