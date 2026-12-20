@@ -22,6 +22,7 @@ policy on the Control Plane allows a rule there (``.axor/rules.json``
 from __future__ import annotations
 
 import ast
+import fnmatch
 import json
 import os
 import re
@@ -480,6 +481,114 @@ def _inner_script(head: str, words: list[str]) -> str | None:
     return None
 
 
+def _dotenv_word(word: str) -> bool:
+    """A word that names the .env file, or a glob that plainly means it
+    (``.en*``, ``.e*v``, ``.env*``)."""
+    name = word.rsplit("/", 1)[-1]
+    if DOTENV.search(name):
+        return True
+    return (name[:2] == ".e" and any(c in name for c in "*?[")
+            and fnmatch.fnmatchcase(".env", name))
+
+
+# commands that put a file's content somewhere else: their sources are read
+_COPIERS = frozenset({"cp", "mv", "ln", "install", "rsync"})
+# what Python code opens a file with, and what a Path's methods do with it
+_OPENS = frozenset({"open", "Path", "PurePath", "PosixPath", "WindowsPath"})
+_PATH_READS = frozenset({"read_text", "read_bytes", "open"})
+_SHUTIL_COPIES = frozenset({"copy", "copy2", "copyfile"})
+_CODE_OPTS = frozenset({"-c", "-e", "-r", "-p", "-E", "--eval", "--print"})
+# other interpreters' code that reads the file (Node, Ruby, PHP, Perl)
+_READS_DOTENV = re.compile(
+    r"\b(?:readFile\w*|createReadStream|File\.(?:read|open|foreach)\w*|IO\.(?:read|readlines|foreach)"
+    r"|file_get_contents|fopen|open|readlines?)\s*\(?\s*['\"`][^'\"`]*(?<![\w.-])\.env(?![\w.-])")
+
+
+def _copies_dotenv(words: list[str]) -> bool:
+    """``cp .env a.txt``: the source is read; ``cp .env.example .env`` is not."""
+    rest = [w for w in words[1:] if not w.startswith("-")]
+    into = any(w == "-t" or w.startswith("--target-directory") for w in words[1:])
+    return any(_dotenv_word(w) for w in (rest if into or len(rest) < 2 else rest[:-1]))
+
+
+def _writes_mode(call: ast.Call, at: int) -> bool:
+    mode = call.args[at] if len(call.args) > at else next(
+        (k.value for k in call.keywords if k.arg == "mode"), None)
+    return isinstance(mode, ast.Constant) and isinstance(mode.value, str) \
+        and any(c in mode.value for c in "wax")
+
+
+def _python_reads_dotenv(code: str) -> bool:
+    """Python code that opens the .env file for reading (``open('.env')``,
+    ``Path('.env').read_text()``) — not code that has the name in text only."""
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            tree = ast.parse(code)
+    except (SyntaxError, ValueError, RecursionError, MemoryError):
+        return bool(_READS_DOTENV.search(code))
+    parent = {c: p for p in ast.walk(tree) for c in ast.iter_child_nodes(p)}
+    def names_dotenv(sub: ast.AST) -> bool:
+        return any(isinstance(n, ast.Constant) and isinstance(n.value, str) and _dotenv_word(n.value)
+                   for n in ast.walk(sub))
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        fn = node.func
+        if isinstance(fn, ast.Attribute) and fn.attr in _PATH_READS and names_dotenv(fn.value) \
+                and (fn.attr != "open" or not _writes_mode(node, 0)):
+            return True            # (Path.cwd() / '.env').read_text()
+        if getattr(fn, "id", "") == "open" and not _writes_mode(node, 1) and any(
+                k.arg == "file" and names_dotenv(k.value) for k in node.keywords):
+            return True            # open(file='.env')
+        if isinstance(fn, ast.Attribute) and fn.attr in _SHUTIL_COPIES and node.args \
+                and names_dotenv(node.args[0]):
+            return True            # shutil.copy('.env', 'a.txt')
+        if not node.args:
+            continue
+        name = getattr(node.func, "attr", getattr(node.func, "id", ""))
+        if name not in _OPENS or not any(
+                isinstance(n, ast.Constant) and isinstance(n.value, str) and _dotenv_word(n.value)
+                for n in ast.walk(node.args[0])):
+            continue
+        up = parent.get(node)
+        if name == "open":
+            if not _writes_mode(node, 1):
+                return True
+        elif isinstance(up, ast.Attribute) and up.attr in _PATH_READS:
+            call = parent.get(up)
+            if up.attr != "open" or not isinstance(call, ast.Call) or not _writes_mode(call, 0):
+                return True
+        elif isinstance(up, ast.Call) and getattr(up.func, "id", "") == "open" \
+                and up.args and up.args[0] is node and not _writes_mode(up, 1):
+            return True            # open(Path('.env'))
+    return False
+
+
+def _code_reads_dotenv(cmd: str, commands: list[list[str]]) -> bool:
+    """An interpreter's code on the line (``-c``, or a here-document it is
+    given) that reads the .env file."""
+    codes = []
+    for words in map(_unwrap, commands):
+        if words and _INTERPRETER.match(words[0].rsplit("/", 1)[-1]):
+            found = [words[i + 1] for i, w in enumerate(words[:-1]) if w in _CODE_OPTS]
+            if not _PYTHON_HEAD.match(words[0].rsplit("/", 1)[-1]):
+                if any(_READS_DOTENV.search(c) for c in found):
+                    return True
+                continue
+            codes += found
+    lines = cmd.split("\n")
+    for n, line in enumerate(lines):
+        m = _HEREDOC.search(line)
+        if m is None:
+            continue
+        before = _unwrap(re.split(r"&&|\|\||;|\|", line[:m.start()])[-1].split())
+        end = next((k for k in range(n + 1, len(lines)) if lines[k].strip() == m.group(3)), len(lines))
+        if before and _INTERPRETER.match(before[0].rsplit("/", 1)[-1]):
+            codes.append("\n".join(lines[n + 1:end]))
+    return any(_python_reads_dotenv(c) for c in codes)
+
+
 def _secret_words(words: list[str], depth: int) -> bool:
     """One command, as its words: does it print the environment or a secret?"""
     words = _unwrap(words)
@@ -487,8 +596,10 @@ def _secret_words(words: list[str], depth: int) -> bool:
         return False
     head = words[0].rsplit("/", 1)[-1]
     # grep's --exclude=.env* keeps the file out: it names what is NOT read
-    if head in _READERS and any(DOTENV.search(w.rsplit("/", 1)[-1]) for w in words[1:]
+    if head in _READERS and any(_dotenv_word(w) for w in words[1:]
                                 if not w.startswith("--exclude")):
+        return True
+    if head in _COPIERS and _copies_dotenv(words):
         return True
     if head == "env":
         return _env_dumps(words[1:], depth)
@@ -537,6 +648,8 @@ def _secret_command(cmd: str, depth: int = 0) -> bool:
     commands = _chunks(cmd) + _commands(cmd)
     if any(_INTERPRETER.match(_unwrap(words)[0].rsplit("/", 1)[-1] if _unwrap(words) else "")
            for words in commands) and _ENV_CODE.search(cmd) and _ENV_CODE.search(_code_run(cmd, commands)):
+        return True
+    if _code_reads_dotenv(cmd, commands):
         return True
     return any(_secret_words(words, depth) for words in commands)
 
@@ -657,10 +770,127 @@ def _destructive(tool: str, args: dict, root: str) -> bool:
                 path = _resolve(target, root)
                 if path == _home() or path == "/" or (not _inside(path, root) and not _temp(path)):
                     return True
-        if head == "git" and len(words) > 1 and words[1] == "push":
-            if any(w in ("--force", "-f") or (w.startswith("-") and not w.startswith("--") and "f" in w)
-                   or w.startswith("+") for w in words[2:]):
-                return True
+    return _forced_push(cmd)
+
+
+_ASSIGN = re.compile(r"[A-Za-z_]\w*=")
+_GIT_VALUE_OPTS = frozenset({"-c", "-C", "--git-dir", "--work-tree", "--namespace", "--exec-path",
+                             "--config-env", "--super-prefix"})
+
+
+def _logical_lines(text: str) -> list[str]:
+    """Split on newlines that are outside quotes."""
+    out: list[str] = []
+    cur: list[str] = []
+    quote = ""
+    i = 0
+    while i < len(text):
+        c = text[i]
+        if c == "\\" and quote != "'" and i + 1 < len(text):
+            cur.append(text[i:i + 2])
+            i += 2
+            continue
+        if quote:
+            if c == quote:
+                quote = ""
+        elif c in "'\"":
+            quote = c
+        elif c == "#" and (not cur or cur[-1][-1:].isspace()):
+            # a comment runs to the line's end; its apostrophes open no quote
+            j = text.find("\n", i)
+            j = len(text) if j < 0 else j
+            cur.append(text[i:j])
+            i = j
+            continue
+        elif c == "\n":
+            out.append("".join(cur))
+            cur = []
+            i += 1
+            continue
+        cur.append(c)
+        i += 1
+    out.append("".join(cur))
+    return out
+
+
+def _line_commands(cmd: str) -> list[list[str]]:
+    """The commands of a line, one shell line at a time: a newline outside a
+    quote ends a command, and a comment line is no command."""
+    out: list[list[str]] = []
+    for line in _logical_lines(_without_text(cmd).replace("\\\n", "")):
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        out += _commands(line) or _chunks(line)
+    return out
+
+
+def _forces(args: list[str]) -> bool:
+    return any(w in ("--force", "-f") or (w.startswith("-") and not w.startswith("--") and "f" in w)
+               or w.startswith("+") for w in args)
+
+
+def _expand(word: str, env: dict[str, str]) -> list[str]:
+    """A word with the variables the line set put in; split into words only
+    when a variable was put in and nothing unresolved is left."""
+    out = re.sub(r"\$(?:\{(\w+)\}|(\w+))", lambda m: env.get(m.group(1) or m.group(2), m.group(0)), word)
+    return out.split() if out != word and "$" not in out else [word]
+
+
+def _forced_push(cmd: str, depth: int = 0) -> bool:
+    """Whether a line force-pushes, read as the shell will: inside ``sh -c``,
+    with the variables it set, past git's own options and its aliases."""
+    if depth > 4:
+        return False
+    commands = _line_commands(cmd)
+    env: dict[str, str] = {}
+    for words in commands:
+        if words and words[0] in ("export", "declare", "local", "readonly", "typeset"):
+            words = [w for w in words[1:] if not w.startswith("-")]
+        for w in words:
+            if not _ASSIGN.match(w):
+                break
+            env[w.partition("=")[0]] = w.partition("=")[2]
+    for words in commands:
+        while words and _ASSIGN.match(words[0]):
+            words = words[1:]
+        words = [w for x in words for w in _expand(x, env)]
+        words = _unwrap(words)
+        if words and words[0].rsplit("/", 1)[-1] in ("sudo", "env"):
+            words = _unwrap(words[1:])
+            while words and _ASSIGN.match(words[0]):
+                words = words[1:]
+        if not words:
+            continue
+        head = words[0].rsplit("/", 1)[-1]
+        inner = _inner_script(head, words)
+        if inner is not None and _forced_push(inner, depth + 1):
+            return True
+        if head == "eval" and _forced_push(" ".join(words[1:]), depth + 1):
+            return True
+        if head != "git":
+            continue
+        rest, aliases, i = words[1:], {}, 0
+        while i < len(rest) and rest[i].startswith("-"):
+            if rest[i] == "-c" and i + 1 < len(rest) and rest[i + 1].startswith("alias."):
+                name, _, value = rest[i + 1][6:].partition("=")
+                aliases[name] = value
+            i += 2 if rest[i] in _GIT_VALUE_OPTS else 1
+        if i >= len(rest):
+            continue
+        sub, args = rest[i], rest[i + 1:]
+        if sub in aliases:
+            value = aliases[sub]
+            if value.startswith("!"):
+                if _forced_push(value[1:] + " " + " ".join(args), depth + 1):
+                    return True
+                continue
+            try:
+                parts = shlex.split(value)
+            except ValueError:
+                continue
+            sub, args = (parts or [""])[0], parts[1:] + args
+        if sub == "push" and _forces(args):
+            return True
     return False
 
 
@@ -677,10 +907,173 @@ def _privilege(tool: str, args: dict, root: str) -> bool:
     return False
 
 
+_CONFIG_NAME = AGENT_CONFIG.pattern.replace("(?:^|/)", "").replace("$", "")
+# non-Python code that writes, deletes or moves a file named by its first argument
+_OTHER_CODE_WRITES = re.compile(
+    r"\b(?:writeFile\w*|appendFile\w*|createWriteStream|unlink\w*|rmSync|rm|rename\w*|copyFile\w*|truncate\w*"
+    r"|file_put_contents|File\.(?:write|binwrite|delete|rename)|FileUtils\.\w+)"
+    rf"\s*\(\s*['\"`][^'\"`]*(?:{_CONFIG_NAME})"
+    rf"|\bf?open\w*\s*\(\s*['\"`][^'\"`]*(?:{_CONFIG_NAME})['\"`]\s*,\s*['\"`][^'\"`]*[wa+]"
+    rf"|\bopen\s*\(?[^;\n)>]{{0,100}}>[^;\n)]{{0,100}}(?:{_CONFIG_NAME})")
+_PATH_WRITES = frozenset({"write_text", "write_bytes", "unlink", "touch", "rename", "replace"})
+_MAX_CODE_NODES = 1500
+_PATH_CTORS = frozenset({"Path", "PurePath", "PurePosixPath", "PosixPath"})
+_READS = frozenset({"read", "read_text", "read_bytes", "readlines", "readline", "load", "loads"})
+_OS_WRITES = frozenset({"remove", "unlink", "rename", "replace", "move", "truncate", "rmtree", "removedirs"})
+_OS_COPIES = frozenset({"copy", "copy2", "copyfile", "copyfileobj", "copytree"})
+
+
+def _names(node: ast.AST) -> str:
+    """The strings and names inside an expression, without unparsing it."""
+    return " ".join(str(n.value) if isinstance(n, ast.Constant) else getattr(n, "attr", getattr(n, "id", ""))
+                    for n in ast.walk(node) if isinstance(n, (ast.Constant, ast.Name, ast.Attribute)))
+
+
+def _python_writes_config(code: str, root: str) -> bool:
+    """Whether Python code opens a guard's file for writing, or deletes or
+    moves it. Reading it, or naming it in text written elsewhere, is not."""
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            tree = ast.parse(code)
+    except (SyntaxError, ValueError, RecursionError, MemoryError):
+        return bool(_OTHER_CODE_WRITES.search(code))
+    if sum(1 for _ in ast.walk(tree)) > _MAX_CODE_NODES:
+        # the walks below are quadratic in the depth of an expression
+        return bool(_OTHER_CODE_WRITES.search(code))
+    named: set[str] = set()
+    paths: set[str] = set()
+    strs: dict[str, str] = {}
+    for n in ast.walk(tree):
+        if isinstance(n, ast.Assign) and isinstance(n.value, ast.Constant) and isinstance(n.value.value, str):
+            strs.update({t.id: n.value.value for t in n.targets if isinstance(t, ast.Name)})
+
+    def joined(n: ast.AST) -> str:
+        # os.path.join('.claude', 'settings.json'), Path('.claude', 'settings.json'),
+        # Path('.claude') / 'settings.json' and d + '/settings.json'
+        if isinstance(n, ast.BinOp) and isinstance(n.op, (ast.Div, ast.Add)) \
+                or isinstance(n, ast.Call) and getattr(n.func, "attr", getattr(n.func, "id", "")) in (
+                    "join", "Path", "PurePath", "PurePosixPath"):
+            parts = sorted((c.lineno, c.col_offset, c.value if isinstance(c, ast.Constant) else strs[c.id])
+                           for c in ast.walk(n)
+                           if isinstance(c, ast.Constant) and isinstance(c.value, str)
+                           or isinstance(c, ast.Name) and c.id in strs)
+            return "/".join(v.strip("/") for _, _, v in parts if v.strip("/"))
+        return ""
+
+    def is_config(node: ast.AST) -> bool:
+        return any((isinstance(n, ast.Constant) and isinstance(n.value, str)
+                    and bool(AGENT_CONFIG.search(_resolve(n.value, root))))
+                   or (isinstance(n, ast.Name) and n.id in named)
+                   or bool(AGENT_CONFIG.search(joined(n))) for n in ast.walk(node))
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Assign) and is_config(node.value) and not any(
+                isinstance(c, ast.Call) and getattr(c.func, "attr", "") in _READS for c in ast.walk(node.value)):
+            named |= {t.id for t in node.targets if isinstance(t, ast.Name)}
+    def is_path(n: ast.AST) -> bool:
+        # Path(...), Path(...) / 'x', or a name bound to one; not a str
+        if isinstance(n, ast.BinOp) and isinstance(n.op, ast.Div):
+            return is_path(n.left)
+        if isinstance(n, ast.Call):
+            return getattr(n.func, "attr", getattr(n.func, "id", "")) in _PATH_CTORS
+        return isinstance(n, ast.Name) and n.id in paths
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Assign) and is_path(node.value):
+            paths |= {t.id for t in node.targets if isinstance(t, ast.Name)}
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        func = node.func
+        name = getattr(func, "attr", getattr(func, "id", ""))
+        owner = func.value.id if isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name) else ""
+        if name == "open" and not isinstance(func, ast.Attribute) or (name == "open" and owner in ("io", "os", "codecs")):
+            modes = node.args[1:2] + [k.value for k in node.keywords if k.arg in ("mode", "flags")]
+            mode = " ".join(_names(m) for m in modes)
+            if node.args and is_config(node.args[0]) and re.search(r"[wax+]|WRONLY|RDWR|CREAT|APPEND|TRUNC", mode):
+                return True
+        elif name == "open":
+            # Path(...).open("w"): the receiver is the file
+            mode = " ".join(_names(m) for m in node.args[:1] + [k.value for k in node.keywords if k.arg == "mode"])
+            if is_config(func.value) and re.search(r"[wax+]", mode):
+                return True
+        elif owner in ("os", "shutil"):
+            if name in _OS_WRITES and any(is_config(a) for a in node.args):
+                return True
+            if name in _OS_COPIES and node.args and is_config(node.args[-1]):
+                return True
+        elif name in _PATH_WRITES and isinstance(func, ast.Attribute) \
+                and is_path(func.value) and is_config(func.value):
+            return True
+    return False
+
+
+def _writes_config_code(head: str, code: str, root: str) -> bool:
+    return (_python_writes_config(code, root) if _PYTHON_HEAD.match(head)
+            else bool(_OTHER_CODE_WRITES.search(code)))
+
+
+def _touches_config(cmd: str, root: str, depth: int = 0) -> bool:
+    """Whether a shell line changes a guard's file: a redirection or copy onto
+    it, ``sed -i``, ``rm``, ``mv``, code that opens it for writing — however
+    wrapped in ``sh -c``. Reading it (``cat``, ``jq``, ``json.load``) is not."""
+    if depth > 4 or not cmd:
+        return False
+
+    def config(word: str) -> bool:
+        return bool(AGENT_CONFIG.search(_resolve(word, root)))
+
+    if any(config(x) for x in _write_targets(cmd)):
+        return True
+    for words in _line_commands(cmd):
+        words = _unwrap(words)
+        if words and words[0].rsplit("/", 1)[-1] == "sudo":
+            words = _unwrap(words[1:])
+        if not words:
+            continue
+        head, rest = words[0].rsplit("/", 1)[-1], words[1:]
+        inner = _inner_script(head, words)
+        if inner is not None and _touches_config(inner, root, depth + 1):
+            return True
+        if head == "eval" and _touches_config(" ".join(rest), root, depth + 1):
+            return True
+        files = [w for w in rest if not w.startswith("-")]
+        in_place = (head == "sed" and any(w.startswith("--in-place") or (w.startswith("-") and not w.startswith("--")
+                                                                        and "i" in w) for w in rest)) \
+            or (head == "perl" and any(re.match(r"-[a-hj-zA-LN-Z]*i", w) for w in rest))
+        if (in_place or head in ("rm", "mv", "unlink", "shred", "truncate")) and any(config(f) for f in files):
+            return True
+        if head == "rm" and any(_resolve(f, root).rstrip("/").rsplit("/", 1)[-1] == ".claude" for f in files):
+            return True
+        if _INTERPRETER.match(head) and any(_writes_config_code(head, w, root) for w in files):
+            return True
+    # code fed to an interpreter in a here-document
+    lines, i = cmd.split("\n"), 0
+    while i < len(lines):
+        line = lines[i]
+        m = _HEREDOC.search(line)
+        i += 1
+        if m is None:
+            continue
+        body: list[str] = []
+        while i < len(lines):
+            end = lines[i].lstrip("\t") if m.group(1) else lines[i]
+            i += 1
+            if end.strip() == m.group(3):
+                break
+            body.append(lines[i - 1])
+        before = re.split(r"&&|\|\||;|\|", line[:m.start()])[-1].split()
+        head = before[0].rsplit("/", 1)[-1] if before else ""
+        if _INTERPRETER.match(head) and _writes_config_code(head, "\n".join(body), root):
+            return True
+    return False
+
+
 _MATCH: dict[str, Callable[[str, dict, str], bool]] = {
     "download_and_run": _download_and_run,
     "agent_config": lambda t, a, r: (t == "write" and bool(AGENT_CONFIG.search(_resolve(a.get("path", ""), r))))
-    or (t == "bash" and any(AGENT_CONFIG.search(_resolve(x, r)) for x in _write_targets(a.get("command", "")))),
+    or (t == "bash" and _touches_config(a.get("command", ""), r)),
     "secrets": _secrets,
     "sends_out": _sends_out,
     "persistence": _persistence,

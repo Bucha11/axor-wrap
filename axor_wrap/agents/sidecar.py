@@ -157,7 +157,7 @@ def _text(value: Any) -> str:
     if isinstance(value, str):
         return value
     if isinstance(value, dict):
-        for key in ("output", "stdout", "content", "result", "text"):
+        for key in ("output", "stdout", "content", "result", "text", "error"):
             if isinstance(value.get(key), str):
                 return value[key]
     try:
@@ -2302,6 +2302,16 @@ class Sidecar:
             # repo's remote, its PR's checks): its output is no outside text
             session.executed.append((tool, args))
             record.sources = []
+        elif status == "error" and trusted:
+            from axor_core.contracts.taint import TrustedOrigin
+
+            session.governor.register_trusted(output, TrustedOrigin.OPERATOR)
+            record.sources = []
+        elif status == "error" and tool in taxonomy.UNTRUSTED_SOURCES:
+            # a page or MCP tool that failed: the text of its error is outside
+            # text all the same; nothing records that the call was done
+            session.governor.register_output(decision, output)
+            session.sources.add("mcp" if tool == "mcp_tool" else "web")
         elif status == "ok":
             session.governor.register_output(decision, output)
             session.executed.append((tool, args))
