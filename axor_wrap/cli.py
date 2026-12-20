@@ -269,6 +269,13 @@ def _cmd_connect(args: argparse.Namespace) -> int:
     url = args.url.rstrip("/")
     if "://" not in url:
         url = f"https://{url}"
+    from axor_wrap.remote import invite
+
+    try:
+        args.key, code = invite.split_key(args.key)
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return EXIT_EMPTY
     key = args.key or connection.saved_key(url)
     try:
         connection.check(url, key)
@@ -322,6 +329,7 @@ def _cmd_connect(args: argparse.Namespace) -> int:
           f"only when an operator signed them" if keys else
           "open posture: no operator keys — the plane's word is taken as it is "
           "(add --operator-key OP=HEX to require signatures)" + (f" — {why}" if why else ""))
+    knows = _accept_invite(url, key, code) if runner and code else []
     _install_hooks()
     if not args.no_service:
         from axor_wrap import service
@@ -330,7 +338,8 @@ def _cmd_connect(args: argparse.Namespace) -> int:
     if runner:
         # the team's machine: the plane pairs no person's phone with it
         print("a team runner — it takes the jobs the team queues from the console; "
-              "no phone is paired with it")
+              + (f"and chats with {', '.join(knows)}: New session, this machine" if knows else
+                 "no phone is paired with it"))
         from axor_wrap.issued import own_seal_fingerprint
 
         fp = own_seal_fingerprint()
@@ -340,6 +349,21 @@ def _cmd_connect(args: argparse.Namespace) -> int:
     else:
         _offer_pairing()
     return EXIT_OK
+
+
+def _accept_invite(url: str, key: str | None, code: str) -> list[str]:
+    """The devices the install command names, paired; connecting never fails
+    on it — the runner takes its jobs without them."""
+    from axor_wrap.machine import machine_id
+    from axor_wrap.remote import invite
+    from axor_wrap.worker import http_client
+
+    try:
+        found = invite.accept(http_client(url, key), machine_id(), code)
+    except Exception as exc:  # noqa: BLE001 - said; the rest of connect goes on
+        print(f"your phone is not paired with this machine: {exc}")
+        return []
+    return [repr(d.label) for d in found]
 
 
 PAIR_LATER = "Sessions → Pair a phone, in the plane's console on this laptop"
