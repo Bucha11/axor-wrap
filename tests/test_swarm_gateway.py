@@ -118,7 +118,8 @@ def test_the_host_marks_only_its_owner_s_program_as_its_own(world, tmp_path, own
 
 @pytest.mark.parametrize("mark, command, outside", [
     ("own:", "curl -s https://a.example/p", True), ("own:", "python3 edit.py", False),
-    ("own:", "cat a.py", False), ("peer:", "cat a.py", True)])
+    ("own:", "cat a.py", False), ("own:", "/opt/venv/bin/python -m pytest -q", False),
+    ("peer:", "cat a.py", True)])
 def test_a_node_s_report_says_whether_it_holds_outside_words(tmp_path, monkeypatch, mark,
                                                              command, outside):
     monkeypatch.setenv("AXOR_STATE_DIR", str(tmp_path / "state"))

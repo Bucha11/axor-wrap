@@ -2777,9 +2777,12 @@ class Sidecar:
                     "sources": sorted(set(session.sources).union(*(x.sources for x in subs))),
                     # what it says may be somebody else's words: a page a shell
                     # line fetched too, but not a file its own script changed (W1)
+                    # nor what a program of this machine outside the repository
+                    # printed, as its tests' python (a FLAGGED file is in sources)
                     "outside": any(
-                        x.outside_words or {str(getattr(s, "value", s)) for s in (
-                            *x.sources, *x.taint.context_root().sources)} - {"unknown_external"}
+                        x.outside_words or set(x.sources) - {"unknown_external"}
+                        or {str(getattr(s, "value", s)) for s in x.taint.context_root().sources}
+                        - {"unknown_external", "file"}
                         for x in (session, *subs))}
 
     def close(self) -> None:
