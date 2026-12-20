@@ -29,8 +29,12 @@ import threading
 from dataclasses import dataclass
 from typing import Any
 
-MAX_TEXT = 4000
-MAX_READ = 2 * 1024 * 1024       # a first read takes at most the file's tail
+MAX_TEXT = 20_000   # a long answer arrives whole (sealed it is a few hundred KB at most)
+MAX_READ = 2 * 1024 * 1024       # a first read takes the file's tail, at least
+FIRST_EVENTS = 200               # ...and further back, until it has this many events
+# a cursor is followed this far: a turn with screenshots writes megabytes of
+# lines that are no events, and a phone back after one still gets what was said
+MAX_CATCHUP = 32 * 1024 * 1024
 CURSOR_PROBE = 64                # bytes before a cursor's offset, in its fingerprint
 
 
@@ -131,6 +135,10 @@ def claude_events(line: dict[str, Any]) -> list[dict[str, Any]]:
         att = line.get("attachment")
         prompt = att.get("prompt") if isinstance(att, dict) and att.get("type") == "queued_command" \
             else None
+        if isinstance(prompt, list):
+            # with a picture: its text blocks (the picture is the agent's alone)
+            prompt = "\n".join(str(b.get("text") or "") for b in prompt
+                               if isinstance(b, dict) and b.get("type") == "text")
         if not isinstance(prompt, str) or not prompt.strip():
             return []
         uid, ts, text = str(line.get("uuid") or ""), str(line.get("timestamp") or ""), _unpasted(prompt)
@@ -415,11 +423,11 @@ class Reader:
     @classmethod
     def after(cls, path: str, agent: str, cursor: Any) -> Reader | None:  # noqa: ANN401
         """A reader that starts where ``cursor`` stopped; None when the cursor
-        no longer fits the file, or what came after it is more than a first
-        read takes (the phone starts over from the tail then)."""
+        no longer fits the file, or what came after it is more than
+        :data:`MAX_CATCHUP` (the phone starts over from the tail then)."""
         offset = offset_of(path, cursor)
         try:
-            if offset is None or os.path.getsize(path) - offset > MAX_READ:
+            if offset is None or os.path.getsize(path) - offset > MAX_CATCHUP:
                 return None
         except OSError:
             return None
@@ -437,10 +445,23 @@ class Reader:
         if size < self.offset:            # rewritten (compaction): start over
             self.offset = 0
         if self.offset == 0 and size > MAX_READ:
-            self.offset = size - MAX_READ
-            skip_partial = True
-        else:
-            skip_partial = False
+            return self._first(size)
+        return self._read_from(self.offset, skip_partial=False)
+
+    def _first(self, size: int) -> list[dict[str, Any]]:
+        """The file's tail: 2 MB, and twice as far back while that holds fewer
+        than FIRST_EVENTS (a turn's screenshots are megabytes of lines that
+        are no events: 2 MB of them was a chat of twenty lines)."""
+        back = MAX_READ
+        while True:
+            start = max(0, size - back)
+            events = self._read_from(start, skip_partial=start > 0)
+            if len(events) >= FIRST_EVENTS or start == 0 or back >= MAX_CATCHUP:
+                return events
+            back *= 2
+
+    def _read_from(self, offset: int, *, skip_partial: bool) -> list[dict[str, Any]]:
+        self.offset = offset
         try:
             with open(self.path, "rb") as f:
                 f.seek(self.offset)

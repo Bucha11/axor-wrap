@@ -1,5 +1,128 @@
 # Changelog
 
+## 0.5.80 — 2026-12-20
+
+### Added
+
+- **A team runner knows its owner's devices from the install command.** `connect` with a key that ends in `+<code>` pairs the devices of the person who added the runner, with nothing to scan; each of them proves the runner's key with the same code. The code stays on the machine: it is not sent to the control plane, nor kept in the saved connection, and a command cut short is refused before anything is sent. Starting a session on the runner from the phone needs `tmux` there.
+- A paired device that may start sessions can ask for the other such devices of this machine and pass them a new machine's code (a sealed `invite` command).
+
+## 0.5.79 — 2026-12-20
+
+### Changed
+
+- **`axor-wrap connect` installs the shim on Linux and macOS too**, as on Windows. Plain `claude` (`codex`, `qwen`) in a new terminal, an IDE's included, is one the phone can type into. It writes `~/.axor/bin/<agent>` and a PATH line in the shell's rc files; `axor-wrap agents uninstall <agent> --shim` takes both away, `AXOR_SHIM=0` skips it for one command.
+
+### Fixed
+
+- **The shim is found first in a login shell.** Where `~/.profile` puts `~/.local/bin` before what `~/.bashrc` added, the agent's own binary ran instead.
+- **The agent starts when axor-wrap is gone.** A shim left behind after axor-wrap was removed runs the agent itself.
+
+## 0.5.78 — 2026-12-20
+
+### Fixed
+
+- **A key used after a here-document is not read as being in it.** `python3 - <<E … E` followed by a request with `$…_KEY` in its header met the "secrets" rule: the here-document was read past its closing line. A key inside the here-document still counts.
+
+## 0.5.77 — 2026-12-20
+
+### Fixed
+
+- **An upload to this machine after a here-document is read too.** `python3 - <<'E' … E` followed by `curl -d @file http://127.0.0.1:…` still met the "sends out" rule: the rest of the line was taken for the here-document's text. So is one whose answer goes on through a pipe inside `$(…)`.
+
+## 0.5.76 — 2026-12-20
+
+### Added
+
+- **A call flagged as built from outside text says why.** The record (`would_deny.why`, or `why` on a refused call) names the piece that matched and where it was seen. When nothing matched, it names what first brought outside text into the session and what is risky in the line (it runs code written this session or fetched by name, it talks to an outside address). A secret's text is never named.
+
+### Changed
+
+- **An upload to this machine is not sending out.** `curl -d @file http://127.0.0.1:…` (`localhost`, `127.x.x.x`) no longer meets the "sends out" rule. The address must be written out: one in a variable, a proxy, `-L`, or another destination on the line still counts.
+
+## 0.5.75 — 2026-12-20
+
+### Fixed
+
+- **An answer is not lost when the agent changes folders.** A session that goes to another worktree in the middle of a turn has a sidecar in each folder. The turn's answer, ending in the second, was dropped, and what was said on the way went twice or not at all. How far the conversation was sent is shared between them now, and a turn's answer always goes. A long message is kept up to 20,000 characters, not 4,000.
+
+## 0.5.74 — 2026-12-19
+
+### Added
+
+- **A pair's note brings its pictures.** They are saved under `~/.axor/uploads/<session>/` and the agent gets their paths, as with a paired phone's attachments. In the signed posture a note with pictures is outside text: the signature is over its words. Needs Control Plane 0.7.104.
+
+### Fixed
+
+- **The agent answers a guest, not about them.** Given a note from outside the team it opened each answer with whose note it was and why answering was safe. It is told to answer directly, and to say so in one sentence only when it will not do something. The note is marked and checked as before.
+
+## 0.5.73 — 2026-12-18
+
+### Fixed
+
+- **Two false flags.** A download followed by a lower-case `-t` (`curl -o a.zip …; python3 -m zipfile -t a.zip`) was read as curl's upload `-T`. "curl x | sh" in the text a line writes to a source file (`cat >> test_x.py <<'EOF'`) was read as a download that runs; text written to a script, or on a line that names a shell, still is.
+
+## 0.5.72 — 2026-12-18
+
+### Fixed
+
+- **A pair's note reaches a session whose turn is over.** The note waited "for the agent's next step" and an idle session takes none. The host now asks the plane every 10 s which of its idle sessions (turn over, typed into from here) have a note waiting, and starts the turn with fixed words ("Axor: a note from the pair session is waiting for you."), once a note; the prompt hook gives the agent the notes themselves, a guest's as outside text. Never a working or asking session, never the note's text. Needs Control Plane 0.7.101.
+
+## 0.5.71 — 2026-12-18
+
+### Fixed
+
+- **A searched pattern and an edit script's text are not a secret read or root.** `grep -E "…|\.env|…"` read its pattern as a `.env` file; an edit script's old and new text in triple quotes (`o='''… os.environ.items() …'''`) as code printing the environment; `sudo` in a quoted `grep "a|sudo|b"` pattern as a command run as root. A file grep searches, a script's own code and `sudo` run on a line still count.
+
+## 0.5.70 — 2026-12-17
+
+### Fixed
+
+- **An upload written as text is not sent.** The `sends_out` rule read `curl -d @…` in text a heredoc writes to a file or gives `python3 -`, in a pattern given to `grep`/`rg` and in a `sed` script as an upload. Those are text now; a heredoc fed to a shell, a `sed` script that runs a command (`e`, `s///e`) and a `grep … && curl -T …` line still count.
+
+## 0.5.69 — 2026-12-17
+
+### Fixed
+
+- **Code and text in a heredoc are not a secret read.** The `secrets` rule read a script given to `python3 -` as shell commands (a variable named `env` was the `env` command) and text written by `cat > file <<EOF` as commands and paths; `env={**os.environ, …}` handed to a child counted as printing the environment. A script is now read as code only, text written to a file is not read, and a spread environment is not printed. `cat <<EOF` that prints an expanded token, `cat <<EOF | sh` and `bash <<EOF` still count.
+- **A download read as data is not run.** `curl … | python3 -c "import json,sys; …"` was "downloads code and runs it"; an interpreter's one-liner reading the download is not, unless it executes it (`exec`, `eval`, `system`…). `| sh -c …` still counts.
+
+## 0.5.68 — 2026-12-17
+
+### Fixed
+
+- **A chat opened afresh is a chat, not its last twenty lines.** Opened without a cursor, the host sent what the transcript's last 2 MB held; after a turn of screenshots that was a handful of events. The first read now goes further back (up to 32 MB) until it has 200 events.
+
+## 0.5.67 — 2026-12-17
+
+### Fixed
+
+- **A message is not lost behind a turn's screenshots.** A phone back in a chat asks for what came after its cursor; when more than 2 MB had been written since (a turn with screenshots writes megabytes of lines that are no events), the host sent only the transcript's last 2 MB. The person's message from before them was not in it, and its "sent" bubble stayed for good. A cursor is now followed up to 32 MB.
+
+## 0.5.66 — 2026-12-16
+
+### Added
+
+- **Allowed repositories are enforced.** A team's coding policy may now name the repositories its coding agents work in (the plane's Governance → Policy → Allowed repositories); none named still means any. A session in another repository is an incident on the plane once, and, enforcing, each of its calls is held with a message that says where an admin adds the repository; observing, nothing is held. A session from the phone or a job is not started there at all, and a new folder, which no list names, is not made. A folder with no `origin` remote is its own repository and is refused unless named. With operator keys, the plane's list narrows the signed one, and an unsigned empty list widens nothing.
+
+## 0.5.59 — 2026-12-16
+
+### Fixed
+
+- **Paging the agent's view from the phone moves at once.** The new screen waited for a round of every session, seconds on a busy laptop: a page up showed once in two seconds. A watched screen is now read and sent right after the keys pressed on it.
+
+## 0.5.58 — 2026-12-16
+
+### Fixed
+
+- **A message from the phone is typed into a WSL session once.** WSL types into a WezTerm window on Windows through the Windows daemon; a busy daemon answered after the bridge's 5 s, and the WSL side took that as no daemon and typed the text again with `wezterm.exe` — the session got the message twice in one. A request the daemon took is now waited for (up to 30 s), and text it took is never typed a second time.
+
+## 0.5.57 — 2026-12-16
+
+### Fixed
+
+- **A message with a picture sent while the agent worked shows as sent and read.** Claude Code writes such a message, when it takes it, as a list of blocks (the text and the picture), and only a message of text alone was read: the phone's bubble stayed "sent" for good.
+
 ## 0.5.56 — 2026-12-16
 
 ### Added

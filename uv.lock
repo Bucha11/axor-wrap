@@ -17,7 +17,7 @@ wheels = [
 
 [[package]]
 name = "axor-core"
-version = "0.13.2"
+version = "0.13.11"
 source = { editable = "../axor-core" }
 
 [package.metadata]
@@ -49,7 +49,7 @@ wheels = [
 
 [[package]]
 name = "axor-wrap"
-version = "0.5.56"
+version = "0.5.80"
 source = { editable = "." }
 dependencies = [
     { name = "axor-core" },

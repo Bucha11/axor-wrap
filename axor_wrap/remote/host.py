@@ -38,10 +38,16 @@ from axor_wrap.remote import changes as changes_mod
 from axor_wrap.remote import e2e, past, profiles, prompts, providers, registry, spawn, terminal
 from axor_wrap.remote import transcript as transcript_mod
 from axor_wrap.remote import uploads as uploads_mod
+from axor_wrap.remote.invite import Invites
 from axor_wrap.remote.transcript import Reader
-from axor_wrap.windows import host_name, machine_traits
+from axor_wrap.windows import host_name, host_slug, machine_traits
 
 HEARTBEAT_S = 15.0
+# a pair's note to a session whose turn is over: asked about this often, and
+# the words that start its turn (the prompt hook gives it the notes themselves)
+NOTES_WAKE_S = 10.0
+NOTE_WAKE_TEXT = "Axor: a note from the pair session is waiting for you."
+NOTE_WAKE_AGENTS = ("claude-code", "codex", "qwen-code")
 HEARTBEAT_RETRY_S = 5.0     # after a heartbeat the plane did not take
 ALIVE_TTL_S = 10.0     # how long "this pane still answers" is trusted
 ACCOUNTS_S = 30.0      # how long the accounts found on disk are trusted
@@ -92,6 +98,7 @@ MCP_SETTINGS_S = 60.0
 # is a session late on the phone
 SLOW_ROUND_S = 5.0
 FILES_SETTLE_S = 1.0     # a message with files: its paste settles before Enter
+SCREEN_SETTLE_S = 0.15   # keys pressed: the agent redraws before its screen is read
 TYPED_IDS_KEPT = 500     # the phone's message ids remembered, so a retry types nothing
 GIT_KINDS = {"changes": "", "commit": "Commit", "pr": "Pull request",
              "git_identity": "Git identity", "branch": "New branch", "pull": "Pull"}
@@ -147,6 +154,7 @@ class Host:
         # (docs/remote-sessions-e2e-v0.1.md); the clear protocol is a dev mode
         self.devices = devices or devices_mod.Devices()
         self.host_key = host_key or devices_mod.HostKey()
+        self.invites = Invites()
         self.plaintext = bool(spawn.settings_root().get("plaintext")) if plaintext is None \
             else plaintext
         self._keys: dict[tuple[str, str], bytes] = {}     # (device id, pub) -> pair key
@@ -166,6 +174,8 @@ class Host:
         # out again at the next tick
         self._boot: str | None = None
         self._stale = False
+        self._notes_asked = 0.0
+        self._woken: dict[str, int] = {}
         # the status each session had at the last tick: a push goes out when
         # one turns to asks / permission, or from working to done; not while it stays
         self._statuses: dict[str, str] | None = None
@@ -461,6 +471,7 @@ class Host:
             self.prompts.clear()
         self._seen_devices = paired
         self._notify_turns(sessions)
+        self._wake_for_notes(sessions)
         asked, seen = self._look_for_prompts(sessions)
         wire = [{k: v for k, v in s.items() if not k.startswith("_")} for s in sessions]
         terminals = self.terminals()
@@ -546,11 +557,23 @@ class Host:
                 session: dict[str, Any], command: dict[str, Any]) -> None:
         """Pick an option of the dialog on the pane: only while the pane
         still shows the very dialog the phone answers (its id), read now."""
-        found = prompts.build(session["id"], session["agent"], backend.screen(pane),
+        screen = backend.screen(pane)
+        found = prompts.build(session["id"], session["agent"], screen,
                               session.get("_calls") or [], session.get("_asked", ""))
         if found is None or found["id"] != command.get("prompt_id"):
             raise ValueError("the question changed — look again")
         choice = str(command.get("choice") or "")
+        if choice == "submit":
+            # the ticks as they are, sent: down from the cursor to the Submit
+            # row under the options, then Enter
+            menu = prompts.parse_screen(screen, session["agent"])
+            if not found.get("submit") or menu is None:
+                raise ValueError("this question has no Submit to press")
+            # a key a write: a terminal app may read keys sent at once as one
+            for key in ["down"] * (len(found["options"]) - menu["cursor"] + 1) + ["enter"]:
+                backend.send_keys(pane, [key])
+                self._sleep(0.05)
+            return
         option = next((o for o in found["options"] if o["key"] == choice), None)
         if option is None or choice not in terminal.KEY_BYTES:
             raise ValueError("that is not one of the question's options")
@@ -584,6 +607,43 @@ class Host:
             if not profiles.notify_now(s.get("_notify"), self._local_minutes()):
                 continue                    # the profile's quiet hours
             self.notify(s, status)
+
+    def _wake_for_notes(self, sessions: list[dict[str, Any]]) -> None:
+        """A session whose turn is over takes a pair's notes only at its next
+        step, and none comes: the note waited ("waiting for the agent's next
+        step") until the developer typed something. Asked of the plane every
+        NOTES_WAKE_S for the sessions idle here, a new note starts a turn with
+        these fixed words — never the note's text: the agent's own prompt hook
+        gives it the notes, a guest's as outside text, as at any step."""
+        now = self._clock()
+        if now - self._notes_asked < NOTES_WAKE_S:
+            return
+        idle = {f"{s['agent']}-{host_slug()}-{s['session_id'][:8]}": s for s in sessions
+                if s["status"] == "done" and s.get("controllable") and s.get("session_id")
+                and s["agent"] in NOTE_WAKE_AGENTS}
+        if not idle:
+            return
+        self._notes_asked = now
+        try:
+            got = self.http("POST", f"/v1/remote/hosts/{self.machine}/notes-waiting",
+                            {"nodes": sorted(idle)})
+        except Exception:  # noqa: BLE001 - a plane that cannot say waits for the next look
+            return
+        waiting = got.get("waiting") if isinstance(got, dict) else None
+        for node, newest in (waiting or {}).items():
+            s = idle.get(node)
+            if s is None or not isinstance(newest, int) or self._woken.get(node, 0) >= newest:
+                continue
+            with self._lock:
+                pane = self.panes.get(s["id"])
+            if pane is None:
+                continue
+            backend = self._backend(pane)
+            if not self._agent_runs(backend, pane):
+                continue
+            self._woken[node] = newest
+            backend.send_text(pane, NOTE_WAKE_TEXT)
+            backend.send_keys(pane, ["enter"])
 
     def notify(self, session: dict[str, Any], status: str) -> int:
         """Ask the plane to push to each paired device; what session it is
@@ -793,6 +853,7 @@ class Host:
             if not keys:
                 raise ValueError("no keys this host knows")
             backend.send_keys(pane, keys)
+            self._screen_now(sid, backend, pane)
         elif kind == "answer":
             self._answer(backend, pane, session, command)
         else:
@@ -820,6 +881,22 @@ class Host:
         with self._lock:
             self.sessions.pop(sid, None)
             self.panes.pop(sid, None)
+
+    def _screen_now(self, sid: str, backend: Any, pane: terminal.Pane) -> None:  # noqa: ANN401
+        """A watched screen, read and sent right after keys pressed on it: a
+        round of every session took seconds, and paging the agent's view from
+        the phone moved once in two."""
+        with self._lock:
+            if sid not in self.watching:
+                return
+        self._sleep(SCREEN_SETTLE_S)
+        try:
+            text = backend.screen(pane)
+        except terminal.TerminalError:
+            return
+        if text != self.screens.get(sid):
+            self.screens[sid] = text
+            self.emit([{"type": "screen", "session": sid, "text": text}])
 
     @staticmethod
     def _agent_runs(backend: Any, pane: terminal.Pane) -> bool:  # noqa: ANN401
@@ -862,8 +939,13 @@ class Host:
         if command.get("new_folder") not in (None, ""):
             # a folder by its name, made here as a tree run's new folder is:
             # no path comes from the phone
+            from axor_wrap.agents.rules import team_repos
             from axor_wrap.folders import FolderError, new_folder
 
+            if team_repos(providers.PLANE.policy()) is not None:
+                # a new folder is no repository the team's list names: not made
+                raise ValueError("a new folder is not among the repositories your team lets its "
+                                 "coding agents work in — pick a folder the team allows")
             try:
                 cwd = str(new_folder(command["new_folder"]))
             except FolderError as exc:
@@ -910,6 +992,12 @@ class Host:
         if accounts_mod.is_home_or_root(cwd):
             raise ValueError(f"{cwd} is not a project folder: pick a project folder — "
                              "Claude Code asks again for the home folder every time")
+        from axor_wrap.agents.repo import repo_identity
+        from axor_wrap.agents.rules import repo_refusal
+
+        why = repo_refusal(providers.PLANE.policy(), *repo_identity(cwd))
+        if why:
+            raise ValueError(f"{why} — pick another folder")
         if agent == "qwen-code" and providers.OPENAI_URL in env:
             # a provider account: its OpenAI-compatible endpoint, whatever
             # sign-in the person's own Qwen Code settings chose
@@ -1147,7 +1235,10 @@ class Host:
                        "sessions": [{k: v for k, v in s.items() if not k.startswith("_")}
                                     for s in self.snapshot()]},
                       *[{"type": "prompt", "session": sid, **p} for sid, p in list(self.prompts.items())],
+                      *[{"type": "invite", "code": c} for c in self.invites.of(device.id)],
                       {"type": "result", "ref": seq, **echo, "ok": True, "error": None}]
+        elif kind == "invite":
+            return self._invite(command, device, seq, echo)
         elif kind == "history":
             # the chat answering it names the command too: the phone tells it
             # from the tick's chat frames, which it holds until the answer is in
@@ -1335,6 +1426,25 @@ class Host:
                 self.post([{"type": "audit", "act": kind, "ok": ok, "device": device.id}])
         except Exception as exc:  # noqa: BLE001 - the act is done; its record is said, not fatal
             _say(f"audit of {kind}: {exc}")
+        return sent
+
+    def _invite(self, command: dict[str, Any], device: devices_mod.Device, seq: int,
+                echo: dict[str, Any]) -> list[dict[str, Any]]:
+        """A paired device sets up a new machine: it gets the keys of the
+        devices paired here that may do all it may, and they get its code
+        (axor_wrap.remote.invite) — now, and with each sync for a while."""
+        trusted = [d for d in self._paired().values() if d.may("invite")]
+        try:
+            self.invites.add(command.get("code"), [d.id for d in trusted])
+        except ValueError as exc:
+            return self.emit([{"type": "result", "ref": seq, **echo, "ok": False,
+                               "error": str(exc)}], only=device)
+        sent = self.emit([{"type": "result", "ref": seq, **echo, "ok": True, "error": None,
+                           "devices": [{"id": d.id, "pub": d.pub, "label": d.label}
+                                       for d in trusted]}], only=device)
+        for other in trusted:
+            if other.id != device.id:
+                sent += self.emit([{"type": "invite", "code": command["code"]}], only=other)
         return sent
 
     def _rights(self, command: dict[str, Any], seq: int) -> dict[str, Any]:

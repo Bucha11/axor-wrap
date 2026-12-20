@@ -566,6 +566,18 @@ def _trial_env():  # noqa: ANN202
             os.environ[ENV_EVAL_TRIAL] = before
 
 
+def allowed_repo(root: Path) -> None:
+    """Raise when the team's policy does not let its agents work in the
+    repository a job runs in (axor_wrap.agents.rules.repo_refusal)."""
+    from axor_wrap.agents.repo import repo_identity
+    from axor_wrap.agents.rules import repo_refusal
+    from axor_wrap.remote import providers
+
+    why = repo_refusal(providers.PLANE.policy(), *repo_identity(str(root)))
+    if why:
+        raise Said(f"{why} — run it in one the team allows")
+
+
 def job_env(job: dict, folder: Path) -> dict[str, str]:
     """What a job's agents start with: the job's mark, so none of them shows
     as a session (axor_wrap.remote.registry), and each agent's account as
@@ -775,6 +787,13 @@ class Worker:
             if named not in (None, "", "."):
                 raise Said("the job names both a folder and a new folder — pick one under "
                            "Where and run it again")
+            from axor_wrap.agents.rules import team_repos
+            from axor_wrap.remote import providers
+
+            if team_repos(providers.PLANE.policy()) is not None:
+                # a new folder is no repository the team's list names: not made
+                raise Said("a new folder is not among the repositories your team lets its "
+                           "coding agents work in — run it in one the team allows")
             folder = new_folder(spec["new_folder"])
             _say(f"  in a new folder: {folder}")
             return folder
@@ -987,6 +1006,8 @@ class Worker:
         try:
             # a recipe draft needs no folder: its agent runs in an empty one
             root = Path.cwd() if kind == "recipe_draft" else self.repo_for(spec)
+            if kind != "recipe_draft":
+                allowed_repo(root)
             need_agents(kind, spec)
             try:
                 secrets = issued.open_all(self.host_key().private(), self.machine, sealed) \

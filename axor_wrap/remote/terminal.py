@@ -229,8 +229,12 @@ class WezTerm:
             op, kw = _bridge_op(args)
             try:
                 out = self.bridge.call(op, **kw)
-            except _unanswered():
-                pass        # the Windows daemon went quiet: wezterm.exe itself
+            except _unanswered() as exc:
+                if exc.taken and op == "send-text":
+                    # it took the text: typing it again with wezterm.exe typed it twice
+                    raise TerminalError("the Windows daemon took the text but did not say it "
+                                        "was typed — look at the session before sending again") from exc
+                # the Windows daemon went quiet: wezterm.exe itself
             else:
                 self.unreachable = ""
                 return out

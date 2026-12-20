@@ -404,6 +404,19 @@ class PlaneClient:
             return False
         return response.status_code < 300
 
+    async def get_note_image(self, image_id: int) -> bytes | None:
+        """A picture sent with a note to this node (a JPEG); None when it
+        cannot be had."""
+        httpx = _httpx()
+        try:
+            async with httpx.AsyncClient(timeout=5.0) as client:
+                response = await client.get(
+                    f"{self._base}/v1/coding/notes/{self.session.node_id}/images/{image_id}",
+                    headers=self._auth())
+        except httpx.HTTPError:
+            return None
+        return response.content if response.status_code == 200 else None
+
     async def post_notes_delivered(self, ids: list[int], at: str) -> bool:
         """Tell the plane these notes were given to the agent, and where."""
         httpx = _httpx()

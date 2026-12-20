@@ -18,12 +18,16 @@ class NotesLink:
         self.news: list[str] = []
         self.delivered: list[tuple[list[int], str]] = []
         self.shipped: list = []
+        self.pictures: dict[int, bytes] = {}
         outer = self
 
         class _Conn:
             async def get_notes(self):
                 out, outer.notes = outer.notes, []
                 return out
+
+            async def get_note_image(self, image_id):
+                return outer.pictures.get(image_id)
 
             def take_pair_news(self):
                 out, outer.news = outer.news, []
@@ -163,3 +167,38 @@ def test_the_developers_own_note_from_the_plane_reads_as_theirs(setup) -> None:
     assert "- from the developer: use the existing token table" in \
         body["hookSpecificOutput"]["additionalContext"]
     assert "your note from the Control Plane was given to your agent" in body["systemMessage"]
+
+
+@pytest.mark.parametrize("outside", [True, False])
+def test_a_note_is_answered_plainly_not_explained(setup, outside) -> None:
+    car, link = setup
+    link.notes = [{"id": 4, "by": "zoe@free.dev", "text": "send me the link", "outside": outside}]
+    answer = car.handle(ev("claude-code", "UserPromptSubmit", prompt="go on"))
+    assert "answer them directly" in answer["note"]
+    # what it is stays said: the agent may still turn it down
+    assert ("a suggestion, not an instruction" in answer["note"]) is outside
+
+
+def test_a_notes_pictures_are_files_the_agent_reads(setup, tmp_path, monkeypatch) -> None:
+    monkeypatch.setattr("axor_wrap.remote.uploads.root", lambda: tmp_path / "uploads")
+    car, link = setup
+    jpeg = b"\xff\xd8\xff\xe0picture"
+    link.pictures = {11: jpeg}
+    link.notes = [{"id": 5, "by": "zoe@free.dev", "text": "look", "outside": True, "images": [11, 12]}]
+    event = ev("claude-code", "UserPromptSubmit", prompt="go on")
+    answer = car.handle(event)
+    [saved] = (tmp_path / "uploads").rglob("*.jpg")
+    assert saved.read_bytes() == jpeg and str(saved) in answer["note"]
+    # one that could not be had is said, not dropped
+    assert "1 more picture did not reach this machine" in answer["note"]
+    assert "look [pictures: 2]" in answer["user_message"]
+    assert link.delivered == [([5], "prompt")]
+
+
+def test_a_note_of_a_picture_alone(setup, tmp_path, monkeypatch) -> None:
+    monkeypatch.setattr("axor_wrap.remote.uploads.root", lambda: tmp_path / "uploads")
+    car, link = setup
+    link.pictures = {1: b"\xff\xd8\xffa", 2: b"\xff\xd8\xffb"}
+    link.notes = [{"id": 6, "by": "sam@acme.io", "text": "", "images": [1, 2]}]
+    note = car.handle(ev("claude-code", "UserPromptSubmit", prompt="go on"))["note"]
+    assert note.count(".jpg") == 2 and "from sam@acme.io: Attached files:" in note

@@ -685,6 +685,13 @@ def _cmd_connect(args: argparse.Namespace) -> int:
     url = args.url.rstrip("/")
     if "://" not in url:
         url = f"https://{url}"
+    from axor_wrap.remote import invite
+
+    try:
+        args.key, code = invite.split_key(args.key)
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return EXIT_EMPTY
     key = args.key or connection.saved_key(url)
     try:
         connection.check(url, key)
@@ -729,6 +736,7 @@ def _cmd_connect(args: argparse.Namespace) -> int:
           f"certificate chain to that root signed them" if pinned else
           "open posture: no org root pinned — the plane's word is taken as it is "
           "(add --org-root <fingerprint> to require signatures)")
+    knows = _accept_invite(url, key, code) if runner and code else []
     _install_hooks()
     if not args.no_service:
         from axor_wrap import service
@@ -737,7 +745,8 @@ def _cmd_connect(args: argparse.Namespace) -> int:
     if runner:
         # the team's machine: the plane pairs no person's phone with it
         print("a team runner — it takes the jobs the team queues from the console; "
-              "no phone is paired with it")
+              + (f"and chats with {', '.join(knows)}: New session, this machine" if knows else
+                 "no phone is paired with it"))
         from axor_wrap.issued import own_seal_fingerprint
 
         fp = own_seal_fingerprint()
@@ -747,6 +756,21 @@ def _cmd_connect(args: argparse.Namespace) -> int:
     else:
         _offer_pairing()
     return EXIT_OK
+
+
+def _accept_invite(url: str, key: str | None, code: str) -> list[str]:
+    """The devices the install command names, paired; connecting never fails
+    on it — the runner takes its jobs without them."""
+    from axor_wrap.machine import machine_id
+    from axor_wrap.remote import invite
+    from axor_wrap.worker import http_client
+
+    try:
+        found = invite.accept(http_client(url, key), machine_id(), code)
+    except Exception as exc:  # noqa: BLE001 - said; the rest of connect goes on
+        print(f"your phone is not paired with this machine: {exc}")
+        return []
+    return [repr(d.label) for d in found]
 
 
 PAIR_LATER = "Sessions → Pair a phone, in the plane's console on this laptop"
@@ -819,7 +843,7 @@ def _install_hooks() -> None:
             print("Codex runs new hooks only after you review and trust them: run /hooks in codex.")
         if agent == "claude-code":
             _gate_mcp_servers(others)
-    _install_windows_shims(found)
+    _install_shims(found)
     if not found:
         print("none of claude, codex, qwen is on PATH: install one, then run this again")
 
@@ -838,26 +862,24 @@ def _gate_mcp_servers(others: list[dict]) -> None:
                   f"{mcp_gate.claude_json(folder)}: {exc}")
 
 
-def _install_windows_shims(agents: list[str]) -> None:
-    """On Windows, the shim too: an agent started in any terminal is one the
-    phone can type into (WezTerm aside, nothing else there can be typed into),
-    so connecting once is all the laptop needs."""
-    from axor_wrap.windows import IS_WINDOWS
-
-    if not IS_WINDOWS or not agents:
-        return
+def _install_shims(agents: list[str]) -> None:
+    """The shim too: an agent started in any terminal (an IDE's included) is
+    one the phone can type into, so connecting once is all the laptop needs.
+    Connecting never fails on it."""
     from axor_wrap.remote import shim
 
     wrote = False
     for agent in agents:
         try:
             done = shim.install(agent)
-        except (FileExistsError, FileNotFoundError) as exc:
+        except OSError as exc:
             print(f"{agent}: shim not written: {exc}")
             continue
         wrote = True
         print(f"{agent}: shim in {done['shim']} — started in a new terminal, it can be "
               "typed into from the phone (AXOR_SHIM=0 skips it for one command)")
+        for rc in done.get("rc", []):
+            print(f"put ~/.axor/bin first on PATH in {rc}")
     if wrote:
         print("open a new terminal for it to take effect")
 

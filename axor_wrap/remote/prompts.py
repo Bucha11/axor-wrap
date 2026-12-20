@@ -126,6 +126,11 @@ def parse_screen(text: str, agent: str = "claude-code") -> dict[str, Any] | None
             options[-1]["extra"].append(lines[i].strip())
     if len(options) < 2:
         return None
+    # a question of many choices ends in a "Submit" row under its options
+    # (reached with the arrows, sent with Enter): not the last option's words
+    submit = any("checked" in o for o in options) and options[-1]["extra"][-1:] == ["Submit"]
+    if submit:
+        options[-1]["extra"].pop()
 
     out = []
     for o in options:
@@ -158,7 +163,8 @@ def parse_screen(text: str, agent: str = "claude-code") -> dict[str, Any] | None
                 if not _border_only(lines[j]):
                     detail.insert(0, lines[j])
     return {"title": title[:MAX_TITLE], "detail": _dedent(detail)[:MAX_DETAIL],
-            "options": out, "multi": any("checked" in o for o in out)}
+            "options": out, "multi": any("checked" in o for o in out),
+            "submit": submit, "cursor": int(m["n"])}
 
 
 def _dedent(lines: list[str]) -> str:
@@ -264,4 +270,6 @@ def build(session: str, agent: str, screen: str, calls: list[dict[str, Any]] | N
         out["tool"] = tool
     if multi:
         out["multi"] = True
+        if menu["submit"]:
+            out["submit"] = True
     return out

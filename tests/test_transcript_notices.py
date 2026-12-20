@@ -70,6 +70,20 @@ def test_a_message_typed_while_the_agent_worked_is_the_persons_message() -> None
     assert claude_events({"type": "queue-operation", "operation": "enqueue", "content": "go on"}) == []
 
 
+def test_a_message_typed_while_the_agent_worked_with_a_picture_is_the_persons_message() -> None:
+    """Found on a phone: a message with a screenshot, sent while the agent
+    worked, stayed "sent" for good — Claude Code queues it as a list of
+    blocks (the text and the picture), and only a string was read."""
+    text = "[Image #9]tables read as a mess\nAttached files:"
+    blocks = [{"type": "text", "text": text},
+              {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "AAAA"}}]
+    [event] = claude_events(_queued(blocks))
+    [typed] = claude_events(_line([{"type": "text", "text": text}]))
+    assert (event["id"], event["role"]) == ("q1", "user")
+    assert event["text"] == typed["text"]           # as the same message typed between turns reads
+    assert claude_events(_queued([{"type": "image", "source": {}}])) == []
+
+
 def test_a_bang_command_is_the_persons_command_and_its_output_a_result() -> None:
     [said] = claude_events(_line("<bash-input> ls -la /tmp</bash-input>"))
     assert (said["role"], said["text"]) == ("user", "! ls -la /tmp")
@@ -100,3 +114,11 @@ def test_a_message_from_the_phone_reads_as_typed_not_with_the_paste_tags() -> No
             "message": {"role": "assistant", "content": '<pasted_content id="x">'}}
     [event] = claude_events(said)
     assert event["text"] == '<pasted_content id="x">'
+
+
+def test_a_long_answer_reaches_the_phone_whole() -> None:
+    text = "Разбор. " * 1200          # ~9600 characters, a long report
+    line = {"type": "assistant", "uuid": "a1", "timestamp": "t",
+            "message": {"role": "assistant", "content": [{"type": "text", "text": text}]}}
+    [event] = claude_events(line)
+    assert event["text"] == text.strip()

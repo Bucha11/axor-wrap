@@ -2,7 +2,7 @@
 ``axor-wrap session``, so every session is one the phone can type into —
 without an alias, in any terminal, an IDE's included.
 
-``axor-wrap agents install <agent> --shim`` writes ``~/.axor/bin/claude`` (or
+``axor-wrap connect`` (or ``axor-wrap agents install <agent> --shim``) writes ``~/.axor/bin/claude`` (or
 ``codex``) and puts ``~/.axor/bin`` first on PATH in the shell's rc files. The
 shim steps aside — runs the real binary untouched — when wrapping would add
 nothing or get in the way:
@@ -10,7 +10,8 @@ nothing or get in the way:
 * already wrapped (``AXOR_SESSION``), or a terminal ``axor-wrap host`` types
   into natively (WezTerm, tmux);
 * not interactive (``claude -p … | jq``: no terminal on stdin or stdout);
-* ``AXOR_SHIM=0`` for one command.
+* ``AXOR_SHIM=0`` for one command;
+* axor-wrap is gone (its Python is not there): the agent still starts.
 
 The real binary is found on PATH with ``~/.axor/bin`` left out, so the shim
 never runs itself.
@@ -49,7 +50,8 @@ def _script(agent: str, binary: str, python: str) -> str:
 # from your phone; steps aside when that adds nothing (see axor_wrap/remote/shim.py).
 shim_dir=$(cd "$(dirname "$0")" && pwd -P)
 if [ -n "$AXOR_SESSION" ] || [ -n "$WEZTERM_PANE" ] || [ -n "$TMUX_PANE" ] \\
-   || [ "${{AXOR_SHIM:-1}}" = "0" ] || [ ! -t 0 ] || [ ! -t 1 ]; then
+   || [ "${{AXOR_SHIM:-1}}" = "0" ] || [ ! -t 0 ] || [ ! -t 1 ] \\
+   || [ ! -x {shlex.quote(python)} ]; then
   PATH=$(printf '%s' "$PATH" | tr ':' '\\n' | grep -vxF "$shim_dir" | paste -sd: -)
   export PATH
   exec {binary} "$@"
@@ -61,8 +63,10 @@ exec {shlex.quote(python)} -P -m axor_wrap.cli session {agent} -- "$@"
 def _rc_block(bin_dir: Path, home: Path) -> str:
     shown = "$HOME/" + str(bin_dir.relative_to(home)) if bin_dir.is_relative_to(home) \
         else str(bin_dir)
+    # first, not just on it: ~/.profile puts ~/.local/bin (the agent's own
+    # folder) before what ~/.bashrc has added
     return (f"{MARK_BEGIN}\n"
-            f'case ":$PATH:" in *":{shown}:"*) ;; *) export PATH="{shown}:$PATH" ;; esac\n'
+            f'case "$PATH:" in "{shown}:"*) ;; *) export PATH="{shown}:$PATH" ;; esac\n'
             f"{MARK_END}\n")
 
 

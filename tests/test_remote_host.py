@@ -753,3 +753,95 @@ def test_the_phone_pages_through_a_full_screen_agent() -> None:
     assert [r["ok"] for r in host.poll_inbox()] == [True]
     sent = [argv[2:] for argv, _ in run.calls if argv[0] == "wezterm" and argv[2] == "send-text"]
     assert sent == [["send-text", "--pane-id", "7", "--no-paste", "--", "\x1b[5~\x1b[6~"]]
+
+
+def test_a_watched_screen_goes_out_right_after_the_keys_that_page_it() -> None:
+    """Paging from the phone moved once in two seconds: the new screen waited
+    for a round of every session. It is read and sent with the keys."""
+    registry.record(_event(), ENV)
+    run = _Runner({"get-text": "> the conversation, one page up"})
+    plane = _Plane([{"seq": 1, "type": "screen", "session": "claude-code:s1", "watch": True},
+                    {"seq": 2, "type": "keys", "session": "claude-code:s1", "keys": ["page_up"]}])
+    host = _host(plane, run)
+    host._sleep = lambda s: None
+    host.snapshot()
+    plane.posted.clear()
+    assert [r["ok"] for r in host.poll_inbox()] == [True, True]
+    screens = [f for f in plane.posted if f["type"] == "screen"]
+    assert screens == [{"type": "screen", "session": "claude-code:s1",
+                        "text": "> the conversation, one page up"}]
+    # the round after sends it no second time
+    plane.posted.clear()
+    host.tick()
+    assert [f for f in plane.posted if f["type"] == "screen"] == []
+
+
+def test_keys_on_a_screen_nobody_watches_read_nothing_more() -> None:
+    registry.record(_event(), ENV)
+    run = _Runner({"get-text": "> waiting"})
+    plane = _Plane([{"seq": 1, "type": "keys", "session": "claude-code:s1", "keys": ["esc"]}])
+    host = _host(plane, run)
+    host.snapshot()
+    before = sum(1 for argv, _ in run.calls if argv[2] == "get-text")
+    host.poll_inbox()
+    assert sum(1 for argv, _ in run.calls if argv[2] == "get-text") == before
+
+
+class _NotesPlane(_Plane):
+    def __init__(self, waiting: dict[str, int]) -> None:
+        super().__init__()
+        self.waiting = waiting
+        self.asked: list[list[str]] = []
+
+    def __call__(self, method: str, path: str, body: dict | None) -> dict:
+        if path.endswith("/notes-waiting"):
+            self.asked.append(body["nodes"])
+            return {"waiting": {n: i for n, i in self.waiting.items() if n in body["nodes"]}}
+        return super().__call__(method, path, body)
+
+
+def _typed(run: _Runner) -> list[list[str]]:
+    return [argv[2:] for argv, _ in run.calls if argv[:2] == ["wezterm", "cli"]
+            and argv[2] == "send-text"]
+
+
+def test_a_note_to_a_session_whose_turn_is_over_starts_its_turn(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    from axor_wrap.remote import host as host_mod
+
+    monkeypatch.setattr(host_mod, "host_slug", lambda: "LAPTOP")
+    registry.record(_event(), ENV)
+    registry.record(_event("Stop"), ENV)                 # its turn is over: "done"
+    node = "claude-code-LAPTOP-s1"
+    plane = _NotesPlane({node: 17})
+    clock = [1000.0]
+    run = _Runner({"get-text": "> "})
+    host = Host(plane, machine="h-test", backends=[_Wez(run)], plaintext=True,
+                load_profiles=lambda: None, isdir=lambda p: True, clock=lambda: clock[0])
+    host.tick()
+    assert plane.asked == [[node]]
+    # fixed words, never the note's: the prompt hook gives the agent the note
+    assert _typed(run) == [["send-text", "--pane-id", "7", "--", host_mod.NOTE_WAKE_TEXT],
+                           ["send-text", "--pane-id", "7", "--no-paste", "--", "\r"]]
+    # the same note again: nothing typed twice; asked again only after a while
+    run.calls.clear()
+    host.tick()
+    assert plane.asked == [[node]] and _typed(run) == []
+    clock[0] += 11
+    host.tick()
+    assert len(plane.asked) == 2 and _typed(run) == []
+    # a newer note: its turn starts again
+    plane.waiting[node] = 18
+    clock[0] += 11
+    host.tick()
+    assert _typed(run)[0][-1] == host_mod.NOTE_WAKE_TEXT
+
+
+def test_a_working_or_asking_session_is_never_woken() -> None:
+    registry.record(_event(), ENV)                       # a prompt: it works
+    plane = _NotesPlane({"claude-code-x-s1": 5})
+    run = _Runner({"get-text": "> "})
+    host = Host(plane, machine="h-test", backends=[_Wez(run)], plaintext=True,
+                load_profiles=lambda: None, isdir=lambda p: True)
+    host.tick()
+    assert plane.asked == [] and _typed(run) == []

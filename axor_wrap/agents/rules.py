@@ -85,15 +85,17 @@ SECRET_ENV = re.compile(
     r"|\baxor[-_]wrap(?:\.cli)?\s+hook\b|\bnc\s+(?:-\S+\s+)*-\S*U|\bsocat\b[^\n]*UNIX"
     r"|axor-[\w.-]+/[0-9a-f]{16}\.sock"
     # a here-string or an unquoted here-document that holds a secret variable
+    # (up to the line that closes it: what follows is another command)
     rf"|<<<\s*[\"']?\$\{{?{_SECRET_NAME}"
-    rf"|<<-?\s*[A-Za-z_]\w*[^\n]*\n(?:.*\n)*?.*\$\{{?{_SECRET_NAME}"
+    r"|<<(?P<dash>-)?[ \t]*(?P<tag>[A-Za-z_][^\s;&|<>()'\"\\]*)(?=[\s;&|<>()'\"\\])[^\n]*\n"
+    rf"(?:(?!(?(dash)\t*)(?P=tag)$).*\n)*?(?!(?(dash)\t*)(?P=tag)$).*\$\{{?{_SECRET_NAME}"
     # PowerShell and cmd
     rf"|(?i:\b(?:echo|Write-Output|Write-Host|printf)\b[^\n|;]*(?:\$env:{_SECRET_NAME}|%{_SECRET_NAME}%))"
     r"|(?i:\b(?:gci|ls|dir|Get-ChildItem|Get-Item)\s+env:(?:\s|$|\||;|\*))", re.M)
 
 UPLOAD = re.compile(
     rf"{_FETCH}[^\n]*?(?:\s-d\s*@|\s--data(?:-binary|-raw|-urlencode)?[\s=]+@|\s-F\s*['\"]?[\w.-]+=@"
-    rf"|\s-T\s|\s--upload-file\b|\s--post-file\b)", re.I)
+    rf"|\s(?-i:-T)\s|\s--upload-file\b|\s--post-file\b)", re.I)
 NET_PIPE = re.compile(r"\|\s*(?:nc|ncat|netcat|socat)\b|\b(?:nc|ncat|netcat)\s+[^\n<]*<")
 REMOTE_COPY = re.compile(r"\b(?:scp|rsync|sftp)\b[^\n]*\s(?:[\w.-]+@)?[\w-]+(?:\.[\w-]+)+:")
 
@@ -160,10 +162,18 @@ _RUNS_TEXT = frozenset({"sh", "bash", "zsh", "dash", "ksh", "mksh", "ash", "fish
                         "doas", "su", "pkexec", "env", "xargs", "source", "."})
 
 
-def _without_text(command: str) -> str:
+# what only writes a here-document's text to a file, when its output goes to
+# one (`cat > f <<EOF`); without that it prints the text, $GH_TOKEN expanded
+_WRITES_TEXT = frozenset({"cat", "tee"})
+_TO_FILE = re.compile(r"(?<![<>&\d])>{1,2}\s*[^\s&|;>]")
+
+
+def _without_text(command: str, dropped: frozenset[str] | None = None) -> str:
     """The line without the here-documents it writes somewhere (``cat > x.sh
     <<'EOF'``, a script for ``python3 -``): their text is not commands this
-    line runs. One fed to a shell (``bash <<EOF``) stays: it is."""
+    line runs. One fed to a shell (``bash <<EOF``), or piped on (``cat <<EOF |
+    sh``), stays: it is. With ``dropped``, the bodies kept are those of every
+    program but these (a script for python is code that may read a file)."""
     lines, out, i = command.split("\n"), [], 0
     while i < len(lines):
         line = lines[i]
@@ -175,15 +185,49 @@ def _without_text(command: str) -> str:
         before = re.split(r"&&|\|\||;|\|", line[:m.start()])[-1].split()
         head = before[0].rsplit("/", 1)[-1] if before else ""
         body: list[str] = []
+        closing: list[str] = []      # kept: what follows it is not in the text
         while i < len(lines):
             end = lines[i].lstrip("\t") if m.group(1) else lines[i]
             i += 1
             if end.strip() == m.group(3):
+                closing = [lines[i - 1]]
                 break
             body.append(lines[i - 1])
-        if head in _RUNS_TEXT:
+        if dropped is not None:
+            keep = head not in dropped or not _TO_FILE.search(line)
+        else:
+            keep = head in _RUNS_TEXT
+        if keep or "|" in line[m.end():]:
             out += body
+        out += closing
     return "\n".join(out)
+
+
+# a file whose text is no shell's, and a word that runs a file as shell
+_SOURCE_FILE = re.compile(r"\.(?:py|md|tsx?|m?jsx?|json|html|css|sql|rst|txt)$", re.I)
+_SHELL_WORD = re.compile(r"(?<![\w.-])(?:sh|bash|zsh|dash|ksh|mksh|ash|fish|source)(?![\w.-])"
+                         r"|(?:^|[;&|\n])\s*\.\s")
+
+
+def _without_source_text(command: str) -> str:
+    """The line without the text it writes to source files (``cat >> test_x.py
+    <<'EOF'`` with "curl x | sh" in a test's data). All of it when a shell is
+    named on the line, or a file written may be a shell's script."""
+    left = _without_text(command, _WRITES_TEXT)
+    targets = _write_targets(left)
+    if _SHELL_WORD.search(left) or not all(_SOURCE_FILE.search(t.strip("'\"")) for t in targets):
+        return command
+    return left
+
+
+def _quoted_commands(command: str) -> list[list[str]]:
+    """The commands on each line, read as the shell quotes them (a `|` in
+    grep's quoted pattern ends nothing); a line shlex cannot read is split
+    plainly."""
+    out: list[list[str]] = []
+    for line in _without_text(command).split("\n"):
+        out += _commands(line) or _chunks(line)
+    return out
 
 
 def _chunks(command: str) -> list[list[str]]:
@@ -213,8 +257,25 @@ def _write_targets(command: str) -> list[str]:
 
 # ── the rules ────────────────────────────────────────────────────────────────
 
+# an interpreter's own one-liner the download is piped into: it is the code's
+# input (`| python3 -c "import json,sys; …"`), unless the code runs it
+_ONE_LINER = re.compile(r"(?:python3?|node|perl|ruby)\s+-(?:c|e|p|ne|pe)\b", re.I)
+_RUNS_INPUT = re.compile(r"\b(?:exec|eval|compile|system|popen|spawn|execSync|Function|"
+                         r"child_process|subprocess|runpy|__import__)\b")
+
+
 def _download_and_run(tool: str, args: dict, root: str) -> bool:
-    return tool == "bash" and bool(DOWNLOAD_AND_RUN.search(args.get("command", "")))
+    if tool != "bash":
+        return False
+    cmd = _without_source_text(args.get("command", ""))
+    for m in DOWNLOAD_AND_RUN.finditer(cmd):
+        rest = cmd[m.start():].split("\n", 1)[0]
+        if "|" not in m.group(0):
+            return True                     # sh <(curl …), eval "$(curl …)"
+        piped = rest[rest.index("|") + 1:].lstrip()
+        if not (_ONE_LINER.match(piped) and not _RUNS_INPUT.search(piped)):
+            return True
+    return False
 
 
 def _host_dir_named(text: str) -> bool:
@@ -260,6 +321,7 @@ _INTERPRETER = re.compile(r"^(?:python[\d.]*|pypy[\d.]*|node|nodejs|deno|bun|per
 # an interpreter's code that prints the environment whole, or a secret in it
 _ENV_CODE = re.compile(
     # Python: os.environ / environ as a whole (not one variable of it)
+    # (handed on to a child's env= it is not printed: _python_shows tells)
     r"\bos\.environ\b(?!\s*(?:\[|\.get\s*\(|\.setdefault\s*\(|\.pop\s*\(|\.update\s*\(|=[^=]))"
     r"|\b(?:print|pprint|dict|str|repr|list|dumps)\s*\(\s*environ\b(?!\s*[\[.])"
     rf"|\b(?:environ\s*\[\s*|environ\.get\s*\(\s*|getenv\s*\(\s*)['\"]{_SECRET_NAME}['\"]"
@@ -589,14 +651,38 @@ def _code_reads_dotenv(cmd: str, commands: list[list[str]]) -> bool:
     return any(_python_reads_dotenv(c) for c in codes)
 
 
+_SEARCHERS = frozenset({"grep", "egrep", "fgrep", "rg"})
+
+
+def _files_named(head: str, args: list[str]) -> list[str]:
+    """A reader's words but a searcher's pattern: the word after -e (or
+    --regexp), or else its first word that is not an option."""
+    if head not in _SEARCHERS:
+        return args
+    out, given, i = [], any(a in ("-e", "--regexp") or a.startswith("--regexp=") for a in args), 0
+    while i < len(args):
+        a = args[i]
+        if a in ("-e", "--regexp"):
+            i += 2
+            continue
+        if not given and not a.startswith("-"):
+            given = True
+            i += 1
+            continue
+        out.append(a)
+        i += 1
+    return out
+
+
 def _secret_words(words: list[str], depth: int) -> bool:
     """One command, as its words: does it print the environment or a secret?"""
     words = _unwrap(words)
     if not words or depth > 4:
         return False
     head = words[0].rsplit("/", 1)[-1]
-    # grep's --exclude=.env* keeps the file out: it names what is NOT read
-    if head in _READERS and any(_dotenv_word(w) for w in words[1:]
+    # grep's --exclude=.env* keeps the file out: it names what is NOT read;
+    # its pattern is text searched for, not a file
+    if head in _READERS and any(_dotenv_word(w) for w in _files_named(head, words[1:])
                                 if not w.startswith("--exclude")):
         return True
     if head in _COPIERS and _copies_dotenv(words):
@@ -637,15 +723,24 @@ def _unquoted(cmd: str) -> str:
                   else "''", cmd)
 
 
+_TRIPLE_QUOTED = re.compile("(?s)'''.*?'''|\"\"\".*?\"\"\"")
+
+
 def _secret_command(cmd: str, depth: int = 0) -> bool:
     """A shell line that reads a secret: names a secret file, prints the
     environment or a secret variable — however the command is spelled."""
     if depth > 4 or not cmd:
         return False
-    used = _KEY_USED.sub(r"\1KEY", cmd)
-    if _secret_path(used) or SECRET_ENV.search(cmd) or WHOLE_ENV.search(_unquoted(cmd)):
+    # the text a here-document writes to a file is read by nobody; a script
+    # for an interpreter is code, but no shell commands
+    # text a script holds in triple quotes (the old and new text an edit
+    # script swaps) is not code it runs
+    code = _TRIPLE_QUOTED.sub("''", _without_text(cmd, _WRITES_TEXT))
+    shell = _without_text(cmd)
+    used = _KEY_USED.sub(r"\1KEY", code)
+    if _secret_path(used) or SECRET_ENV.search(code) or WHOLE_ENV.search(_unquoted(shell)):
         return True
-    commands = _chunks(cmd) + _commands(cmd)
+    commands = _chunks(cmd) + _commands(shell)
     if any(_INTERPRETER.match(_unwrap(words)[0].rsplit("/", 1)[-1] if _unwrap(words) else "")
            for words in commands) and _ENV_CODE.search(cmd) and _ENV_CODE.search(_code_run(cmd, commands)):
         return True
@@ -654,11 +749,63 @@ def _secret_command(cmd: str, depth: int = 0) -> bool:
     return any(_secret_words(words, depth) for words in commands)
 
 
+# a sed script that runs a command: the `e` command, or an `s///e` flag
+_SED_RUNS = re.compile(r"(?:^|[;\n{}\d$!/])\s*e\b|[^\w\\]\w*e\w*\s*$")
+
+
+def _searched_text(cmd: str) -> str:
+    """The line without the patterns it gives grep or rg and the scripts it
+    gives sed (one that runs nothing): text searched for, not commands."""
+    def strip(m: re.Match) -> str:
+        def quoted(q: re.Match) -> str:
+            body = q.group(0)[1:-1]
+            if m.group(1) == "sed" and _SED_RUNS.search(body):
+                return q.group(0)
+            return "''"
+        return m.group(1) + re.sub(r"'[^']*'", quoted, m.group(2))
+    return re.sub(r"(?<![\w.-])(sed|grep|rg)\b((?:'[^']*'|[^\n|;&'])*)", strip, cmd)
+
+
 def _sends_out(tool: str, args: dict, root: str) -> bool:
     if tool != "bash":
         return False
-    cmd = args.get("command", "")
-    return bool(UPLOAD.search(cmd) or NET_PIPE.search(cmd) or REMOTE_COPY.search(cmd))
+    cmd = _searched_text(_without_text(args.get("command", "")))
+    if NET_PIPE.search(cmd) or REMOTE_COPY.search(cmd):
+        return True
+    return bool(UPLOAD.search(cmd)) and not _uploads_stay_here(args["command"], cmd)
+
+
+_LOOPBACK = re.compile(r"localhost|127(?:\.\d{1,3}){3}")
+_CAPTURED = re.compile(r"^(?:\w+=)?\$\(")
+
+
+def _uploads_stay_here(command: str, shell: str) -> bool:
+    """Every upload on the line is a curl or wget to this machine's own
+    address, written out (a server under test). An address in a variable, a
+    proxy, a redirect followed (``-L``) or a place this cannot read is not.
+    ``shell``: the line without the text it holds."""
+    if re.search(r"proxy|`", shell, re.I):
+        return False
+    found = False
+    # the line as written: _chunks drops the here-documents itself, and read
+    # twice their openings take the rest of the line for text
+    for words in _chunks(command):
+        if _CAPTURED.match(words[0]):    # R=$(curl …), R=$(curl … | jq .id)
+            words = [_CAPTURED.sub("", words[0]), *words[1:-1], words[-1].removesuffix(")")]
+        words = _unwrap(words)
+        if not UPLOAD.search(" ".join(words)):
+            continue
+        # the file sent may be named with a variable; where it goes may not
+        words = ["@file" if re.fullmatch(r"@[^`(]*", w) else w for w in words]
+        if any(re.match(r"-[a-zA-Z]*L|--location", w) for w in words):
+            return False
+        if words[0].rsplit("/", 1)[-1].lower() not in ("curl", "wget"):
+            return False
+        hosts = send_hosts(" ".join(shlex.quote(w) for w in words))
+        if not hosts or not all(_LOOPBACK.fullmatch(h) for h in hosts):
+            return False
+        found = True
+    return found
 
 
 def _profile(path: str) -> bool:
@@ -902,7 +1049,7 @@ def _forced_push(cmd: str, depth: int = 0) -> bool:
 def _privilege(tool: str, args: dict, root: str) -> bool:
     if tool != "bash":
         return False
-    for words in _chunks(args.get("command", "")):
+    for words in _quoted_commands(args.get("command", "")):
         head = words[0].rsplit("/", 1)[-1]
         if head in ("sudo", "doas", "su", "pkexec"):
             return True
@@ -1190,6 +1337,31 @@ def team_exceptions(policy: dict | None) -> list[dict]:
             and e.get("rule") != "agent_config"] if isinstance(raw, list) else []
 
 
+def team_repos(policy: dict | None) -> frozenset[str] | None:
+    """The repositories the team lets its coding agents work in, by the opaque
+    id sessions report (axor_wrap.agents.repo) — None: any. The team's list
+    (``rules.repos``) and, with operator keys, what the plane narrowed it to
+    unsigned (``repos``, axor_wrap.agents.signed.trusted_policy): where both
+    name some, only those both name."""
+    team = policy.get("rules") if isinstance(policy, dict) else None
+    lists = [{str(x) for x in raw if isinstance(x, str)}
+             for raw in (team.get("repos") if isinstance(team, dict) else None,
+                         policy.get("repos") if isinstance(policy, dict) else None)
+             if isinstance(raw, list) and raw]
+    return frozenset(set.intersection(*lists)) if lists else None
+
+
+def repo_refusal(policy: dict | None, repo: str, label: str) -> str | None:
+    """Why the team's policy refuses work in this repository, in words; None
+    when it allows it. A folder with no remote is its own repository (a hash
+    of its path): one the list does not name, a new folder too, is refused."""
+    allowed = team_repos(policy)
+    if allowed is None or repo in allowed:
+        return None
+    return (f"{label or 'this folder'} is not among the repositories your team lets its "
+            "coding agents work in")
+
+
 def trusted_sources(policy: dict | None) -> list[str]:
     """Hosts the team reads like its own words (``pypi.org``, ``*.readthedocs.io``)."""
     team = policy.get("rules") if isinstance(policy, dict) else None
@@ -1234,7 +1406,7 @@ def _url_host(word: str) -> str | None:
     m = _URL_HOST.match(word)
     if m:
         return m.group(1).lower()
-    m = re.match(r"^([\w-]+(?:\.[\w-]+)+)(?::\d+)?(?:/|$)", word)
+    m = re.match(r"^([\w-]+(?:\.[\w-]+)+|localhost)(?::\d+)?(?:/|$)", word, re.I)
     return m.group(1).lower() if m else None
 
 
