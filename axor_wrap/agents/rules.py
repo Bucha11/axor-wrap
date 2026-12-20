@@ -843,7 +843,12 @@ def _forced_push(cmd: str, depth: int = 0) -> bool:
         return False
     commands = _line_commands(cmd)
     env: dict[str, str] = {}
+    set_aliases: dict[str, str] = {}
     for words in commands:
+        if len(words) > 3 and words[0] == "git" and words[1] == "config":
+            opts = [w for w in words[2:] if w not in ("--global", "--local", "--system")]
+            if len(opts) > 1 and opts[0].startswith("alias."):
+                set_aliases[opts[0][6:]] = opts[1]
         if words and words[0] in ("export", "declare", "local", "readonly", "typeset"):
             words = [w for w in words[1:] if not w.startswith("-")]
         for w in words:
@@ -869,7 +874,7 @@ def _forced_push(cmd: str, depth: int = 0) -> bool:
             return True
         if head != "git":
             continue
-        rest, aliases, i = words[1:], {}, 0
+        rest, aliases, i = words[1:], dict(set_aliases), 0
         while i < len(rest) and rest[i].startswith("-"):
             if rest[i] == "-c" and i + 1 < len(rest) and rest[i + 1].startswith("alias."):
                 name, _, value = rest[i + 1][6:].partition("=")
@@ -1024,8 +1029,17 @@ def _touches_config(cmd: str, root: str, depth: int = 0) -> bool:
     def config(word: str) -> bool:
         return bool(AGENT_CONFIG.search(_resolve(word, root)))
 
+    def is_folder(word: str) -> bool:
+        return _resolve(word, root).rstrip("/").rsplit("/", 1)[-1] == ".claude"
+
     if any(config(x) for x in _write_targets(cmd)):
         return True
+    # after ``cd .claude`` a bare file name is in the folder
+    cd = re.search(r"\bcd\s+(\S*\.claude)/?\s*(?:&&|;|\n)", cmd)
+    if cd is not None and is_folder(cd.group(1)) and any(
+            config(".claude/" + x) for x in _write_targets(cmd[cd.end():]) if not x.startswith(("/", "~"))):
+        return True
+    inside = False
     for words in _line_commands(cmd):
         words = _unwrap(words)
         if words and words[0].rsplit("/", 1)[-1] == "sudo":
@@ -1039,12 +1053,26 @@ def _touches_config(cmd: str, root: str, depth: int = 0) -> bool:
         if head == "eval" and _touches_config(" ".join(rest), root, depth + 1):
             return True
         files = [w for w in rest if not w.startswith("-")]
+        if head == "cd":
+            inside = bool(files) and is_folder(files[0])
+            continue
+        if inside:
+            files = [w if w.startswith(("/", "~")) else ".claude/" + w for w in files]
         in_place = (head == "sed" and any(w.startswith("--in-place") or (w.startswith("-") and not w.startswith("--")
                                                                         and "i" in w) for w in rest)) \
             or (head == "perl" and any(re.match(r"-[a-hj-zA-LN-Z]*i", w) for w in rest))
         if (in_place or head in ("rm", "mv", "unlink", "shred", "truncate")) and any(config(f) for f in files):
             return True
-        if head == "rm" and any(_resolve(f, root).rstrip("/").rsplit("/", 1)[-1] == ".claude" for f in files):
+        if head == "mv":
+            # only what is moved away counts, not the folder it is moved into
+            target = rest[rest.index("-t") + 1:][:1] if "-t" in rest else files[-1:]
+            moved = [f for f in files if f not in target] if "-t" in rest else files[:-1]
+            if any(is_folder(f) for f in moved):
+                return True
+        elif head == "rm" and any(is_folder(f) for f in files):
+            return True
+        if head == "git" and rest[:1] in (["checkout"], ["restore"]) and any(
+                config(f) or is_folder(f) for f in files[1:]):
             return True
         if _INTERPRETER.match(head) and any(_writes_config_code(head, w, root) for w in files):
             return True
