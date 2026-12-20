@@ -95,6 +95,12 @@ def _temporary(folder: str) -> bool:
     return here == tmp or here.startswith(tmp + os.sep)
 
 
+def _agents_trees() -> str:
+    """Where a swarm's agents get their worktrees (swarm_run): their sessions
+    are work on a repository served already, not repositories of their own."""
+    return os.path.realpath(Path(os.environ.get("HOME") or Path.home()) / ".cache" / "axor" / "worktrees")
+
+
 def known_repos(*, sessions: Callable[[], list[dict[str, Any]]] = registry.load_all,
                 toplevel: Callable[[str], str] = _toplevel) -> list[Path]:
     """The repositories this machine serves: connect's, those remembered,
@@ -116,7 +122,8 @@ def known_repos(*, sessions: Callable[[], list[dict[str, Any]]] = registry.load_
         top = _native(toplevel(cwd))
         if top and top not in found:
             found.append(top)
-    out = [r for r in found if os.path.isabs(r) and os.path.isdir(r) and not _temporary(r)]
+    out = [r for r in found if os.path.isabs(r) and os.path.isdir(r) and not _temporary(r)
+           and not _under(os.path.realpath(r), _agents_trees())]
     if out != seen:
         # the host's heartbeat and the worker's both get here: a whole file or none
         with contextlib.suppress(OSError):

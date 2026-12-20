@@ -114,8 +114,20 @@ class Programs:
             proc.kill()
 
     def stop_all(self) -> None:
+        """All asked at once, then waited for: one slow to end does not leave
+        the next one running past the daemon's wait."""
+        procs = []
         for program in list(self.running):
-            self._end(program, "the daemon stops")
+            log.info("program %s ends: the daemon stops", program)
+            procs.append(self.running.pop(program)[0])
+        for proc in procs:
+            proc.terminate()
+        until = time.monotonic() + 30
+        for proc in procs:
+            try:
+                proc.wait(timeout=max(0.1, until - time.monotonic()))
+            except subprocess.TimeoutExpired:
+                proc.kill()
 
 
 def _spawn(entry: dict) -> Any:  # noqa: ANN401

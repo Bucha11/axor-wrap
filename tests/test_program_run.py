@@ -244,6 +244,7 @@ def test_pg6_bob_s_head_waits_for_ada_s_review_across_a_restart(tmp_path, monkey
 
     again = service()                                  # the owner's laptop restarted
     assert again.load() == []
+    again.pgw.check = "pytest -q"                      # the reviewer is told it too
     again.start()
     try:
         bob_inbox = sg.inbox_for("bob-swarm")
@@ -258,6 +259,7 @@ def test_pg6_bob_s_head_waits_for_ada_s_review_across_a_restart(tmp_path, monkey
         review = next(t for t in iter(lambda: ada_inbox.take("work", "w/1"), None)
                       if '"review"' in t[1]["text"])
         assert json.loads(review[1]["text"])["review"]["author"] == "bob"
+        assert json.loads(review[1]["text"])["check"] == "pytest -q"
         ada_inbox.finish(review[0], {"digest": "git:x", "claim": "pass", "exit": 0})
         gws["ada"].step()
         again.step()

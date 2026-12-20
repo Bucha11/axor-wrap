@@ -72,6 +72,15 @@ def test_a_jobs_scratch_repository_in_the_temporary_folder_is_never_served(
     assert json.loads(daemon.repos_path().read_text()) == {"repos": [str(api)]}
 
 
+def test_a_swarm_agents_worktree_is_never_served(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    api = _git_repo(tmp_path / "api")
+    connection.save("https://plane.test", "k", repo=str(api))
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    tree = tmp_path / "home" / ".cache" / "axor" / "worktrees" / "big" / "build_c_0.1.abc"
+    tree.mkdir(parents=True)
+    assert daemon.known_repos(sessions=lambda: [{"cwd": str(tree)}], toplevel=str) == [api]
+
+
 def test_a_session_inside_a_known_repository_costs_no_git(tmp_path: Path) -> None:
     api = _git_repo(tmp_path / "api")
     connection.save("https://plane.test", "k", repo=str(api))

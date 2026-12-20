@@ -78,7 +78,10 @@ def brief(task: dict, focus: str = "", runtime: str = "") -> str:
             "them is no reason to ask for changes.",
             *(["Before your verdict, run what the change does at least once, on the cases you doubt, and "
                "say what you saw: the axor_context tool try_out(script) runs a shell script on a copy "
-               "of this worktree, offline and without git, and changes nothing here."]
+               "of this worktree, offline and without git, and changes nothing here."
+               + (f" Run the code with what the gate's check runs it with: `{task['check']}`"
+                  " (its interpreter has the project's packages; a bare python3 may not)."
+                  if task.get("check") else "")]
               if try_out.available() and runtime != "codex" else []),
             f"The feature:\n{feature}",
             *(["Look closely at these: code around the tests can hide one that fails.\n"

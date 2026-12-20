@@ -259,6 +259,13 @@ def test_a_reviewer_is_told_that_it_only_reads_and_the_gate_runs_the_tests():
         {"program": "auth", "feature": "f", "review": {"workstream": "api"}}, runtime="codex")
 
 
+
+def test_a_reviewer_runs_code_with_what_the_gates_check_runs_it_with():
+    check = "/work/.venv/bin/python -m pytest -q"
+    said = brief({"program": "auth", "feature": "f", "check": check, "review": {"workstream": "api"}})
+    assert (check in said) is try_out.available()
+
+
 def test_the_program_s_questions_are_asked_after_the_work_and_never_in_the_brief():
     asks = ["Is a blank name allowed?", "The limit?"]
     assert "blank name" not in brief({**TASK, "asks": asks})

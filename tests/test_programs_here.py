@@ -210,3 +210,28 @@ def test_a_start_says_at_once_that_the_sandbox_lacks_a_tool(tmp_path, monkeypatc
     with pytest.raises(SystemExit, match="apt install bubblewrap socat"):
         ph.entry("s", request, runtimes=["claude-code"], now=0.0)
     assert ph.entry("s", request, runtimes=["codex"], now=0.0)["program"] == "s"
+
+
+def test_the_daemon_stopping_asks_every_program_at_once() -> None:
+    """Each asked to end before any is waited for: one slow to end does not
+    keep the next running past the daemon's wait."""
+    said: list[str] = []
+
+    class Slow:
+        def __init__(self, n: str) -> None:
+            self.n = n
+
+        def terminate(self) -> None:
+            said.append(f"term {self.n}")
+
+        def wait(self, timeout: float | None = None) -> int:
+            said.append(f"wait {self.n}")
+            return 0
+
+        def kill(self) -> None:
+            said.append(f"kill {self.n}")
+
+    p = ph.Programs(lambda *a: {})
+    p.running = {"a": (Slow("a"), {}), "b": (Slow("b"), {})}
+    p.stop_all()
+    assert said[:2] == ["term a", "term b"] and not p.running and "kill a" not in said

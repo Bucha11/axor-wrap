@@ -14,8 +14,10 @@ runner does.
 """
 from __future__ import annotations
 
+import contextlib
 import json
 import os
+import signal
 import subprocess
 import sys
 import urllib.error
@@ -391,8 +393,10 @@ def test_the_jobs_processes_are_found_by_its_mark_and_ended() -> None:
     mine = subprocess.Popen([sys.executable, "-c", code], env={**os.environ, "AXOR_JOB": "job-x"},
                             stdout=subprocess.PIPE)
     # a grandchild, started by the agent: it carries the mark too
+    # its own group: what is left of it when the test fails is ended with it
     shell = subprocess.Popen(["sh", "-c", f"{sys.executable} -c '{code}' & wait"],
-                             env={**os.environ, "AXOR_JOB": "job-x"}, stdout=subprocess.PIPE)
+                             env={**os.environ, "AXOR_JOB": "job-x"}, stdout=subprocess.PIPE,
+                             start_new_session=True)
     other = subprocess.Popen([sys.executable, "-c", code], env={**os.environ, "AXOR_JOB": "job-y"})
     try:
         # both run by now: one that is just being started has no environment to read
@@ -404,6 +408,8 @@ def test_the_jobs_processes_are_found_by_its_mark_and_ended() -> None:
         assert w.job_processes("job-x") == []
         assert other.poll() is None
     finally:
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(shell.pid, signal.SIGKILL)
         for p in (mine, shell, other):
             p.kill()
             p.wait()

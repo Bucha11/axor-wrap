@@ -334,6 +334,7 @@ class ProgramService:
                            for _, c, said, off in self._asked(ws, pend["result"])]
                 text = json.dumps({"program": self.pgw.program.id, "member": who.member,
                                    "feature": self.pgw.program.feature,
+                                   **({"check": self.pgw.check} if self.pgw.check else {}),
                                    "review": {"workstream": ws, "author": leg.member,
                                               "head": head, "notes": notes,
                                               "expects": expects,
