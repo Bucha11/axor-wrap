@@ -289,7 +289,7 @@ def _makefile(path: str) -> tuple[dict[str, tuple[list[str], list[str]]], str]:
     return rules, first
 
 
-def _make(args: list[str], where: str) -> list[str]:
+def _make(args: list[str], where: str, cache: dict) -> list[str]:
     mf = ""
     targets: list[str] = []
     i, n = 0, len(args)
@@ -326,23 +326,28 @@ def _make(args: list[str], where: str) -> list[str]:
                      if os.path.isfile(p)), "")
     if not path:
         return []
-    rules, first = _makefile(path)
+    if path not in cache:
+        cache[path] = _makefile(path)
+    rules, first = cache[path]
     out: list[str] = []
     seen: set[str] = set()
-
-    def visit(t: str) -> None:
-        if t in seen or t not in rules:
-            return
-        seen.add(t)
-        for d in rules[t][0]:
-            visit(d)
-        out.extend(rules[t][1])
-    for t in targets or ([first] if first else []):
-        visit(t)
+    for root in targets or ([first] if first else []):
+        stack = [(root, False)]
+        while stack:
+            t, done = stack.pop()
+            if done:
+                out.extend(rules[t][1])
+                continue
+            if t in seen or t not in rules:
+                continue
+            seen.add(t)
+            stack.append((t, True))
+            for d in reversed(rules[t][0]):
+                stack.append((d, False))
     return out
 
 
-def _package(b: str, args: list[str], where: str) -> list[str]:
+def _package(b: str, args: list[str], where: str, cache: dict) -> list[str]:
     cmd = ""
     i, n = 0, len(args)
     while i < n:
@@ -371,9 +376,11 @@ def _package(b: str, args: list[str], where: str) -> list[str]:
         name = "" if cmd in _BUILTIN else cmd
     if not name:
         return []
-    text = _read(os.path.join(where, "package.json"))
+    pj = os.path.join(where, "package.json")
     try:
-        scripts = json.loads(text or "")["scripts"]
+        if pj not in cache:
+            cache[pj] = json.loads(_read(pj) or "")["scripts"]
+        scripts = cache[pj]
         if not isinstance(scripts, dict) or not isinstance(scripts.get(name), str):
             return []
     except (ValueError, KeyError, TypeError):
@@ -385,13 +392,14 @@ def _package(b: str, args: list[str], where: str) -> list[str]:
 def target_lines(command: str, cwd: str) -> list[str]:
     """The shell commands the make and npm/pnpm/yarn targets on the line run."""
     out: list[str] = []
+    cache: dict = {}
     try:
         for argv, where, _stdin in _walk(command, cwd):
             b = os.path.basename(argv[0])
             if b in ("make", "gmake"):
-                out.extend(_make(argv[1:], where))
+                out.extend(_make(argv[1:], where, cache))
             elif b in ("npm", "pnpm", "yarn"):
-                out.extend(_package(b, argv[1:], where))
+                out.extend(_package(b, argv[1:], where, cache))
     except Exception:  # noqa: BLE001
         pass
     return out

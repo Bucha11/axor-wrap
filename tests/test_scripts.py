@@ -116,3 +116,20 @@ def test_npm_prefix_and_unreadable(repo: Path) -> None:
     assert target_lines("npm test", str(repo)) == []
     assert target_lines("npm test", str(repo / "nowhere")) == []
     assert target_lines("make", os.devnull) == []
+
+
+def test_target_lines_many_make_words_is_fast(repo: Path) -> None:
+    (repo / "Makefile").write_text("a:\n\techo a\n")
+    t = time.time()
+    out = target_lines("make a;" * 200000, str(repo))
+    assert time.time() - t < 3
+    assert out[:1] == ["echo a"]
+
+
+def test_target_lines_deep_dependency_chain(repo: Path) -> None:
+    n = 20000
+    rules = [f"t{i}: t{i + 1}\n\techo {i}\n" for i in range(n)]
+    (repo / "Makefile").write_text("".join(rules))
+    out = target_lines("make t0", str(repo))
+    assert len(out) == n
+    assert out[0] == f"echo {n - 1}" and out[-1] == "echo 0"
