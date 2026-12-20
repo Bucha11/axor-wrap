@@ -206,6 +206,36 @@ def test_the_shim_wraps_an_interactive_agent_and_steps_aside_otherwise(
     assert (home / ".zshrc").read_text() == "export EDITOR=vim\n"
 
 
+def test_the_shim_starts_the_agent_when_axor_wrap_is_gone(tmp_path: Path) -> None:
+    from axor_wrap.remote import shim
+
+    real = tmp_path / "real"
+    _fake_agent(real)
+    done = shim.install("claude-code", home=tmp_path, python=str(tmp_path / "gone" / "python"))
+    env = {**os.environ, "HOME": str(tmp_path),
+           "PATH": f"{tmp_path / '.axor' / 'bin'}{os.pathsep}{real}{os.pathsep}{os.environ['PATH']}"}
+    for name in ("AXOR_SESSION", "WEZTERM_PANE", "TMUX_PANE"):
+        env.pop(name, None)
+    assert "REAL claude hi session=none" in _run_in_pty([str(done["shim"]), "hi"], env)
+
+
+def test_the_shim_is_first_on_path_in_a_login_shell(tmp_path: Path) -> None:
+    """Debian's ~/.profile reads ~/.bashrc, then puts ~/.local/bin first —
+    where Claude Code installs itself."""
+    from axor_wrap.remote import shim
+
+    own = tmp_path / ".local" / "bin"
+    own.mkdir(parents=True)
+    _fake_agent(own)
+    (tmp_path / ".bashrc").write_text("")
+    (tmp_path / ".profile").write_text('. "$HOME/.bashrc"\nPATH="$HOME/.local/bin:$PATH"\n')
+    done = shim.install("claude-code", home=tmp_path, python=sys.executable)
+    found = subprocess.run(["sh", "-c", '. "$HOME/.profile"; . "$HOME/.bashrc"; command -v claude'],
+                           env={"HOME": str(tmp_path), "PATH": "/usr/bin:/bin"},
+                           capture_output=True, text=True, timeout=30).stdout.strip()
+    assert found == str(done["shim"])
+
+
 def test_the_shim_leaves_a_foreign_file_alone(tmp_path: Path) -> None:
     from axor_wrap.remote import shim
 
