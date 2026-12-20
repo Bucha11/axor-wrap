@@ -64,7 +64,7 @@ def task_of(text: str) -> dict:
 
 def brief(task: dict, focus: str = "", runtime: str = "") -> str:
     """The task in words; ``focus``: what the swarm's spec says its lane does.
-    Codex's own read-only sandbox leaves no place for try_out's copy."""
+    try_out was not yet tried with Codex: its reviewers are not told of it."""
     parts = [focus] if focus else []
     feature = str(task.get("feature") or "")
     review = task.get("review")
@@ -77,9 +77,9 @@ def brief(task: dict, focus: str = "", runtime: str = "") -> str:
             "the shell. Do not run the tests: the gate runs them after you, and not having run "
             "them is no reason to ask for changes.",
             *(["Before your verdict, run what the change does at least once, on the cases you doubt, and "
-               "say what you saw. Run a script like this, spelled exactly so and alone in its shell "
-               "call. It runs on a copy, offline and without git, and changes nothing here:\n"
-               f"{try_out.COMMAND} <<'END'\npython3 -c 'print(1 + 1)'\nEND"] if try_out.available() and runtime != "codex" else []),
+               "say what you saw: the axor_context tool try_out(script) runs a shell script on a copy "
+               "of this worktree, offline and without git, and changes nothing here."]
+              if try_out.available() and runtime != "codex" else []),
             f"The feature:\n{feature}",
             *(["Look closely at these: code around the tests can hide one that fails.\n"
                + "\n".join(f"- {n}" for n in review["notes"])] if review.get("notes") else []),

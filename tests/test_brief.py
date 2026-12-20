@@ -15,7 +15,6 @@ from axor_wrap.agents import swarm_run, try_out
 from axor_wrap.agents.brief import brief, probe, probe_answer, same_answer, task_of, verdict_of
 from axor_wrap.agents.program_gate import Candidate, ProgramGateRunner, command_check
 from axor_wrap.agents.runners import ask_again_argv, session_of
-from axor_wrap.agents.taxonomy import read_only_command
 from tests.test_program_gate import _commit, _git
 
 TASK = {"program": "auth", "member": "ada", "workstream": "api", "feature": "Add SSO login",
@@ -255,11 +254,8 @@ def test_the_reviewer_is_told_of_changes_around_the_tests(tmp_path):
 def test_a_reviewer_is_told_that_it_only_reads_and_the_gate_runs_the_tests():
     said = brief({"program": "auth", "feature": "f", "review": {"workstream": "api"}})
     assert "You can only read" in said and "Do not run the tests" in said
-    # the script it is shown is one the hook lets a read-only node run
-    if try_out.available():
-        shown = said[said.index(try_out.COMMAND):said.index("\nEND") + 4]
-        assert read_only_command(shown)
-    assert try_out.COMMAND not in brief(
+    assert ("try_out(script)" in said) is try_out.available()
+    assert "try_out" not in brief(
         {"program": "auth", "feature": "f", "review": {"workstream": "api"}}, runtime="codex")
 
 

@@ -7,6 +7,7 @@ from axor_wrap.agents import context_mcp
 from axor_wrap.agents.context import ContextStore
 from axor_wrap.agents.events import parse_event
 from axor_wrap.agents.sidecar import Sidecar, context_provenance
+from axor_wrap.agents.try_out import available
 
 FINDINGS = {"findings": [
     {"claim": "login compares tokens with ==", "file": "src/auth.py", "line": 3,
@@ -16,6 +17,9 @@ FINDINGS = {"findings": [
     {"claim": "sessions never expire", "file": "src/ghost.py", "line": 9,
      "verified": False, "why": "the child never read src/ghost.py"},
 ]}
+
+# offered where there is a sandbox to run it in
+TRY = {"try_out"} if available() else set()
 
 
 def store_with(untrusted_nodes=()):
@@ -81,7 +85,7 @@ def test_the_mcp_server_speaks_the_protocol(tmp_path) -> None:
     init = context_mcp.handle(path, {"jsonrpc": "2.0", "id": 0, "method": "initialize"})
     assert init["result"]["serverInfo"]["name"] == "axor_context"
     tools = context_mcp.handle(path, {"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
-    assert {t["name"] for t in tools["result"]["tools"]} == {"search", "get"}
+    assert {t["name"] for t in tools["result"]["tools"]} == {"search", "get", *TRY}
     assert context_mcp.handle(path, {"jsonrpc": "2.0", "method": "notifications/initialized"}) \
         is None
     found = json.loads(context_mcp.handle(path, {
@@ -154,7 +158,7 @@ def test_a_node_asks_its_person_through_the_context_server(tmp_path) -> None:
     ask_file.write_text("")
     tools = context_mcp.handle(path, {"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
                                str(ask_file))
-    assert {t["name"] for t in tools["result"]["tools"]} == {"search", "get", "ask"}
+    assert {t["name"] for t in tools["result"]["tools"]} == {"search", "get", "ask", *TRY}
     said = context_mcp.handle(path, {"jsonrpc": "2.0", "id": 2, "method": "tools/call",
                                      "params": {"name": "ask", "arguments": {
                                          "question": "  Redis or memory?\n- Redis\n- memory "}}},

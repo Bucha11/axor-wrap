@@ -1,24 +1,16 @@
 """A read-only node tries the code out: a shell script run on a copy of its
 worktree, in the gate's sandbox (:func:`axor_wrap.agents.program_gate.sandboxed`:
 no network, the owner's dotfiles hidden, nothing written but the copy, which is
-gone afterwards). The only code such a node may run, and only spelled so::
-
-    <python> -P -m axor_wrap.agents.try_out <<'END'
-    <the script>
-    END
-
-A ``cd <folder> &&`` may stand before it, as agents put it there.
+gone afterwards). The only code such a node may run. It is a tool of the node's
+context server (``axor_context``), not a shell command: Claude Code's own
+sandbox, which its shell is in, lets no other be made inside it.
 """
 from __future__ import annotations
 
 import os
-import re
-import shlex
 import shutil
-import signal
 import stat
 import subprocess
-import sys
 import tempfile
 from pathlib import Path
 from typing import BinaryIO
@@ -27,15 +19,6 @@ TIMEOUT_S = 90.0
 MAX_OUTPUT = 20_000
 # no file it writes, its output too, grows past about a gigabyte
 _LIMITED = ["sh", "-c", 'ulimit -f 2097152; exec "$@"', "sh"]
-COMMAND = f"{shlex.quote(sys.executable)} -P -m axor_wrap.agents.try_out"
-_CALL = re.compile(r"(?:cd [\w./@+-]+ && )?" + re.escape(COMMAND) + r" <<'(\w+)'\n(.*)\n\1", re.S)
-
-
-def is_try_out(command: str) -> bool:
-    """Whether a shell line is this command and nothing more: the script ends
-    the line, so nothing after it runs outside the sandbox."""
-    m = _CALL.fullmatch(command.strip(" \t\n"))
-    return m is not None and m.group(1) not in m.group(2).split("\n")
 
 
 def available() -> bool:
@@ -93,19 +76,11 @@ def _ends(out: BinaryIO) -> str:
             f"{out.read(half).decode(errors='replace')}")
 
 
-def main() -> int:
-    signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))      # the copy goes with it
-    script = sys.stdin.read()
+def run_script(script: str) -> tuple[int | None, str]:
+    """A shell script on a copy of the worktree this runs in, in the same folder of it."""
     top = subprocess.run(["git", "rev-parse", "--show-toplevel"], capture_output=True, text=True,
-                         check=False).stdout.strip()
+                         stdin=subprocess.DEVNULL, check=False).stdout.strip()
     if not top:
-        print("this runs in a git worktree only")
-        return 1
+        return None, "this runs in a git worktree only"
     here = os.path.relpath(os.path.realpath("."), os.path.realpath(top))
-    code, out = run_in_copy(["sh", "-c", 'cd "$1" && exec sh -c "$2"', "sh", here, script], Path(top))
-    print(out)
-    return 1 if code is None else code
-
-
-if __name__ == "__main__":
-    raise SystemExit(main())
+    return run_in_copy(["sh", "-c", 'cd "$1" && exec sh -c "$2"', "sh", here, script], Path(top))

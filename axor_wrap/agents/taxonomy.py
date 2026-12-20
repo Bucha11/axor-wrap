@@ -179,10 +179,6 @@ def read_only_command(command: str) -> bool:
     read are refused; anything unparseable is refused."""
     import shlex
 
-    from axor_wrap.agents.try_out import is_try_out
-
-    if is_try_out(command):
-        return True             # on a copy, in the gate's sandbox
     bare = _bare(command)
     for m in reversed(list(_TO_NOWHERE.finditer(bare))):
         command, bare = (s[:m.start()] + " " + s[m.end():] for s in (command, bare))
