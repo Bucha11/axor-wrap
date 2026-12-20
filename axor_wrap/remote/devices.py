@@ -107,9 +107,9 @@ class Device:
     kind: str = "browser"
     created: float = field(default_factory=time.time)
     last_n: int = 0
-    # paired by the install command (axor_wrap.remote.invite): this machine's
-    # key with its proof, for the device to take — until it first writes
-    welcome: dict[str, str] | None = None
+    # a team runner's: who it belongs to, as the plane says (axor_wrap.remote.team);
+    # "" for a device a person paired here
+    person: str = ""
 
     def may(self, command: str) -> bool:
         if command in ("sync", "history", "screen", "changes", "image"):
@@ -126,17 +126,14 @@ class Device:
                        # the team's policy taken here as signed (agents.signed)
                        "policy_approve"):
             return self.rights == "control"
-        if command in ("spawn", "resume", "folder_sessions",  # start an agent here
-                       "invite"):      # tell a new machine of the devices paired here
+        if command in ("spawn", "resume", "folder_sessions"):  # start an agent here
             return self.rights == "control" and self.allow_spawn
         return False
 
     def public(self) -> dict[str, Any]:
-        """What the plane may know: no key but this machine's own public one,
-        for a device that has not written yet (``welcome``)."""
+        """What the plane may know: no key."""
         return {"id": self.id, "label": self.label, "rights": self.rights,
-                "allow_spawn": self.allow_spawn, "kind": self.kind,
-                **({"welcome": self.welcome} if self.welcome and not self.last_n else {})}
+                "allow_spawn": self.allow_spawn, "kind": self.kind}
 
 
 class Devices:
@@ -197,6 +194,29 @@ class Devices:
                 # paired again with the same key: its old frames stay refused
                 device.last_n = max(device.last_n, old.last_n)
             all_[device.id] = device
+            self.save(all_)
+
+    def sync_people(self, want: dict[str, Device]) -> None:
+        """A team runner's people's devices are exactly ``want`` (by id); one
+        a person paired here is left as it is."""
+        def same(have: dict[str, Device]) -> bool:
+            return {k: (d.pub, d.person, d.label) for k, d in have.items() if d.person} == \
+                {k: (d.pub, d.person, d.label) for k, d in want.items()
+                 if k not in have or have[k].person}
+
+        if same(self.load()):
+            return
+        with self._locked():
+            all_ = self.load()
+            for k in [k for k, d in all_.items() if d.person and k not in want]:
+                del all_[k]
+            for k, d in want.items():
+                old = all_.get(k)
+                if old is not None and not old.person:
+                    continue
+                if old is not None and old.pub == d.pub:
+                    d.last_n, d.created = old.last_n, old.created
+                all_[k] = d
             self.save(all_)
 
     def revoke(self, device_id: str) -> bool:

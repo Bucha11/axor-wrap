@@ -158,7 +158,7 @@ def fetch_operator_keys(url: str, key: str | None, *, timeout: float = 10.0) -> 
 
 def is_runner(url: str, key: str | None, *, timeout: float = 10.0) -> bool:
     """Whether the plane says ``key`` is a team runner's (Settings → runners):
-    the machine is the team's, not a person's, so no phone is paired with it.
+    the machine is the team's, not a person's, so nobody pairs a phone with it.
     False when it cannot tell."""
     if not key:
         return False
