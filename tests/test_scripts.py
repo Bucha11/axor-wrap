@@ -133,3 +133,14 @@ def test_target_lines_deep_dependency_chain(repo: Path) -> None:
     out = target_lines("make t0", str(repo))
     assert len(out) == n
     assert out[0] == f"echo {n - 1}" and out[-1] == "echo 0"
+
+
+@pytest.mark.parametrize("line,rel", [
+    ("sh 'a.sh", []),                                  # the shell refuses the line
+    ('bash a.sh; echo "open', []),
+    ("bash a.sh\necho 'open", ["a.sh"]),               # the line before it ran
+    ("bash 'a.sh'", ["a.sh"]),
+    ("bash a.sh # it's fine", ["a.sh"]),
+])
+def test_a_line_with_a_quote_left_open_runs_nothing(repo: Path, line: str, rel: list[str]) -> None:
+    assert _run(repo, line) == [str(repo / r) for r in rel]

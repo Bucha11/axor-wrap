@@ -85,8 +85,23 @@ def _abs(cwd: str, p: str) -> str:
     return os.path.abspath(os.path.join(cwd, os.path.expanduser(p))) if p else cwd
 
 
+def _parsed(command: str) -> str:
+    """The lines the shell runs: none from the line where a quote is left open
+    (the shell refuses that line; the lines before it ran)."""
+    at = 0
+    for m in _TOKEN.finditer(command):
+        if any(q in command[at:m.start()] for q in "'\""):
+            break
+        at = m.end()
+    else:
+        if not any(q in command[at:] for q in "'\""):
+            return command
+    return command[:command.rfind("\n", 0, at) + 1]
+
+
 def _walk(command: str, cwd: str, depth: int = 0) -> Iterator[tuple[list[str], str, list[str]]]:
     """Each simple command: (words without wrappers, its folder, files on its stdin)."""
+    command = _parsed(command)
     words: list[str] = []
     stdin: list[str] = []
     skip = ""           # kind of redirect whose next word is its target
