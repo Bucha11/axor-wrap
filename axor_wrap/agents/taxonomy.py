@@ -160,6 +160,19 @@ def _sed_reads(args: list[str]) -> bool:
     return True
 
 
+_QUOTED = re.compile(r"\\.|'[^']*'|\"(?:\\.|[^\"\\])*\"", re.S)
+_TO_NOWHERE = re.compile(r"(?:(?<![\w>&])[12]|&)?>{1,2}\s*/dev/null(?![\w/.-])|(?<![\w>&])2>&1(?!\w)")
+
+
+def _bare(command: str) -> str:
+    """The line, as long as it was, with what it quotes blanked: a ``|``,
+    ``;`` or ``>`` left in it is the shell's own. Where a quote may mean
+    something else (a comment, a here-document, ``$'…'``) it stays as it is."""
+    bare = _QUOTED.sub(lambda m: "x" * len(m[0]) if m[0][0] == "\\" else
+                       m[0][0] + "x" * (len(m[0]) - 2) + m[0][0], command)
+    return command if re.search(r"(?:^|[\s;&|(])#|<<|\$'", bare) else bare
+
+
 def read_only_command(command: str) -> bool:
     """Whether every command in a shell line only reads. Redirections into a
     file, ``sed -i``, ``find -delete``/``-exec`` and any command not known to
@@ -170,13 +183,17 @@ def read_only_command(command: str) -> bool:
 
     if is_try_out(command):
         return True             # on a copy, in the gate's sandbox
-    if re.search(r"(^|[^<>&0-9])>{1,2}(?!&)", command.replace("2>&1", "").replace(">/dev/null", "")):
+    bare = _bare(command)
+    for m in reversed(list(_TO_NOWHERE.finditer(bare))):
+        command, bare = (s[:m.start()] + " " + s[m.end():] for s in (command, bare))
+    if ">" in bare or "<(" in bare:
         return False
     if "$(" in command or "`" in command:
         return False
-    for chunk in re.split(r"&&|\|\||;|\||\n", command):
+    at = [0, *(x for m in re.finditer(r"[;|&\n]+", bare) for x in m.span()), len(command)]
+    for start, end in zip(at[::2], at[1::2], strict=True):
         try:
-            words = shlex.split(chunk)
+            words = shlex.split(command[start:end])
         except ValueError:
             return False
         if not words:

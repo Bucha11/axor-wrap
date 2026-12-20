@@ -18,7 +18,6 @@ import json
 import os
 import subprocess
 import sys
-import time
 import urllib.error
 from pathlib import Path
 
@@ -388,20 +387,19 @@ def test_the_plane_clients_error_says_its_status(monkeypatch: pytest.MonkeyPatch
 
 @pytest.mark.skipif(not os.path.isdir("/proc/self"), reason="reads /proc")
 def test_the_jobs_processes_are_found_by_its_mark_and_ended() -> None:
-    code = "import time; time.sleep(60)"
-    mine = subprocess.Popen([sys.executable, "-c", code], env={**os.environ, "AXOR_JOB": "job-x"})
+    code = 'import time; print("up", flush=True); time.sleep(60)'
+    mine = subprocess.Popen([sys.executable, "-c", code], env={**os.environ, "AXOR_JOB": "job-x"},
+                            stdout=subprocess.PIPE)
     # a grandchild, started by the agent: it carries the mark too
     shell = subprocess.Popen(["sh", "-c", f"{sys.executable} -c '{code}' & wait"],
-                             env={**os.environ, "AXOR_JOB": "job-x"})
+                             env={**os.environ, "AXOR_JOB": "job-x"}, stdout=subprocess.PIPE)
     other = subprocess.Popen([sys.executable, "-c", code], env={**os.environ, "AXOR_JOB": "job-y"})
     try:
-        deadline = time.monotonic() + 30          # a loaded machine starts them slowly
-        while len(w.job_processes("job-x")) < 3 and time.monotonic() < deadline:
-            time.sleep(0.05)
+        # both run by now: one that is just being started has no environment to read
+        assert mine.stdout.readline() == shell.stdout.readline() == b"up\n"
         found = w.job_processes("job-x")
         assert len(found) == 3 and mine.pid in found and other.pid not in found
-        # the shell may end by itself once its child is stopped, before its own signal
-        assert w.stop_job_processes("job-x", grace=2.0) in (2, 3)
+        assert w.stop_job_processes("job-x", grace=2.0) == 3
         assert mine.wait(5) is not None and shell.wait(5) is not None
         assert w.job_processes("job-x") == []
         assert other.poll() is None

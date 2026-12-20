@@ -14,8 +14,9 @@ CALL = f"{COMMAND} <<'END'\npython3 a.py > out; cat out\nEND"
 
 
 def test_a_read_only_node_may_run_it_and_nothing_next_to_it():
-    assert read_only_command(CALL) and read_only_command(CALL + "\n")
-    for other in (CALL + "; rm a", CALL + "\nrm a", "cd x; " + CALL, "A=1 " + CALL,
+    for same in (CALL, CALL + "\n", "cd /repo/sub && " + CALL):
+        assert read_only_command(same), same
+    for other in ("cd $(rm a) && " + CALL, "cd x && rm a && " + CALL, CALL + "; rm a", CALL + "\nrm a", "cd x; " + CALL, "A=1 " + CALL,
                   CALL.replace("'END'", "END"), CALL.replace("END'\n", "END' > f\n"),
                   f"{COMMAND} <<'END'\ntrue\nEND\nrm a\nEND", f"{COMMAND} < s.sh",
                   "\u00a0" + CALL, "python3 a.py", CALL.replace("-P ", "")):
@@ -25,13 +26,14 @@ def test_a_read_only_node_may_run_it_and_nothing_next_to_it():
 @pytest.mark.skipif(not available(), reason="no sandbox here")
 def test_it_runs_on_a_copy_and_changes_nothing(tmp_path):
     (tmp_path / "a.py").write_text("print('ran')\n")
+    os.mkfifo(tmp_path / ".mcp.json")        # no file, as what claude's sandbox hides
     subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
     ran = subprocess.run(CALL, shell=True, cwd=tmp_path, capture_output=True, text=True)
     assert (ran.returncode, ran.stdout.strip()) == (0, "ran"), ran.stderr
-    assert sorted(p.name for p in tmp_path.iterdir()) == [".git", "a.py"]
+    assert sorted(p.name for p in tmp_path.iterdir()) == [".git", ".mcp.json", "a.py"]
     outside = tmp_path / "x"
     code, said = run_in_copy(["sh", "-c", f"ls -a; touch {outside}"], tmp_path)
-    assert code != 0 and ".git" not in said.split("\n") and not outside.exists()
+    assert code != 0 and "a.py" in said and ".git" not in said.split("\n") and not outside.exists()
 
 
 @pytest.mark.skipif(not available(), reason="no sandbox here")

@@ -136,3 +136,15 @@ def test_sed_that_writes_is_not_reading() -> None:
     assert read_only_command("sed -e 's/a/b/g' -e '1,3p' f")
     assert read_only_command("sed -n -E '/x/p' f")
     assert read_only_command('sed -n "1,5p" f')
+
+
+def test_what_is_quoted_is_text_and_what_is_not_is_the_shells() -> None:
+    from axor_wrap.agents.taxonomy import read_only_command
+
+    for c in ('grep -n "a\\|b" f | head', "grep 'a->b; c' f", "cat a 2>&1 | head", "ls 2>/dev/null; ls",
+              "ls x &>/dev/null && pwd", "grep \"it's\" f", "rg 'x$' f", "grep -c '#' f"):
+        assert read_only_command(c), c
+    for c in ("ls & rm a", "ls &>f", "ls 1>f", "ls 2>f", "ls >f", "ls >> f", "ls;rm a", "ls\nrm a", "ls || rm a",
+              "cat <(rm a)", "ls >/dev/nullx", "ls 2>&1 >f", "grep \\' f; rm a; echo \\'", "echo $'\\''; rm a; echo ''",
+              "ls # it's\nrm a\n# '", "cat <<X\n'\nX\nrm a\n'", 'echo "`rm a`"', 'echo "$(rm a)"', "ls 'x"):
+        assert not read_only_command(c), c

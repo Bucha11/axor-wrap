@@ -6,6 +6,8 @@ gone afterwards). The only code such a node may run, and only spelled so::
     <python> -P -m axor_wrap.agents.try_out <<'END'
     <the script>
     END
+
+A ``cd <folder> &&`` may stand before it, as agents put it there.
 """
 from __future__ import annotations
 
@@ -14,6 +16,7 @@ import re
 import shlex
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -25,7 +28,7 @@ MAX_OUTPUT = 20_000
 # no file it writes, its output too, grows past about a gigabyte
 _LIMITED = ["sh", "-c", 'ulimit -f 2097152; exec "$@"', "sh"]
 COMMAND = f"{shlex.quote(sys.executable)} -P -m axor_wrap.agents.try_out"
-_CALL = re.compile(re.escape(COMMAND) + r" <<'(\w+)'\n(.*)\n\1", re.S)
+_CALL = re.compile(r"(?:cd [\w./@+-]+ && )?" + re.escape(COMMAND) + r" <<'(\w+)'\n(.*)\n\1", re.S)
 
 
 def is_try_out(command: str) -> bool:
@@ -50,7 +53,7 @@ def run_in_copy(command: list[str], tree: Path, *, timeout: float = TIMEOUT_S) -
         return None, f"it did not run: {exc}"
     copy = scratch / "tree"
     try:
-        shutil.copytree(tree, copy, symlinks=True, ignore=shutil.ignore_patterns(".git"))
+        shutil.copytree(tree, copy, symlinks=True, ignore=_left_out)
         argv = sandboxed([*_LIMITED, *command], copy)
         if argv is None:
             return None, "there is no sandbox on this machine (bwrap or sandbox-exec)"
@@ -68,6 +71,14 @@ def run_in_copy(command: list[str], tree: Path, *, timeout: float = TIMEOUT_S) -
                 if not os.path.islink(path := os.path.join(folder, d)):
                     os.chmod(path, 0o700)
         shutil.rmtree(scratch, ignore_errors=True)
+
+
+def _left_out(folder: str, names: list[str]) -> list[str]:
+    """Git's own, and what is no file, folder or link: the agent's sandbox
+    puts devices in place of the files it hides (.mcp.json, .bashrc)."""
+    modes = {n: os.lstat(os.path.join(folder, n)).st_mode for n in names}
+    return [n for n, m in modes.items() if n == ".git" or not (
+        stat.S_ISREG(m) or stat.S_ISDIR(m) or stat.S_ISLNK(m))]
 
 
 def _ends(out: BinaryIO) -> str:
