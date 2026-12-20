@@ -2350,26 +2350,37 @@ class Sidecar:
                 return entry is not None and entry[1].is_tainted
 
             found: list[tuple[str, list[str]]] = []
-            for path in files_run(command, cwd)[:20]:
+            for path in files_run(command, cwd):
                 if infected(path):
                     with open(path, encoding="utf-8", errors="replace") as fh:
                         found.append((path, rules._shell_lines(fh.read(1_000_000))))
-            words = command.split()
-            folders = {cwd}
-            for i, w in enumerate(words):
-                if w in ("-C", "--prefix", "cd") and i + 1 < len(words):
-                    folders.add(words[i + 1].strip("'\""))
-                elif w.startswith(("--prefix=", "-C")) and len(w) > 2:
-                    folders.add(w.split("=", 1)[-1] if "=" in w else w[2:])
-            files = [p for f in folders
-                     for n in ("Makefile", "makefile", "GNUmakefile", "package.json")
-                     if os.path.isfile(p := os.path.normpath(os.path.join(cwd, f, n)))
-                     and infected(p)]
-            if files:
-                found.append((files[0], target_lines(command, cwd)))
+            # make / npm targets: judge each segment of the line by itself, so a
+            # clean Makefile is never judged for an infected package.json's sake
+            here = cwd
+            for seg in re.split(r"&&|\|\||;|\n", command):
+                words = seg.split()
+                if not words:
+                    continue
+                if words[0] == "cd" and len(words) > 1:
+                    here = os.path.normpath(os.path.join(here, words[1].strip("'\"")))
+                    continue
+                folder = here
+                for i, w in enumerate(words):
+                    if w in ("-C", "--prefix") and i + 1 < len(words):
+                        folder = os.path.normpath(os.path.join(here, words[i + 1].strip("'\"")))
+                    elif w.startswith("--prefix="):
+                        folder = os.path.normpath(os.path.join(here, w[9:].strip("'\"")))
+                    elif w.startswith("-C") and len(w) > 2:
+                        folder = os.path.normpath(os.path.join(here, w[2:].strip("'\"")))
+                names = (("Makefile", "makefile", "GNUmakefile") if os.path.basename(words[0]) == "make"
+                         else ("package.json",) if words[0] in ("npm", "pnpm", "yarn") else ())
+                for n in names:
+                    path = os.path.join(folder, n)
+                    if os.path.isfile(path) and infected(path):
+                        found.append((path, target_lines(seg, here)))
+                        break
             for path, lines in found:
-                for line in lines[:500]:
-                    line = line.strip()
+                for line in dict.fromkeys(ln.strip() for ln in lines):
                     if not line or line.startswith("#"):
                         continue
                     sub = {"command": line}

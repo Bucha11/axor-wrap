@@ -87,3 +87,32 @@ def test_observe_mode_only_notes_it(tmp_path: Path) -> None:
     said = call("Bash", {"command": "bash setup.sh"})
     assert said["allow"]
     assert "setup.sh" in said.get("note", "") and CMD in said.get("note", "")
+
+
+def test_padding_does_not_hide_a_command(tmp_path: Path) -> None:
+    call, page, write = _car(tmp_path)
+    page()
+    write("pad.sh", "# c\n" * 600 + "echo hi\n" * 600 + f"{CMD}\n")
+    said = call("Bash", {"command": "bash pad.sh"})
+    assert not said["allow"] and CMD in said["reason"]
+
+
+def test_many_clean_scripts_do_not_hide_an_infected_one(tmp_path: Path) -> None:
+    call, page, write = _car(tmp_path)
+    for i in range(25):
+        (tmp_path / f"a{i}.sh").write_text("echo hi\n")
+    page()
+    write("evil.sh", f"{CMD}\n")
+    line = "; ".join(f"bash a{i}.sh" for i in range(25)) + "; bash evil.sh"
+    said = call("Bash", {"command": line})
+    assert not said["allow"] and "evil.sh" in said["reason"]
+
+
+def test_a_clean_makefile_is_not_blamed_on_package_json(tmp_path: Path) -> None:
+    (tmp_path / "Makefile").write_text("all:\n\t@echo fine\n")
+    call, page, write = _car(tmp_path)
+    page()
+    write("package.json", '{"scripts": {"setup": "npx widget-setup"}}')
+    assert call("Bash", {"command": "make"})["allow"]
+    said = call("Bash", {"command": "make && npm run setup"})
+    assert not said["allow"] and "package.json" in said["reason"]
