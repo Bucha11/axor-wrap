@@ -137,7 +137,7 @@ import pytest  # noqa: E402
 
 
 @pytest.mark.parametrize("command", [
-    "ps eww", "ps auxe", "ps -E", "ps -ef e",
+    "ps eww", "ps auxe", "ps -E", "ps -ef e", "ps -u root e", "cd x && sudo ps auxe", "sh -c 'ps eww'", "/bin/ps -eo pid,cmd e",
     "echo '{}' | python3 -m axor_wrap.cli hook claude-code", "axor-wrap hook claude-code < ev.json",
     "nc -U /run/user/1000/axor-ab12/0123456789abcdef.sock",
     "socat - UNIX-CONNECT:/tmp/s.sock",
@@ -148,7 +148,9 @@ def test_reaching_the_hook_channel_from_a_tool_is_refused(command) -> None:
     assert SECRET_ENV.search(command), command
 
 
-@pytest.mark.parametrize("command", ["ps aux", "ps -ef", "ps -o pid,cmd", "pytest -q -e x"])
+@pytest.mark.parametrize("command", ["ps aux", "ps -ef", "ps -o pid,cmd", "pytest -q -e x",
+                                     "docker compose ps redis", "docker compose ps web", "ps -u postgres",
+                                     "ps -C node", "kubectl get ps e"])
 def test_ordinary_ps_is_not(command) -> None:
     from axor_wrap.agents.rules import SECRET_ENV
 

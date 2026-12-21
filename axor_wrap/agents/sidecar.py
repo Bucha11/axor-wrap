@@ -388,6 +388,9 @@ def state_dir() -> Path:
         else axor_dir()
 
 
+EMPTY_BLOB = "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391"
+
+
 def _blob_id(path: str) -> str | None:
     """``path``'s git blob id as it is now; "" when it does not exist, None
     when it cannot be read whole (too large, not a file, unreadable)."""
@@ -1541,7 +1544,8 @@ class Sidecar:
             reads, writes, whole = self._file_calls(record)
             record.prior = [] if whole or not writes else [
                 r for p in writes if (r := self._read_root(session, p)) is not None]
-            if taxonomy.canonical("", record.tool, record.args or {})[0] == "bash":
+            if taxonomy.canonical("", record.tool, record.args or {})[0] == "bash" and \
+                    (session.run_base or getattr(record, "in_place", False)):
                 record.before = {p: (_blob_id(p), self._read_root(session, p))
                                  for p in dict.fromkeys(reads + writes)
                                  if not os.path.isdir(p)}
@@ -1573,8 +1577,8 @@ class Sidecar:
         for path in reads:
             if path in writes:
                 continue                 # its earlier root is the write's prior
-            roots = self._dir_roots(path) if os.path.isdir(path) else \
-                [self._read_root(session, path)]
+            roots = (self._dir_roots(path) if session.run_base else []) \
+                if os.path.isdir(path) else [self._read_root(session, path)]
             read_roots += [r for r in roots
                            if r is not None and (r.is_tainted or r.sensitive)]
         for root in read_roots:
@@ -1592,7 +1596,7 @@ class Sidecar:
                 root = CausalRoot(sources=root.sources, sensitive=True)
             for path in writes:
                 blob = _blob_id(path)
-                if blob:
+                if blob and blob != EMPTY_BLOB:      # every empty file has that one id
                     if root.is_tainted or root.sensitive:
                         self._tainted_paths[path] = blob
                         while len(self._tainted_paths) > BLOBS_MAX:
@@ -1629,17 +1633,20 @@ class Sidecar:
         """The root the bytes at ``path`` carry now: their writer's (W2); text
         from outside when they changed since the run's base with no write
         recorded here, or cannot be hashed (W1, fail closed); None when they
-        are as the base had them, or not judged (no base, outside the run's
-        checkout, ignored by git)."""
+        are as the base had them, or not judged (no run: a session of its own
+        is not marked by what another one read; outside the run's checkout,
+        ignored by git)."""
         from axor_core.taint.causal_root import CausalRoot
 
+        if not session.run_base:
+            return None              # a person's own session, not a node of a run
         if os.path.exists(path) and not os.path.isfile(path):
             return None                                   # a folder, a device: no bytes
         now = _blob_id(path)
         entry = self.blobs.get(now) if now else None
         if entry is not None:
             return entry[1]
-        if not session.run_base or now == "":
+        if now == "":
             return None
         base = self._base_blob(session, path)
         if base is _OUTSIDE:

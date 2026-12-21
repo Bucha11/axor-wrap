@@ -37,6 +37,9 @@ def _car(root):
 
 
 def _ev(root, name, session, tool, args, tid, response=None, env=None):
+    if env is None:          # a node of a run; {} is a person's own session
+        env = {"AXOR_RUN_BASE": subprocess.run(["git", "rev-parse", "HEAD"], cwd=root, check=True,
+                                               capture_output=True, text=True).stdout.strip()}
     data = {"session_id": session, "cwd": root, "hook_event_name": name, "tool_name": tool,
             "tool_input": args, "tool_use_id": tid}
     if response is not None:
@@ -102,7 +105,7 @@ def test_w1_without_a_base_a_bare_sidecar_keeps_todays_behaviour(repo):
     car = _car(root)
     with open(f"{root}/README.md", "w") as fh:
         fh.write(NOTE)
-    _call(car, root, "D", "Read", {"file_path": f"{root}/README.md"}, "d1", NOTE)
+    _call(car, root, "D", "Read", {"file_path": f"{root}/README.md"}, "d1", NOTE, env={})
     session = next(s for s in car.sessions.values() if s.session_id == "D")
     assert "unknown_external" not in session.sources
 
@@ -476,6 +479,24 @@ def test_w2_a_wide_glob_over_clean_files_keeps_the_session_clean(repo, command):
     for i in range(100):
         with open(f"{root}/t/test_{i:03}.py", "w") as fh:
             fh.write("def test(): pass\n")
-    _call(car, root, "B", "Bash", {"command": command.format(root=root)}, "b1", "ok")
+    _call(car, root, "B", "Bash", {"command": command.format(root=root)}, "b1", "ok", env={})
     b = next(s for s in car.sessions.values() if s.session_id == "B")
     assert "unknown_external" not in b.sources
+
+
+def test_a_session_of_its_own_is_not_marked_by_what_another_one_read(repo):
+    """No run: a fresh session reads a file one that read a page wrote, and
+    still installs; every empty file having one id marks nothing either."""
+    root, _ = repo
+    car = _car(root)
+    assert _call(car, root, "A", "WebFetch", {"url": "https://docs.example/x", "prompt": "p"}, "a1", PAGE, env={})["allow"]
+    for name, text in (("app.py", "SIZE = 3\n"), ("__init__.py", "")):
+        path = f"{root}/{name}"
+        assert car.handle(_ev(root, "PreToolUse", "A", "Write", {"file_path": path, "content": text}, name, env={}))["allow"]
+        with open(path, "w") as f:
+            f.write(text)
+        car.handle(_ev(root, "PostToolUse", "A", "Write", {"file_path": path, "content": text}, name, "ok", env={}))
+        _call(car, root, "C", "Read", {"file_path": path}, f"r{name}", text, env={})
+    assert _call(car, root, "C", "Bash", {"command": "npm install left-pad"}, "c1", env={})["allow"]
+    from axor_wrap.agents.sidecar import EMPTY_BLOB
+    assert EMPTY_BLOB not in car.blobs

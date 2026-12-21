@@ -141,6 +141,9 @@ def test_target_lines_deep_dependency_chain(repo: Path) -> None:
     ("bash a.sh\necho 'open", ["a.sh"]),               # the line before it ran
     ("bash 'a.sh'", ["a.sh"]),
     ("bash a.sh # it's fine", ["a.sh"]),
+    ("cat > n <<'EOF'\nit's done\nEOF\nbash a.sh", ["a.sh"]),
+    ("cat <<EOF\nit's\nEOF\nbash 'a.sh'", ["a.sh"]),
+    ("bash <<EOF\nsh a.sh\nEOF\necho 'open", ["a.sh"]),
 ])
 def test_a_line_with_a_quote_left_open_runs_nothing(repo: Path, line: str, rel: list[str]) -> None:
     assert _run(repo, line) == [str(repo / r) for r in rel]

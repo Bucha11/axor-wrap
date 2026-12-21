@@ -85,9 +85,15 @@ def _abs(cwd: str, p: str) -> str:
     return os.path.abspath(os.path.join(cwd, os.path.expanduser(p))) if p else cwd
 
 
+_HEREDOC = re.compile(r"""(?<!<)(<<-?[ \t]*\\?(['"]?)([\w.-]+)\2[^\n]*\n)(.*?)(?=\n[ \t]*\3[ \t]*(?:\n|$)|\Z)""", re.S)
+
+
 def _parsed(command: str) -> str:
     """The lines the shell runs: none from the line where a quote is left open
-    (the shell refuses that line; the lines before it ran)."""
+    (the shell refuses that line; the lines before it ran). A here-document's
+    text opens no quote (``it's``): its quotes are taken out."""
+    if "<<" in command:
+        command = _HEREDOC.sub(lambda m: m[1] + m[4].replace("'", " ").replace('"', " "), command)
     at = 0
     for m in _TOKEN.finditer(command):
         if any(q in command[at:m.start()] for q in "'\""):

@@ -70,6 +70,7 @@ PROC_ENVIRON = re.compile(r"/proc/(?:[^/\s'\"]+/)+environ\b")
 WHOLE_ENV = re.compile(
     r"(?:^|[;&|(`]|\$\()\s*(?:printenv|env|set|export(?:\s+-p)?|declare\s+-[a-z]*[px][a-z]*"
     r"|typeset\s+-[a-z]*x[a-z]*)\s*(?:$|[|;&>)`])", re.M)
+_PS_BSD = "[aAcCdefghHjlLmMnrsSTuvwxXZ]"      # ps's options without a dash that take no value
 SECRET_ENV = re.compile(
     rf"\b(?:echo|printf)\b[^\n|;]*\$\{{?{_SECRET_NAME}"
     rf"|\bprintenv\s+(?:-\S+\s+)*{_SECRET_NAME}"
@@ -79,7 +80,11 @@ SECRET_ENV = re.compile(
     rf"|{PROC_ENVIRON.pattern}"
     # ...or printed by ps (`ps eww`, `ps auxe`, `ps -E`): every same-user
     # process's, a sibling node's token among them (plan G6)
-    r"|\bps\s+(?:-\S*\s+)*(?:[a-zA-Z]*e[a-zA-Z]*|-E)(?:\s|$)"
+    # as the command itself (not `docker compose ps redis`), its options' values
+    # (`ps -u postgres`) left out
+    r"|(?:^|[;&|(`'\"])\s*(?:(?:sudo|command|env|exec|nohup|time|watch|xargs|timeout\s+\S+)\s+(?:-\S+\s+)*)*"
+    r"(?:/\S*/)?ps\s+(?:-\S*[uUCpPoOtgGsqk]\s+\S+\s+|-(?!\S*[uUCpPoOtgGsqk]\s)\S+\s+"
+    rf"|{_PS_BSD}+\s+)*(?:{_PS_BSD}*e{_PS_BSD}*|-E)(?=\s|$|[;&|)`'\"])"
     # the hook channel itself, from a tool: a hook run by hand, or the
     # sidecar's socket dialled, speaks with the run's token (plan G6)
     r"|\baxor[-_]wrap(?:\.cli)?\s+hook\b|\bnc\s+(?:-\S+\s+)*-\S*U|\bsocat\b[^\n]*UNIX"
