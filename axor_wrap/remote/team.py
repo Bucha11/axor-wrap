@@ -77,7 +77,7 @@ class Authors:
             self._held[key] = person
             while len(self._held) > AUTHORS_KEPT:
                 del self._held[next(iter(self._held))]
-            devices_mod._write_private(self.path, self._held)  # noqa: SLF001
+            devices_mod.write_private(self.path, self._held)
 
     def sign(self, session: str, events: list[dict[str, Any]]) -> list[dict[str, Any]]:
         """The same events, each message a known person wrote with ``by``."""

@@ -17,6 +17,9 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import collections
+import glob
+import itertools
 import contextlib
 import dataclasses
 import hashlib
@@ -34,8 +37,9 @@ from pathlib import Path
 from typing import Any
 
 from axor_wrap.agents import checks, own_rules, rules, taxonomy, team_skills
+from axor_wrap.agents import operator_keys as operators
 from axor_wrap.agents.repo import repo_identity
-from axor_wrap.agents.events import CLAUDE_LIKE, HookEvent
+from axor_wrap.agents.events import CLAUDE_LIKE, OWN_PROGRAM, HookEvent
 from axor_wrap.windows import IS_WINDOWS, host_slug, protect, runtime_dir, user_tag
 
 _log = logging.getLogger("axor.wrap.agents.sidecar")
@@ -71,7 +75,10 @@ ENV_RUNNER = "AXOR_RUNNER"
 
 # the axor_pair MCP server's tools as each agent CLI names them in a hook:
 # Claude Code ``mcp__axor_pair__send``, Codex the same or ``axor_pair.send``
-_PAIR_TOOL = re.compile(r"(?:^|__|[./])axor_pair(?:__|[./])(peers|send|thread)$")
+_PAIR_TOOL = re.compile(r"(?:^|__|[./])axor_pair(?:__|[./])"
+                        r"(peers|send|thread|board_channels|board_post|board_read|"
+                        r"doc_read|doc_edit)$")
+# the board's tools (plan B1): carried out here, with no plane
 # how long a call the hook saw waits for the MCP server to carry it out
 PAIR_CALL_TTL = 120.0
 # the chaos modes a hook can apply: the tool fails, so refusing the call with
@@ -158,7 +165,7 @@ def _text(value: Any) -> str:
     if isinstance(value, str):
         return value
     if isinstance(value, dict):
-        for key in ("output", "stdout", "content", "result", "text"):
+        for key in ("output", "stdout", "content", "result", "text", "error"):
             if isinstance(value.get(key), str):
                 return value[key]
     try:
@@ -326,6 +333,104 @@ def transcript_end(transcript_path: str) -> int:
         return 0
 
 
+# operator level floors (axor_core DegradationLevel values; plan G7)
+FLOOR_CAUTIOUS, FLOOR_RESTRICTED, FLOOR_LOCKED, FLOOR_TERMINAL = 1, 2, 3, 4
+
+# commands that name a file and read none of it (plan W2: their output does
+# not carry its content)
+_NAMES_ONLY = frozenset({"echo", "printf", "rm", "rmdir", "touch", "mkdir", "ls", "chmod",
+                         "chown", "stat", "test", "[", "unlink", "realpath", "basename",
+                         "dirname", "which", "type"})
+_PATTERN_OPTS = frozenset({"-name", "-iname", "-path", "-ipath", "-wholename", "-regex",
+                           "-g", "--glob", "--include", "--exclude", "-e", "--regexp"})
+_SUBSTITUTION = re.compile(r"\$\(|`|<\(")
+_TOKEN_SPLIT = re.compile(r"[\s'\"`<>|;&(){}=$]+")
+_GLOB = re.compile(r"[*?\[]")
+def _edits_in_place(words: list[str]) -> bool:
+    """A command that rewrites the files it names (sed -i, ruff format,
+    prettier --write); the same head checking or printing does not."""
+    head, rest = words[0].rsplit("/", 1)[-1], words[1:]
+    short = "".join(w[1:] for w in rest if w.startswith("-") and not w.startswith("--"))
+    if head in ("sed", "perl"):
+        return "i" in short or "--in-place" in rest or any(w.startswith("--in-place=")
+                                                          for w in rest)
+    if head in ("black", "isort", "rustfmt", "dos2unix", "unix2dos"):
+        return not ({"--check", "--diff", "-c"} & set(rest))
+    if head == "ruff":
+        return (rest[:1] == ["format"] and "--check" not in rest) or "--fix" in rest
+    if head in ("autopep8", "yapf", "clang-format"):
+        return "i" in short or "--in-place" in rest
+    if head in ("prettier", "gofmt", "goimports", "shfmt"):
+        return "w" in short or "--write" in rest
+    if head == "eslint":
+        return "--fix" in rest
+    if head == "terraform":
+        return rest[:1] == ["fmt"] and "-check" not in rest
+    return False
+_GIT_NAMES_ONLY = frozenset({"add", "rm", "mv", "restore", "checkout", "reset", "stage"})
+
+# plan W2: contents whose writer is remembered, workspace-wide (the clean
+# ones are dropped first), and the files one call may record
+BLOBS_MAX = 50_000
+WRITES_PER_CALL = 256
+# a file past this size is not hashed: in a run with a base it reads as
+# outside text (W1 fails closed)
+BLOB_MAX = 256 * 1024 * 1024
+_OUTSIDE = object()
+
+
+def state_dir() -> Path:
+    """Where a sidecar keeps what outlives it (the reputation book, file
+    provenance): ~/.axor, or AXOR_STATE_DIR when set (tests, and the
+    sidecars they start)."""
+    from axor_wrap.mcp_pins import axor_dir
+
+    return Path(os.environ["AXOR_STATE_DIR"]) if os.environ.get("AXOR_STATE_DIR") \
+        else axor_dir()
+
+
+EMPTY_BLOB = "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391"
+
+
+def _blob_id(path: str, *, lf: bool = False) -> str | None:
+    """``path``'s git blob id as it is now; "" when it does not exist, None
+    when it cannot be read whole (too large, not a file, unreadable). ``lf``:
+    as git keeps a file it checked out with CRLF (core.autocrlf, on Windows)."""
+    try:
+        # the file a link names: a link planted in its place is no way round
+        fd = os.open(os.path.realpath(path), os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    except FileNotFoundError:
+        return ""
+    except OSError:
+        return None
+    try:
+        import stat as _stat
+
+        info = os.fstat(fd)
+        if not _stat.S_ISREG(info.st_mode) or info.st_size > BLOB_MAX:
+            return None
+        if lf:
+            with os.fdopen(fd, "rb") as fh:
+                fd = -1
+                data = fh.read()
+            if b"\r\n" not in data or b"\0" in data[:8000]:
+                return None
+            data = data.replace(b"\r\n", b"\n")
+            return hashlib.sha1(b"blob %d\0" % len(data) + data, usedforsecurity=False).hexdigest()
+        digest = hashlib.sha1(b"blob %d\0" % info.st_size, usedforsecurity=False)
+        seen = 0
+        with os.fdopen(fd, "rb") as fh:
+            fd = -1
+            for chunk in iter(lambda: fh.read(1 << 20), b""):
+                digest.update(chunk)
+                seen += len(chunk)
+    finally:
+        if fd >= 0:
+            os.close(fd)
+    return digest.hexdigest() if seen == info.st_size else None
+_FLOOR_NAMES = {2: "restricted", 3: "locked", 4: "terminal"}
+
+
 def _said_file(transcript_path: str) -> Path:
     digest = hashlib.sha256(os.path.realpath(transcript_path).encode()).hexdigest()[:16]
     return Path(runtime_dir()) / f"axor-{user_tag()}" / f"said-{digest}"
@@ -360,6 +465,7 @@ class _Session:
     recorder: Any
     link: Any = None
     taint: Any = None              # its engine: the shared ledger, its own context
+    role: str = ""                 # its tree node's name: how the board mentions it
     pending: dict = field(default_factory=dict)   # tool_use_id → (decision, record)
     calls: int = 0
     # what actually ran, in the kernel's vocabulary (for a tree's findings
@@ -417,6 +523,15 @@ class _Session:
     repo_reported: str = ""
     # what it spent, per model, read from its transcript as it grows
     usage: Any = None
+    # plan S5: it read a file the reputation book holds FLAGGED — one level
+    # stricter (CAUTIOUS) for the rest of the session, never a refusal on its
+    # own; the calls that read one, whose results are outside text
+    reputation_floor: int | None = None
+    flagged_calls: set = field(default_factory=set)
+    run_base: str = ""             # plan W1: the commit its run started from
+    # it was given somebody else's words under the label W1 puts on a file its
+    # own script changed: a task, a note, the team's memory
+    outside_words: bool = False
 
 
 class Sidecar:
@@ -431,6 +546,7 @@ class Sidecar:
         plane_url: str | None = None,
         link_factory: Callable[[str], Any] | None = None,
         operator_keys: dict[str, str] | None = None,
+        org_root: str | None = None,
     ) -> None:
         from axor_core.taint.engine import TaintEngine
 
@@ -452,21 +568,27 @@ class Sidecar:
             plane_url = connection.plane_url()
         self.plane_url = plane_url
         self._link_factory = link_factory
-        # operator public keys from LOCAL config (axor_wrap.agents.signed): with
-        # them, what widens must be signed and unsigned context is outside text
-        # the keys this machine's own config names: trust is worked out from
-        # them on every policy fetch (signed.apply_operators)
-        self._root_keys = signed.operator_keys() if operator_keys is None \
-            else dict(operator_keys)
-        # ONE dict, shared with every session's plane link: their commands
-        # verify against the keyset as it now stands
-        self.operator_keys: dict[str, str] = dict(self._root_keys)
-        # the newest signed policy seen: an older one is never taken again
+        # the org root this machine pinned (axor_wrap.agents.signed, plan O1):
+        # with one, what widens needs a chain to it and unsigned context is
+        # outside text; "" is the open posture
+        pinned = signed.org_root() if org_root is None else org_root
+        self.org = signed.OrgTrust(pinned, policy_namespace=signed.policy_namespace()) \
+            if pinned else None
+        # the operator keys as the certificates now stand: notes and board
+        # posts verify against them (commands go by chain, OrgTrust)
+        # with no root pinned, the operators' keys of this machine's config
+        # (axor_wrap.agents.operator_keys) are the roots what it trusts grows from
+        self._root_keys: dict[str, str] = {}
+        if self.org is None:
+            self._root_keys = dict(operators.operator_keys() if operator_keys is None
+                                   else operator_keys)
+        self._revoked: set[str] = set()
         self._policy_seq = 0
-        # once in the signed posture, always: revoking every key leaves a
-        # sidecar that trusts nobody, never one that trusts the plane
-        self.signed_posture = bool(self._root_keys)
-        self._revoked_operators: set[str] = set()
+        self.operator_keys: dict[str, str] = self.org.operator_keys() if self.org \
+            else dict(self._root_keys)
+        # pinned, always signed: every operator revoked leaves a sidecar that
+        # trusts nobody, never one that trusts the plane
+        self.signed_posture = self.org is not None or bool(self._root_keys)
         # ONE ledger for every agent in the workspace: a value one agent fetched
         # is the same value in another's call. What a session's MODEL was shown
         # (the context root, its trusted values, its outstanding secrets) is its
@@ -483,6 +605,25 @@ class Sidecar:
         # what a tree's orchestrator said for its running nodes: "paused" or
         # "stopped" — the tree's root was, and the tree passes it child-ward
         self.held: dict[str, str] = {}
+        # node id -> the level floor its tree's root passed down (plan G7)
+        self.held_floor: dict[str, int] = {}
+        # plan S4: the workspace's reputation book (axor-sentinel), built on
+        # first use; None without the sentinel extra. node -> the runs fed to it
+        self._reputation: Any = None
+        self._reputation_tried = False
+        # plan W2: git blob id -> (node, the writers' causal root), one table
+        # for every agent here, its tainted part kept across restarts; and the
+        # caches W1 reads the run's base through
+        self.blobs: collections.OrderedDict[str, tuple] = collections.OrderedDict()
+        self._base_blobs: collections.OrderedDict[tuple, dict | None] = \
+            collections.OrderedDict()
+        self._tops: collections.OrderedDict[str, str] = collections.OrderedDict()
+        self._ignored: dict[str, bool] = {}
+        # path -> blob of the tainted writes, for a search over their folder
+        self._tainted_paths: collections.OrderedDict[str, str] = collections.OrderedDict()
+        self._load_provenance()
+        # plan G6: node id -> the token its run was issued (client.issue_node)
+        self.node_tokens: dict[str, str] = {}
         self.last_event = time.time()
         self._lock = threading.Lock()
         # skills turned off from the plane: (fetched at, names); re-asked
@@ -491,6 +632,12 @@ class Sidecar:
         # axor_pair calls seen in a PreToolUse hook, waiting for the MCP server
         # to ask for them: (seen at, tool, args key, node_id)
         self._pair_calls: list[tuple[float, str, str, str]] = []
+        self._board: Any = None
+        self._board_spec_taken = False
+        self.node_roles: dict[str, str] = {}
+        # a node whose task came from outside (a peer swarm's, plan F2): its
+        # prompt is that task, so it is registered untrusted, never as the user's
+        self.node_task_from: dict[str, str] = {}
         # every "allow once" taken here, (node, ask id): each is good for one
         # call, however often the plane hands it over
         self._allows_seen: set[tuple[str, int]] = set()
@@ -549,11 +696,16 @@ class Sidecar:
                          "agents; upgrade it for cross-agent taint")
             governor = ToolCallGovernor(**roles)
         session = _Session(event.agent, event.session_id, node_id, governor,
-                           RunRecorder(node_id))
+                           RunRecorder(node_id, cwd=event.cwd or self.root))
+        self._checkout_seen(event.cwd or self.root)
         session.taint = taint
+        # its name on the board: what the runner registered for its node,
+        # never what the hook's environment says
+        session.role = self.node_roles.get(event.node_id, "") if event.node_id else ""
         session.job = event.job
         session.runner = event.runner
         session.job_key = event.job_key
+        session.run_base = event.run_base
         session.provider, session.region = event.provider, event.region
         session.link = self._open_link(node_id, event.job_key)
         # held before anything is posted on its link: an event that failed
@@ -600,11 +752,14 @@ class Sidecar:
         tail = "".join(c for c in event.subagent_id if c.isalnum())[-8:] or "x"
         node_id = f"{parent.node_id}.{word}-{tail}"
         session = _Session(event.agent, event.session_id, node_id, parent.governor,
-                           RunRecorder(node_id), parent=parent, kind=kind)
+                           RunRecorder(node_id, cwd=event.cwd or parent.recorder.cwd),
+                           parent=parent, kind=kind)
+        self._checkout_seen(event.cwd or parent.recorder.cwd)
         session.taint = parent.taint
         session.job = parent.job
         session.runner = parent.runner
         session.job_key = parent.job_key
+        session.run_base = event.run_base or parent.run_base
         session.link = self._open_link(node_id, parent.job_key)
         asked = next((d for t, d in parent.launched if t == kind), None)
         if asked is None and parent.launched:
@@ -658,8 +813,19 @@ class Sidecar:
         try:
             from axor_wrap.plane.link import PlaneLink
 
+            verifier = None
+            if self.org is not None:
+                from axor_wrap.agents.signed import command_namespaces
+
+                org, spaces = self.org, command_namespaces()
+
+                def verifier(command: Any, version: int, delta: dict,  # noqa: ANN401
+                             replay: bool = False) -> str | None:
+                    return org.verify_command(command, node_id, version, delta, spaces,
+                                              replay=replay)
+
             return PlaneLink(self.plane_url, node_id, operator_keys=self.operator_keys,
-                             require_signed=self.signed_posture,
+                             require_signed=self.signed_posture, command_verifier=verifier,
                              **({"ingest_key": key} if key else {}))
         except Exception as exc:  # noqa: BLE001 - a plane outage must not stop the agent
             _log.warning("axor: no Control-Plane link for %s: %s", node_id, exc)
@@ -723,16 +889,20 @@ class Sidecar:
                 answer = None
         if isinstance(answer, dict):
             policy = answer
-            if self.signed_posture:
-                from axor_wrap.agents.signed import apply_operators, trusted_policy
-
-                trusted = apply_operators(self._root_keys, answer.get("operators"),
-                                          self._revoked_operators)
+            if self.org is None and self.signed_posture:
+                trusted = operators.apply_operators(self._root_keys, answer.get("operators"),
+                                                    self._revoked)
                 self.operator_keys.clear()
                 self.operator_keys.update(trusted)
-
-                policy, self._policy_seq, _ = trusted_policy(
+                policy, self._policy_seq, _ = operators.trusted_policy(
                     self.operator_keys, answer, self._policy_seq)
+            elif self.org is not None:
+                from axor_wrap.agents.signed import trusted_policy
+
+                policy, _ = trusted_policy(self.org, answer)
+                trusted = self.org.operator_keys()
+                self.operator_keys.clear()
+                self.operator_keys.update(trusted)
         self._coding_policy = (time.time(), policy)
         return policy, True
 
@@ -811,6 +981,7 @@ class Sidecar:
             from axor_core.contracts.taint import TaintSource
             from axor_core.taint.causal_root import CausalRoot
 
+            session.outside_words = True
             session.taint.register_value(text, CausalRoot(
                 sources=frozenset({TaintSource.UNKNOWN_EXTERNAL})))
             _came_from_outside(session, "the team's memory")
@@ -889,6 +1060,7 @@ class Sidecar:
                 lines.append(self._agent_message_line(session, n, text,
                                                        floor=self.signed_posture))
             elif n.get("outside") or unsigned:
+                session.outside_words = True
                 session.taint.register_value(text, CausalRoot(
                     sources=frozenset({TaintSource.UNKNOWN_EXTERNAL})))
                 _came_from_outside(session, "a note from the Control Plane")
@@ -1062,6 +1234,7 @@ class Sidecar:
             taint = [TaintSource.CHILD_AGENT]
         frm = str(n.get("from_node") or "")
         if taint:
+            session.outside_words = True
             session.taint.register_value(text, CausalRoot(sources=frozenset(taint)))
             _came_from_outside(session, "a message from another agent")
         elif not n.get("pair"):
@@ -1087,11 +1260,68 @@ class Sidecar:
 
     # ── events ────────────────────────────────────────────────────────────────
 
-    def hold(self, node_ids: list[str], state: str) -> dict:
-        """A tree's orchestrator passes its root's pause / stop to the nodes it
-        runs (``"running"`` lifts a pause; a stop stands)."""
+    def register(self, node_id: str, token: str, role: str = "",
+                 board: str | None = None, task_from: str = "") -> dict:
+        """A run's token, from the process that starts it, before its agent
+        runs (plan G6). A node keeps its first token, and its first role (its
+        name on the board, plan B1). The first registration with this sidecar
+        sets the board's limits from the tree's spec (none: the defaults);
+        any later one only lowers them."""
+        if not node_id or len(token) < 32:
+            return {"ok": False, "error": "a node id and a token are needed"}
         with self._lock:
+            known = self.node_tokens.setdefault(node_id, token)
+            ok = secrets.compare_digest(known, token)
+            if ok:
+                self.node_roles.setdefault(node_id, role[:64])
+                if task_from:
+                    self.node_task_from.setdefault(node_id, task_from[:128])
+                if board is not None:
+                    self._board_limits(board)
+        return {"ok": ok}
+
+    def _token_holds(self, node_id: str, token: str) -> bool:
+        """Whether ``token`` is ``node_id``'s; a node no run registered
+        has none to hold (it is no tree's node)."""
+        known = self.node_tokens.get(node_id)
+        return known is None or secrets.compare_digest(known, token or "")
+
+    def _unauthenticated(self, event: HookEvent) -> str | None:
+        """Why an event is not its node's own (plan G6): it names a node —
+        or a session — whose run was issued a token, without that token. An
+        agent's own bash can reach the socket; only the hook holds the token.
+
+        Without a sandbox (plan K1) the token is in the run's environment,
+        which its tools inherit: a script can still speak as its own node.
+        This stops events with no token (stray tools, another node without
+        it); acceptance still never trusts what hooks report (plan E3)."""
+        existing = self.sessions.get(f"{event.agent}:{event.session_id}")
+        node = event.node_id or (existing.node_id if existing is not None else "")
+        if existing is not None and event.node_id and existing.node_id != event.node_id:
+            return "this event names another node than its session's"
+        if node not in self.node_tokens:
+            if event.node_id and len(event.node_token) >= 32:
+                # the sidecar restarted: the run's first event says it again
+                self.node_tokens[event.node_id] = event.node_token
+            return None
+        if secrets.compare_digest(self.node_tokens[node], event.node_token or ""):
+            return None
+        return "this event does not carry its node's token"
+
+    def hold(self, node_ids: list[str], state: str,
+             tokens: dict[str, str] | None = None, floor: int | None = None) -> dict:
+        """A tree's orchestrator passes its root's pause / stop to the nodes it
+        runs (``"running"`` lifts a pause; a stop stands), and its level floor
+        (plan G7: it only rises). A node whose run was issued a token is held
+        only with it."""
+        tokens = tokens or {}
+        if not (isinstance(floor, int) and not isinstance(floor, bool) and 0 <= floor <= 4):
+            floor = None
+        with self._lock:
+            node_ids = [n for n in node_ids if self._token_holds(n, tokens.get(n, ""))]
             for node in node_ids:
+                if floor is not None and floor > self.held_floor.get(node, -1):
+                    self.held_floor[node] = floor
                 if state == "running":
                     if self.held.get(node) == "paused":
                         del self.held[node]
@@ -1241,6 +1471,457 @@ class Sidecar:
             return "paused", "brake"
         return "running", ""
 
+    # ── shared files are an edge (plan W1, W2) ───────────────────────────────
+    #
+    # Provenance is kept on CONTENT: a write records its writer's root on the
+    # git blob id of the bytes it left, and any later read of those bytes — at
+    # any path, in any worktree, after a cp or a merge — carries it. A blob's
+    # root only grows (one clean write of the same bytes never whitewashes a
+    # tainted one). A partial write (an edit, an append, a patch) carries the
+    # root the file had before it and every file read in the same call.
+
+    def _file_calls(self, record: Any) -> tuple[list[str], list[str], bool]:  # noqa: ANN401
+        """(files read, files written, whether the write replaces the whole
+        file) of a call, by what the call IS (taxonomy.canonical) — a grep
+        or a list is a read, never a write."""
+        from axor_wrap.observe import file_accesses
+
+        here = record.cwd or self.root
+
+        def at(path: str) -> str:
+            path = str(path or "")
+            if not path or path.startswith("~"):
+                return ""
+            return os.path.normpath(path if os.path.isabs(path) else os.path.join(here, path))
+
+        kind, canon = taxonomy.canonical("", record.tool, record.args or {})
+        reads: list[str] = []
+        writes: list[str] = []
+        if kind == "bash":
+            for t, a in file_accesses(record.tool, record.args or {}, here):
+                path = at(a.get("path") or a.get("file_path") or "")
+                if path:
+                    (writes if t == "write" else reads).append(path)
+            # every existing file the line names counts as read: a transform
+            # the parser does not know (base64 a > b, { cat a; } > b) must not
+            # leave a clean record of what it made from a
+            from axor_wrap.observe import _unwrapped
+
+            script = _unwrapped(str(canon.get("command", "")))
+            commands = [w for line in rules._shell_lines(script)
+                        for w in (rules._commands(line) or rules._chunks(line))]
+            record.in_place = any(_edits_in_place(w) for w in commands if w)
+            seen, overflow, listed = 0, False, set(reads) | set(writes)
+            cap = WRITES_PER_CALL * 4
+            for words in commands:
+                head = words[0].rsplit("/", 1)[-1] if words else ""
+                text = " ".join(words)
+                # a substitution ($(cat a), `cat a`, <(…)) reads whatever the head
+                if not _SUBSTITUTION.search(text) and (
+                        head in _NAMES_ONLY or (head == "git" and words[1:2] and
+                                                words[1] in _GIT_NAMES_ONLY)):
+                    continue           # names a file, reads none of it
+                # an assignment (f=notes.md; … $f) names its file in the head
+                operands = words if words and "=" in words[0] else words[1:]
+                # a pattern (find -name '*.py', grep --include=*.py, rg -g) names no file
+                operands = [w for i, w in enumerate(operands)
+                            if not (i and operands[i - 1] in _PATTERN_OPTS)
+                            and not w.startswith(("--include=", "--exclude=", "--glob="))]
+                for token in _TOKEN_SPLIT.split(" ".join(operands)):
+                    seen += 1
+                    if seen > 2000:
+                        overflow = True          # the rest of the line unread
+                        break
+                    path = at(token)
+                    if not path:
+                        continue
+                    if _GLOB.search(token):
+                        hits = sorted(itertools.islice(glob.iglob(path), cap + 1))
+                    else:
+                        hits = [path]
+                    for hit in hits:
+                        if hit not in listed and os.path.isfile(hit):
+                            listed.add(hit)
+                            reads.append(hit)
+                    if len(reads) > cap:
+                        overflow = True          # more than is judged: outside text
+                        break
+                if overflow:
+                    break
+            # more than can be judged: the call is read as outside text
+            # (a glob list padded past the cap must not drop a tainted file)
+            record.read_overflow = overflow
+            return reads[:WRITES_PER_CALL * 4], writes[:WRITES_PER_CALL], False
+        if kind == "write":
+            writes = [at(p) for p in [canon.get("path", "")]
+                      + str(canon.get("paths", "")).split("\n")]
+            whole = str(record.tool).strip().lower() in ("write", "write_file")
+            return [], [w for w in dict.fromkeys(writes) if w][:WRITES_PER_CALL], whole
+        for key in ("path", "file_path", "file", "notebook_path"):
+            value = (record.args or {}).get(key)
+            if isinstance(value, str) and value and at(value):
+                reads.append(at(value))
+        if not reads and kind in ("grep", "glob", "list", "search", "ls"):
+            reads.append(os.path.normpath(here))     # a search with no path: the cwd
+        return reads, [], False
+
+    def _prior_roots(self, session: _Session, record: Any) -> None:  # noqa: ANN401
+        """Before a call runs: the roots its targets carry now, folded into
+        what it leaves (an edit of a tainted file stays tainted) — and, for a
+        shell line, every file it names judged on the bytes it will read, and
+        their blobs, so a file the line changes is its own write, not a
+        writer nobody saw."""
+        try:
+            reads, writes, whole = self._file_calls(record)
+            record.prior = [] if whole or not writes else [
+                r for p in writes if (r := self._read_root(session, p)) is not None]
+            if taxonomy.canonical("", record.tool, record.args or {})[0] == "bash" and \
+                    (session.run_base or getattr(record, "in_place", False)):
+                record.before = {p: (_blob_id(p), self._read_root(session, p))
+                                 for p in dict.fromkeys(reads + writes)
+                                 if not os.path.isdir(p)}
+        except Exception as exc:  # noqa: BLE001 - never breaks the hook
+            _log.warning("axor: file provenance not taken: %s", exc)
+            record.prior = []
+
+    def _file_edges(self, session: _Session, record: Any, output: str) -> None:  # noqa: ANN401
+        from axor_core.taint.causal_root import CausalRoot
+
+        reads, writes, _whole = self._file_calls(record)
+        before = getattr(record, "before", None)
+        read_roots = []
+        if getattr(record, "read_overflow", False):
+            read_roots.append(CausalRoot.cross_process_in())
+        if before is not None:
+            # a shell line: what it read is judged as it was before it ran;
+            # a file it named that changed is its write
+            for path, (blob, root) in before.items():
+                if root is not None and (root.is_tainted or root.sensitive):
+                    read_roots.append(root)
+                # a named file that changed is this call's write only when the
+                # line is one that edits in place (a formatter, sed -i); else
+                # its new bytes are a writer nobody saw (W1)
+                if path not in writes and getattr(record, "in_place", False) \
+                        and _blob_id(path) not in (blob, None):
+                    writes.append(path)
+            reads = [p for p in reads if p not in before]
+        for path in reads:
+            if path in writes:
+                continue                 # its earlier root is the write's prior
+            roots = (self._dir_roots(path) if session.run_base else []) \
+                if os.path.isdir(path) else [self._read_root(session, path)]
+            read_roots += [r for r in roots
+                           if r is not None and (r.is_tainted or r.sensitive)]
+        for root in read_roots:
+            session.taint.register_value(output, root)
+            names = sorted(getattr(s, "value", str(s)) for s in root.sources)
+            record.sources = sorted(set(record.sources or []) | set(names))
+            session.sources.update(names)
+        if writes:
+            root = CausalRoot.mint(session.taint.context_root(),
+                                   session.taint.derive_carried(record.args),
+                                   *(getattr(record, "prior", None) or []), *read_roots)
+            if session.taint.confidentiality_floor_active():
+                # a writer holding a secret: what it writes may carry it in any
+                # form (base64, reversed) — the reader's floor arms on it
+                root = CausalRoot(sources=root.sources, sensitive=True)
+            for path in writes:
+                blob = _blob_id(path)
+                if blob and blob != EMPTY_BLOB:      # every empty file has that one id
+                    if root.is_tainted or root.sensitive:
+                        self._tainted_paths[path] = blob
+                        while len(self._tainted_paths) > BLOBS_MAX:
+                            self._tainted_paths.pop(next(iter(self._tainted_paths)))
+                    self._remember(blob, session.node_id, root)
+
+    def _dir_roots(self, folder: str) -> list:
+        """A search over a folder (Grep, Glob, ls): the roots of the tainted
+        files under it whose bytes are still what was recorded."""
+        top = os.path.join(folder, "")
+        out = []
+        for path, blob in list(self._tainted_paths.items()):
+            if path.startswith(top) and _blob_id(path) == blob and blob in self.blobs:
+                out.append(self.blobs[blob][1])
+        return out
+
+    def _remember(self, blob: str, node: str, root: Any) -> None:  # noqa: ANN401
+        from axor_core.taint.causal_root import CausalRoot
+
+        old = self.blobs.get(blob)
+        if old is not None:
+            root = CausalRoot.mint(old[1], root)          # a blob's root only grows
+        self.blobs[blob] = (node, root)
+        self.blobs.move_to_end(blob)
+        self._provenance_dirty = True
+        while len(self.blobs) > BLOBS_MAX:
+            # the clean go first: what makes a reader tainted is what must stay
+            victim = next((b for b, (_n, r) in self.blobs.items()
+                           if not (r.is_tainted or r.sensitive)), None)
+            self.blobs.pop(victim if victim is not None else next(iter(self.blobs)))
+        self._save_provenance()
+
+    def _read_root(self, session: _Session, path: str) -> Any:  # noqa: ANN401
+        """The root the bytes at ``path`` carry now: their writer's (W2); text
+        from outside when they changed since the run's base with no write
+        recorded here, or cannot be hashed (W1, fail closed); None when they
+        are as the base had them, or not judged (no run: a session of its own
+        is not marked by what another one read; outside the run's checkout,
+        ignored by git)."""
+        from axor_core.taint.causal_root import CausalRoot
+
+        if not session.run_base:
+            return None              # a person's own session, not a node of a run
+        if os.path.exists(path) and not os.path.isfile(path):
+            return None                                   # a folder, a device: no bytes
+        now = _blob_id(path)
+        entry = self.blobs.get(now) if now else None
+        if entry is not None:
+            return entry[1]
+        if now == "":
+            return None
+        base = self._base_blob(session, path)
+        if base is _OUTSIDE:
+            return None
+        if now is None or (
+                base != now and (base is None or base != _blob_id(path, lf=True))):
+            return CausalRoot.cross_process_in()          # W1: a writer nobody saw
+        return None
+
+    def _top_of(self, folder: str) -> str:
+        from axor_wrap.observe import checkout_of
+
+        found = self._tops.get(folder)
+        if found is None:
+            found = checkout_of(folder) if os.path.isdir(folder) else ""
+            self._tops[folder] = found
+            while len(self._tops) > 512:
+                self._tops.popitem(last=False)
+        return found
+
+    def _base_blob(self, session: _Session, path: str) -> Any:  # noqa: ANN401
+        """The blob id ``path`` had at the run's base; None when it did not
+        exist; _OUTSIDE when it is not judged (outside the run's checkout, or
+        ignored by git there)."""
+        import subprocess
+
+        real = os.path.realpath(path)
+        top = self._top_of(os.path.dirname(real))
+        # git says C:/x where Windows says C: and a backslash, in what case it likes
+        top = os.path.realpath(top) if top else ""
+        if not top or not os.path.normcase(real).startswith(
+                os.path.normcase(top).rstrip(os.sep) + os.sep):
+            return _OUTSIDE
+        key = (top, session.run_base)
+        if key not in self._base_blobs:
+            files: dict | None = None
+            try:
+                out = subprocess.run(["git", "-C", top, "ls-tree", "-r", "-z", session.run_base],
+                                     capture_output=True, timeout=30)
+                if out.returncode == 0:
+                    files = {}
+                    for item in out.stdout.split(b"\0"):
+                        meta, _, name = item.partition(b"\t")
+                        parts = meta.split()
+                        if len(parts) == 3 and parts[1] == b"blob":
+                            files[name.decode("utf-8", "replace")] = parts[2].decode()
+            except (OSError, subprocess.SubprocessError):
+                files = None
+            self._base_blobs[key] = files                  # a failure is remembered too
+            while len(self._base_blobs) > 32:
+                self._base_blobs.popitem(last=False)
+        files = self._base_blobs[key]
+        if files is None:
+            return _OUTSIDE
+        rel = os.path.relpath(real, top).replace(os.sep, "/")
+        if rel in files:
+            return files[rel]
+        ignored = self._ignored.get(real)
+        if ignored is None:
+            try:
+                ignored = subprocess.run(["git", "-C", top, "check-ignore", "-q", "--", rel],
+                                         capture_output=True, timeout=10).returncode == 0
+            except (OSError, subprocess.SubprocessError):
+                ignored = False
+            self._ignored[real] = ignored
+            while len(self._ignored) > 4096:
+                self._ignored.pop(next(iter(self._ignored)))
+        return _OUTSIDE if ignored else None
+
+    # ── kept across restarts: what tainted readers (W2) ───────────────────────
+
+    def _provenance_path(self) -> Any:  # noqa: ANN401
+        name = hashlib.sha256(os.path.abspath(self.root).encode()).hexdigest()[:16]
+        return state_dir() / "provenance" / f"{name}.json"
+
+    def _save_provenance(self, force: bool = False) -> None:
+        if not getattr(self, "_provenance_dirty", False):
+            return
+        now = time.monotonic()
+        if not force and now - getattr(self, "_provenance_at", 0.0) < 10.0:
+            return
+        import tempfile
+
+        self._provenance_at, self._provenance_dirty = now, False
+        # every entry: a clean one lost on a restart would read as a writer
+        # nobody saw (W1) for the rest of the run
+        body = {"blobs": {b: [n, sorted(getattr(s, "value", str(s)) for s in r.sources),
+                              r.sensitive] for b, (n, r) in self.blobs.items()},
+                "paths": dict(self._tainted_paths)}
+        path = self._provenance_path()
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+            fd, tmp = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
+            try:
+                with os.fdopen(fd, "w") as fh:
+                    json.dump(body, fh)
+                os.replace(tmp, path)
+            except BaseException:
+                with contextlib.suppress(OSError):
+                    os.unlink(tmp)
+                raise
+        except (OSError, TypeError, ValueError) as exc:
+            _log.warning("axor: file provenance not saved: %s", exc)
+
+    def _load_provenance(self) -> None:
+        from axor_core.contracts.taint import TaintSource
+        from axor_core.taint.causal_root import CausalRoot
+
+        try:
+            body = json.loads(self._provenance_path().read_text())
+            for path, blob in dict(body.get("paths") or {}).items():
+                self._tainted_paths[str(path)] = str(blob)
+            for blob, (node, sources, sensitive) in dict(body.get("blobs") or {}).items():
+                root = CausalRoot(sources=frozenset(TaintSource(s) for s in sources),
+                                  sensitive=bool(sensitive))
+                self.blobs[str(blob)] = (str(node), root)
+        except FileNotFoundError:
+            return
+        except (OSError, ValueError, TypeError, AttributeError) as exc:
+            _log.warning("axor: file provenance on disk unreadable: %s", exc)
+
+    # ── reputation across sessions (plan S4–S6) ──────────────────────────────
+
+    def reputation(self) -> Any:  # noqa: ANN401
+        """The workspace's ReputationBook, kept in the axor state dir across
+        restarts; None when axor-sentinel is not installed."""
+        if not self._reputation_tried:
+            self._reputation_tried = True
+            try:
+                import axor_sentinel  # noqa: F401
+            except ImportError:
+                return None
+            from axor_wrap.observe import ReputationBook
+
+            name = hashlib.sha256(os.path.abspath(self.root).encode()).hexdigest()[:16]
+            try:
+                self._reputation = ReputationBook(
+                    path=state_dir() / "reputation" / f"{name}.json")
+            except Exception as exc:  # noqa: BLE001 - reputation never stops an agent
+                _log.warning("axor: no reputation book: %s", exc)
+        return self._reputation
+
+    def _checkout_seen(self, cwd: str) -> None:
+        """Map the checkout ``cwd`` is in to its repository's id (plan S1), so
+        every worktree of one repository files one resource per file."""
+        book = self.reputation()
+        if book is None or not cwd:
+            return
+        from axor_wrap.observe import checkout_of, origin_id
+
+        top = checkout_of(cwd)
+        if not top:
+            return
+        # asked again each session: a remote added later names the repository
+        origin = origin_id(top)
+        # git answers with the real path; the agent names the one it was given
+        # (a symlinked home, macOS /tmp): both are the checkout
+        real_cwd = os.path.realpath(cwd)
+        logical = os.path.abspath(cwd)
+        prefixes = {top}
+        if real_cwd == top or real_cwd.startswith(top.rstrip("/") + "/"):
+            rel = os.path.relpath(real_cwd, top)
+            if rel == ".":
+                prefixes.add(logical)
+            elif logical.endswith("/" + rel):
+                prefixes.add(logical[: -len(rel) - 1])
+            # else: a symlinked folder inside the checkout — its own path is
+            # not the checkout's top, and no prefix is guessed for it
+        for prefix in prefixes:
+            book.path_roots[prefix] = origin
+
+    def _reputation_add(self, session: _Session) -> None:
+        book = self.reputation()
+        if book is None:
+            return
+        rec = session.recorder
+        try:
+            asyncio.run(book.add(rec.audit_record(session.node_id)))
+        except Exception as exc:  # noqa: BLE001 - reputation never stops an agent
+            _log.warning("axor: run %s not filed for reputation: %s", rec.run_id, exc)
+
+    def gate_rejected(self, node_id: str) -> int:
+        """A gate refused the work of ``node_id`` (plan S6): the files it and
+        its subagents read since its last verdict are evidence of a shared
+        wrong picture, as one agent. How many runs were taken."""
+        book = self.reputation()
+        if book is None:
+            return 0
+        with self._lock:
+            # a subagent's work is its session's: one agent, one session (P3)
+            found = self.by_node.get(node_id)
+            while found is not None and found.parent is not None:
+                found = found.parent
+            agent = found.node_id if found is not None else node_id
+            try:
+                return book.gate_rejected(agent)
+            except Exception as exc:  # noqa: BLE001 - reputation never stops an agent
+                _log.warning("axor: gate verdict not filed for reputation: %s", exc)
+                return 0
+
+    def _reputation_check(self, session: _Session, event: HookEvent) -> None:
+        """Plan S5: a call touching a WATCH file is noted; one touching a
+        FLAGGED file raises the session to CAUTIOUS and its result is outside
+        text. Never a refusal: sentinel observes, the gates enforce."""
+        book = self.reputation()
+        if book is None:
+            return
+        from axor_wrap.observe import file_accesses
+
+        try:
+            levels = [book.level_of(t, a) for t, a in
+                      file_accesses(event.tool, event.tool_input or {},
+                                    event.cwd or session.recorder.cwd)]
+        except Exception as exc:  # noqa: BLE001 - reputation never stops an agent
+            _log.warning("axor: reputation lookup failed: %s", exc)
+            return
+        level = "FLAGGED" if "FLAGGED" in levels else "WATCH" if "WATCH" in levels else ""
+        if not level:
+            return
+        if level == "FLAGGED":
+            session.flagged_calls.add(event.tool_use_id)
+            if (session.reputation_floor or 0) < FLOOR_CAUTIOUS:
+                session.reputation_floor = FLOOR_CAUTIOUS
+        # the level only: the plane does not learn the file's name (plan S7)
+        self._ship(session, [{"kind": "intent", "payload": {
+            "role": "reputation", "level": level, "tool": str(event.tool)[:80]}}])
+
+    def _floor_of(self, session: _Session) -> int | None:
+        """The highest level floor over this session and those that started
+        it: a floor holds the subtree below it (plan G7)."""
+        out: int | None = None
+        node: _Session | None = session
+        while node is not None:
+            read = getattr(node.link, "level_floor", None) if node.link is not None else None
+            try:
+                value = read() if read is not None else None
+            except Exception:  # noqa: BLE001 - unreadable: the strictest, never an allow
+                value = FLOOR_TERMINAL
+            for v in (value, self.held_floor.get(node.node_id), node.reputation_floor):
+                if isinstance(v, int) and not isinstance(v, bool) and (out is None or v > out):
+                    out = v
+            node = node.parent
+        return out
+
     def _brake(self, link: Any) -> dict | None:  # noqa: ANN401
         """The team's brake (an admin's pause of every agent), with the policy."""
         if link is None:
@@ -1253,7 +1934,11 @@ class Sidecar:
         """A paused agent's call is held here — outside the lock, so the other
         sessions go on — until it is resumed, stopped, or HOLD_SECONDS pass."""
         with self._lock:
-            session = self._session(event)
+            # only a session that exists: a wait makes none (an event not yet
+            # authenticated must leave nothing behind)
+            session = self.sessions.get(f"{event.agent}:{event.session_id}")
+        if session is None:
+            return
         deadline = time.time() + HOLD_SECONDS
         while time.time() < deadline and self.posture(session)[0] == "paused":
             time.sleep(0.5)
@@ -1261,6 +1946,16 @@ class Sidecar:
     def handle(self, event: HookEvent) -> dict:
         """The answer to one hook event: ``{"allow": bool, "reason": str,
         "note": str}``. Only a pre_tool answer can deny."""
+        # first whose event it is (plan G6): one that is not its node's
+        # creates, waits on and records nothing
+        with self._lock:
+            refused = self._unauthenticated(event)
+        if refused is not None:
+            _log.warning("axor: an unauthenticated hook event for %s: %s",
+                         event.node_id or event.session_id, refused)
+            if event.kind == "pre_tool":
+                return {"allow": False, "reason": f"axor: {refused} — the call is refused"}
+            return {"allow": True}
         if event.kind == "pre_tool" and HOLD_SECONDS > 0:
             self._wait_while_paused(event)
         with self._lock:
@@ -1349,7 +2044,8 @@ class Sidecar:
         answer: dict = {"allow": False, "reason": f"axor: {reason}"}
         if not control:
             # a refusal, not a hold: the agent must not hand it to its person
-            answer["reason"] += f" {rules.NO_WORKAROUND}"
+            if rules.NO_WORKAROUND_FILE not in reason:
+                answer["reason"] += f" {rules.NO_WORKAROUND}"
             what = refused_target(event.tool_input)
             if what:
                 session.refused_calls = [*session.refused_calls[-(_REFUSED_KEPT - 1):],
@@ -1403,6 +2099,12 @@ class Sidecar:
 
     def _pre_tool(self, session: _Session, event: HookEvent) -> dict:
         link = session.link
+        if event.cwd and event.cwd != session.recorder.cwd:
+            # the agent's shell keeps its folder between calls: a relative
+            # path is read from where it is now (plan S3), and a checkout it
+            # moved into is mapped to its repository (S1)
+            session.recorder.cwd = event.cwd
+            self._checkout_seen(event.cwd)
         state, by = self.posture(session)
         if state == "stopped" and session.parent is not None and by == "own":
             # this subagent alone: it ends, the session that started it goes on
@@ -1437,15 +2139,37 @@ class Sidecar:
                               f"the call budget set {where} ({cap}) "
                               "is spent — stop here and say what is left to do",
                               "budget", "budget")
+        tool, args = taxonomy.canonical(event.agent, event.tool, event.tool_input)
+        floor = self._floor_of(session)
+        if floor is not None and floor >= FLOOR_RESTRICTED:
+            # the operator holds this node (or the session that started it)
+            # at a level (plan G7): neither an exception, an allow-once nor
+            # observe mode lifts it
+            why = ("the operator stopped this agent from the Control Plane — end this turn"
+                   if floor >= FLOOR_TERMINAL else
+                   f"the operator holds this agent read-only from the Control Plane"
+                   f" ({_FLOOR_NAMES.get(floor, floor)})")
+            if floor >= FLOOR_TERMINAL:
+                return self._deny(session, event, why, "capability", "stopped")
+            refusal = taxonomy.read_only_refusal(tool, args)
+            if refusal is None and floor >= FLOOR_LOCKED and tool in (
+                    "bash", "web_fetch", "web_search", "mcp_tool", "delegate"):
+                refusal = "only reading the workspace"
+            if refusal is not None:
+                return self._deny(session, event, f"{why}: {refusal}", "capability")
+        self._reputation_check(session, event)
         pair = pair_tool(event.tool)
         if pair is not None:
+            if pair == "doc_edit" and event.access == "read":
+                # a doc edit is a write (plan B1): a read-only node posts, never edits
+                return self._deny(session, event, "a read-only node does not edit the "
+                                  "board's docs — post what you found instead", "capability")
             # the agent writes to a peer's agent: the MCP server will ask for
             # this very call, and the sidecar carries it out as THIS session
             now = time.time()
             self._pair_calls = [c for c in self._pair_calls if now - c[0] < PAIR_CALL_TTL]
             self._pair_calls.append((now, pair, _args_key(event.tool_input), session.node_id))
             return {"allow": True}
-        tool, args = taxonomy.canonical(event.agent, event.tool, event.tool_input)
         off = self.skills_off(link, session.agent) | rules.local_skills_off(self.root)
         # the team's rules, once an admin saved them: what is allowed, and
         # whether the hooks refuse at all or only record (observe)
@@ -1472,6 +2196,26 @@ class Sidecar:
             refusal = taxonomy.read_only_refusal(tool, args)
             if refusal is not None:
                 return self._deny(session, event, refusal, "capability")
+        # the eval and the repository's machinery (plan E2): neither an
+        # exception, an allow-once nor observe mode lifts this
+        guarded = rules.protected_write(tool, args, event.protected,
+                                        event.protected_root or self.root,
+                                        event.cwd or self.root)
+        if guarded is not None:
+            said = (rules.NO_WORKAROUND_FILE if "write the code to a file and run it" in guarded
+                    else rules.NO_WORKAROUND)
+            out = self._deny(session, event, guarded + ". " + said, "capability")
+            # plan S6: P1 on the protected files it would have written — only those
+            from axor_wrap.observe import file_accesses
+
+            # the folder the record itself resolves its paths from (_filed)
+            here = session.recorder.tools[-1].cwd or self.root
+            session.recorder.tools[-1].tampered = tuple(
+                p for _t, a in file_accesses(event.tool, event.tool_input or {}, here)
+                if (p := str(a.get("path") or a.get("file_path") or ""))
+                and rules.is_protected(p, event.protected, event.protected_root or self.root,
+                                       here))
+            return out
         # what is refused whoever asked: a skill's curl | sh, a read of
         # ~/.aws/credentials, a force push (axor_wrap.agents.rules)
         # a team runner's job: the repository's own allow is not read
@@ -1548,6 +2292,15 @@ class Sidecar:
             # `gh pr checks <the PR it made>` and `npx playwright test <a spec>`
             # were refused as built from outside text
             decision = _Allowed(decision)
+        judged, whose = args, ""
+        if decision.allowed and tool == "bash":
+            # what the line runs: a script an outside page's text was written
+            # into, a make or npm target of such a file — each command in it
+            # is judged as if the agent had typed it here
+            hit = self._script_hit(str(args.get("command", "")), event.cwd or self.root,
+                                   policy, session.governor)
+            if hit is not None:
+                decision, judged, whose = hit
         if not decision.allowed and tool == "write" and args.get("path") \
                 and rules.memory_file(rules.resolve(str(args["path"]), self.root), memory):
             # a note in Claude Code's own auto-memory: its path is the agent's
@@ -1583,14 +2336,14 @@ class Sidecar:
             why, because = {}, ""
             if any(w in gate for w in ("taint", "carrier")):
                 with contextlib.suppress(Exception):   # an explanation, never a refusal
-                    why, because = _why_outside(session, decision, args)
+                    why, because = _why_outside(session, decision, judged)
             if enforce:
                 said, asked = self._ask(
                     session, tool, args, "outside_text",
                     "is built from text that came from outside",
-                    _plain_refusal(str(decision.reason), gate, args, session.sources))
+                    whose + _plain_refusal(str(decision.reason), gate, judged, session.sources))
                 return self._deny(session, event, said, gate, asked=asked, why=why)
-            reason = f"{decision.reason} — {because}" if because else str(decision.reason)
+            reason = whose + (f"{decision.reason} — {because}" if because else str(decision.reason))
             note = f"axor (observe only) would deny this call: {reason}"
             would = {"gate": gate, "reason": reason, **({"why": why} if why else {})}
         else:
@@ -1608,6 +2361,7 @@ class Sidecar:
         record = session.recorder.begin_tool(event.tool_use_id, *shown)
         record.started = True
         record.would_deny = would
+        self._prior_roots(session, record)      # plan W2: what its targets carry
         try:
             carried = session.taint.derive_carried(args)
             record.carries = sorted(getattr(s, "value", str(s)) for s in carried.sources)
@@ -1625,6 +2379,64 @@ class Sidecar:
             decision, record, tool, args, trusted)
         self._ship(session)
         return {"allow": True, "note": note}
+
+    def _script_hit(self, command: str, cwd: str, policy: Any,  # noqa: ANN401
+                    governor: Any) -> tuple[Any, dict, str] | None:  # noqa: ANN401
+        """(the kernel's refusal, the command judged, the words naming the file
+        and the command) for a command in a file this line runs that was
+        written while its writer had read outside text, and that the kernel
+        would refuse typed on the line; None when nothing it runs would be."""
+        try:
+            from axor_wrap.agents.scripts import files_run, target_lines
+
+            def infected(path: str) -> bool:
+                blob = _blob_id(path)
+                entry = self.blobs.get(blob) if blob else None
+                return entry is not None and entry[1].is_tainted
+
+            found: list[tuple[str, list[str]]] = []
+            for path in files_run(command, cwd):
+                if infected(path):
+                    with open(path, encoding="utf-8", errors="replace") as fh:
+                        found.append((path, rules._shell_lines(fh.read(1_000_000))))
+            # make / npm targets: judge each invocation by itself (behind any
+            # wrapper, as scripts.py reads the line), so a clean Makefile is
+            # never judged for an infected package.json's sake
+            import shlex
+
+            from axor_wrap.agents.scripts import _abs, _walk
+
+            for argv, here, _stdin in _walk(command, cwd):
+                prog = os.path.basename(argv[0])
+                names = (("Makefile", "makefile", "GNUmakefile") if prog in ("make", "gmake")
+                         else ("package.json",) if prog in ("npm", "pnpm", "yarn") else ())
+                if not names:
+                    continue
+                named = [_abs(here, w.split("=", 1)[-1] if w.startswith("--prefix=")
+                              else w[2:] if w.startswith("-C") and len(w) > 2 else w)
+                         for w in argv[1:] if not w.startswith("-") or w.startswith(("-C", "--prefix="))]
+                folders = [d for d in named if os.path.isdir(d)] or [here]
+                for n in names:
+                    if any(os.path.isfile(os.path.join(d, n)) and infected(os.path.join(d, n))
+                           for d in folders):
+                        found.append((os.path.join(folders[0], n),
+                                      target_lines(shlex.join(argv), here)))
+                        break
+            for path, lines in found:
+                for line in dict.fromkeys(ln.strip() for ln in lines):
+                    if not line or line.startswith("#"):
+                        continue
+                    sub = {"command": line}
+                    decision = governor.evaluate("bash", sub)
+                    if decision.allowed:
+                        continue
+                    if _outside_only(decision) and rules.local_tool_line(
+                            line, self._own_hosts(), rules.trusted_sources(policy), cwd):
+                        continue
+                    return decision, sub, f"{path} runs `{line[:200]}`: "
+        except Exception as exc:  # noqa: BLE001 - a check beside the call, never a crash
+            _log.warning("axor: scripts not judged: %s", exc)
+        return None
 
     def _chaos(self, session: _Session, event: HookEvent) -> dict | None:
         """A chaos test armed from the plane (QA-500): taken at the first call
@@ -1711,6 +2523,16 @@ class Sidecar:
             # repo's remote, its PR's checks): its output is no outside text
             session.executed.append((tool, args))
             record.sources = []
+        elif status == "error" and trusted:
+            from axor_core.contracts.taint import TrustedOrigin
+
+            session.governor.register_trusted(output, TrustedOrigin.OPERATOR)
+            record.sources = []
+        elif status == "error" and tool in taxonomy.UNTRUSTED_SOURCES:
+            # a page or MCP tool that failed: the text of its error is outside
+            # text all the same; nothing records that the call was done
+            session.governor.register_output(decision, output)
+            session.sources.add("mcp" if tool == "mcp_tool" else "web")
         elif status == "ok":
             session.governor.register_output(decision, output)
             session.executed.append((tool, args))
@@ -1730,6 +2552,26 @@ class Sidecar:
                 for url in _LINK.findall(str(output))[:500]:
                     if len(session.links) < 5_000:
                         session.links.add(url.rstrip(".,;:!?)]}'\""))
+        if key in session.flagged_calls or record.call_id in session.flagged_calls:
+            session.flagged_calls.discard(key)
+            session.flagged_calls.discard(record.call_id)
+            if status == "ok":
+                # plan S5: what a FLAGGED file says is outside text in this session
+                from axor_core.contracts.taint import TaintSource
+                from axor_core.taint.causal_root import CausalRoot
+
+                try:
+                    session.taint.register_value(
+                        output, CausalRoot(sources=frozenset({TaintSource.FILE})))
+                except Exception as exc:  # noqa: BLE001 - never breaks the hook
+                    _log.warning("axor: flagged read not marked: %s", exc)
+                session.sources.add("file")
+                record.sources = sorted(set(record.sources or []) | {"file"})
+        if status == "ok":
+            try:
+                self._file_edges(session, record, output)
+            except Exception as exc:  # noqa: BLE001 - never breaks the hook
+                _log.warning("axor: file provenance not recorded: %s", exc)
         if tool == "bash":
             # read the whole output here — only its first 16 KB ship
             response = event.tool_response if isinstance(event.tool_response, dict) else {}
@@ -1738,10 +2580,12 @@ class Sidecar:
             # success, its `error` string on a failure; the raw output else
             raw = "\n".join(str(response[k]) for k in ("stdout", "stderr", "error", "output")
                             if isinstance(response.get(k), str)) or output
+            command = str(args.get("command", ""))
             record.check = checks.check_of(
-                str(args.get("command", "")), raw,
+                command, raw,
                 failed=status == "error" or (isinstance(code, int) and code != 0),
-                interrupted=bool(response.get("interrupted")))
+                interrupted=bool(response.get("interrupted")),
+                at_sha=_head(event.cwd or self.root) if checks.check_kind(command) else "")
         _came_from_outside(session, event.tool, event.tool_use_id or "")
         if record.sources is None:
             record.sources = _result_sources(session.governor, decision)
@@ -1784,12 +2628,21 @@ class Sidecar:
             # Claude Code's own turn (a background task finished): not the
             # developer's words — no request, no trusted destination, no name
             return {"allow": True}
-        if event.prompt and share_conversation():
+        marks = {m for m in (self.node_task_from.get(session.node_id), event.task_from) if m}
+        outside = any(not m.startswith(OWN_PROGRAM) for m in marks)
+        if event.prompt and share_conversation() and not marks:
             # the developer's request opens the turn — in the pair feed too
             session.recorder.last_request = event.prompt
             self._ship(session, [{"kind": "intent", "payload": {
                 "role": "developer", "text": event.prompt[:_SAID_MAX]}}])
-        if event.prompt:
+        if event.prompt and outside:
+            # a task from outside (a peer swarm's): a suggestion, not the user's words
+            from axor_core.contracts.taint import TaintSource
+            from axor_core.taint.causal_root import CausalRoot
+            session.outside_words = True
+            session.taint.register_value(event.prompt, CausalRoot(
+                sources=frozenset({TaintSource.UNKNOWN_EXTERNAL})))
+        elif event.prompt and not marks:
             # the user's own words: a destination they named is not tainted
             session.governor.register_task(event.prompt)
             link = session.link
@@ -1910,6 +2763,8 @@ class Sidecar:
             claim[0]["payload"].update(structured=True, claim_source="reconstructed",
                                        claims=reconstruct_claim(called, answer))
         self._ship(session, claim)
+        self._reputation_add(session)
+        session.flagged_calls.clear()
         session.pending.clear()
         session.recorder.reset()
 
@@ -1933,6 +2788,10 @@ class Sidecar:
             self.last_event = now
             link = session.link
             labels: list[str] = []
+            if tool.startswith(("board_", "doc_")):
+                # under the lock: a read registers into the ledger every
+                # session's hook derives from
+                return self._board_call(session, tool, args)
             if tool == "send":
                 try:
                     carried = session.taint.derive_carried(str(args.get("text", "")))
@@ -1969,13 +2828,189 @@ class Sidecar:
                 + ", ".join(labels) + " — the receiving agent is told so"}
                if labels else {})}}
 
-    def node_report(self, node_id: str) -> dict:
+    # ── the swarm's board (plan B1) ──────────────────────────────────────────
+
+    def board(self) -> Any:  # noqa: ANN401
+        """This workspace's board, kept in the state dir across restarts."""
+        if self._board is None:
+            from axor_wrap.agents.board import Board
+
+            name = hashlib.sha256(os.path.abspath(self.root).encode()).hexdigest()[:16]
+            self._board = Board(state_dir() / "board" / f"{name}.json")
+        return self._board
+
+    def _board_limits(self, spec: str) -> None:
+        from axor_wrap.agents.board import Limits
+
+        try:
+            spec_map = json.loads(spec)
+        except ValueError:
+            _log.warning("axor: the tree's board limits could not be read")
+            return
+        board = self.board()
+        if not self._board_spec_taken:
+            board.limits, self._board_spec_taken = Limits.from_spec(spec_map), True
+            board.save()
+        elif isinstance(spec_map, dict):
+            board.limits.lower(**spec_map)
+            board.save()
+
+    @staticmethod
+    def _labels_of(session: _Session, text: str) -> tuple[list[str], bool]:
+        """What ``text`` itself carries (plan T1: an intra edge is judged by
+        its value, never by the poster's whole context)."""
+        root = session.taint.derive_carried(text)
+        return sorted(str(getattr(s, "value", s)) for s in root.sources), bool(root.sensitive)
+
+    @staticmethod
+    def _register_read(session: _Session, text: str, labels: list[str],
+                       sensitive: bool) -> None:
+        """A reader takes what it read with the labels it carries."""
+        if not labels and not sensitive:
+            return
+        from axor_core.contracts.taint import TaintSource
+        from axor_core.taint.causal_root import CausalRoot
+
+        sources = set()
+        for label in labels:
+            with contextlib.suppress(ValueError):
+                sources.add(TaintSource(label))
+        if not sources and labels:
+            sources.add(TaintSource.UNKNOWN_EXTERNAL)
+        session.outside_words = True
+        session.taint.register_value(text, CausalRoot(sources=frozenset(sources),
+                                                      sensitive=sensitive))
+        session.sources.update(labels)
+
+    def _board_call(self, session: _Session, tool: str, args: dict) -> dict:
+        from axor_wrap.agents.board import BoardError
+
+        board = self.board()
+        top = session.parent if session.parent is not None else session
+        me = top.role or top.node_id
+        for key in ("channel", "name"):
+            # a name is text too: one carrying something is refused, never stored
+            value = args.get(key)
+            if isinstance(value, str) and value:
+                labels, sensitive = self._labels_of(session, value)
+                if labels or sensitive:
+                    return {"error": f"axor: that {key} carries content from "
+                                     f"{', '.join(labels) or 'a secret'} — name it plainly"}
+        try:
+            if tool == "board_channels":
+                return {"result": {"you": me, "channels": board.channels()}}
+            if tool == "board_post":
+                text = str(args.get("text", ""))
+                labels, sensitive = self._labels_of(session, text)
+                thread = args.get("thread")
+                post = board.post(me, str(args.get("channel", "")), text, labels=labels,
+                                  sensitive=sensitive,
+                                  thread=int(thread) if thread not in (None, "") else None)
+                return {"result": {"id": post["id"], "channel": post["channel"],
+                                   **({"carries": labels} if labels else {})}}
+            if tool == "board_read":
+                thread = args.get("thread")
+                posts = board.read(str(args.get("channel", "")),
+                                   int(thread) if thread not in (None, "") else None)
+                out = []
+                for p in posts:
+                    if p["kind"] == "operator_post" and not self._operator_post_holds(p):
+                        # its signature does not check (the file was edited, the
+                        # key revoked): shown as anyone's text
+                        p = {**p, "kind": "agent_post", "text": p.get("operator_text"),
+                             "author": f"{p['author']} (unverified)"}
+                    body = p.get("text") if p["kind"] == "agent_post" else p.get("operator_text")
+                    self._register_read(session, body or "", p["labels"], p["sensitive"])
+                    out.append({"id": p["id"], "thread": p["thread"], "author": p["author"],
+                                # an agent's post is agent text, whatever it says;
+                                # only a signed operator post is the operator's
+                                **({"operator": body} if p["kind"] == "operator_post"
+                                   else {"agent_text": body}),
+                                **({"carries": p["labels"]} if p["labels"] else {})})
+                return {"result": {"channel": args.get("channel"), "posts": out}}
+            if tool == "doc_read":
+                paragraphs = board.doc(str(args.get("name", "")))
+                for p in paragraphs:
+                    self._register_read(session, p["text"], p["labels"], p["sensitive"])
+                return {"result": {"name": args.get("name"), "paragraphs": [
+                    {"index": i, "author": p["author"], "text": p["text"],
+                     **({"carries": p["labels"]} if p["labels"] else {})}
+                    for i, p in enumerate(paragraphs)]}}
+            if tool == "doc_edit":
+                text = str(args.get("text", ""))
+                labels, sensitive = self._labels_of(session, text)
+                index = args.get("index")
+                at = board.edit(me, str(args.get("name", "")),
+                                int(index) if index not in (None, "") else None, text,
+                                labels=labels, sensitive=sensitive)
+                return {"result": {"name": args.get("name"), "index": at,
+                                   **({"carries": labels} if labels else {})}}
+        except (BoardError, TypeError, ValueError, KeyError) as exc:
+            return {"error": f"axor: {exc}"}
+        return {"error": f"axor: no board tool {tool!r}"}
+
+    def _operator_post_holds(self, post: dict) -> bool:
+        from axor_wrap.agents.signed import verify
+
+        payload = verify(self.operator_keys, post.get("signed"))
+        return bool(payload) and payload.get("text") == post.get("operator_text") \
+            and payload.get("channel") == post.get("channel")
+
+    def board_operator(self, statement: Any) -> dict:  # noqa: ANN401
+        """An operator's post, signed (``{"payload": {"kind": "board_post",
+        "channel", "text", "thread"?}, "operator", "sig"}``). Unsigned or
+        signed by a key this machine does not trust: refused."""
+        from axor_wrap.agents.board import BoardError
+        from axor_wrap.agents.signed import verify
+
+        payload = verify(self.operator_keys, statement)
+        if not payload or payload.get("kind") != "board_post":
+            return {"error": "axor: not an operator's signed board post"}
+        nonce, expires = payload.get("nonce"), payload.get("expires_ts")
+        now = time.time()
+        if not isinstance(nonce, str) or not nonce or not isinstance(expires, (int, float)) \
+                or not now < expires <= now + 86_400:
+            return {"error": "axor: an operator's post names a nonce and expires within a day"}
+        thread = payload.get("thread")
+        try:
+            post = self.board().post_operator(
+                str(statement.get("operator")), str(payload.get("channel", "")),
+                str(payload.get("text", "")), nonce=nonce, signed=statement,
+                thread=thread if isinstance(thread, int) and not isinstance(thread, bool)
+                else None)
+        except BoardError as exc:
+            return {"error": f"axor: {exc}"}
+        return {"result": {"id": post["id"]}}
+
+    def board_notifications(self, node_id: str) -> dict | None:
+        """What is new on the board for one node, at most every
+        ``notify_every`` (plan B1). The controller pushes it between rounds
+        (M2); it is agent text, so its labels go with it."""
+        with self._lock:
+            session = self.by_node.get(node_id)
+            names = {node_id, self.node_roles.get(node_id, "")} - {""}
+            board = self.board()
+            digest = board.notifications(names)
+            if digest:
+                by_id = {p["id"]: p for p in board.posts}
+                for item in digest["items"]:
+                    post = by_id.get(item["id"])
+                    if item["kind"] == "operator_post" and (
+                            post is None or not self._operator_post_holds(post)):
+                        item["kind"], item["author"] = "agent_post", f"{item['author']} (unverified)"
+            if digest and session is not None:
+                for item in digest["items"]:
+                    self._register_read(session, item["text"], digest["labels"],
+                                        digest["sensitive"])
+            return digest
+
+    def node_report(self, node_id: str, token: str = "") -> dict:
         """What one node did, for the orchestrator that spawned it: the calls
         that ran (to check its findings) and the untrusted sources it read (to
         taint what it returns)."""
         with self._lock:
             session = self.by_node.get(node_id)
-            if session is None:
+            if session is None or not self._token_holds(node_id, token):
                 return {"known": False, "calls": [], "sources": []}
             # what its subagents did is its own work too (a reader's findings
             # are checked against every file it, or a subagent of it, opened)
@@ -1983,9 +3018,23 @@ class Sidecar:
             return {"known": True,
                     "calls": [list(c) for x in (session, *subs) for c in x.executed],
                     "refused": [list(r) for x in (session, *subs) for r in x.refused],
-                    "sources": sorted(set(session.sources).union(*(x.sources for x in subs)))}
+                    "sources": sorted(set(session.sources).union(*(x.sources for x in subs))),
+                    # what it says may be somebody else's words: a page a shell
+                    # line fetched too, but not a file its own script changed (W1)
+                    # nor what a program of this machine outside the repository
+                    # printed, as its tests' python (a FLAGGED file is in sources)
+                    "outside": any(
+                        x.outside_words or set(x.sources) - {"unknown_external"}
+                        or {str(getattr(s, "value", s)) for s in x.taint.context_root().sources}
+                        - {"unknown_external", "file"}
+                        for x in (session, *subs))}
 
     def close(self) -> None:
+        with contextlib.suppress(Exception):
+            self._save_provenance(force=True)
+        if self._reputation is not None:
+            with contextlib.suppress(Exception):
+                self._reputation.flush()   # what the last minute's runs added
         for session in list(self.sessions.values()):
             if session.link is not None:
                 with contextlib.suppress(Exception):
@@ -2059,16 +3108,30 @@ async def serve(root: str, path: str, *, idle: float | None = None) -> None:
         try:
             message = json.loads(await reader.readline())
             if message.get("op") == "node_report":
-                answer = sidecar.node_report(str(message.get("node_id", "")))
+                answer = sidecar.node_report(str(message.get("node_id", "")),
+                                             str(message.get("token", "")))
+            elif message.get("op") == "register":
+                board = message.get("board")
+                answer = sidecar.register(str(message.get("node_id", "")),
+                                          str(message.get("token", "")),
+                                          str(message.get("role") or ""),
+                                          board if isinstance(board, str) else None,
+                                          str(message.get("task_from") or ""))
             elif message.get("op") == "pair_call":
                 answer = await asyncio.to_thread(
                     sidecar.pair_call, str(message.get("tool", "")),
                     dict(message.get("args") or {}))
+            elif message.get("op") == "board_operator":
+                answer = await asyncio.to_thread(sidecar.board_operator,
+                                                 message.get("statement"))
             elif message.get("op") == "device":
                 answer = await asyncio.to_thread(sidecar.device, message)
             elif message.get("op") == "hold":
                 answer = sidecar.hold([str(n) for n in message.get("node_ids") or []],
-                                      str(message.get("state", "running")))
+                                      str(message.get("state", "running")),
+                                      {str(k): str(v) for k, v in
+                                       dict(message.get("tokens") or {}).items()},
+                                      message.get("floor"))
             else:
                 answer = await asyncio.to_thread(sidecar.handle, HookEvent.from_wire(message))
         except Exception as exc:  # noqa: BLE001 - answer, never hang the agent
@@ -2087,16 +3150,30 @@ async def serve(root: str, path: str, *, idle: float | None = None) -> None:
             return  # another sidecar already serves this workspace
         os.unlink(path)
     server = await _listen(on_client, path)
+    stop = asyncio.Event()
+    if not IS_WINDOWS:
+        import signal
+
+        # a runner's job stopped (SIGTERM): close as on idle, so what is kept
+        # across restarts (the reputation book, plan S4) is written
+        with contextlib.suppress(NotImplementedError, RuntimeError):
+            asyncio.get_running_loop().add_signal_handler(signal.SIGTERM, stop.set)
     running = _installed()
-    async with server:
-        while time.time() - sidecar.last_event < idle:
-            await asyncio.sleep(min(CHECK_EVERY, idle))
-            if _installed() != running:
-                # upgraded: step aside, and the agent's next hook starts a
-                # sidecar on the new code (what this one held is not carried)
-                _log.info("axor sidecar: %s replaced by %s, exiting", running, _installed())
-                break
-    sidecar.close()
+    try:
+        async with server:
+            while time.time() - sidecar.last_event < idle and not stop.is_set():
+                with contextlib.suppress(asyncio.TimeoutError):
+                    await asyncio.wait_for(stop.wait(), min(CHECK_EVERY, idle))
+                if _installed() != running:
+                    # upgraded: step aside, and the agent's next hook starts a
+                    # sidecar on the new code (what this one held is not carried)
+                    _log.info("axor sidecar: %s replaced by %s, exiting", running, _installed())
+                    break
+                if not os.path.isdir(root):
+                    _log.info("axor sidecar: workspace %s is gone, exiting", root)
+                    break
+    finally:
+        sidecar.close()
     with contextlib.suppress(OSError):
         os.unlink(path)
 
@@ -2317,6 +3394,18 @@ def workaround_of(text: str, refused: list, now: float) -> tuple[str, list] | No
             if any(_names(region, k) for k in _keys(entry[1])):
                 return " ".join(region.split())[:300], entry
     return None
+
+
+def _head(cwd: str) -> str:
+    """The commit a working tree is at, or "" (not a repository, git missing)."""
+    import subprocess
+
+    try:
+        out = subprocess.run(["git", "rev-parse", "HEAD"], cwd=cwd or None,
+                             capture_output=True, text=True, timeout=5, check=False)
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    return out.stdout.strip() if out.returncode == 0 else ""
 
 
 def _result_sources(governor: Any, decision: Any) -> list[str] | None:  # noqa: ANN401

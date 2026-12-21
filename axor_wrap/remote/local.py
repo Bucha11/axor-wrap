@@ -257,10 +257,10 @@ class LocalApi:
         return 0
 
     def _record(self) -> None:
-        from axor_wrap.remote.devices import _write_private
+        from axor_wrap.windows import write_private
 
         with contextlib.suppress(OSError):
-            _write_private(record_path(), {"port": self.port, "pid": os.getpid()})
+            write_private(record_path(), {"port": self.port, "pid": os.getpid()})
 
     def close(self) -> None:
         with self._lock:

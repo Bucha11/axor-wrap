@@ -35,6 +35,10 @@ class PlaneAdmission:
             return "stopped"
         return "paused" if self._session.paused else "running"
 
+    def level_floor(self) -> int | None:
+        """The operator's level floor (plan G7); the session only raises it."""
+        return self._session.level_floor
+
     async def await_admission(self, node_id: str) -> bool:
         while True:
             if self._session.stopped:

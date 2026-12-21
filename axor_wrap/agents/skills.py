@@ -415,6 +415,10 @@ def try_skill(skill_dir: Path, *, agent: str = "claude-code", task: str = "",
               keep: bool = False) -> TryResult:
     """Run the agent once with the skill, on a copy, Axor enforcing."""
     from axor_wrap.agents import client
+    from axor_wrap.agents.contract import refusal
+
+    if (why := refusal(agent)) is not None:      # plan R1: only a governed runtime
+        raise ValueError(why)
     from axor_wrap.agents.install import install
     from axor_wrap.agents.runners import (
         QWEN_DEFAULTS_ENV,
@@ -439,6 +443,7 @@ def try_skill(skill_dir: Path, *, agent: str = "claude-code", task: str = "",
     os.environ["AXOR_ENFORCE"] = "1"
     try:
         client.ensure_sidecar(client.workspace_root(str(work)))
+        client.issue_node(client.workspace_root(str(work)), node_id, env)
     finally:
         if saved is None:
             os.environ.pop("AXOR_ENFORCE", None)

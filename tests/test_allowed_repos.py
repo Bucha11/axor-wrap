@@ -58,25 +58,16 @@ def test_any_repository_until_an_admin_names_some(tmp_path: Path) -> None:
     assert "scratch is not among" in rules.repo_refusal(_policy([api[0]]), *local)
 
 
-def test_with_operator_keys_the_plane_narrows_the_signed_list_and_never_widens_it() -> None:
-    from axor_core.kernel.jcs import canonicalize
-    from cryptography.hazmat.primitives import serialization
-    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
-
-    key = Ed25519PrivateKey.from_private_bytes(b"\x09" * 32)
-    keys = {"op": key.public_key().public_bytes(serialization.Encoding.Raw,
-                                                serialization.PublicFormat.Raw).hex()}
-    doc = {"kind": "coding_policy", "org": "o", "seq": 3, "skills_team": [],
-           "rules": {"allow": [], "mode": "enforce", "repos": ["r-a", "r-b"]}}
-    statement = {"payload": doc, "operator": "op", "sig": key.sign(canonicalize(doc)).hex()}
+def test_with_a_pinned_root_the_plane_narrows_the_signed_list_and_never_widens_it(org) -> None:
+    signed_list = {"rules": {"allow": [], "mode": "enforce", "repos": ["r-a", "r-b"]}, "skills_team": []}
     # the plane lists one of them, unsigned: only that one
-    out, _, ok = signed.trusted_policy(keys, {**_policy(["r-a"]), "signed": statement}, 0)
+    out, ok = signed.trusted_policy(org.trust(), org.plane_policy(signed_list, **_policy(["r-a"])))
     assert ok and rules.team_repos(out) == {"r-a"}
     # the plane emptied the list, unsigned: the signed one stands
-    out, _, ok = signed.trusted_policy(keys, {**_policy([]), "signed": statement}, 0)
+    out, ok = signed.trusted_policy(org.trust(), org.plane_policy(signed_list, **_policy([])))
     assert ok and rules.team_repos(out) == {"r-a", "r-b"}
     # nothing signed: the plane's list narrows as it is
-    out, _, ok = signed.trusted_policy(keys, _policy(["r-c"]), 0)
+    out, ok = signed.trusted_policy(org.trust(), {**_policy(["r-c"]), "org": org.bundle()})
     assert not ok and rules.team_repos(out) == {"r-c"}
 
 

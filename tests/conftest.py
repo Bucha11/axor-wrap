@@ -1,6 +1,8 @@
 """No test reads or writes the real machine's Control-Plane connection."""
 from __future__ import annotations
 
+import os
+
 from pathlib import Path
 
 import pytest
@@ -20,6 +22,28 @@ def _isolated_connection(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Non
 
 
 @pytest.fixture(autouse=True)
+def _isolated_org_state(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """No test reads or writes the real machine's org trust state, nor
+    takes a pinned root from the environment."""
+    import hashlib
+
+    monkeypatch.delenv("AXOR_ORG_ROOT", raising=False)
+    monkeypatch.setattr(
+        "axor_wrap.agents.signed._state_path",
+        lambda pinned: tmp_path / ".axor" / "org" /
+        f"{hashlib.sha256(pinned.encode()).hexdigest()[:16]}.json")
+
+
+@pytest.fixture
+def org():
+    """A small org with a pinned root (tests/org_kit.py)."""
+    pytest.importorskip("cryptography")
+    from tests.org_kit import OrgKit
+
+    return OrgKit()
+
+
+@pytest.fixture(autouse=True)
 def _isolated_machine_id(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """No test reads or writes the real machine's kept id."""
     from axor_wrap import machine
@@ -36,10 +60,10 @@ def _isolated_host_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.fixture(autouse=True)
-def _isolated_approved_policy(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """No test reads nor writes this machine's policy a paired device approved."""
-    monkeypatch.setattr("axor_wrap.agents.signed.approved_path",
-                        lambda: tmp_path / ".axor" / "approved-policy.json")
+def _isolated_axor_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """No test writes the real ~/.axor state a sidecar keeps (the reputation
+    book, file provenance — plans S4, W2)."""
+    monkeypatch.setenv("AXOR_STATE_DIR", str(tmp_path / ".axor"))
 
 
 @pytest.fixture(autouse=True)
@@ -157,7 +181,37 @@ def _no_windows_profiles(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Non
 
 
 @pytest.fixture(autouse=True)
+def _trust_node_commands(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The stand-in agents tests run as tree nodes fire the hooks themselves:
+    the operator's opt-in (plan R1) for them."""
+    monkeypatch.setenv("AXOR_TRUST_NODE_COMMANDS", "1")
+
+
+@pytest.fixture(autouse=True)
 def _no_cli_asked(monkeypatch: pytest.MonkeyPatch) -> None:
     """No test asks an agent CLI installed on this machine what it supports
     (test_hooks_stay_on does, with its own stand-in)."""
     monkeypatch.setattr("axor_wrap.agents.hooks_on._asked", lambda argv, env: "")
+
+
+# a swarm's program runs its checks in a sandbox and its agents in process
+# groups: Linux and macOS (programs_here.entry refuses it on Windows, in words)
+_NOT_ON_WINDOWS = (
+    "test_program_gate.py", "test_program_gate_honest.py", "test_program_finish.py",
+    "test_program_run.py", "test_solo.py", "test_swarm_recovery.py", "test_programs_here.py",
+    "test_a_restarted_host_kills_the_agents_it_left_behind",
+    "test_a_term_ends_the_daemon_through_its_finally",
+    "test_the_gate_refuses_a_head_that_drops_a_test_and_names_the_belief_gap",
+    "test_a_route_s_own_pytest_command_runs_in_the_sandbox_and_its_report_is_read",
+    "test_a_head_merged_before_a_crash_is_in_and_one_with_no_change_says_so",
+    "test_a_check_that_prints_bytes_is_still_read",
+    "test_worktrees_review_the_named_head_resume_stopped_work_and_bring_in_merged_work",
+)
+
+
+def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
+    if os.name != "nt":
+        return
+    for item in items:
+        if any(name in item.nodeid for name in _NOT_ON_WINDOWS):
+            item.add_marker(pytest.mark.skip(reason="a swarm's program does not run on Windows"))

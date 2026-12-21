@@ -197,7 +197,9 @@ def test_codex_is_not_kept_going(setup) -> None:
 
 def test_the_mcp_server_lists_and_relays() -> None:
     listed = pair_mcp.handle({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
-    assert [t["name"] for t in listed["result"]["tools"]] == ["peers", "send", "thread"]
+    assert [t["name"] for t in listed["result"]["tools"]] == [
+        "peers", "send", "thread",
+        "board_channels", "board_post", "board_read", "doc_read", "doc_edit"]
     calls = []
 
     def relay(tool, args):

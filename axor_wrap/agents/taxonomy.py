@@ -85,8 +85,13 @@ def canonical(agent: str, tool: str, args: dict) -> tuple[str, dict]:
         return "bash", {"command": str(cmd)}
     if low == "apply_patch":
         patch = str(args.get("command") or args.get("input") or args.get("patch") or "")
-        files = _PATCH_FILE.findall(patch)
-        return "write", {"path": _drive(files[0]) if files else "", "content": patch}
+        files = [_drive(f.strip()) for f in _PATCH_FILE.findall(patch)]
+        # every file it touches: a gate that reads one path reads the first,
+        # one that reads them all (protected paths, plan E2) gets them all
+        out = {"path": files[0] if files else "", "content": patch}
+        if len(files) > 1:
+            out["paths"] = "\n".join(files)
+        return "write", out
     if low in ("write", "edit", "multiedit", "notebookedit", "write_file", "notebook_edit"):
         content = args.get("content") or args.get("new_string") or args.get("new_source") or ""
         if not content and isinstance(args.get("edits"), list):
@@ -129,19 +134,62 @@ _FIND_WRITES = frozenset({"-delete", "-exec", "-execdir", "-ok", "-okdir", "-fpr
                           "-fprintf", "-fls"})
 
 
+# sed's own writes: a `w file` / `W file` / `e cmd` command, and the s///w|e flags
+_SED_WRITES = re.compile(r"(^|[;{}\n0-9$/!])\s*[wWe](\s|$)")
+_SED_S_WRITES = re.compile(r"s(.)(?:(?!\1).)*\1(?:(?!\1).)*\1[gpiIm0-9]*[wWe]")
+
+
+def _sed_reads(args: list[str]) -> bool:
+    """Whether a sed's scripts only read: no script file (``-f``: the hook
+    never sees it), and no w / W / e in any script, glued to its flag or not."""
+    for w in args:
+        if w in ("-f", "--file") or w.startswith(("-f", "--file=")) or \
+                (w.startswith("-") and not w.startswith("--") and "f" in w[1:] and
+                 not w.startswith("-e")):
+            return False
+        script = w
+        for flag in ("--expression=", "--expression", "-e"):
+            if w.startswith(flag):
+                script = w[len(flag):]
+                break
+        else:
+            if w.startswith("-"):
+                continue
+        if _SED_WRITES.search(script) or _SED_S_WRITES.search(script):
+            return False
+    return True
+
+
+_QUOTED = re.compile(r"\\.|'[^']*'|\"(?:\\.|[^\"\\])*\"", re.S)
+_TO_NOWHERE = re.compile(r"(?:(?<![\w>&])[12]|&)?>{1,2}\s*/dev/null(?![\w/.-])|(?<![\w>&])2>&1(?!\w)")
+
+
+def _bare(command: str) -> str:
+    """The line, as long as it was, with what it quotes blanked: a ``|``,
+    ``;`` or ``>`` left in it is the shell's own. Where a quote may mean
+    something else (a comment, a here-document, ``$'…'``) it stays as it is."""
+    bare = _QUOTED.sub(lambda m: "x" * len(m[0]) if m[0][0] == "\\" else
+                       m[0][0] + "x" * (len(m[0]) - 2) + m[0][0], command)
+    return command if re.search(r"(?:^|[\s;&|(])#|<<|\$'", bare) else bare
+
+
 def read_only_command(command: str) -> bool:
     """Whether every command in a shell line only reads. Redirections into a
     file, ``sed -i``, ``find -delete``/``-exec`` and any command not known to
     read are refused; anything unparseable is refused."""
     import shlex
 
-    if re.search(r"(^|[^<>&0-9])>{1,2}(?!&)", command.replace("2>&1", "").replace(">/dev/null", "")):
+    bare = _bare(command)
+    for m in reversed(list(_TO_NOWHERE.finditer(bare))):
+        command, bare = (s[:m.start()] + " " + s[m.end():] for s in (command, bare))
+    if ">" in bare or "<(" in bare:
         return False
     if "$(" in command or "`" in command:
         return False
-    for chunk in re.split(r"&&|\|\||;|\||\n", command):
+    at = [0, *(x for m in re.finditer(r"[;|&\n]+", bare) for x in m.span()), len(command)]
+    for start, end in zip(at[::2], at[1::2], strict=True):
         try:
-            words = shlex.split(chunk)
+            words = shlex.split(command[start:end])
         except ValueError:
             return False
         if not words:
@@ -156,6 +204,8 @@ def read_only_command(command: str) -> bool:
             return False
         if head == "sed" and any(w.startswith("-i") or w == "--in-place" for w in words[1:]):
             return False
+        if head == "sed" and not _sed_reads(words[1:]):
+            return False        # a w / W command or flag writes a file; e runs one
         if head == "find" and any(w in _FIND_WRITES for w in words[1:]):
             return False
         if head == "sort" and any(w == "-o" or w.startswith(("-o", "--output")) for w in words[1:]):

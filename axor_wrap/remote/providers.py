@@ -491,9 +491,9 @@ class Accounts:
             self.http, self.machine, self.private = http, machine, private
 
     def policy(self) -> dict | None:
-        """The team's coding policy as this machine takes it: with operator
-        keys, a provider turned back on only from a signed policy
-        (axor_wrap.agents.signed.trusted_policy)."""
+        """The team's coding policy as this machine takes it: with an org root
+        pinned, or operator keys, a provider turned back on only from a signed
+        policy (axor_wrap.agents.signed, .operator_keys)."""
         import time
 
         fetched, policy = self._policy
@@ -504,12 +504,21 @@ class Accounts:
         except Exception:  # noqa: BLE001 - an outage keeps the last answer
             answer = None
         if isinstance(answer, dict):
-            from axor_wrap.agents.signed import operator_keys, trusted_policy
+            from axor_wrap.agents import operator_keys as operators
+            from axor_wrap.agents.signed import (
+                OrgTrust,
+                org_root,
+                policy_namespace,
+                trusted_policy,
+            )
 
-            keys = operator_keys()
+            pinned = org_root()
             policy = answer
-            if keys:
-                policy, self._policy_seq, _ = trusted_policy(keys, answer, self._policy_seq)
+            if pinned:
+                policy, _ = trusted_policy(
+                    OrgTrust(pinned, policy_namespace=policy_namespace()), answer)
+            elif keys := operators.operator_keys():
+                policy, self._policy_seq, _ = operators.trusted_policy(keys, answer, self._policy_seq)
         self._policy = (time.time(), policy)
         return policy
 

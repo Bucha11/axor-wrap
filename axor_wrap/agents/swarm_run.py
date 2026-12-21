@@ -1,0 +1,905 @@
+"""A swarm running on your own machines (plan U1, minimal; M13).
+
+``axor-wrap swarm signer <swarm>`` runs the client's signer on the laptop
+that holds axor Keys: its own key, generated here and certified by the
+operator's key from Keys, and the pump every few seconds.
+
+``axor-wrap swarm host <swarm>`` makes this machine a host: it reports its
+free slots, takes only the orders the swarm's signer signed for it, and runs
+one agent per signed spawn for as long as its lease lasts. A fence or a
+lapsed lease stops the agent. The agent is either the command you give
+(``--agent``), started in a shell, or (``--runtimes``, plan H1–H3) the
+variant's own CLI the spec names, run governed as a one-node tree. Either
+way the slot's labels and its lane's focus are in the environment:
+
+    AXOR_SWARM, AXOR_SLOT, AXOR_LANE, AXOR_VARIANT, AXOR_ATTEMPT, AXOR_FOCUS,
+    and when the spec declares the variant AXOR_RUNTIME, AXOR_PROVIDER,
+    AXOR_MODEL, AXOR_ACCOUNT_CLASS
+
+On a program's task AXOR_FOCUS is the task in words and AXOR_TASK the task
+itself (JSON); what the agent leaves uncommitted in its workstream's paths is
+committed by the host when it ends.
+
+A variant runs only on the seat this machine is signed in with, through the
+official CLI, inside the CLI's own sandbox; API variants wait for the host's
+meter proxy (H3) and are not run here yet.
+
+Both run until interrupted. Where they keep state: ``~/.axor/swarm/<swarm>/``.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import logging
+import os
+import re
+import signal
+import subprocess
+import sys
+import time
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+from axor_wrap.agents.events import OWN_PROGRAM
+from axor_wrap.windows import read_list, write_private
+
+log = logging.getLogger("axor.swarm")
+
+PASS_S = 5.0
+KILL_AFTER_S = 10.0           # a stopped agent's group gets SIGKILL after this
+
+
+# what a host can run itself: the CLIs with a sandbox it can turn on (K1)
+RUNTIMES = ("claude-code", "codex")
+RUN_MAX_S = 3 * 3600.0          # an agent CLI still at one task then hangs: its attempt failed
+_LABEL_ENV = {"runtime": "AXOR_RUNTIME", "provider": "AXOR_PROVIDER", "model": "AXOR_MODEL",
+              "account_class": "AXOR_ACCOUNT_CLASS"}
+
+
+# what running a project's code leaves behind, in a repository that ignores none of it
+_LEAVINGS = ("__pycache__/", "*.py[co]", ".pytest_cache/", ".mypy_cache/", ".ruff_cache/",
+             ".coverage", "node_modules/", ".DS_Store")
+
+
+class CannotRun(Exception):
+    """This host does not run the variant an order names."""
+
+
+def only_one(program: str) -> Any:  # noqa: ANN401
+    """The lock of the one process that runs ``program`` on this machine: an
+    open file to keep, None when another holds it. The system lets it go with
+    the process, however it ends."""
+    fh = open(state_dir(f"program-{program}") / "run.lock", "a+b")  # noqa: SIM115
+    try:
+        if os.name == "nt":
+            import msvcrt
+
+            fh.seek(0)
+            msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        fh.close()
+        return None
+    write_private(state_dir(f"program-{program}") / "run.pid", {"pid": os.getpid()})
+    return fh
+
+
+def end_other(program: str, *, wait_s: float = 30.0) -> bool:
+    """End the process that runs ``program`` here and is no child of this one: a
+    daemon that was killed left it, and nobody could stop it. Its state is kept
+    as it goes, so the next one goes on. Whether there was one."""
+    held = only_one(program)
+    if held is not None:
+        held.close()
+        return False
+    try:
+        pid = int(json.loads((state_dir(f"program-{program}") / "run.pid").read_text())["pid"])
+        log.warning("program %s runs in process %d of an earlier daemon: ended", program, pid)
+        os.kill(pid, signal.SIGTERM)
+        until = time.monotonic() + wait_s
+        while time.monotonic() < until:
+            held = only_one(program)
+            if held is not None:
+                held.close()
+                return True
+            time.sleep(0.2)
+        os.kill(pid, getattr(signal, "SIGKILL", signal.SIGTERM))
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        log.warning("program %s: the process that runs it was not ended: %s", program, exc)
+    return True
+
+
+def state_dir(swarm: str) -> Path:
+    home = Path(os.environ.get("HOME") or Path.home())
+    p = home / ".axor" / "swarm" / swarm
+    p.mkdir(parents=True, exist_ok=True, mode=0o700)
+    return p
+
+
+
+# ── the swarm as a federation peer (F1) ─────────────────────────────────────
+
+def federation_key(swarm: str) -> str:
+    """The swarm's own federation key (its peer identity), made once on this
+    machine and kept beside the signer's (0600). Its public half is what peer
+    swarms declare in their spec's ``peers``."""
+    from axor_core.federation import org as fo
+
+    path = state_dir(swarm) / "federation.json"
+    if path.exists():
+        return str(json.loads(path.read_text(encoding="utf-8"))["sk"])
+    sk, _pub = fo.new_key()
+    write_private(path, {"sk": sk})
+    return sk
+
+
+def swarm_card(swarm: str, documents: dict, *, endpoint: str = "",
+               now: int | None = None) -> dict:
+    """The swarm's signed card: its spec in force as the attested config
+    hash, its entry lanes (those some peer may send tasks into)."""
+    from importlib.metadata import version
+
+    from axor_core.federation import swarm_card as sc
+    from axor_core.kernel import org as ko
+
+    spec = (documents.get("spec") or {}).get("doc", {}).get("body")
+    if not spec:
+        raise ValueError(f"swarm {swarm} has no spec in force: nothing to attest")
+    entry = sorted({lane for p in (spec.get("peers") or {}).values()
+                    for lane in p.get("receive_lanes", [])})
+    return sc.card(swarm, federation_key(swarm), kernel_version=version("axor-core"),
+                   spec_digest=ko.digest(spec), now=int(time.time()) if now is None else now,
+                   entry_points={lane: {"type": "string"} for lane in entry},
+                   endpoint=endpoint)
+
+
+# ── the signer ───────────────────────────────────────────────────────────────
+
+def signer_identity(keys: dict, swarm: str, *, now: int | None = None) -> tuple[str, list]:
+    """This machine's signer key for the swarm and its chain, made once:
+    the key here, its certificate from the operator's key (axor Keys on
+    this same laptop), renewed when less than a week is left."""
+    from axor_core.federation import org as fo
+
+    now = int(time.time()) if now is None else now
+    p = state_dir(swarm) / "signer.json"
+    try:
+        held = json.loads(p.read_text(encoding="utf-8"))
+        if min(c["body"]["not_after"] for c in held["chain"]) - now > 7 * 86_400 and \
+                held["chain"][:2] == [keys["certs"]["admin"], keys["certs"]["operator"]]:
+            return held["sk"], held["chain"]
+    except (OSError, ValueError, KeyError, IndexError):
+        pass
+    sk, pk = fo.new_key()
+    cert = fo.sign(fo.cert_body(
+        keys["org"], f"signer-{swarm}-{now}", f"{swarm}-signer", pk, "service",
+        issuer_id=keys["operator"], issuer_serial=keys["certs"]["operator"]["body"]["serial"],
+        not_before=now - 60,
+        not_after=now + 90 * 86_400, service_kind="signer"), keys["sk"]["operator"])
+    chain = [keys["certs"]["admin"], keys["certs"]["operator"], cert]
+    write_private(p, {"sk": sk, "chain": chain})
+    return sk, chain
+
+
+def make_signer(keys: dict, swarm: str, hosts: dict, *, repo: str,
+                main_sha: Callable[[], str]) -> Any:  # noqa: ANN401
+    from axor_wrap.agents.signed import OrgTrust
+    from axor_wrap.agents.swarm_signer import SwarmSigner
+    from axor_wrap.keys import namespace
+
+    trust = OrgTrust(keys["pinned"])
+    trust.ingest({"root": [keys["genesis"]], "certs": [[keys["certs"]["admin"],
+                                                         keys["certs"]["operator"]]]})
+    sk, chain = signer_identity(keys, swarm)
+    d = state_dir(swarm)
+    signer = SwarmSigner(trust, swarm, namespace(keys, swarm), signer_sk=sk,
+                         signer_chain=chain, repo=repo, hosts=hosts, main_sha=main_sha,
+                         log_path=d / "signer.log", state_path=d / "signer-state.json")
+    held = (signer._ceiling_env or {}).get("doc", {}).get("body", {}).get("seq", 0)
+    if keys.get("ceiling") and keys["ceiling"]["doc"]["body"]["seq"] > held:
+        # the admin's own laptop: its ceiling holds without the plane serving it
+        signer.take_ceiling(keys["ceiling"])
+    return signer
+
+
+def git_main(checkout: Path | None) -> Callable[[], str]:
+    def main_sha() -> str:
+        if checkout is None:
+            return ""
+        out = subprocess.run(["git", "-C", str(checkout), "rev-parse", "refs/heads/main"],
+                             capture_output=True, text=True, check=False)
+        return out.stdout.strip()
+    return main_sha
+
+
+def run_signer(signer: Any, call: Callable, *, once: bool = False) -> None:  # noqa: ANN401
+    from axor_wrap.agents.swarm_pump import pump
+
+    def get(p: str) -> Any:  # noqa: ANN401
+        return call("GET", p, None)
+
+    def post(p: str, body: dict) -> Any:  # noqa: ANN401
+        return call("POST", p, body)
+
+    while True:
+        try:
+            n = pump(signer, get, post)
+            if n:
+                log.info("answered %d orders", n)
+        except Exception as exc:  # noqa: BLE001 - the plane away is not the end
+            log.warning("pass failed: %s", exc)
+        if once:
+            return
+        time.sleep(PASS_S)
+
+
+# ── a host ───────────────────────────────────────────────────────────────────
+
+PROGRAM_COMMANDS = "program-commands-{}.json"       # one per program, by its id
+_NOT_TAKEN = frozenset({"stop", "pause", "drain", "quarantine"})   # no new program work
+_STOPS = frozenset({"stop", "pause", "quarantine"})                 # running work stops
+
+
+def _program_labels(peer: Any) -> dict:  # noqa: ANN401
+    """A program gateway's task names its program, member and workstream (PG8)."""
+    name = str(peer[1].get("peer", "")) if peer is not None else ""
+    if not name.startswith("program-"):
+        return {}
+    try:
+        task = json.loads(peer[1]["text"])
+    except (ValueError, TypeError, KeyError):
+        return {}
+    if not isinstance(task, dict):
+        return {}
+    if task.get("program") != name[len("program-"):]:
+        return {}                        # a program's gateway speaks for its own program only
+    return {k: str(task[k]) for k in ("program", "member", "workstream")
+            if isinstance(task.get(k), str) and task[k]}
+
+
+@dataclass
+class _Agent:
+    attempt: int
+    until: float
+    proc: Any
+    labels: dict = field(default_factory=dict)
+    peer_task: str = ""          # the inbox key of a peer's task it works on (F2)
+    tree: Path | None = None     # its own worktree of the host's checkout
+    env: dict = field(default_factory=dict)          # the slot's own, from its order
+    base_labels: dict = field(default_factory=dict)  # the order's labels, no task's
+    base_sha: str = ""           # where its worktree started
+    task: dict = field(default_factory=dict)         # the program's task it works on
+    result: Path | None = None   # where its run says more than its exit code
+
+
+class SwarmHost:
+    """One pass at a time (:meth:`step`): verify, start, renew, stop, report.
+
+    ``start(env)`` starts an agent and returns a handle with ``poll()`` and
+    ``terminate()`` (a Popen in real use)."""
+
+    def __init__(self, trust: Any, swarm: str, name: str, pool: str, slots: int,  # noqa: ANN401
+                 call: Callable, start: Callable[[dict], Any],
+                 clock: Callable[[], float] = time.time,
+                 cursor_path: Path | None = None, inbox: Any = None,  # noqa: ANN401
+                 workdir: Path | None = None, own_peer: str = "", owner: str = "") -> None:
+        # the operator whose swarm this is, when known; else the first one seen here
+        self.owner, self._owner_ns = owner, ""
+        # the gateway of the program this machine's owner signed and runs alone
+        self.own_peer = own_peer
+        self.trust, self.swarm, self.name, self.pool, self.slots = trust, swarm, name, pool, slots
+        # peers' tasks the gateway here took into this swarm's lanes (F2)
+        self.inbox, self.workdir = inbox, workdir
+        if inbox is not None:
+            inbox.release_taken()     # what a host before this one left half done
+        self.call, self.start, self.clock = call, start, clock
+        self.cursor_path = cursor_path
+        self.cursor = 0
+        self.agents: dict[str, _Agent] = {}
+        self.focus: dict[str, str] = {}
+        self.task_lanes: set[str] = set()
+        self._dying: list[tuple[Any, float]] = []
+        self._fresh = True           # until the plane heard that this host started
+        if cursor_path is not None:
+            try:
+                held = json.loads(cursor_path.read_text())
+                self.cursor = int(held["after"])
+                # agents a host that died left behind: their leases are not
+                # kept by anyone, and the plane will respawn their slots
+                for pgid in held.get("groups", []):
+                    if _ours(int(pgid)):
+                        _killpg(int(pgid), signal.SIGKILL)
+            except (OSError, ValueError, KeyError, TypeError):
+                pass
+        if workdir is not None:
+            self._recover_trees()            # once their agents are gone
+
+    def _recover_trees(self) -> None:
+        """Worktrees a host that was killed left: what their agents committed
+        is kept for the next attempt (refs/axor/...), the trees go."""
+        for tree in sorted(self._trees().glob("*")):
+            head = self._in(tree, "rev-parse", "HEAD").stdout.strip()
+            if head and self._git("rev-list", "-1", head, "--not", "--branches").stdout.strip():
+                self._git("update-ref", f"refs/axor/{self.swarm}/{tree.name}", head)
+            self._git("worktree", "remove", "--force", str(tree))
+        self._git("worktree", "prune")
+
+    def _trees(self) -> Path:
+        # not under ~/.axor: the agent's sandbox may read nothing there
+        return Path(os.environ.get("HOME") or Path.home()) / ".cache" / "axor" / \
+            "worktrees" / self.swarm / self.name       # another host's are its own
+
+    def _verify(self, env: Any) -> dict | None:  # noqa: ANN401
+        """The order's body, when the swarm's signer signed it for this host."""
+        from axor_core.kernel import org as ko
+
+        from axor_wrap.agents.signed import _fo_verify
+
+        try:
+            doc, chain = env["doc"], env["chain"]
+            body = doc["body"]
+        except (TypeError, KeyError):
+            return None
+        now = int(self.clock())
+        root = self.trust.root(now)
+        if isinstance(root, ko.Refusal):
+            log.warning("no org root: %s", root.reason)
+            return None
+        got = ko.chain_valid(root, chain, doc, now, self.trust.state["crl"], _fo_verify)
+        if isinstance(got, ko.Refusal):
+            log.warning("an order does not hold: %s", got.reason)
+            return None
+        if got.role != "service:signer" or body.get("swarm") != self.swarm or \
+                body.get("host") != self.name:
+            log.warning("an order not from this swarm's signer, or not for this host")
+            return None
+        if got.namespace != self._owner_ns:
+            log.warning("an order of %s, who does not own this swarm", got.signer)
+            return None
+        return body
+
+    # ── program work (PG7): the owner's commands, verified by `swarm join` ──
+
+    def _program_commands(self) -> list[dict]:
+        return [c for path in state_dir(self.swarm).glob(PROGRAM_COMMANDS.format("*"))
+                for c in read_list(path) if isinstance(c, dict)]
+
+    def _program_held(self, labels: dict) -> set[str]:
+        """The owner's commands holding this program agent: only program work."""
+        from axor_core.kernel import swarm as sw
+
+        if not labels.get("program"):
+            return set()
+        return {str(c.get("action")) for c in self._program_commands()
+                if c.get("program") == labels["program"] and
+                isinstance(c.get("selector"), dict) and sw.matches(c["selector"], labels)}
+
+    def _stop(self, slot: str, why: str) -> None:
+        a = self.agents.pop(slot, None)
+        if a is not None:
+            log.info("stopping %s (attempt %d): %s", slot, a.attempt, why)
+            if a.proc is not None:
+                self._end(a.proc)
+            try:
+                self._commit(a)                     # the next slot on it goes on from here
+            except (OSError, ValueError, subprocess.SubprocessError) as exc:
+                log.warning("%s's work could not be kept: %s", slot, exc)
+            if a.peer_task and self.inbox is not None:
+                self.inbox.release(a.peer_task)     # another slot may take it
+            self._drop_tree(a)
+
+    # ── each agent works in its own worktree: what it commits is its own ──
+
+    def _git(self, *args: str) -> subprocess.CompletedProcess:
+        return subprocess.run(["git", "-C", str(self.workdir), "-c", "core.hooksPath=/dev/null",
+                               *args], capture_output=True, encoding="utf-8",
+                              errors="surrogateescape", timeout=600, check=False)
+
+    def _tree(self, a: _Agent, slot: str, key: str, task: dict) -> Path | None:
+        """A detached worktree for one task: at the head a review names, at
+        what a slot stopped on this task left, or at the head a next attempt
+        starts from; else its program's integration head, else the checkout's
+        HEAD. An attempt's own head has the others' merged work brought in.
+        None off git, or when a review's head is not here."""
+        if self.workdir is None:
+            return None
+        review, previous = task.get("review"), task.get("previous")
+        named = review.get("head") if isinstance(review, dict) else \
+            previous.get("head") if isinstance(previous, dict) else None
+        program = a.labels.get("program")
+        merged = f"refs/heads/program/{program}" if program else None
+        mark = hashlib.sha256(key.encode()).hexdigest()[:12]
+        left = None if isinstance(review, dict) else self._git(
+            "for-each-ref", "--sort=-committerdate", "--count=1", "--format=%(objectname)",
+            f"refs/axor/{self.swarm}/*.{mark}").stdout.strip()
+        sha = ""
+        for want in (named,) if isinstance(review, dict) else (left, named, merged, "HEAD"):
+            if isinstance(want, str) and want and not want.startswith("-"):
+                sha = self._git("rev-parse", "--verify", "--quiet",
+                                f"{want}^{{commit}}").stdout.strip()
+                if sha:
+                    break
+        name = f"{slot.replace('/', '_')}.{a.attempt}.{mark}"
+        tree = self._trees() / name
+        if tree.exists():
+            self._git("worktree", "remove", "--force", str(tree))
+        if not sha or self._git("worktree", "add", "--force", "--detach", str(tree),
+                                sha).returncode:
+            return None
+        a.base_sha = sha
+        if merged and sha in (left, named) and not isinstance(review, dict) and \
+                self._git("rev-parse", "--verify", "--quiet", merged).returncode == 0 and \
+                self._in(tree, "merge", "--no-edit", "-q", merged).returncode:
+            self._in(tree, "merge", "--abort")
+            self._in(tree, "checkout", "-q", "--detach", merged)
+            a.task["previous"] = {**(previous if isinstance(previous, dict) else {}),
+                                  "head": sha, "conflicts": True}
+        return tree
+
+    def _in(self, tree: Path, *args: str, **kw: Any) -> subprocess.CompletedProcess:  # noqa: ANN401
+        """git in an agent's worktree, as its owner: no hook fires."""
+        who = [] if self._ident(tree) else \
+            ["-c", "user.name=axor swarm", "-c", "user.email=swarm@axor.invalid"]
+        return subprocess.run(["git", "-C", str(tree), "-c", "core.hooksPath=/dev/null",
+                               "-c", "commit.gpgsign=false", *who, *args], capture_output=True,
+                              encoding="utf-8", errors="surrogateescape",      # any file name
+                              timeout=600, check=False, **kw)
+
+    @staticmethod
+    def _ident(tree: Path) -> bool:
+        return subprocess.run(["git", "-C", str(tree), "var", "GIT_AUTHOR_IDENT"],
+                              capture_output=True, check=False).returncode == 0
+
+    def _commit(self, a: _Agent) -> None:
+        """What the agent left uncommitted in its workstream's paths becomes a
+        commit: its CLI's sandbox may keep it from the repository's ``.git``.
+        Files outside those paths (a tool's leavings) are left out, but for
+        one its commits already changed: taking that back counts."""
+        from axor_core.kernel.program_gate import matches
+
+        paths = a.task.get("paths")
+        if a.tree is None or not isinstance(paths, list):
+            return
+
+        def git(*args: str, **kw: Any) -> subprocess.CompletedProcess:  # noqa: ANN401
+            return self._in(a.tree, *args, **kw)
+
+        git("reset", "-q")                   # only what is chosen here goes in
+        since = git("merge-base", f"refs/heads/program/{a.task.get('program')}",
+                    "HEAD").stdout.strip() or a.base_sha
+        touched = set(git("diff", "--no-renames", "--name-only", "-z", since,
+                          "HEAD").stdout.split("\0")) if since else set()
+        listed = git("ls-files", "-z", "-m", "-o", "-d", "--exclude-standard",
+                     *(f"--exclude={x}" for x in _LEAVINGS)).stdout
+        mine = sorted({f for f in listed.split("\0")
+                       if f and (f in touched or matches(f, [str(p) for p in paths]))})
+        if mine:
+            git("--literal-pathspecs", "add", "-A", "--pathspec-from-file=-",
+                "--pathspec-file-nul", input="\0".join(mine))
+        if git("diff", "--cached", "--quiet").returncode == 0:
+            return
+        title = " ".join(str(a.task.get("feature") or "").split())[:60]
+        done = git("commit", "-q", "-m", f"{a.task.get('workstream')}: {title}")
+        if done.returncode:
+            log.warning("its work could not be committed: %s", done.stderr.strip()[:300])
+
+    def _finished(self, a: _Agent, code: int | None) -> dict:
+        """What the run comes to: its commit, its exit code, and what it said."""
+        from axor_wrap.agents.swarm_gateway import checkout_result
+
+        self._commit(a)
+        said: Any = None
+        if a.result is not None:
+            try:
+                said = json.loads(a.result.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                # its words are lost: a review that says nothing approves nothing
+                said = {"verdict": "", "why": "what its run said could not be read"} \
+                    if isinstance(a.task.get("review"), dict) else None
+        said = {k: v for k, v in said.items() if k != "asks"} if isinstance(said, dict) else {}
+        return {**said,
+                **checkout_result(a.tree or self.workdir or Path.cwd(), code)}
+
+    def _drop_tree(self, a: _Agent) -> None:
+        """Its commit stays reachable (refs/axor/...), its worktree goes."""
+        if a.tree is None:
+            return
+        head = subprocess.run(["git", "-C", str(a.tree), "rev-parse", "HEAD"],
+                              capture_output=True, text=True, check=False).stdout.strip()
+        if head and head != a.base_sha:      # it committed: kept, else nothing to keep
+            self._git("update-ref", f"refs/axor/{self.swarm}/{a.tree.name}", head)
+        self._git("worktree", "remove", "--force", str(a.tree))
+        a.tree = None
+
+    def _end(self, proc: Any) -> None:  # noqa: ANN401
+        """The whole group, whatever its leader did: SIGTERM now, SIGKILL soon."""
+        proc.terminate()
+        self._dying.append((proc, self.clock() + KILL_AFTER_S))
+
+    def reap(self) -> None:
+        now = self.clock()
+        for proc, at in list(self._dying):
+            if now >= at:
+                proc.kill()
+                self._dying.remove((proc, at))
+
+    def _save(self) -> None:
+        if self.cursor_path is not None:
+            groups = [a.proc.pid for a in self.agents.values()
+                      if a.proc is not None and getattr(a.proc, "pid", None)]
+            write_private(self.cursor_path, {"after": self.cursor, "groups": groups})
+
+    def _documents(self) -> None:
+        docs = self.call("GET", f"/v1/swarms/{self.swarm}/documents", None)
+        if isinstance(docs.get("org"), dict):
+            try:
+                self.trust.ingest(docs["org"])
+            except Exception:  # noqa: BLE001 - the plane's input never stops a pass
+                log.exception("the org's word from the plane could not be taken")
+        # one that does not hold ends the pass: no order runs on words nobody signed
+        body = self.trust.spec(self.swarm, docs, owner=self.owner, now=int(self.clock()))
+        self._owner_ns = "/".join(body["namespace"].split("/")[:2])
+        self.focus = {k: str(v.get("focus", "")) for k, v in body["lanes"].items()}
+        # lanes a peer (a program's gateway) gives tasks to: an agent per task
+        self.task_lanes = {str(lane) for p in (body.get("peers") or {}).values()
+                           for lane in (p.get("receive_lanes") or [])}
+
+    def step(self) -> None:
+        base = f"/v1/swarms/{self.swarm}"
+        self._documents()
+        got = self.call("GET", f"{base}/hosts/{self.name}/orders?after={self.cursor}", None)
+        for item in got.get("orders") or []:
+            self.cursor = max(self.cursor, int(item.get("pub", 0)))
+            if item.get("kind") == "fence":
+                f = item.get("fence") or {}
+                a = self.agents.get(str(f.get("slot")))
+                if a is not None and a.attempt == f.get("attempt"):
+                    self._stop(str(f.get("slot")), "fenced")
+                continue
+            body = self._verify(item.get("signed"))
+            if body is None:
+                continue
+            slot, attempt = str(body.get("slot")), body.get("attempt")
+            if body["kind"] == "spawn_order":
+                held = self.agents.get(slot)
+                if held is not None and held.attempt >= attempt:
+                    continue
+                if held is not None:
+                    self._stop(slot, "a newer attempt")
+                if len(self.agents) >= self.slots:
+                    log.warning("no free slot for %s", slot)
+                    continue
+                labels = body.get("labels") or {}
+                env = {"AXOR_SWARM": self.swarm, "AXOR_SLOT": slot,
+                       "AXOR_LANE": str(body.get("lane")), "AXOR_VARIANT": str(body.get("variant")),
+                       "AXOR_ATTEMPT": str(attempt),
+                       **{v: str(labels[k]) for k, v in _LABEL_ENV.items() if labels.get(k)}}
+                egress = body.get("egress")
+                if isinstance(egress, list) and egress:
+                    env["AXOR_EGRESS"] = ",".join(str(h) for h in egress)
+                try:
+                    until = float(body["not_after"])
+                except (KeyError, TypeError, ValueError):
+                    continue
+                self.agents[slot] = _Agent(attempt, until, None, dict(labels), env=env,
+                                           base_labels=dict(labels))
+                self._run(slot, self.agents[slot])
+            elif body["kind"] == "lease_order":
+                a = self.agents.get(slot)
+                if a is not None and a.attempt == attempt:
+                    a.until = max(a.until, float(body.get("until", 0)))
+        now = self.clock()
+        off = self.inbox.cancelled() if self.inbox is not None and any(
+            a.peer_task for a in self.agents.values()) else set()
+        for slot, a in list(self.agents.items()):
+            if a.peer_task in off:
+                self._stop(slot, "its task was given to another")
+                continue
+            try:
+                self._pass(slot, a, now)
+            except Exception as exc:  # noqa: BLE001 - one slot never holds the others
+                log.exception("%s", slot)
+                if a.peer_task and self.inbox is not None and a.proc is not None \
+                        and a.proc.poll() is not None:
+                    # its run ended and cannot be taken in: said, not tried for ever
+                    self.inbox.finish(a.peer_task, {"claim": "fail", "digest": "",
+                                                    "why": f"its work could not be taken in: {exc}"})
+                    a.peer_task = ""
+                    self._stop(slot, "its work could not be taken in")
+        self.reap()
+        self._save()
+        self.call("POST", f"{base}/hosts/{self.name}/report", {
+            "pool": self.pool, "free": max(0, self.slots - len(self.agents)), "gate": False,
+            **({"fresh": True} if self._fresh else {}),
+            "slots": {s: {"attempt": a.attempt} for s, a in self.agents.items()}})
+        self._fresh = False
+
+    def _pass(self, slot: str, a: _Agent, now: float) -> None:
+        if a.proc is None:                          # a warm slot, waiting for work
+            if now > a.until:
+                self._stop(slot, "its lease lapsed")
+            else:
+                self._run(slot, a)
+            return
+        held = self._program_held(a.labels) & _STOPS
+        if a.proc.poll() is None and held:
+            self._stop(slot, f"the program's owner: {', '.join(sorted(held))}")
+        elif a.proc.poll() is None and now > a.until:
+            self._stop(slot, "its lease lapsed")
+        elif a.proc.poll() is not None:
+            code = a.proc.poll()
+            log.info("%s exited (%s)", slot, code)
+            self._end(a.proc)              # what it started goes with it
+            if a.peer_task and self.inbox is not None:
+                self.inbox.finish(a.peer_task, self._finished(a, code))
+                if a.result is not None:       # read again until it is kept
+                    a.result.unlink(missing_ok=True)
+            self._drop_tree(a)
+            if a.env.get("AXOR_LANE") not in self.task_lanes:
+                self.agents.pop(slot)      # its focus run is over: the plane respawns it
+                return
+            # a task lane: the slot stays, under the attempt signed for it, and
+            # its next agent takes the next task at once
+            a.proc, a.peer_task, a.labels = None, "", dict(a.base_labels)
+            if now <= a.until:
+                self._run(slot, a)
+
+    def _run(self, slot: str, a: _Agent) -> None:
+        """Start the slot's agent on the next task its lane holds, in a
+        worktree of its own (off git: in the checkout). With none, a task lane
+        (a peer gives it tasks) waits, running nothing; any other lane runs on
+        its focus, in the host's checkout."""
+        from axor_wrap.agents.brief import brief, task_of
+
+        env = dict(a.env)
+        a.task, a.result = {}, None
+        lane = env["AXOR_LANE"]
+        peer, skipped = None, frozenset()
+        while self.inbox is not None:
+            peer = self.inbox.take(lane, slot, skipped)
+            held = self._program_held({**a.base_labels, **_program_labels(peer)}) & _NOT_TAKEN
+            if peer is None or not held:
+                break
+            # the program's owner holds this work: it waits, the next is taken
+            log.info("program work %s held (%s)", peer[0], ", ".join(sorted(held)))
+            self.inbox.release(peer[0])
+            skipped, peer = skipped | {peer[0]}, None
+        if lane in self.task_lanes and peer is None:
+            return
+        a.labels = {**a.base_labels, **_program_labels(peer)}
+        env["AXOR_FOCUS"] = self.focus.get(lane, "")
+        try:
+            if peer is not None:
+                # a peer's task: its text is the focus, and it is from outside —
+                # but for the owner's own program (events.OWN_PROGRAM), unless it
+                # carries words of a run that read outside text
+                a.task = task_of(peer[1]["text"])
+                own = peer[1]["peer"] == self.own_peer and a.task and not any(
+                    isinstance(a.task.get(k), dict) and a.task[k].get("outside")
+                    for k in ("previous", "review"))
+                env.update({"AXOR_FOCUS": peer[1]["text"],
+                            "AXOR_TASK_FROM": (OWN_PROGRAM if own else "peer:")
+                            + peer[1]["peer"]})
+                if a.task:
+                    # beside the swarm's state, out of the agent's own reach
+                    a.result = state_dir(self.swarm) / "results" / (
+                        hashlib.sha256(f"{slot} {peer[0]}".encode()).hexdigest()[:24] + ".json")
+                    a.result.parent.mkdir(exist_ok=True, mode=0o700)
+                    # what it is asked after the work is kept there too, not in its task
+                    write_private(a.result, {"asks": a.task.pop("asks", [])})
+                    env.update({"AXOR_TASK": json.dumps(a.task, sort_keys=True),
+                                "AXOR_RESULT": str(a.result)})
+                a.tree = self._tree(a, slot, peer[0], a.task)
+                review = isinstance(a.task.get("review"), dict)
+                if a.tree is None and (review or (self.workdir is not None and not self._git(
+                        "rev-parse", "--git-dir").returncode)):
+                    # never in the owner's own checkout
+                    self.inbox.finish(peer[0], {"claim": "fail", "digest": "",
+                                                **({"verdict": ""} if review else {"unavailable": True}),
+                                                "why": "the head to review is not in this "
+                                                       "machine's checkout" if review else
+                                                "no worktree could be made for it here"})
+                    a.labels = dict(a.base_labels)
+                    return
+                if a.task:
+                    env["AXOR_FOCUS"] = brief(a.task, self.focus.get(lane, ""),
+                                              env.get("AXOR_RUNTIME", ""))
+                if a.tree is not None:
+                    env["AXOR_WORKTREE"] = str(a.tree)
+            a.proc = self.start(env)
+        except CannotRun as exc:
+            log.warning("not starting %s: %s", slot, exc)
+            if peer is not None:
+                self.inbox.release(peer[0])
+            self._drop_tree(a)
+            self.agents.pop(slot, None)
+            return
+        except BaseException:
+            if peer is not None:
+                self.inbox.release(peer[0])
+            self._drop_tree(a)
+            self.agents.pop(slot, None)
+            raise
+        a.peer_task = peer[0] if peer is not None else ""
+        self._save()
+        log.info("started %s (attempt %s)%s", slot, a.attempt,
+                 f" on {peer[0]}" if peer is not None else "")
+
+    def stop_all(self) -> None:
+        for slot in list(self.agents):
+            self._stop(slot, "the host is stopping")
+        for proc, _at in self._dying:
+            proc.kill()
+        self._dying.clear()
+        self._save()
+
+
+def _killpg(pgid: int, sig: int) -> None:
+    try:
+        os.killpg(pgid, sig)
+    except OSError:
+        pass
+
+
+def _ours(pgid: int) -> bool:
+    """Still an agent this host started, not a process that reused its id
+    since (a reboot): its environment names a swarm slot."""
+    try:
+        return b"AXOR_SLOT=" in Path(f"/proc/{pgid}/environ").read_bytes()
+    except OSError:
+        return False
+
+
+class _Group:
+    """An agent's shell and everything it started: stopped together."""
+
+    def __init__(self, proc: subprocess.Popen) -> None:
+        self.proc = proc
+        self.pid = proc.pid           # its own session: the group's id
+
+    def poll(self) -> int | None:
+        return self.proc.poll()
+
+    def terminate(self) -> None:
+        _killpg(self.pid, signal.SIGTERM)
+
+    def kill(self) -> None:
+        _killpg(self.pid, signal.SIGKILL)
+        self.proc.poll()
+
+
+def shell_agent(command: str, workdir: Path) -> Callable[[dict], Any]:
+    def start(env: dict) -> Any:  # noqa: ANN401
+        return _Group(subprocess.Popen(command, shell=True,
+                                       cwd=env.get("AXOR_WORKTREE") or workdir,  # noqa: S602 - the operator's own command
+                                       env={**os.environ, **env}, start_new_session=True))
+    return start
+
+
+def variant_agent(runtimes: tuple[str, ...], workdir: Path) -> Callable[[dict], Any]:
+    """Run the variant the order names: its CLI, on this machine's own
+    sign-in, governed by the axor hooks and inside the CLI's sandbox."""
+    def start(env: dict) -> Any:  # noqa: ANN401
+        runtime = env.get("AXOR_RUNTIME", "")
+        if not runtime:
+            raise CannotRun("the spec names no runtime for this variant; give the host --agent")
+        if env.get("AXOR_ACCOUNT_CLASS") == "api":
+            raise CannotRun("API variants need the host's meter proxy, not here yet")
+        if runtime not in runtimes:
+            raise CannotRun(f"{runtime} is not signed in on this host (--runtimes)")
+        # -P keeps the workdir's own packages off the path; this package's
+        # parent goes on it, as for the sidecar (client._start_sidecar)
+        package_parent = str(Path(__file__).resolve().parents[2])
+        path = os.pathsep.join(p for p in (package_parent, os.environ.get("PYTHONPATH", "")) if p)
+        return _Group(subprocess.Popen(
+            [sys.executable, "-P", "-m", "axor_wrap.agents.swarm_run", "agent"],
+            cwd=env.get("AXOR_WORKTREE") or workdir,
+            env={**os.environ, **env, "AXOR_SANDBOX": "1", "PYTHONPATH": path},
+            start_new_session=True))
+    return start
+
+
+def _agent_main(workdir: str) -> int:
+    """One slot's agent: its variant's CLI as a one-node tree, so the
+    workspace sidecar and the hooks govern it as any tree node."""
+    import asyncio
+
+    from axor_wrap.agents import client
+    from axor_wrap.agents.brief import task_of, verdict_of
+    from axor_wrap.agents.runners import UNAVAILABLE_WORDS
+    from axor_wrap.agents.tree import NodeSpec, TreeSpec, run_tree
+
+    task, result = task_of(os.environ.pop("AXOR_TASK", "")), os.environ.pop("AXOR_RESULT", "")
+    review = isinstance(task.get("review"), dict)
+    asks = json.loads(Path(result).read_text(encoding="utf-8"))["asks"] if result else []
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))   # a fence: clean up, then go
+    runtime = os.environ["AXOR_RUNTIME"]
+    if runtime not in RUNTIMES:
+        return 2
+    spec = TreeSpec(task=os.environ.get("AXOR_FOCUS") or "Work on the lane's focus.",
+                    # a node's name is a plain identifier: build/c/0 is build_c_0
+                    nodes=[NodeSpec(name=re.sub(r"[^A-Za-z0-9_]", "_", os.environ.get(
+                                        "AXOR_SLOT", "agent")), agent=runtime,
+                                    model=os.environ.get("AXOR_MODEL", ""),
+                                    access="read" if review else "write",
+                                    timeout=RUN_MAX_S)])
+    reports: list[dict] = []
+
+    def report(node_id: str) -> dict:
+        reports.append(client.node_report(client.workspace_root(workdir), node_id))
+        return reports[-1]
+
+    run = asyncio.run(run_tree(spec, workdir, report=report))
+    print(json.dumps(run.report, ensure_ascii=False))
+    runs = [r for node in run.report["nodes"].values() for r in node]
+    done = bool(runs) and all(r.get("status") == "ok" for r in runs)
+    if result:
+        answer = "\n".join(str(r.get("output") or "") for r in runs)
+        # a review's words go to the author whole, as far as they fit
+        why = (answer.strip()[:4000] if review else answer.strip()[-1500:]) if done else \
+            "; ".join(str(r["reason"]) for r in runs if r.get("reason"))[:500]
+        said: dict = {"why": why or "its run failed",
+                      # its words may be a page's: nobody's own task carries them
+                      "outside": not reports or any(
+                          not r.get("known") or r.get("outside") is not False for r in reports)}
+        if not done and any(w in why for w in UNAVAILABLE_WORDS.values()):
+            said["unavailable"] = True       # no work of its own to judge: later again
+        if review:
+            said["verdict"] = verdict_of(answer) if done else ""
+        elif done:
+            said["probe"] = _probe(workdir, asks)
+        write_private(Path(result), said)
+    return 0 if done else 1
+
+
+def _probe(workdir: str, asks: list[str]) -> dict:
+    """The expectation probe (plan C3): {} when its session could not be asked."""
+    from axor_wrap.agents.brief import probe, probe_answer
+    from axor_wrap.agents.runners import CliAgent, ask_again_argv, parse_output
+    from axor_wrap.windows import cli_argv
+
+    agent, session = CliAgent.last_session
+    if not session:
+        return {}
+    try:
+        got = subprocess.run(cli_argv(ask_again_argv(agent, session,
+                                                     os.environ.get("AXOR_MODEL", ""),
+                                                     probe(asks))),
+                             cwd=workdir, capture_output=True, text=True, timeout=300,
+                             stdin=subprocess.DEVNULL, check=False)
+    except (OSError, subprocess.SubprocessError):
+        return {}
+    return probe_answer(parse_output(agent, got.stdout)[0], asks) if got.returncode == 0 else {}
+
+
+def run_host(host: SwarmHost) -> None:
+    def bye(*_: Any) -> None:  # noqa: ANN401
+        raise KeyboardInterrupt
+
+    signal.signal(signal.SIGTERM, bye)
+    signal.signal(signal.SIGHUP, bye)            # a closed terminal stops its agents too
+    try:
+        while True:
+            try:
+                host.step()
+            except KeyboardInterrupt:
+                raise
+            except Exception as exc:  # noqa: BLE001 - the plane away is not the end
+                log.warning("pass failed: %s", exc)
+                now = host.clock()
+                for slot, a in list(host.agents.items()):
+                    if now > a.until:
+                        host._stop(slot, "its lease lapsed")
+                host.reap()
+            time.sleep(PASS_S)
+    except KeyboardInterrupt:
+        host.stop_all()
+
+
+if __name__ == "__main__" and sys.argv[1:] == ["agent"]:
+    raise SystemExit(_agent_main(os.getcwd()))

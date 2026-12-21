@@ -95,6 +95,16 @@ def test_a_jobs_scratch_repository_in_the_temporary_folder_is_never_served(
     assert json.loads(daemon.repos_path().read_text()) == {"repos": [str(api)]}
 
 
+def test_a_swarm_agents_worktree_is_never_served(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    api = _git_repo(tmp_path / "api")
+    connection.save("https://plane.test", "k", repo=str(api))
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    tree = tmp_path / "home" / ".cache" / "axor" / "worktrees" / "big" / "build_c_0.1.abc"
+    tree.mkdir(parents=True)
+    (tree / ".git").write_text(f"gitdir: {api}/.git/worktrees/build_c_0\n")
+    assert daemon.known_repos(sessions=lambda: [{"cwd": str(tree)}], toplevel=str) == [api]
+
+
 def test_a_session_inside_a_known_repository_costs_no_git(tmp_path: Path) -> None:
     api = _git_repo(tmp_path / "api")
     connection.save("https://plane.test", "k", repo=str(api))
@@ -234,3 +244,22 @@ def test_each_line_of_the_daemons_log_says_when() -> None:
                               "2026-12-08 16:56:30 Traceback (most recent call last):\n"
                               "2026-12-08 16:56:30   File x\n")
     log.flush()
+
+
+def test_a_term_ends_the_daemon_through_its_finally(tmp_path: Path) -> None:
+    """kill (TERM) runs the daemon's finally, as Ctrl+C does: its programs end with it."""
+    import signal
+    import sys
+
+    done = tmp_path / "done"
+    code = ("import time\nfrom axor_wrap import daemon\ndaemon._stop_on_term()\n"
+            f"try:\n    print('up', flush=True)\n    time.sleep(30)\nexcept KeyboardInterrupt:\n    pass\n"
+            f"finally:\n    open({str(done)!r}, 'w').close()\n")
+    proc = subprocess.Popen([sys.executable, "-c", code], stdout=subprocess.PIPE)
+    try:
+        assert proc.stdout.readline() == b"up\n"
+        proc.send_signal(signal.SIGTERM)
+        assert proc.wait(10) == 0 and done.exists()
+    finally:
+        proc.kill()
+        proc.wait()

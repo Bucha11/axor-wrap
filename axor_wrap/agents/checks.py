@@ -54,9 +54,12 @@ def _last(pattern: re.Pattern[str], text: str) -> str:
     return found[-1][:160] if found else ""
 
 
-def check_of(command: str, output: str, *, failed: bool, interrupted: bool = False) -> dict | None:
+def check_of(command: str, output: str, *, failed: bool, interrupted: bool = False,
+             at_sha: str = "") -> dict | None:
     """The check this command ran and what it found, or None when it is not a
-    check. ``failed``: the agent's runtime reported the call as failed."""
+    check. ``failed``: the agent's runtime reported the call as failed.
+    ``at_sha``: the commit the working tree was at, when known — a result is
+    about a commit, not about whatever the tree holds later."""
     kind = check_kind(command)
     if kind is None:
         return None
@@ -72,4 +75,7 @@ def check_of(command: str, output: str, *, failed: bool, interrupted: bool = Fal
     else:  # the runtime said it failed: its own words, e.g. "Exit code 1"
         code = re.search(r"Exit code \d+", output)
         summary = code.group(0) if code else "failed"
-    return {"kind": kind, "passed": passed, "summary": summary, "command": command[:200]}
+    out = {"kind": kind, "passed": passed, "summary": summary, "command": command[:200]}
+    if at_sha:
+        out["at_sha"] = at_sha
+    return out

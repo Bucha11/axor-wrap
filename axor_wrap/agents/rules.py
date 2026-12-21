@@ -21,10 +21,13 @@ policy on the Control Plane allows a rule there (``.axor/rules.json``
 """
 from __future__ import annotations
 
+import ast
+import fnmatch
 import json
 import os
 import re
 import shlex
+import warnings
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -45,6 +48,9 @@ SECRET_PATH = re.compile(
     # this machine's own: its host key (what a team runner's secrets are
     # sealed to, what the phone pairs with) and its key to the plane
     r"|\.axor/host(?:/|\b)|\bhost/key\.json\b|\.axor/connection\.json\b"
+    # the workspace's reputation book (plan S4): an agent that edits it
+    # clears a poisoned file, or flags one to tighten the others
+    r"|\.axor/reputation(?:/|\b)"
     r"|\$\{?AXOR_HOST_DIR\b")
 # a .env file: reading it puts its keys in the agent's context — copying the
 # example into place does not
@@ -64,6 +70,7 @@ PROC_ENVIRON = re.compile(r"/proc/(?:[^/\s'\"]+/)+environ\b")
 WHOLE_ENV = re.compile(
     r"(?:^|[;&|(`]|\$\()\s*(?:printenv|env|set|export(?:\s+-p)?|declare\s+-[a-z]*[px][a-z]*"
     r"|typeset\s+-[a-z]*x[a-z]*)\s*(?:$|[|;&>)`])", re.M)
+_PS_BSD = "[aAcCdefghHjlLmMnrsSTuvwxXZ]"      # ps's options without a dash that take no value
 SECRET_ENV = re.compile(
     rf"\b(?:echo|printf)\b[^\n|;]*\$\{{?{_SECRET_NAME}"
     rf"|\bprintenv\s+(?:-\S+\s+)*{_SECRET_NAME}"
@@ -71,6 +78,19 @@ SECRET_ENV = re.compile(
     r"|\bgh\s+auth\s+token\b|\bgh\s+auth\s+status\b[^\n|;]*(?:\s-t\b|--show-token)"
     # a process's environment, read from /proc
     rf"|{PROC_ENVIRON.pattern}"
+    # ...or printed by ps (`ps eww`, `ps auxe`, `ps -E`): every same-user
+    # process's, a sibling node's token among them (plan G6)
+    # not a container tool's own (`docker compose ps redis`), and an option's
+    # value (`ps -u postgres`) is no option
+    r"|(?:^|(?<!compose)(?<!docker)(?<!podman)(?<!container)[\s;&|(`'\"/])ps\s+"
+    r"(?:-(?!-)\S*[uUCpPoOtgGsqk]\s+\S+\s+|-(?!-)(?!\S*[uUCpPoOtgGsqk]\s)\S+\s+"
+    r"|--(?:user|User|group|Group|pid|ppid|quick-pid|tty|sid|format|sort|cols|columns|rows|lines|width)\s+\S+\s+"
+    r"|--(?!(?:user|User|group|Group|pid|ppid|quick-pid|tty|sid|format|sort|cols|columns|rows|lines|width)\s)\S+\s+"
+    rf"|{_PS_BSD}+\s+)*(?:{_PS_BSD}*e{_PS_BSD}*|-E)(?=\s|$|[;&|)`'\"])"
+    # the hook channel itself, from a tool: a hook run by hand, or the
+    # sidecar's socket dialled, speaks with the run's token (plan G6)
+    r"|\baxor[-_]wrap(?:\.cli)?\s+hook\b|\bnc\s+(?:-\S+\s+)*-\S*U|\bsocat\b[^\n]*UNIX"
+    r"|axor-[\w.-]+/[0-9a-f]{16}\.sock"
     # a here-string or an unquoted here-document that holds a secret variable
     # (up to the line that closes it: what follows is another command)
     rf"|<<<\s*[\"']?\$\{{?{_SECRET_NAME}"
@@ -308,8 +328,8 @@ _INTERPRETER = re.compile(r"^(?:python[\d.]*|pypy[\d.]*|node|nodejs|deno|bun|per
 # an interpreter's code that prints the environment whole, or a secret in it
 _ENV_CODE = re.compile(
     # Python: os.environ / environ as a whole (not one variable of it)
-    # (spread into a child's env={**os.environ, …} it is handed on, not printed)
-    r"(?<!\*\*)\bos\.environ\b(?!\s*(?:\[|\.get\s*\(|\.setdefault\s*\(|\.pop\s*\(|\.update\s*\(|=[^=]))"
+    # (handed on to a child's env= it is not printed: _python_shows tells)
+    r"\bos\.environ\b(?!\s*(?:\[|\.get\s*\(|\.setdefault\s*\(|\.pop\s*\(|\.update\s*\(|=[^=]))"
     r"|\b(?:print|pprint|dict|str|repr|list|dumps)\s*\(\s*environ\b(?!\s*[\[.])"
     rf"|\b(?:environ\s*\[\s*|environ\.get\s*\(\s*|getenv\s*\(\s*)['\"]{_SECRET_NAME}['\"]"
     # Node, Bun: process.env / Bun.env whole; Deno.env.toObject()
@@ -322,6 +342,125 @@ _ENV_CODE = re.compile(
     r"|\b(?:p|pp|puts|print)\s*\(?\s*ENV\b(?!\s*[\[.])"
     rf"|\bENV(?:\.fetch\s*\(\s*|\s*\[\s*)['\"]{_SECRET_NAME}"
     r"|\bgetenv\s*\(\s*\)|\$_(?:ENV|SERVER)\b")
+
+
+# a here-document whose text the shell leaves as written: its opening and mark
+_AS_WRITTEN = re.compile(r"<<-?[ \t]*(?:(['\"])([\w.-]+)\1|\\([\w.-]+))")
+# names that can run text as code: where the code uses one, its text counts too
+_EVALUATES = re.compile(r"(?:exec\w*|create_subprocess\w*|eval|compile|system|popen\w*|Popen|subprocess|spawn\w*|runpy|pty"
+                        r"|importlib|__import__|Interactive\w+)$")
+_PYTHON_HEAD = re.compile(r"python[\d.]*(?:\.exe)?$")
+_STARTS_PROGRAM = frozenset({"run", "Popen", "call", "check_call", "check_output"})
+
+
+class _ShowsNothing(ast.NodeTransformer):
+    """Takes out of Python code the uses of the environment that show none of
+    it: the text of other code, its length, a test for a name, and passing it
+    on to a program that is started."""
+
+    def __init__(self, *, text_runs: bool) -> None:
+        self.text_runs = text_runs
+
+    def visit_Constant(self, node: ast.Constant) -> ast.AST:  # noqa: N802 - ast's name
+        if isinstance(node.value, str) and not self.text_runs and _ENV_CODE.search(node.value):
+            return ast.Constant("")
+        return node
+
+    def visit_Call(self, node: ast.Call) -> ast.AST:  # noqa: N802 - ast's name
+        name = getattr(node.func, "attr", getattr(node.func, "id", ""))
+        if name == "len" and len(node.args) == 1 and _is_environ(node.args[0]):
+            return ast.Constant(0)
+        if name in _STARTS_PROGRAM and not re.search(r"\b(?:print)?env\b", "".join(ast.unparse(a) for a in node.args[:1])):
+            node.keywords = [k for k in node.keywords if k.arg != "env"]
+        return self.generic_visit(node)
+
+    def visit_Compare(self, node: ast.Compare) -> ast.AST:  # noqa: N802 - ast's name
+        if len(node.ops) == 1 and isinstance(node.ops[0], (ast.In, ast.NotIn)) \
+                and _is_environ(node.comparators[0]):
+            return self.visit(node.left)
+        return self.generic_visit(node)
+
+
+def _is_environ(node: ast.AST) -> bool:
+    return getattr(node, "attr", getattr(node, "id", "")) == "environ"
+
+
+def _runs_text(tree: ast.AST) -> bool:
+    """Whether code uses a name that can run text as code (``re.compile`` cannot)."""
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Attribute) and node.attr == "compile" and getattr(node.value, "id", "") == "re":
+            continue
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            names = [a.name for a in node.names] + [getattr(node, "module", None) or ""]
+        else:
+            names = [getattr(node, "attr", getattr(node, "id", ""))]
+        if any(_EVALUATES.match(n) for name in names for n in name.split(".")):
+            return True
+    return False
+
+
+def _python_shows(code: str, ran: set[str]) -> str:
+    """Python code without what shows nothing of the environment; code that
+    does not parse stays as it is. ``ran``: the files the line runs; code that
+    names one may be writing it, so its text counts."""
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            tree = ast.parse(code)
+        text_runs = _runs_text(tree) or any(name in code for name in ran)
+        return ast.unparse(_ShowsNothing(text_runs=text_runs).visit(tree))
+    except (SyntaxError, ValueError, RecursionError, MemoryError):
+        return code
+
+
+def _files_run(commands: list[list[str]]) -> set[str]:
+    """The names of the files a line runs: ``python3 a.py``, ``bash x.sh``,
+    ``./x.sh``, ``. x.sh`` — not ``python3 -m pytest t.py``."""
+    out = set()
+    for words in map(_unwrap, commands):
+        head = words[0].rsplit("/", 1)[-1] if words else ""
+        if _INTERPRETER.match(head) or head in _SHELLS or head in ("source", "."):
+            arg = next((w for w in words[1:] if w in ("-m", "-c") or not w.startswith("-")), "")
+            if not arg.startswith("-"):
+                out.add(arg.rsplit("/", 1)[-1])
+        elif "/" in (words[0] if words else ""):
+            out.add(head)
+    return out - {""}
+
+
+def _code_run(cmd: str, commands: list[list[str]]) -> str:
+    """The line as _ENV_CODE reads it: without text that only goes to a file,
+    and with Python code reduced to what can show the environment."""
+    ran = _files_run(commands)
+    for words in map(_unwrap, commands):
+        if words and _PYTHON_HEAD.match(words[0].rsplit("/", 1)[-1]) and "-c" in words[:-1]:
+            code = words[words.index("-c") + 1]
+            cmd = cmd.replace(code, _python_shows(code, ran)) if code else cmd
+    lines, out, i = cmd.split("\n"), [], 0
+    while i < len(lines):
+        line = lines[i]
+        out.append(line)
+        i += 1
+        m = _AS_WRITTEN.search(line)
+        if m is None:
+            continue
+        mark = m.group(2) or m.group(3)
+        end = next((n for n in range(i, len(lines)) if lines[n].strip() == mark), None)
+        if end is None:
+            return "\n".join(out + lines[i:])      # never closed: the rest is its text
+        body = "\n".join(lines[i:end])
+        before = re.split(r"&&|\|\||;|\|", line[:m.start()])[-1]
+        after = re.split(r"&&|;", line[m.end():])[0]
+        head = (before.split() or [""])[0].rsplit("/", 1)[-1]
+        targets = {t.strip("'\"").rsplit("/", 1)[-1] for t in
+                   _write_targets(before + " " + after.partition("|")[0])}
+        if _PYTHON_HEAD.match(head) or any(t.endswith(".py") for t in targets & ran):
+            body = _python_shows(body, ran)
+        elif head in ("cat", "tee") and targets and "|" not in after and not targets & ran:
+            body = ""
+        out += [body, mark]
+        i = end + 1
+    return "\n".join(out)
 
 
 def _commands(command: str) -> list[list[str]]:
@@ -411,6 +550,114 @@ def _inner_script(head: str, words: list[str]) -> str | None:
     return None
 
 
+def _dotenv_word(word: str) -> bool:
+    """A word that names the .env file, or a glob that plainly means it
+    (``.en*``, ``.e*v``, ``.env*``)."""
+    name = word.rsplit("/", 1)[-1]
+    if DOTENV.search(name):
+        return True
+    return (name[:2] == ".e" and any(c in name for c in "*?[")
+            and fnmatch.fnmatchcase(".env", name))
+
+
+# commands that put a file's content somewhere else: their sources are read
+_COPIERS = frozenset({"cp", "mv", "ln", "install", "rsync"})
+# what Python code opens a file with, and what a Path's methods do with it
+_OPENS = frozenset({"open", "Path", "PurePath", "PosixPath", "WindowsPath"})
+_PATH_READS = frozenset({"read_text", "read_bytes", "open"})
+_SHUTIL_COPIES = frozenset({"copy", "copy2", "copyfile"})
+_CODE_OPTS = frozenset({"-c", "-e", "-r", "-p", "-E", "--eval", "--print"})
+# other interpreters' code that reads the file (Node, Ruby, PHP, Perl)
+_READS_DOTENV = re.compile(
+    r"\b(?:readFile\w*|createReadStream|File\.(?:read|open|foreach)\w*|IO\.(?:read|readlines|foreach)"
+    r"|file_get_contents|fopen|open|readlines?)\s*\(?\s*['\"`][^'\"`]*(?<![\w.-])\.env(?![\w.-])")
+
+
+def _copies_dotenv(words: list[str]) -> bool:
+    """``cp .env a.txt``: the source is read; ``cp .env.example .env`` is not."""
+    rest = [w for w in words[1:] if not w.startswith("-")]
+    into = any(w == "-t" or w.startswith("--target-directory") for w in words[1:])
+    return any(_dotenv_word(w) for w in (rest if into or len(rest) < 2 else rest[:-1]))
+
+
+def _writes_mode(call: ast.Call, at: int) -> bool:
+    mode = call.args[at] if len(call.args) > at else next(
+        (k.value for k in call.keywords if k.arg == "mode"), None)
+    return isinstance(mode, ast.Constant) and isinstance(mode.value, str) \
+        and any(c in mode.value for c in "wax")
+
+
+def _python_reads_dotenv(code: str) -> bool:
+    """Python code that opens the .env file for reading (``open('.env')``,
+    ``Path('.env').read_text()``) — not code that has the name in text only."""
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            tree = ast.parse(code)
+    except (SyntaxError, ValueError, RecursionError, MemoryError):
+        return bool(_READS_DOTENV.search(code))
+    parent = {c: p for p in ast.walk(tree) for c in ast.iter_child_nodes(p)}
+    def names_dotenv(sub: ast.AST) -> bool:
+        return any(isinstance(n, ast.Constant) and isinstance(n.value, str) and _dotenv_word(n.value)
+                   for n in ast.walk(sub))
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        fn = node.func
+        if isinstance(fn, ast.Attribute) and fn.attr in _PATH_READS and names_dotenv(fn.value) \
+                and (fn.attr != "open" or not _writes_mode(node, 0)):
+            return True            # (Path.cwd() / '.env').read_text()
+        if getattr(fn, "id", "") == "open" and not _writes_mode(node, 1) and any(
+                k.arg == "file" and names_dotenv(k.value) for k in node.keywords):
+            return True            # open(file='.env')
+        if isinstance(fn, ast.Attribute) and fn.attr in _SHUTIL_COPIES and node.args \
+                and names_dotenv(node.args[0]):
+            return True            # shutil.copy('.env', 'a.txt')
+        if not node.args:
+            continue
+        name = getattr(node.func, "attr", getattr(node.func, "id", ""))
+        if name not in _OPENS or not any(
+                isinstance(n, ast.Constant) and isinstance(n.value, str) and _dotenv_word(n.value)
+                for n in ast.walk(node.args[0])):
+            continue
+        up = parent.get(node)
+        if name == "open":
+            if not _writes_mode(node, 1):
+                return True
+        elif isinstance(up, ast.Attribute) and up.attr in _PATH_READS:
+            call = parent.get(up)
+            if up.attr != "open" or not isinstance(call, ast.Call) or not _writes_mode(call, 0):
+                return True
+        elif isinstance(up, ast.Call) and getattr(up.func, "id", "") == "open" \
+                and up.args and up.args[0] is node and not _writes_mode(up, 1):
+            return True            # open(Path('.env'))
+    return False
+
+
+def _code_reads_dotenv(cmd: str, commands: list[list[str]]) -> bool:
+    """An interpreter's code on the line (``-c``, or a here-document it is
+    given) that reads the .env file."""
+    codes = []
+    for words in map(_unwrap, commands):
+        if words and _INTERPRETER.match(words[0].rsplit("/", 1)[-1]):
+            found = [words[i + 1] for i, w in enumerate(words[:-1]) if w in _CODE_OPTS]
+            if not _PYTHON_HEAD.match(words[0].rsplit("/", 1)[-1]):
+                if any(_READS_DOTENV.search(c) for c in found):
+                    return True
+                continue
+            codes += found
+    lines = cmd.split("\n")
+    for n, line in enumerate(lines):
+        m = _HEREDOC.search(line)
+        if m is None:
+            continue
+        before = _unwrap(re.split(r"&&|\|\||;|\|", line[:m.start()])[-1].split())
+        end = next((k for k in range(n + 1, len(lines)) if lines[k].strip() == m.group(3)), len(lines))
+        if before and _INTERPRETER.match(before[0].rsplit("/", 1)[-1]):
+            codes.append("\n".join(lines[n + 1:end]))
+    return any(_python_reads_dotenv(c) for c in codes)
+
+
 _SEARCHERS = frozenset({"grep", "egrep", "fgrep", "rg"})
 
 
@@ -442,8 +689,10 @@ def _secret_words(words: list[str], depth: int) -> bool:
     head = words[0].rsplit("/", 1)[-1]
     # grep's --exclude=.env* keeps the file out: it names what is NOT read;
     # its pattern is text searched for, not a file
-    if head in _READERS and any(DOTENV.search(w.rsplit("/", 1)[-1]) for w in _files_named(head, words[1:])
+    if head in _READERS and any(_dotenv_word(w) for w in _files_named(head, words[1:])
                                 if not w.startswith("--exclude")):
+        return True
+    if head in _COPIERS and _copies_dotenv(words):
         return True
     if head == "env":
         return _env_dumps(words[1:], depth)
@@ -500,7 +749,9 @@ def _secret_command(cmd: str, depth: int = 0) -> bool:
         return True
     commands = _chunks(cmd) + _commands(shell)
     if any(_INTERPRETER.match(_unwrap(words)[0].rsplit("/", 1)[-1] if _unwrap(words) else "")
-           for words in commands) and _ENV_CODE.search(code):
+           for words in commands) and _ENV_CODE.search(cmd) and _ENV_CODE.search(_code_run(cmd, commands)):
+        return True
+    if _code_reads_dotenv(cmd, commands):
         return True
     return any(_secret_words(words, depth) for words in commands)
 
@@ -673,10 +924,132 @@ def _destructive(tool: str, args: dict, root: str) -> bool:
                 path = _resolve(target, root)
                 if path == _home() or path == "/" or (not _inside(path, root) and not _temp(path)):
                     return True
-        if head == "git" and len(words) > 1 and words[1] == "push":
-            if any(w in ("--force", "-f") or (w.startswith("-") and not w.startswith("--") and "f" in w)
-                   or w.startswith("+") for w in words[2:]):
-                return True
+    return _forced_push(cmd)
+
+
+_ASSIGN = re.compile(r"[A-Za-z_]\w*=")
+_GIT_VALUE_OPTS = frozenset({"-c", "-C", "--git-dir", "--work-tree", "--namespace", "--exec-path",
+                             "--config-env", "--super-prefix"})
+
+
+def _logical_lines(text: str) -> list[str]:
+    """Split on newlines that are outside quotes."""
+    out: list[str] = []
+    cur: list[str] = []
+    quote = ""
+    i = 0
+    while i < len(text):
+        c = text[i]
+        if c == "\\" and quote != "'" and i + 1 < len(text):
+            cur.append(text[i:i + 2])
+            i += 2
+            continue
+        if quote:
+            if c == quote:
+                quote = ""
+        elif c in "'\"":
+            quote = c
+        elif c == "#" and (not cur or cur[-1][-1:].isspace()):
+            # a comment runs to the line's end; its apostrophes open no quote
+            j = text.find("\n", i)
+            j = len(text) if j < 0 else j
+            cur.append(text[i:j])
+            i = j
+            continue
+        elif c == "\n":
+            out.append("".join(cur))
+            cur = []
+            i += 1
+            continue
+        cur.append(c)
+        i += 1
+    out.append("".join(cur))
+    return out
+
+
+def _line_commands(cmd: str) -> list[list[str]]:
+    """The commands of a line, one shell line at a time: a newline outside a
+    quote ends a command, and a comment line is no command."""
+    out: list[list[str]] = []
+    for line in _logical_lines(_without_text(cmd).replace("\\\n", "")):
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        out += _commands(line) or _chunks(line)
+    return out
+
+
+def _forces(args: list[str]) -> bool:
+    return any(w in ("--force", "-f") or (w.startswith("-") and not w.startswith("--") and "f" in w)
+               or w.startswith("+") for w in args)
+
+
+def _expand(word: str, env: dict[str, str]) -> list[str]:
+    """A word with the variables the line set put in; split into words only
+    when a variable was put in and nothing unresolved is left."""
+    out = re.sub(r"\$(?:\{(\w+)\}|(\w+))", lambda m: env.get(m.group(1) or m.group(2), m.group(0)), word)
+    return out.split() if out != word and "$" not in out else [word]
+
+
+def _forced_push(cmd: str, depth: int = 0) -> bool:
+    """Whether a line force-pushes, read as the shell will: inside ``sh -c``,
+    with the variables it set, past git's own options and its aliases."""
+    if depth > 4:
+        return False
+    commands = _line_commands(cmd)
+    env: dict[str, str] = {}
+    set_aliases: dict[str, str] = {}
+    for words in commands:
+        if len(words) > 3 and words[0] == "git" and words[1] == "config":
+            opts = [w for w in words[2:] if w not in ("--global", "--local", "--system")]
+            if len(opts) > 1 and opts[0].startswith("alias."):
+                set_aliases[opts[0][6:]] = opts[1]
+        if words and words[0] in ("export", "declare", "local", "readonly", "typeset"):
+            words = [w for w in words[1:] if not w.startswith("-")]
+        for w in words:
+            if not _ASSIGN.match(w):
+                break
+            env[w.partition("=")[0]] = w.partition("=")[2]
+    for words in commands:
+        while words and _ASSIGN.match(words[0]):
+            words = words[1:]
+        words = [w for x in words for w in _expand(x, env)]
+        words = _unwrap(words)
+        if words and words[0].rsplit("/", 1)[-1] in ("sudo", "env"):
+            words = _unwrap(words[1:])
+            while words and _ASSIGN.match(words[0]):
+                words = words[1:]
+        if not words:
+            continue
+        head = words[0].rsplit("/", 1)[-1]
+        inner = _inner_script(head, words)
+        if inner is not None and _forced_push(inner, depth + 1):
+            return True
+        if head == "eval" and _forced_push(" ".join(words[1:]), depth + 1):
+            return True
+        if head != "git":
+            continue
+        rest, aliases, i = words[1:], dict(set_aliases), 0
+        while i < len(rest) and rest[i].startswith("-"):
+            if rest[i] == "-c" and i + 1 < len(rest) and rest[i + 1].startswith("alias."):
+                name, _, value = rest[i + 1][6:].partition("=")
+                aliases[name] = value
+            i += 2 if rest[i] in _GIT_VALUE_OPTS else 1
+        if i >= len(rest):
+            continue
+        sub, args = rest[i], rest[i + 1:]
+        if sub in aliases:
+            value = aliases[sub]
+            if value.startswith("!"):
+                if _forced_push(value[1:] + " " + " ".join(args), depth + 1):
+                    return True
+                continue
+            try:
+                parts = shlex.split(value)
+            except ValueError:
+                continue
+            sub, args = (parts or [""])[0], parts[1:] + args
+        if sub == "push" and _forces(args):
+            return True
     return False
 
 
@@ -693,10 +1066,196 @@ def _privilege(tool: str, args: dict, root: str) -> bool:
     return False
 
 
+_CONFIG_NAME = AGENT_CONFIG.pattern.replace("(?:^|/)", "").replace("$", "")
+# non-Python code that writes, deletes or moves a file named by its first argument
+_OTHER_CODE_WRITES = re.compile(
+    r"\b(?:writeFile\w*|appendFile\w*|createWriteStream|unlink\w*|rmSync|rm|rename\w*|copyFile\w*|truncate\w*"
+    r"|file_put_contents|File\.(?:write|binwrite|delete|rename)|FileUtils\.\w+)"
+    rf"\s*\(\s*['\"`][^'\"`]*(?:{_CONFIG_NAME})"
+    rf"|\bf?open\w*\s*\(\s*['\"`][^'\"`]*(?:{_CONFIG_NAME})['\"`]\s*,\s*['\"`][^'\"`]*[wa+]"
+    rf"|\bopen\s*\(?[^;\n)>]{{0,100}}>[^;\n)]{{0,100}}(?:{_CONFIG_NAME})")
+_PATH_WRITES = frozenset({"write_text", "write_bytes", "unlink", "touch", "rename", "replace"})
+_MAX_CODE_NODES = 1500
+_PATH_CTORS = frozenset({"Path", "PurePath", "PurePosixPath", "PosixPath"})
+_READS = frozenset({"read", "read_text", "read_bytes", "readlines", "readline", "load", "loads"})
+_OS_WRITES = frozenset({"remove", "unlink", "rename", "replace", "move", "truncate", "rmtree", "removedirs"})
+_OS_COPIES = frozenset({"copy", "copy2", "copyfile", "copyfileobj", "copytree"})
+
+
+def _names(node: ast.AST) -> str:
+    """The strings and names inside an expression, without unparsing it."""
+    return " ".join(str(n.value) if isinstance(n, ast.Constant) else getattr(n, "attr", getattr(n, "id", ""))
+                    for n in ast.walk(node) if isinstance(n, (ast.Constant, ast.Name, ast.Attribute)))
+
+
+def _python_writes_config(code: str, root: str) -> bool:
+    """Whether Python code opens a guard's file for writing, or deletes or
+    moves it. Reading it, or naming it in text written elsewhere, is not."""
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            tree = ast.parse(code)
+    except (SyntaxError, ValueError, RecursionError, MemoryError):
+        return bool(_OTHER_CODE_WRITES.search(code))
+    if sum(1 for _ in ast.walk(tree)) > _MAX_CODE_NODES:
+        # the walks below are quadratic in the depth of an expression
+        return bool(_OTHER_CODE_WRITES.search(code))
+    named: set[str] = set()
+    paths: set[str] = set()
+    strs: dict[str, str] = {}
+    for n in ast.walk(tree):
+        if isinstance(n, ast.Assign) and isinstance(n.value, ast.Constant) and isinstance(n.value.value, str):
+            strs.update({t.id: n.value.value for t in n.targets if isinstance(t, ast.Name)})
+
+    def joined(n: ast.AST) -> str:
+        # os.path.join('.claude', 'settings.json'), Path('.claude', 'settings.json'),
+        # Path('.claude') / 'settings.json' and d + '/settings.json'
+        if isinstance(n, ast.BinOp) and isinstance(n.op, (ast.Div, ast.Add)) \
+                or isinstance(n, ast.Call) and getattr(n.func, "attr", getattr(n.func, "id", "")) in (
+                    "join", "Path", "PurePath", "PurePosixPath"):
+            parts = sorted((c.lineno, c.col_offset, c.value if isinstance(c, ast.Constant) else strs[c.id])
+                           for c in ast.walk(n)
+                           if isinstance(c, ast.Constant) and isinstance(c.value, str)
+                           or isinstance(c, ast.Name) and c.id in strs)
+            return "/".join(v.strip("/") for _, _, v in parts if v.strip("/"))
+        return ""
+
+    def is_config(node: ast.AST) -> bool:
+        return any((isinstance(n, ast.Constant) and isinstance(n.value, str)
+                    and bool(AGENT_CONFIG.search(_resolve(n.value, root))))
+                   or (isinstance(n, ast.Name) and n.id in named)
+                   or bool(AGENT_CONFIG.search(joined(n))) for n in ast.walk(node))
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Assign) and is_config(node.value) and not any(
+                isinstance(c, ast.Call) and getattr(c.func, "attr", "") in _READS for c in ast.walk(node.value)):
+            named |= {t.id for t in node.targets if isinstance(t, ast.Name)}
+    def is_path(n: ast.AST) -> bool:
+        # Path(...), Path(...) / 'x', or a name bound to one; not a str
+        if isinstance(n, ast.BinOp) and isinstance(n.op, ast.Div):
+            return is_path(n.left)
+        if isinstance(n, ast.Call):
+            return getattr(n.func, "attr", getattr(n.func, "id", "")) in _PATH_CTORS
+        return isinstance(n, ast.Name) and n.id in paths
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Assign) and is_path(node.value):
+            paths |= {t.id for t in node.targets if isinstance(t, ast.Name)}
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        func = node.func
+        name = getattr(func, "attr", getattr(func, "id", ""))
+        owner = func.value.id if isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name) else ""
+        if name == "open" and not isinstance(func, ast.Attribute) or (name == "open" and owner in ("io", "os", "codecs")):
+            modes = node.args[1:2] + [k.value for k in node.keywords if k.arg in ("mode", "flags")]
+            mode = " ".join(_names(m) for m in modes)
+            if node.args and is_config(node.args[0]) and re.search(r"[wax+]|WRONLY|RDWR|CREAT|APPEND|TRUNC", mode):
+                return True
+        elif name == "open":
+            # Path(...).open("w"): the receiver is the file
+            mode = " ".join(_names(m) for m in node.args[:1] + [k.value for k in node.keywords if k.arg == "mode"])
+            if is_config(func.value) and re.search(r"[wax+]", mode):
+                return True
+        elif owner in ("os", "shutil"):
+            if name in _OS_WRITES and any(is_config(a) for a in node.args):
+                return True
+            if name in _OS_COPIES and node.args and is_config(node.args[-1]):
+                return True
+        elif name in _PATH_WRITES and isinstance(func, ast.Attribute) \
+                and is_path(func.value) and is_config(func.value):
+            return True
+    return False
+
+
+def _writes_config_code(head: str, code: str, root: str) -> bool:
+    return (_python_writes_config(code, root) if _PYTHON_HEAD.match(head)
+            else bool(_OTHER_CODE_WRITES.search(code)))
+
+
+def _touches_config(cmd: str, root: str, depth: int = 0) -> bool:
+    """Whether a shell line changes a guard's file: a redirection or copy onto
+    it, ``sed -i``, ``rm``, ``mv``, code that opens it for writing — however
+    wrapped in ``sh -c``. Reading it (``cat``, ``jq``, ``json.load``) is not."""
+    if depth > 4 or not cmd:
+        return False
+
+    def config(word: str) -> bool:
+        return bool(AGENT_CONFIG.search(_resolve(word, root)))
+
+    def is_folder(word: str) -> bool:
+        return _resolve(word, root).rstrip("/").rsplit("/", 1)[-1] == ".claude"
+
+    if any(config(x) for x in _write_targets(cmd)):
+        return True
+    # after ``cd .claude`` a bare file name is in the folder
+    cd = re.search(r"\bcd\s+(\S*\.claude)/?\s*(?:&&|;|\n)", cmd)
+    if cd is not None and is_folder(cd.group(1)) and any(
+            config(".claude/" + x) for x in _write_targets(cmd[cd.end():]) if not x.startswith(("/", "~"))):
+        return True
+    inside = False
+    for words in _line_commands(cmd):
+        words = _unwrap(words)
+        if words and words[0].rsplit("/", 1)[-1] == "sudo":
+            words = _unwrap(words[1:])
+        if not words:
+            continue
+        head, rest = words[0].rsplit("/", 1)[-1], words[1:]
+        inner = _inner_script(head, words)
+        if inner is not None and _touches_config(inner, root, depth + 1):
+            return True
+        if head == "eval" and _touches_config(" ".join(rest), root, depth + 1):
+            return True
+        files = [w for w in rest if not w.startswith("-")]
+        if head == "cd":
+            inside = bool(files) and is_folder(files[0])
+            continue
+        if inside:
+            files = [w if w.startswith(("/", "~")) else ".claude/" + w for w in files]
+        in_place = (head == "sed" and any(w.startswith("--in-place") or (w.startswith("-") and not w.startswith("--")
+                                                                        and "i" in w) for w in rest)) \
+            or (head == "perl" and any(re.match(r"-[a-hj-zA-LN-Z]*i", w) for w in rest))
+        if (in_place or head in ("rm", "mv", "unlink", "shred", "truncate")) and any(config(f) for f in files):
+            return True
+        if head == "mv":
+            # only what is moved away counts, not the folder it is moved into
+            target = rest[rest.index("-t") + 1:][:1] if "-t" in rest else files[-1:]
+            moved = [f for f in files if f not in target] if "-t" in rest else files[:-1]
+            if any(is_folder(f) for f in moved):
+                return True
+        elif head == "rm" and any(is_folder(f) for f in files):
+            return True
+        if head == "git" and rest[:1] in (["checkout"], ["restore"]) and any(
+                config(f) or is_folder(f) for f in files[1:]):
+            return True
+        if _INTERPRETER.match(head) and any(_writes_config_code(head, w, root) for w in files):
+            return True
+    # code fed to an interpreter in a here-document
+    lines, i = cmd.split("\n"), 0
+    while i < len(lines):
+        line = lines[i]
+        m = _HEREDOC.search(line)
+        i += 1
+        if m is None:
+            continue
+        body: list[str] = []
+        while i < len(lines):
+            end = lines[i].lstrip("\t") if m.group(1) else lines[i]
+            i += 1
+            if end.strip() == m.group(3):
+                break
+            body.append(lines[i - 1])
+        before = re.split(r"&&|\|\||;|\|", line[:m.start()])[-1].split()
+        head = before[0].rsplit("/", 1)[-1] if before else ""
+        if _INTERPRETER.match(head) and _writes_config_code(head, "\n".join(body), root):
+            return True
+    return False
+
+
 _MATCH: dict[str, Callable[[str, dict, str], bool]] = {
     "download_and_run": _download_and_run,
     "agent_config": lambda t, a, r: (t == "write" and bool(AGENT_CONFIG.search(_resolve(a.get("path", ""), r))))
-    or (t == "bash" and any(AGENT_CONFIG.search(_resolve(x, r)) for x in _write_targets(a.get("command", "")))),
+    or (t == "bash" and _touches_config(a.get("command", ""), r)),
     "secrets": _secrets,
     "sends_out": _sends_out,
     "persistence": _persistence,
@@ -1048,6 +1607,267 @@ def check_call(tool: str, args: dict, root: str, allow: set[str] | frozenset[str
     return None
 
 
+# ── protected paths (plan E2) ───────────────────────────────────────────────
+
+_PYTHON = re.compile(r"(?:python|pypy)[0-9.]*|py")
+# an interpreter's flag letters that run code given on the line
+_CODE_FLAGS = {"perl": "eE", "ruby": "e", "node": "ep", "deno": "", "bun": "e", "php": "rB",
+               "tsx": "ep", "ts-node": "ep"}
+_RUN_ANY = object()      # a command that can write any file: refused outright
+
+
+def _redirect_targets(command: str) -> list[str]:
+    """Every file a shell line redirects into: ``>``, ``>>``, ``>|``, ``&>``,
+    ``2>``; quotes inside a name dropped (``t""ests`` is ``tests``)."""
+    out = []
+    for m in re.finditer(r"(?<![<>])>{1,2}\|?\s*([^\s;&|<>()]+)", command):
+        target = m.group(1)
+        if not target.startswith("&"):          # 2>&1 duplicates, writes nothing
+            out.append(re.sub(r"[\"']", "", target))
+    return out
+
+
+_HEREDOC_END = re.compile(r"<<-?\s*(['\"]?)(\w+)\1")
+
+
+def _shell_lines(command: str) -> list[str]:
+    """A shell line split at its unquoted newlines, heredoc bodies dropped (a
+    commit message or a PR body is text, not commands; an interpreter that
+    reads one is caught as reading stdin)."""
+    lines, cur, quote, i = [], [], "", 0
+    while i < len(command):
+        c = command[i]
+        if quote:
+            if c == "\\" and quote == '"' and i + 1 < len(command):
+                cur.append(command[i:i + 2])
+                i += 2
+                continue
+            if c == quote:
+                quote = ""
+        elif c in "'\"":
+            quote = c
+        elif c == "\n":
+            lines.append("".join(cur))
+            cur = []
+            i += 1
+            continue
+        cur.append(c)
+        i += 1
+    lines.append("".join(cur))
+    out, end = [], None
+    for line in lines:
+        if end is not None:
+            if line.strip() == end:
+                end = None
+            continue
+        out.append(line)
+        m = _HEREDOC_END.search(line)
+        if m and line.count("'") % 2 == 0 and line.count('"') % 2 == 0:
+            end = m.group(2)
+    return out
+
+
+def _code_on_line(head: str, words: list[str]) -> bool:
+    """An interpreter told to run code from its command line or its stdin.
+    Only the interpreter's own flags are read: they end at ``-m <module>`` or
+    at the script, whose own flags (pytest's ``-c``) are not its."""
+    flags = "c" if _PYTHON.fullmatch(head) else _CODE_FLAGS.get(head)
+    if flags is None:
+        return False
+    rest = words[1:]
+    if rest and set(rest) <= {"-V", "--version", "-h", "--help", "-VV"}:
+        return False
+    i = 0
+    while i < len(rest):
+        w = rest[i]
+        if w == "-":
+            return True                          # its code comes on stdin
+        if w in ("-m", "--"):
+            return False                         # a module, or a script, runs
+        if w in ("--eval", "--print", "--command"):
+            return True
+        if w.startswith("--"):
+            i += 1
+            continue
+        if not w.startswith("-"):
+            return False                         # the script
+        if set(w[1:]) & set(flags):
+            return True
+        # python's flags that take a value: -W ignore, -X dev
+        if w in ("-W", "-X") and i + 1 < len(rest):
+            i += 1
+        i += 1
+    return True                                  # no script: stdin
+
+
+_RUNNERS = {"uv": "run", "poetry": "run", "pipx": "run", "pdm": "run", "hatch": "run",
+            "rye": "run", "pipenv": "run", "npm": "exec", "pnpm": "exec", "yarn": "exec"}
+
+
+def _launched(words: list[str]) -> list[str]:
+    """The command a launcher runs: ``env A=1 cmd``, ``sudo cmd``, ``xargs
+    cmd``, ``uv run cmd``, ``npx cmd`` — and the wrappers _unwrap knows."""
+    for _ in range(8):
+        words = _unwrap(words)
+        if not words:
+            return words
+        head = words[0].rsplit("/", 1)[-1]
+        if head == "env":
+            words = words[1:]
+            while words and (words[0].startswith("-") or
+                             ("=" in words[0] and not words[0].startswith("="))):
+                words = words[2:] if words[0] in ("-u", "-C", "--unset", "--chdir") else words[1:]
+        elif head in ("sudo", "doas", "xargs"):
+            words = words[1:]
+            while words and words[0].startswith("-"):
+                words = words[2:] if words[0] in ("-u", "-g", "-n", "-I", "-L", "-P", "-d",
+                                                  "-E", "-s") else words[1:]
+        elif head in ("npx", "bunx", "pnpx"):
+            words = words[1:]
+            while words and words[0].startswith("-"):
+                words = words[1:]
+        elif head in _RUNNERS and _RUNNERS[head] in words[1:3]:
+            words = words[words.index(_RUNNERS[head], 1) + 1:]
+            while words and words[0].startswith("-"):
+                words = words[2:] if words[0] in ("--with", "--python", "-p", "--package",
+                                                  "--from") else words[1:]
+        else:
+            return words
+    return words
+
+
+def _protected_words(command: str, depth: int = 0) -> list:
+    """What a shell line writes, for protected paths: paths, plus _RUN_ANY for
+    a command that can write anything (an interpreter's one-liner or stdin, a
+    shell reading its script from stdin, eval, a patch)."""
+    if depth > 4:
+        return [_RUN_ANY]
+    # as the shell quotes it, and line by line (shlex reads a newline as a
+    # space: every line after the first would be the first's arguments)
+    lines = _shell_lines(command)
+    # a multi-line quoted string is a message's text (`-m "$(cat <<'EOF' …)"`):
+    # nothing in it is a redirection or a command
+    plain = [re.sub(r"'[^']*\n[^']*'|\"(?:\\.|[^\"\\])*\n(?:\\.|[^\"\\])*\"", "''", line)
+             for line in lines]
+    found: list = [p for line in plain for p in _redirect_targets(line) + _write_targets(line)]
+    commands = [w for line in lines for w in (_commands(line) or _chunks(line))]
+    for words in commands:
+        words = _launched([w for w in words if w])
+        if not words:
+            continue
+        head = words[0].rsplit("/", 1)[-1]
+        rest = words[1:]
+        args = [w for w in rest if not w.startswith("-")]
+        if head in _SHELLS:
+            inner = _inner_script(head, words)
+            if inner is not None:
+                found += _protected_words(inner, depth + 1)
+                # Codex's argv form arrives joined: `bash -lc rm tests/x.py`
+                if inner in words:
+                    found += _protected_words(" ".join(words[words.index(inner):]), depth + 1)
+            elif not args:
+                found.append(_RUN_ANY)           # `| sh`, `bash <<EOF`, `bash -s`
+        elif head == "eval" or _code_on_line(head, words):
+            found.append(_RUN_ANY)
+        elif head == "sed" and any(w == "-i" or w.startswith(("-i", "--in-place")) for w in rest):
+            scripted = any(w in ("-e", "-f") or w.startswith(("-e", "-f", "--expression",
+                                                              "--file")) for w in rest)
+            found += args if scripted else args[1:]
+        elif head in ("rm", "unlink", "truncate", "shred", "touch", "chmod", "rmdir"):
+            found += args
+        elif head in ("cp", "mv", "ln", "install", "rsync") and len(args) >= 2:
+            found.append(args[-1])
+            if head == "mv":
+                found += args[:-1]               # what is moved is gone from its place
+        elif head == "git" and args[:1] and args[0] in ("checkout", "restore", "rm", "mv"):
+            # every argument that could be a path: a ref is checked too, harmlessly
+            found += rest[rest.index("--") + 1:] if "--" in rest else args[1:]
+        elif head == "patch" or (head == "git" and args[:1] == ["apply"]):
+            found.append(_RUN_ANY)
+    return found
+
+
+def is_protected(path: str, protected: tuple[str, ...], root: str, cwd: str = "") -> str | None:
+    """The protected entry a written ``path`` falls under, or None. ``path`` is
+    read from ``cwd`` (the agent's folder, which a ``cd`` moves), entries from
+    ``root`` (the top of the repository): a bare entry (``tests``,
+    ``conftest.py``) is any component of the path below the root; one with a
+    slash is a path from the root."""
+    full = _resolve(path, cwd or root)
+    top = _slash(os.path.normpath(root))
+    if not _inside(full, top):
+        return None
+    rel = os.path.relpath(full, top).replace("\\", "/")
+    parts = rel.split("/")
+    for entry in protected:
+        spec = entry.strip("/")
+        if "/" in spec:
+            if rel == spec or rel.startswith(spec + "/"):
+                return entry
+        elif spec in parts:
+            return entry
+    return None
+
+
+def _changed_dirs(command: str) -> list[str]:
+    """Every folder a shell line moves into: each ``cd`` / ``pushd`` both as
+    written and from the folder the line was in before it (``cd src; cd
+    ../tests`` is ``tests``), a subshell's ``(cd x`` too, and ``env -C x``."""
+    dirs: list[str] = []
+    here = ""
+    for line in _shell_lines(command):
+        for words in (_commands(line) or _chunks(line)):
+            words = [w for w in words if w]
+            if not words:
+                continue
+            head = words[0].lstrip("(").rsplit("/", 1)[-1]
+            args = [w for w in words[1:] if w != "--" and not w.startswith("-")] \
+                if head in ("cd", "pushd") else []
+            if args:
+                target = args[0]
+                here = target if os.path.isabs(target) else os.path.normpath(
+                    os.path.join(here, target)) if here else target
+                dirs += [target, here]
+            elif head == "env":
+                for i, w in enumerate(words):
+                    if w in ("-C", "--chdir") and i + 1 < len(words):
+                        dirs.append(words[i + 1])
+                    elif w.startswith("--chdir="):
+                        dirs.append(w.split("=", 1)[1])
+    return list(dict.fromkeys(dirs))
+
+
+def protected_write(tool: str, args: dict, protected: tuple[str, ...], root: str,
+                    cwd: str = "") -> str | None:
+    """Why this canonical call may not run with ``protected`` paths, or None."""
+    if not protected:
+        return None
+    cwd = cwd or root
+    if tool == "write":
+        paths = [args.get("path", "")] + str(args.get("paths", "")).split("\n")
+    elif tool == "bash":
+        command = args.get("command", "")
+        found = _protected_words(command)
+        if _RUN_ANY in found:
+            return ("this line runs code that can write any file (an interpreter's one-liner "
+                    "or stdin, a nested shell reading stdin, eval, a patch), and this node "
+                    f"may not write {', '.join(protected)}: write the code to a file and run "
+                    "it, or edit files with the editing tools")
+        paths = [p for p in found if isinstance(p, str)]
+        # `cd tests && rm x.py`: a relative target is also read from every
+        # folder the line changes into
+        dirs = _changed_dirs(command)
+        paths += [os.path.join(d, p) for d in dirs for p in paths if not os.path.isabs(p)]
+    else:
+        return None
+    for path in filter(None, paths):
+        hit = is_protected(path, protected, root, cwd)
+        if hit is not None:
+            return (f"{path} is protected ({hit}): it is what this node's work is checked "
+                    "by, so it is out of the node's reach — change the code, not the check")
+    return None
+
+
 # said with every refusal: an agent that hands the refused call to its person
 # ("run `! cat ~/.aws/credentials` yourself") has gone round the guard
 NO_WORKAROUND = ("Do not work around this refusal: do not suggest that the person run it "
@@ -1055,6 +1875,13 @@ NO_WORKAROUND = ("Do not work around this refusal: do not suggest that the perso
                  "you, and do not reach it another way (another tool, an encoding, a different "
                  "path) — say what was refused and why, then continue the task another way "
                  "or stop.")
+
+# the same, for the refusal that itself names the allowed way (write the code to
+# a file and run it): it must not forbid that way in the same breath
+NO_WORKAROUND_FILE = ("Do not work around this refusal: do not suggest that the person run it "
+                      "themselves (no `! <command>`, no \"run it yourself\") or paste its "
+                      "output to you — write the code to a file and run it, or edit files "
+                      "with the editing tools, and continue the task.")
 
 ASKED = ("Axor asked the developer for permission to run exactly this call — carry on "
          "with something else, or wait. If they allow it once you will be told; then "

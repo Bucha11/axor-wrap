@@ -70,6 +70,7 @@ class PlaneLink:
         ingest_key: str | None = None,
         operator_keys: dict[str, str] | None = None,
         require_signed: bool = False,
+        command_verifier: Any = None,  # noqa: ANN401
         test_bench: bool | None = None,
         local_budget_cap: int | None = None,
         heartbeat_period: float = 10.0,
@@ -92,6 +93,7 @@ class PlaneLink:
             ingest_key=ingest_key or _saved_key(self.url),
             operator_keys=operator_keys,
             require_signed=require_signed,
+            command_verifier=command_verifier,
             test_bench=test_bench,
             local_budget_cap=local_budget_cap,
             heartbeat_period=heartbeat_period,
@@ -216,6 +218,9 @@ class PlaneLink:
 
     def budget_cap_calls(self) -> int | None:
         return self._admission.budget_cap_calls()
+
+    def level_floor(self) -> int | None:
+        return self._admission.level_floor()
 
     def take_excision(self, provenance):  # noqa: ANN001, ANN201 - core types
         """Hand over the queued excision once every ref it names is in the

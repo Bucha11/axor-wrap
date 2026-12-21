@@ -149,69 +149,40 @@ def keyed_plane() -> Iterator[tuple[str, dict]]:
     srv.shutdown()
 
 
-def test_connect_with_one_key_pins_the_planes_operator_keys(
-        keyed_plane: tuple[str, dict], capsys: pytest.CaptureFixture[str]) -> None:
-    from axor_wrap.agents.signed import fingerprint
-
-    url, state = keyed_plane
-    assert main(["connect", url, "--key", "good"]) == 0
-    pinned = {"you@x": "ab" * 32, "op_ui": "00" * 32}
-    assert connection.load()["operator_keys"] == pinned
-    out = capsys.readouterr().out
-    assert f"signed posture: 2 operator key(s), fingerprint {fingerprint(pinned)}" in out
-
-
-def test_operator_keys_given_are_pinned_without_asking_the_plane(
+def test_connect_pins_the_org_root_given(
         keyed_plane: tuple[str, dict], capsys: pytest.CaptureFixture[str]) -> None:
     url, state = keyed_plane
-    assert main(["connect", url, "--key", "good", "--operator-key", "mine=" + "11" * 32]) == 0
-    assert connection.load()["operator_keys"] == {"mine": "11" * 32}
-    assert "/v1/coding/operator-keys" not in state["paths"]
-    assert "signed posture: 1 operator key(s)" in capsys.readouterr().out
+    fp = "sha256:" + "ab" * 32
+    assert main(["connect", url, "--key", "good", "--org-root", fp.upper()[7:]]) == 0
+    assert connection.load()["org_root"] == fp
+    assert "/v1/coding/operator-keys" not in state["paths"]       # never from the plane
+    assert "signed posture: org root abab abab" in capsys.readouterr().out
 
 
-@pytest.mark.parametrize(("status", "keys", "why"), [
-    (403, {"op": "00" * 32}, "does not show this key its operator keys"),
-    (200, {}, "the plane lists none"),
-])
-def test_no_operator_keys_from_the_plane_is_the_open_posture_and_why(
-        keyed_plane: tuple[str, dict], capsys: pytest.CaptureFixture[str],
-        status: int, keys: dict, why: str) -> None:
-    url, state = keyed_plane
-    state["keys_status"], state["keys"] = status, keys
-    assert main(["connect", url, "--key", "good"]) == 0
-    assert "operator_keys" not in connection.load()
-    out = capsys.readouterr().out
-    assert "open posture" in out and why in out
-
-
-def test_reconnecting_without_key_keeps_the_key_and_the_pins(
+def test_connect_without_a_root_takes_the_operators_keys_the_plane_lists(
         keyed_plane: tuple[str, dict], capsys: pytest.CaptureFixture[str]) -> None:
-    url, state = keyed_plane
+    url, _ = keyed_plane
     assert main(["connect", url, "--key", "good"]) == 0
-    pinned = connection.load()["operator_keys"]
-    state["keys"] = {"someone_else": "22" * 32}     # not taken without --key
-    state["paths"].clear()
-    capsys.readouterr()
-    assert main(["connect", url]) == 0
-    assert "/v1/coding/operator-keys" not in state["paths"]
-    saved = connection.load()
-    assert saved["key"] == "good" and saved["operator_keys"] == pinned
-    assert "signed posture: 2 operator key(s)" in capsys.readouterr().out
+    assert "org_root" not in connection.load() and connection.load()["operator_keys"]
+    assert "operator key(s), fingerprint" in capsys.readouterr().out
 
 
-def test_reconnecting_without_key_pins_when_nothing_is_pinned_yet(
+def test_a_malformed_root_is_refused(keyed_plane: tuple[str, dict]) -> None:
+    url, _ = keyed_plane
+    assert main(["connect", url, "--key", "good", "--org-root", "abc"]) != 0
+    assert "org_root" not in connection.load()
+
+
+def test_reconnecting_without_key_keeps_the_key_and_the_root(
         keyed_plane: tuple[str, dict], capsys: pytest.CaptureFixture[str]) -> None:
-    url, state = keyed_plane
-    state["keys"] = {}
-    assert main(["connect", url, "--key", "good"]) == 0
-    assert "operator_keys" not in connection.load()
-    state["keys"] = {"op_ui": "00" * 32}       # an operator key made since
+    url, _ = keyed_plane
+    fp = "sha256:" + "cd" * 32
+    assert main(["connect", url, "--key", "good", "--org-root", fp]) == 0
     capsys.readouterr()
     assert main(["connect", url]) == 0
     saved = connection.load()
-    assert saved["key"] == "good" and saved["operator_keys"] == {"op_ui": "00" * 32}
-    assert "signed posture: 1 operator key(s)" in capsys.readouterr().out
+    assert saved["key"] == "good" and saved["org_root"] == fp
+    assert "signed posture" in capsys.readouterr().out
 
 
 def test_connect_without_a_terminal_says_where_to_pair_later(

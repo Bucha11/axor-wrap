@@ -8,9 +8,6 @@ import tempfile
 from pathlib import Path
 
 import pytest
-from axor_core.kernel.jcs import canonicalize
-from cryptography.hazmat.primitives import serialization
-from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 from axor_wrap.agents import own_rules, parse_event
 from axor_wrap.agents.own_rules import OwnRule, match, team_own_rules
@@ -231,12 +228,12 @@ def _team(mode: str = "enforce", **extra: object) -> dict:
 
 
 def _car(monkeypatch, policy: dict, root: str | None = None,
-         keys: dict | None = None) -> tuple[Sidecar, _Link, str]:
+         org=None) -> tuple[Sidecar, _Link, str]:
     monkeypatch.setattr("axor_wrap.agents.sidecar.NOTES_TTL", 0.0)
     root = root or tempfile.mkdtemp()
     link = _Link(policy)
     return Sidecar(root, enforce=True, link_factory=lambda n: link,
-                   operator_keys=keys if keys is not None else {}), link, root
+                   org_root=org.enrol() if org is not None else ""), link, root
 
 
 def _pre(car: Sidecar, root: str, tool: str, args: dict, tid: str) -> dict:
@@ -321,29 +318,14 @@ def test_they_apply_only_under_the_teams_policy(monkeypatch) -> None:
     assert _pre(car, root, "Bash", {"command": "npx prisma migrate reset"}, "1")["allow"] is True
 
 
-@pytest.fixture
-def op():
-    key = Ed25519PrivateKey.generate()
-    pub = key.public_key().public_bytes(serialization.Encoding.Raw,
-                                        serialization.PublicFormat.Raw).hex()
-
-    def sign(payload: dict) -> dict:
-        return {"payload": payload, "operator": "op_ui",
-                "sig": key.sign(canonicalize(payload)).hex()}
-
-    return {"op_ui": pub}, sign
-
-
-def test_with_operator_keys_they_come_only_from_the_signed_policy(monkeypatch, op) -> None:
-    keys, sign = op
-    unsigned = {"rules": {"allow": [], "mode": "enforce", "own": OWN}}
-    car, _, root = _car(monkeypatch, unsigned, keys=keys)
+def test_with_a_pinned_root_they_come_only_from_the_signed_policy(monkeypatch, org) -> None:
+    unsigned = {"rules": {"allow": [], "mode": "enforce", "own": OWN}, "org": org.bundle()}
+    car, _, root = _car(monkeypatch, unsigned, org=org)
     assert _pre(car, root, "Bash", {"command": "npx prisma migrate reset"}, "1")["allow"] is True
 
-    doc = {"kind": "coding_policy", "org": "o", "seq": 1, "skills_team": [],
-           "rules": {"allow": [], "mode": "enforce", "exceptions": [], "trusted_sources": [],
-                     "own": OWN}}
-    car, _, root = _car(monkeypatch, {"signed": sign(doc)}, keys=keys)
+    signed = org.plane_policy({"skills_team": [], "rules": {
+        "allow": [], "mode": "enforce", "exceptions": [], "trusted_sources": [], "own": OWN}})
+    car, _, root = _car(monkeypatch, signed, org=org)
     out = _pre(car, root, "Bash", {"command": "npx prisma migrate reset"}, "1")
     assert out["allow"] is False and "own_rule" in out["reason"]
 

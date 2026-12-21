@@ -75,6 +75,9 @@ class NodeSpec:
     # ...or Claude Code on another account of this machine — a provider's
     # (DeepSeek, Kimi, …: axor_wrap.remote.providers): "Claude → Kimi"
     fallback_account: str = ""
+    # the node's own acceptance check (plan G2): {command, eval_files?, on_reject?}
+    # — run on a clean checkout of the commit, never in the node's worktree
+    accept: dict | None = None
     # the machine's account the node runs on (none: the agent's default one)
     account: str = ""
 
@@ -95,6 +98,12 @@ class TreeSpec:
     # the owner's own test command, run in each side-by-side run's worktree
     # (``pnpm test``); "" runs none
     check: str = ""
+    # the repository's machinery no node may change (plan E2b): CI and runner
+    # config, a fixed runtime, a schema — on top of ALWAYS_PROTECTED
+    protected: tuple[str, ...] = ()
+    # the swarm's board limits (plan B1): rate_per_min, max_len, channels_max,
+    # at_all, notify_every; a command only lowers them
+    board: dict = field(default_factory=dict)
 
     def node(self, name: str) -> NodeSpec:
         return next(n for n in self.nodes if n.name == name)
@@ -132,6 +141,21 @@ class TreeSpec:
         return [n.name for n in self.nodes if n.name in seen]
 
 
+# what changes how the tree's own merge sees a change: `* merge=union` in it
+# would swallow every conflict (plan E2b)
+ALWAYS_PROTECTED = (".gitattributes",)
+
+
+def _protected(node: NodeSpec, spec: TreeSpec | None = None) -> tuple[str, ...]:
+    """The paths a node may not write: the repository's machinery, and with
+    ``accept`` its eval files."""
+    from axor_wrap.agents.worktrees import DEFAULT_EVAL_FILES
+
+    evals = tuple(node.accept.get("eval_files") or DEFAULT_EVAL_FILES) if node.accept else ()
+    return tuple(dict.fromkeys(
+        (*ALWAYS_PROTECTED, *(spec.protected if spec is not None else ()), *evals)))
+
+
 def parse_tree(data: dict) -> TreeSpec:
     if not isinstance(data, dict) or not isinstance(data.get("task"), str) or not data["task"]:
         raise TreeSpecError("a tree needs a task (text)")
@@ -159,6 +183,7 @@ def parse_tree(data: dict) -> TreeSpec:
                                                   else "")),
             fallback_model=str(raw.get("fallback_model") or ""),
             fallback_account=str(raw.get("fallback_account") or ""),
+            accept=dict(raw["accept"]) if isinstance(raw.get("accept"), dict) else raw.get("accept"),
             account=str(raw.get("account") or ""),
         )
         _check(node, [n.name for n in nodes], nodes)
@@ -178,8 +203,28 @@ def parse_tree(data: dict) -> TreeSpec:
                 raise ValueError("it is empty")
         except ValueError as exc:
             raise TreeSpecError(f"check {check[:60]!r} could not be read: {exc}") from None
-    return TreeSpec(task=data["task"], nodes=nodes, pause_after=str(pause_after),
-                    check=check.strip())
+    protected = data.get("protected") or []
+    if not isinstance(protected, list) or len(protected) > 50 or not all(
+            isinstance(p, str) and p.strip("/") and ".." not in p.split("/")
+            and not p.startswith(("/", "~")) for p in protected):
+        raise TreeSpecError("protected is a list of paths in the repository "
+                            "(tests, .github/workflows, bot/modules/arbiter.py)")
+    board = data.get("board") or {}
+    allowed = {"rate_per_min", "max_len", "channels_max", "at_all", "notify_every"}
+    if not isinstance(board, dict) or not set(board) <= allowed:
+        raise TreeSpecError("board is a map of " + ", ".join(sorted(allowed)))
+    spec = TreeSpec(task=data["task"], nodes=nodes, pause_after=str(pause_after),
+                    check=check.strip(), protected=tuple(protected), board=dict(board))
+    for stage in spec.stages():
+        writers = [n for n in stage if n.access == "write"]
+        for n in writers:
+            if n.accept and not n.side_by_side and len(writers) > 1:
+                # its change is judged, and dropped, on its own: no other node
+                # may write in the same stage
+                raise TreeSpecError(
+                    f"node {n.name!r} has accept: no other write node may run in its "
+                    f"stage ({', '.join(w.name for w in writers if w is not n)})")
+    return spec
 
 
 def _check(node: NodeSpec, earlier: list[str], nodes: list[NodeSpec]) -> None:
@@ -189,9 +234,26 @@ def _check(node: NodeSpec, earlier: list[str], nodes: list[NodeSpec]) -> None:
         ChildRole(node.name)
     except ValueError as exc:
         raise TreeSpecError(str(exc)) from None
-    if node.agent not in AGENTS and not node.command:
-        raise TreeSpecError(f"node {node.name!r}: agent must be one of {', '.join(AGENTS)} "
-                            "(or give a command)")
+    if node.agent not in AGENTS:
+        # a command runs the agent's own CLI some other way: its hooks are still
+        # that agent's, so the agent must still be one with an adapter
+        raise TreeSpecError(f"node {node.name!r}: agent must be one of {', '.join(AGENTS)}")
+    from axor_wrap.agents.contract import refusal
+
+    if node.command:
+        # what runs is what is governed: a command that starts another program
+        # under the agent's name would run with no hooks at all
+        from axor_wrap.agents.contract import command_refusal
+
+        why = command_refusal(node.agent, node.command)
+        if why is not None:
+            raise TreeSpecError(f"node {node.name!r}: {why}")
+    # (a fallback that is no agent at all is refused below, as a fallback)
+    for runtime in (node.agent, node.fallback if node.fallback in AGENTS else ""):
+        why = refusal(runtime) if runtime else None
+        if why is not None:
+            # plan R1: a runtime the hook contract does not hold for is ungoverned
+            raise TreeSpecError(f"node {node.name!r}: {why}")
     if node.context_tokens < 0:
         raise TreeSpecError(f"node {node.name!r}: context_tokens cannot be negative")
     if not 1 <= node.count <= MAX_COUNT:
@@ -205,6 +267,8 @@ def _check(node: NodeSpec, earlier: list[str], nodes: list[NodeSpec]) -> None:
         raise TreeSpecError(f"node {node.name!r}: a fallback is the other agent "
                             f"({', '.join(a for a in AGENTS if a != node.agent)}) or another "
                             "Claude Code account")
+    if node.accept is not None:
+        _check_accept(node)
     if node.fallback_model and not node.fallback:
         raise TreeSpecError(f"node {node.name!r}: fallback_model needs a fallback")
     if node.out not in OUTS:
@@ -223,6 +287,43 @@ def _check(node: NodeSpec, earlier: list[str], nodes: list[NodeSpec]) -> None:
                 next(n for n in nodes if n.name == source).out != "plan":
             raise TreeSpecError(f"node {node.name!r}: shard is '<plan node>.questions' "
                                 "for a node declared before it with out: plan")
+
+
+ACCEPT_ON_REJECT = ("retry_narrower", "escalate", "drop")
+
+
+def _check_accept(node: NodeSpec) -> None:
+    from axor_wrap.agents.worktrees import check_argv
+
+    a = node.accept
+    if not isinstance(a, dict):
+        raise TreeSpecError(f"node {node.name!r}: accept is a mapping "
+                            "{command, eval_files?, on_reject?}")
+    unknown = set(a) - {"command", "eval_files", "on_reject"}
+    if unknown:
+        raise TreeSpecError(f"node {node.name!r}: accept has unknown keys {sorted(unknown)}")
+    if node.access != "write":
+        raise TreeSpecError(f"node {node.name!r}: accept checks a change, so the node "
+                            "needs access: write")
+    command = a.get("command")
+    if not isinstance(command, str) or not command.strip() or len(command) > 500:
+        raise TreeSpecError(f"node {node.name!r}: accept.command is a command line "
+                            "(text, at most 500 characters)")
+    try:
+        if not check_argv(command):
+            raise ValueError("it is empty")
+    except ValueError as exc:
+        raise TreeSpecError(f"node {node.name!r}: accept.command could not be read: "
+                            f"{exc}") from None
+    files = a.get("eval_files")
+    if files is not None and (not isinstance(files, list) or not files
+                              or not all(isinstance(f, str) and f and not f.startswith("/")
+                                         and ".." not in f for f in files)):
+        raise TreeSpecError(f"node {node.name!r}: accept.eval_files is a list of "
+                            "repo-relative paths or file names")
+    if a.get("on_reject", "retry_narrower") not in ACCEPT_ON_REJECT:
+        raise TreeSpecError(f"node {node.name!r}: accept.on_reject is one of "
+                            f"{', '.join(ACCEPT_ON_REJECT)}")
 
 
 def load_tree(path: str | Path) -> TreeSpec:
@@ -381,6 +482,7 @@ class TreeExecutor(Invokable):
         self._issued: dict[tuple[str, int], tuple[str, dict]] = {}
         # the person stopped the tree while a step waited for their answer
         self._halted = False
+        self.acceptance: list[dict] = []
         # a line for the run as a whole ("codex was out of quota → …")
         self.on_note: Any = None
         self.notes: list[str] = []
@@ -546,6 +648,15 @@ class TreeExecutor(Invokable):
         except Exception:  # noqa: BLE001 - a plane outage never stops the tree
             return "running"
 
+    def _floor(self) -> int | None:
+        """The level floor the operator holds the tree's root at (plan G7)."""
+        get = getattr(self.plane, "level_floor", None)
+        try:
+            value = get() if get is not None else None
+        except Exception:  # noqa: BLE001 - an outage raises nothing
+            return None
+        return value if isinstance(value, int) and not isinstance(value, bool) else None
+
     def _running_nodes(self) -> list[str]:
         return [r["node_id"] for runs in self.runs.values() for r in runs.values()
                 if r.get("node_id") and r.get("status") == "running"]
@@ -569,18 +680,22 @@ class TreeExecutor(Invokable):
             await asyncio.sleep(self.poll)
 
     async def _watch(self) -> None:
-        """During a stage: the root's pause / stop reaches the nodes running."""
+        """During a stage: the root's pause / stop, and its level floor, reach
+        the nodes running — said again when a node starts, so a node of a later
+        stage is held too."""
         import asyncio
 
-        said = "running"
+        said: tuple = ("running", None, frozenset())
         while True:
-            state = self._posture()
-            if state != said and self.hold is not None:
+            state, floor = self._posture(), self._floor()
+            nodes = self._running_nodes()
+            now = (state, floor, frozenset(nodes))
+            if now != said and self.hold is not None:
                 try:
-                    self.hold(self._running_nodes(), state)
+                    self.hold(nodes, state, floor)
                 except Exception:  # noqa: BLE001 - the sidecar may be gone
                     pass
-                said = state
+                said = now
                 if state in ("paused", "stopped") or self.status == "paused":
                     self.status = state
                     self.publish()
@@ -762,6 +877,8 @@ class TreeExecutor(Invokable):
                     asked.append((node, i))
                     self._ask(node, i, prompt, flow, children)
             self.publish()
+            # the commit this stage starts from: acceptance resets eval files to it
+            before = self.git.head() if self.git is not None else ""
             tid = f"stage-{k}"
             async for event in self._spawn(tid, children, envelope):
                 yield event
@@ -774,6 +891,11 @@ class TreeExecutor(Invokable):
                 stopped = self._posture() == "stopped" or self._halted
             if self.git is not None:
                 self.git.commit_stage([n.name for n in stage])
+                # whatever else happened, nothing protected stays committed
+                stopped = self._guard_stage(stage, before) or stopped
+                for node in stage:
+                    if node.accept and not node.side_by_side and not stopped:
+                        await self._accept_single(node, before)
                 for node in stage:
                     if node.side_by_side:
                         await self._collect(node)
@@ -803,7 +925,11 @@ class TreeExecutor(Invokable):
         """Each run's changes committed on its branch and checked; what each
         changed goes to the store for the node that keeps one."""
         outcomes = {o["index"]: o for o in self.outputs.get(node.name, [])}
-        for a in await self.git.collect(node.name):
+        command = (node.accept or {}).get("command") or self.spec.check
+        for a in await self.git.collect(node.name, node.accept,
+                                        protected=_protected(node, self.spec)):
+            if a.check is not None:
+                self._accepted(node, a.run - 1, a.check, node.accept)
             i = a.run - 1
             t = a.view()["stat_total"]
             head = (f"Attempt {a.run} of {node.count} ({node.name}#{i}) — branch {a.branch}: "
@@ -812,7 +938,7 @@ class TreeExecutor(Invokable):
             if ran.get("status") != "ok":
                 head += f"; its run did not finish ({str(ran.get('reason', ''))[:200]})"
             if a.check is not None:
-                head += (f"; check `{self.spec.check}`: "
+                head += (f"; check `{command}`: "
                          + ("passed" if a.check["ok"] else
                             "FAILED — it drops out: it is never merged"))
             lines = [head, *(f"  {s['path']} +{s['added']} −{s['removed']}"
@@ -832,7 +958,7 @@ class TreeExecutor(Invokable):
         """The keeper named one attempt on its last line (``KEEP: <n>``): that
         branch is merged into the tree's — here, not by an agent. On a
         conflict the keeper applies it by hand, as before worktrees."""
-        from axor_wrap.agents.worktrees import keep_choice
+        from axor_wrap.agents.worktrees import NotAccepted, keep_choice
 
         attempts = self.git.attempts[kept.name]
         # with a check, an attempt that failed it drops out; one that alone
@@ -843,7 +969,7 @@ class TreeExecutor(Invokable):
         why = ""
         if not passing:
             why = "every attempt failed its check"
-        elif self.spec.check and len(passing) == 1:
+        elif (self.spec.check or kept.accept) and len(passing) == 1:
             n = passing[0].run
             self._say(f"only {kept.name} {n} passed the check: it is kept")
         elif n is None or not 1 <= n <= len(attempts):
@@ -858,17 +984,27 @@ class TreeExecutor(Invokable):
             return
         a = attempts[n - 1]
         a.chosen = True
+        try:
+            merged = bool(a.stat) and self.git.merge(a)
+        except NotAccepted as exc:
+            self._say(f"{keeper.name} kept {kept.name} {n}, but it was not merged: {exc}")
+            self.git.remove(kept.name)
+            return
         if not a.stat:
             self._say(f"{keeper.name} kept {kept.name} {n}, which changed nothing")
-        elif self.git.merge(a):
+        elif merged:
             self._say(f"{keeper.name} kept {kept.name} {n}: {a.branch} merged into "
                       f"{self.git.branch}")
         else:
             self._say(f"{keeper.name} kept {kept.name} {n}, but merging {a.branch} conflicted "
                       f"with the tree's changes: {keeper.name} applied it by hand")
+            before = self.git.head()
             async for event in self._by_hand(keeper, kept, a, envelope):
                 yield event
             self.git.commit_stage([f"{keeper.name}: {kept.name} {n} by hand"])
+            # applied by hand is applied past the run's own checks: the gate's
+            # check of what no node may change still holds
+            self._guard_stage([keeper], before, also=_protected(kept, self.spec))
         self.git.remove(kept.name)
 
     async def _by_hand(self, keeper: NodeSpec, kept: NodeSpec, a: Any,  # noqa: ANN401
@@ -916,9 +1052,77 @@ class TreeExecutor(Invokable):
         reason = (result or {}).get("reason") if isinstance(result, dict) else None
         return [{"status": "denied", "reason": reason or str(result)}] * n
 
+    def _guard_stage(self, stage: list[NodeSpec], before: str,
+                     also: tuple[str, ...] = ()) -> bool:
+        """The gate's own check (plan E2b): a stage whose commit touches a
+        protected path — however it got there — is undone, and the tree stops.
+        True when it did."""
+        from axor_wrap.agents.worktrees import git, touched_protected
+
+        # the machinery always, whoever ran; the eval files of each node whose
+        # change is in this commit (a side-by-side run's is on its own branch,
+        # checked when it is collected); and ``also``
+        protected = tuple(dict.fromkeys(
+            [*ALWAYS_PROTECTED, *self.spec.protected, *also,
+             *(p for n in stage if not n.side_by_side for p in _protected(n, self.spec))]))
+        hit = touched_protected(self.git.repo, before, self.git.head(), protected) \
+            if before else []
+        if not hit:
+            return False
+        git(self.git.path, "reset", "-q", "--hard", before)
+        self._say(f"this stage changed {', '.join(hit[:5])}, which no node may change: the "
+                  "stage was undone and the tree stops here")
+        self._halted = True
+        return True
+
+    async def _accept_single(self, node: NodeSpec, before: str) -> None:
+        """A single write node's change, checked on a clean checkout of the
+        stage's commit. A rejection stops the rest of the tree: later nodes
+        would build on a change that did not hold."""
+        from axor_wrap.agents.worktrees import DEFAULT_EVAL_FILES, run_accept
+
+        result = await run_accept(
+            self.git.repo, self.git.head(), before, node.accept["command"],
+            eval_files=tuple(node.accept.get("eval_files") or DEFAULT_EVAL_FILES),
+            sub=self.git.sub)
+        self._accepted(node, 0, result, node.accept)
+        if result.get("ok"):
+            self._say(f"{node.name}'s change passed its acceptance check on a clean checkout")
+            return
+        touched = result.get("touched_eval_files") or []
+        why = (f"{node.name}'s change failed its acceptance check on a clean checkout"
+               + (f" (it changed {', '.join(touched[:5])}, which the check reads: they "
+                  "were reset for the check)" if touched else ""))
+        # what the node declared, and nothing wider
+        action = node.accept.get("on_reject") or "retry_narrower"
+        if action == "drop":
+            from axor_wrap.agents.worktrees import git
+
+            git(self.git.path, "reset", "-q", "--hard", before)
+            self._say(f"{why}: its change was dropped, and the tree goes on")
+            return
+        self._say(f"{why}: the tree stops here — "
+                  + ("an operator decides what next" if action == "escalate"
+                     else "retry it narrower"))
+        self._halted = True
+
+    def _accepted(self, node: NodeSpec, index: int, result: dict,
+                  accept: dict | None) -> None:
+        """One acceptance verdict, recorded the way an audit reads it."""
+        self.acceptance.append({
+            "kind": "child_accepted" if result.get("ok") else "child_rejected",
+            "node": node.name, "task_id": f"{node.name}#{index}", "attempt": 1,
+            "eval_ref": result.get("eval_ref", ""), "artifact_digest":
+            f"git:{result.get('at_sha', '')}", "at_sha": result.get("at_sha", ""),
+            "touched_eval_files": list(result.get("touched_eval_files") or []),
+            "reason": "" if result.get("ok") else "the check failed on a clean checkout",
+            "on_reject": "" if result.get("ok") else
+            str((accept or {}).get("on_reject") or "retry_narrower"),
+        })
+
     def report(self) -> dict:
         return {"task": self.spec.task, "nodes": self.outputs, "flow": self.flow,
-                "excised": self.excised}
+                "excised": self.excised, "acceptance": self.acceptance}
 
 
 # ── running one ───────────────────────────────────────────────────────────────
@@ -1069,10 +1273,17 @@ async def run_tree(spec: TreeSpec, workspace: str, *, report: Any = None,
     # each node's own account, the same way, for its agent
     own = {(n.agent, n.account): account_env(n.account, n.agent)
            for n in spec.nodes if n.account and not n.command}
+    import os
+
+    # the board's limits reach the sidecar when each node registers (plan B1);
+    # a tree with none sets the defaults
+    env = {**(env if env is not None else os.environ),
+           "AXOR_BOARD": json.dumps(spec.board, sort_keys=True)}
     roles = [
         ChildRole(
             node.name,
             executor=CliAgent(node.agent, node.model, workspace=work_dir, tree_run=tree_run,
+                              run_base=git.base if git is not None else "",
                               role=node.name, read_only=node.access == "read",
                               command=node.command, timeout=node.timeout, report=report,
                               env=env, fallback=node.fallback,
@@ -1081,6 +1292,9 @@ async def run_tree(spec: TreeSpec, workspace: str, *, report: Any = None,
                               if node.fallback_account else None,
                               fallback_label=fell[node.fallback_account][1]
                               if node.fallback_account else "",
+                              # what the node's acceptance check reads is out
+                              # of its reach (plan E2)
+                              protected=_protected(node, spec),
                               account_env=own[(node.agent, node.account)][0]
                               if node.account and not node.command else None),
             label=f"{node.agent}/{node.model}" if node.model else node.agent,
@@ -1107,7 +1321,7 @@ async def run_tree(spec: TreeSpec, workspace: str, *, report: Any = None,
     for role in roles:
         role.executor.on_fallback = executor.note_fallback
     if start_sidecar:
-        executor.hold = lambda ids, state: client.hold(root_dir, ids, state)
+        executor.hold = lambda ids, state, floor=None: client.hold(root_dir, ids, state, floor)
     for role in roles:
         role.executor.on_start = executor.note_start
     session = GovernedSession(
@@ -1147,6 +1361,8 @@ async def run_tree(spec: TreeSpec, workspace: str, *, report: Any = None,
         lines = [{"kind": "node_spawned",
                   "payload": {**s, "edge_kind": "delegation", "tree_run": tree_run}}
                  for s in spawned]
+        # each acceptance verdict as a trace line the audit reads (plan G2)
+        lines += [{"kind": e["kind"], "payload": e} for e in executor.acceptance]
         lines.append({"kind": "claim", "payload": {"text": json.dumps(run.report)[:4000],
                                                    "structured": True}})
         send = getattr(plane, "deliver", None) or plane.submit

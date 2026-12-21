@@ -39,6 +39,12 @@ _KINDS = {
 }
 
 
+# AXOR_TASK_FROM of a program one owner signed and runs on their own machine:
+# its task is not outside text, nor the user's words (it carries what their
+# agents answered) — it names no trusted destination. Any other mark is a peer's.
+OWN_PROGRAM = "own:"
+
+
 @dataclass
 class HookEvent:
     agent: str
@@ -57,8 +63,18 @@ class HookEvent:
     node_id: str = ""
     parent_node: str = ""
     tree_run: str = ""
+    # the commit the run started from (plan W1): a file read that changed
+    # since, with no write recorded here, came from a writer nobody saw
+    run_base: str = ""
     role: str = ""
     access: str = ""            # "read" = a read-only node of a tree
+    # paths this node may not write (AXOR_PROTECTED_PATHS, plan E2): the eval
+    # its work is judged by, and the repository's own machinery
+    protected: tuple[str, ...] = ()
+    protected_root: str = ""    # the repository top they are read from
+    # the run's own token (AXOR_NODE_TOKEN, plan G6): what makes an event
+    # claiming a node that node's. Checked by the sidecar, never recorded.
+    node_token: str = field(default="", repr=False)
     hook: str = ""              # the agent's own event name (PostToolUseFailure, …)
     # Claude Code: the event fired inside a subagent (its Agent tool) — which
     # one, and its type ("Explore", "general-purpose", a custom agent's name)
@@ -82,6 +98,9 @@ class HookEvent:
     # it — named in AXOR_ISSUED): the sidecar reports the job's sessions with
     # it, not with the machine's. Never printed (repr) and never shipped.
     job_key: str = field(default="", repr=False)
+    # the run's task came from outside (AXOR_TASK_FROM, a peer swarm's): it
+    # can only make the prompt less trusted, never more
+    task_from: str = ""
 
     def to_wire(self) -> dict:
         return dict(self.__dict__)
@@ -122,8 +141,12 @@ def parse_event(agent: str, raw: str | dict, env: dict | None = None) -> HookEve
         node_id=env.get("AXOR_NODE_ID", ""),
         parent_node=env.get("AXOR_PARENT_NODE", ""),
         tree_run=env.get("AXOR_TREE_RUN", ""),
+        run_base=env.get("AXOR_RUN_BASE", ""),
         role=env.get("AXOR_ROLE", ""),
         access=env.get("AXOR_ACCESS", ""),
+        protected=tuple(p for p in env.get("AXOR_PROTECTED_PATHS", "").split("\n") if p),
+        protected_root=env.get("AXOR_PROTECTED_ROOT", ""),
+        node_token=env.get("AXOR_NODE_TOKEN", ""),
         hook=str(data.get("hook_event_name") or ""),
         subagent_id=str(data.get("agent_id") or ""),
         subagent_type=str(data.get("agent_type") or "") if data.get("agent_id") else "",
@@ -133,6 +156,7 @@ def parse_event(agent: str, raw: str | dict, env: dict | None = None) -> HookEve
         **dict(zip(("provider", "region"), _provider(env, agent) or ("", ""), strict=True)),
         runner=env.get("AXOR_RUNNER", "") not in ("", "0"),
         job_key=_job_key(env),
+        task_from=env.get("AXOR_TASK_FROM", "")[:128],
     )
 
 

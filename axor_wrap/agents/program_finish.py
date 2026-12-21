@@ -1,0 +1,137 @@
+"""The end of a program (plans PG4, PG11 step 6), on the owner's laptop.
+
+1. **The final check.** Every gate before the approval is run again by the
+   program's own gate runner on the integration branch's head, in route
+   order, and each pass is a ``gate_result`` signed with the program's
+   ``service: gate`` key (a member's "reached" is a claim; this is the
+   world). They all name the same commit: nothing unchecked rides along.
+2. **The owner's approval** of that commit, signed with the program-owner key.
+3. **The end holds** (:func:`axor_core.kernel.route.may_end`): then, and
+   only then, the integration branch goes to the forge and one PR to main.
+"""
+from __future__ import annotations
+
+import subprocess
+import time
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
+
+from axor_wrap.agents.program_gate import Check, ProgramGateRunner, _git
+
+
+def gate_identity(keys: dict, program: str, *, now: int | None = None) -> dict:
+    """This machine's ``service: gate`` key for the program, from its owner (PG0)."""
+    from axor_core.federation import org as fo
+
+    from axor_wrap import keys as kk
+
+    held = keys.get("program_gates", {}).get(program)
+    if held:
+        return held
+    owner = kk.program_owner(keys, program)
+    now = int(time.time()) if now is None else now
+    sk, pk = fo.new_key()
+    cert = fo.sign(fo.cert_body(
+        keys["org"], f"gate-{program}-{now}", f"{program}-gate", pk, "service",
+        issuer_id=keys["operator"], issuer_serial=owner["cert"]["body"]["serial"],
+        not_before=now - 3600, not_after=now + kk.YEAR, service_kind="gate",
+        constraints={"program": program}), owner["sk"])
+    held = {"sk": sk, "chain": [keys["certs"]["admin"], owner["cert"], cert]}
+    keys.setdefault("program_gates", {})[program] = held
+    kk._save(keys)
+    return held
+
+
+def final_check(program: Any, repo: Path, check: Check, base: str = "main") -> tuple[str, list[str]]:  # noqa: ANN401
+    """The integration head, and every gate before the approval that does
+    not pass there (empty: they all do)."""
+    got = _git(repo, "rev-parse", f"refs/heads/{program.integration_branch}", check=False)
+    if got.returncode != 0:
+        raise SystemExit(f"no {program.integration_branch} in {repo}")
+    head = got.stdout.strip()
+    since = _git(repo, "merge-base", base, head, check=False).stdout.strip()
+    if not since:
+        raise SystemExit(f"{base} is not in {repo}, or shares no history with the program")
+    runner = ProgramGateRunner(program, repo, check, holder=lambda _w: None, admitted=lambda _m: None)
+    failed = []
+    for gate in program.route.gates[:-1]:
+        passed, saw = runner._gate(
+            gate.id, since, head, lost=False)    # lost tests were judged at each merge
+        if not passed:
+            failed.append(saw)
+    return head, failed
+
+
+def finish(keys: dict, program: Any, repo: Path, check: Check, *,  # noqa: ANN401
+           approve: Callable[[str, str], bool], remote: str = "origin",
+           base: str = "main", run: Callable[..., Any] = subprocess.run,
+           now: int | None = None) -> str:
+    """Check, sign, approve, end: the PR's URL, or SystemExit saying why not.
+    ``approve(head, summary)`` asks the owner."""
+    from axor_core.federation import org as fo
+    from axor_core.kernel import org as ko
+    from axor_core.kernel import program_gate as rules
+    from axor_core.kernel import route as rt
+
+    from axor_wrap import keys as kk
+
+    now = int(time.time()) if now is None else now
+    root = ko.root_state([keys["genesis"]], keys["pinned"], now, fo.verify, {})
+    owner = kk.program_owner(keys, program.id)
+    gate = gate_identity(keys, program.id, now=now)
+
+    def authority(doc: dict, chain: list) -> Any:  # noqa: ANN401
+        return ko.chain_valid(root, chain, doc, now, None, fo.verify)
+
+    head, failed = final_check(program, repo, check, base)
+    if failed:
+        raise SystemExit("the integration head does not pass:\n  " + "\n  ".join(failed))
+    base_sha = _git(repo, "merge-base", base, head, check=False).stdout.strip()
+    if not base_sha:
+        raise SystemExit(f"{base} is not in {repo}, or shares no history with the program")
+    probe = fo.sign({"kind": "program", "org": keys["org"], "doc_id": f"program/{program.id}",
+                     "seq": program.seq, "issued_at": now, "not_after": now + 60,
+                     "namespace": f"program/{program.id}",
+                     "scope": {"program": program.id}}, owner["sk"])
+    pinned = rules.pin(program, authority(probe, [keys["certs"]["admin"], owner["cert"]]),
+                       base_sha)
+    if isinstance(pinned, ko.Refusal):
+        raise SystemExit(f"the program's route: {pinned.reason}")
+    common = {"org": keys["org"], "seq": 1, "issued_at": now, "not_after": now + 86_400,
+              "namespace": f"program/{program.id}", "scope": {"program": program.id},
+              "run_id": pinned.run_id, "route_hash": pinned.hash, "base_sha": base_sha}
+    reached: dict[str, str] = {}
+    for g in program.route.gates[:-1]:
+        record = {**common, "kind": "gate_result", "doc_id": f"gate/{program.id}/{g.id}/{head}",
+                  "gate": g.id, "head_sha": head, "verdict": "pass",
+                  "after": {a: reached[a] for a in g.after if a in reached},
+                  "outputs": {o.name: head for o in g.outputs}}
+        doc = fo.sign(record, gate["sk"])
+        got = rt.accept_result(pinned, reached, record, authority(doc, gate["chain"]))
+        if isinstance(got, ko.Refusal):
+            raise SystemExit(f"gate {g.id}: {got.reason}")
+        reached[g.id] = got[f"{g.id}.sha"]
+    stat = _git(repo, "diff", "--stat", f"{base_sha}..{head}").stdout.strip()
+    if not approve(head, stat):
+        raise SystemExit("not approved: the program goes on")
+    approval = {**common, "kind": "approval", "doc_id": f"approve/{program.id}/{head}",
+                "decision": "approve", "head_sha": head}
+    doc = fo.sign(approval, owner["sk"])
+    why = rt.may_end(pinned, reached,
+                     [(approval, authority(doc, [keys["certs"]["admin"], owner["cert"]]))], head)
+    if why is not None:
+        raise SystemExit(f"the program may not end: {why.reason}")
+    branch = program.integration_branch
+    pushed = run(["git", "-C", str(repo), "push", remote, f"{head}:refs/heads/{branch}"],
+                 capture_output=True, text=True)
+    if pushed.returncode != 0:
+        raise SystemExit(f"push failed: {pushed.stderr.strip()[:300]}")
+    pr = run(["gh", "pr", "create", "--repo", program.repo, "--base", base, "--head", branch,
+              "--title", f"{program.feature.strip().splitlines()[0][:180]} (program {program.id})",
+              "--body", f"{program.feature.strip()[:20_000]}\n\nProgram {program.id}: every gate passed at {head}, "
+                        f"approved by its owner.\n\n{stat}"],
+             cwd=repo, capture_output=True, text=True)
+    if pr.returncode != 0:
+        raise SystemExit(f"the PR was not opened: {pr.stderr.strip()[:300]}")
+    return pr.stdout.strip()

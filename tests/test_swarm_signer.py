@@ -1,0 +1,335 @@
+"""Plan M13: the client's signer signs a controller's order only within the
+spec an operator signed, merges only on its repository's gate, and keeps
+running agents alive through a plane outage only up to offline_grace."""
+from __future__ import annotations
+
+import time
+
+import pytest
+from axor_core.federation import org as fo
+
+from axor_wrap.agents.swarm_signer import HostInfo, SwarmSigner
+from tests.org_kit import DAY, ORG, OrgKit
+
+NS = "operator/ada/swarm/bot"
+SPEC = {"swarm": "bot", "lanes": {"answers": {"replicas": 2}},
+        "template": {"id": "worker", "version": "7"}, "pools": ["laptops"]}
+REPO = "acme/bot"
+MAIN = "a" * 40
+HOSTS = {"h1": HostInfo("laptops"), "h2": HostInfo("laptops"),
+         "g1": HostInfo("laptops", gate=True), "x1": HostInfo("elsewhere")}
+
+
+class Clock:
+    def __init__(self) -> None:
+        self.t = time.time()
+
+    def __call__(self) -> float:
+        return self.t
+
+
+def _spec(org: OrgKit, body: dict, seq: int) -> dict:
+    now = int(time.time())
+    doc = fo.sign({"kind": "spec", "org": ORG, "doc_id": "spec/bot", "seq": seq,
+                   "issued_at": now - 60, "not_after": now + 30 * DAY, "namespace": NS,
+                   **body}, org.op_sk)
+    return {"doc": doc, "chain": [org.admin, org.op]}
+
+
+def _service(org: OrgKit, serial: str, kind: str, constraints=None):
+    sk, pk = fo.new_key()
+    now = int(time.time())
+    cert = fo.sign(fo.cert_body(ORG, serial, f"{kind}-1", pk, "service", issuer_id="ada",
+                                issuer_serial="op-1", not_before=now - DAY,
+                                not_after=now + 30 * DAY, service_kind=kind,
+                                constraints=constraints), org.op_sk)
+    return sk, [org.admin, org.op, cert]
+
+
+def _gate(org: OrgKit, head: str, base: str = MAIN, *, repo: str = REPO, passed=True,
+          gate=None, lane: str = "answers") -> dict:
+    sk, chain = gate or _service(org, "gate-1", "gate", {"repo": repo})
+    now = int(time.time())
+    doc = fo.sign({"kind": "gate_result", "org": ORG, "doc_id": f"gate/{head}", "seq": 1,
+                   "issued_at": now - 5, "not_after": now + 3600, "namespace": NS,
+                   "scope": {"repo": repo}, "repo": repo, "lane": lane, "head_sha": head,
+                   "base_sha": base, "verdict": "pass" if passed else "fail"}, sk)
+    return {"doc": doc, "chain": chain}
+
+
+@pytest.fixture
+def setup():
+    org = OrgKit()
+    clock = Clock()
+    trust = org.trust()
+    env = _spec(org, SPEC, 1)
+    trust.ingest(org.bundle(env))
+    sk, chain = _service(org, "signer-1", "signer")
+    signer = SwarmSigner(trust, "bot", NS, signer_sk=sk, signer_chain=chain, repo=REPO,
+                         hosts=HOSTS, main_sha=lambda: MAIN, clock=clock)
+    assert signer.take_spec(env) is None
+    return org, trust, signer, clock
+
+
+def _spawn(slot="answers-default-0", attempt=1, host="h1", **over):
+    return {"kind": "spawn_order", "slot": slot, "lane": "answers", "variant": "default",
+            "attempt": attempt, "host": host, "template": "worker@7", **over}
+
+
+def test_m13_spawns_within_replicas_only(setup):
+    _org, _trust, signer, _clock = setup
+    assert "signed" in signer.sign(_spawn("s0"))
+    assert "signed" in signer.sign(_spawn("s1", host="h2"))
+    assert "beyond replicas" in signer.sign(_spawn("s2"))["refused"]
+
+
+@pytest.mark.parametrize("over,why", [({"host": "g1"}, "gate host"),
+                                      ({"host": "x1"}, "outside the spec's pools"),
+                                      ({"host": "evil"}, "not one this signer knows"),
+                                      ({"template": "worker@8"}, "template"),
+                                      ({"lane": "safety"}, "no lane"),
+                                      ({"attempt": 2}, "attempt 1")])
+def test_m13_a_spawn_outside_the_spec_is_refused_and_logged(setup, over, why):
+    _org, _trust, signer, _clock = setup
+    out = signer.sign(_spawn(**over))
+    assert why in out["refused"]
+    assert signer.decisions[-1]["ok"] is False
+
+
+def test_m13_merges_only_on_this_repository_s_gate_for_current_main(setup):
+    org, _trust, signer, _clock = setup
+    head = "b" * 40
+    signer.sign(_spawn("s0"))
+    order = {"kind": "merge_order", "repo": REPO, "head_sha": head, "base_sha": MAIN,
+             "slot": "s0"}
+    assert "signed" in signer.sign({**order, "gate": _gate(org, head)})
+    # judged as another lane's PR (its own deck items would count): refused
+    assert "another lane" in signer.sign({**order, "gate": _gate(org, head,
+                                                                 lane="safety")})["refused"]
+    assert "no slot" in signer.sign({**order, "slot": "s9",
+                                     "gate": _gate(org, head)})["refused"]
+    # a "passed" written by an agent's host daemon: a host key, not the gate's
+    host = _service(org, "host-1", "host")
+    forged = _gate(org, head, gate=host)
+    assert "does not hold" in signer.sign({**order, "gate": forged})["refused"]
+    other_repo = _gate(org, head, gate=_service(org, "gate-2", "gate", {"repo": "acme/x"}),
+                       repo="acme/x")
+    assert "refused" in signer.sign({**order, "gate": other_repo})
+    stale = _gate(org, head, base="c" * 40)
+    assert "no longer main" in signer.sign({**order, "base_sha": "c" * 40,
+                                            "gate": stale})["refused"]
+    assert "did not pass" in signer.sign({**order, "gate": _gate(org, head,
+                                                                 passed=False)})["refused"]
+    assert "another head" in signer.sign({**order, "head_sha": "d" * 40,
+                                          "gate": _gate(org, head)})["refused"]
+
+
+def test_m13_a_lease_only_for_an_attempt_it_spawned_and_ends_after_offline_grace(setup):
+    _org, _trust, signer, clock = setup
+    assert "signed" in signer.sign(_spawn("s0"))
+    lease = {"kind": "lease_order", "slot": "s0", "attempt": 1, "until": clock.t + 600}
+    assert "signed" in signer.sign(lease)
+    assert "refused" in signer.sign({**lease, "slot": "s9"})
+    # the plane goes silent: running agents keep their leases for a while
+    clock.t += 1200
+    assert "signed" in signer.sign({**lease, "until": clock.t + 300})
+    assert "unreachable" in signer.sign(_spawn("s1", host="h2"))["refused"]
+    clock.t += 1200          # past offline_grace (1800s) from the plane's last word
+    assert "unreachable" in signer.sign({**lease, "until": clock.t + 60})["refused"]
+    signer.plane_seen()
+    assert "signed" in signer.sign({**lease, "until": clock.t + 60})
+
+
+def test_m13_a_fenced_attempt_gets_no_lease_and_the_slot_restarts_at_the_next(setup):
+    _org, _trust, signer, clock = setup
+    signer.sign(_spawn("s0"))
+    signer.fenced("s0", 1)
+    lease = {"kind": "lease_order", "slot": "s0", "attempt": 1, "until": clock.t + 60}
+    assert "refused" in signer.sign(lease)
+    assert "signed" in signer.sign(_spawn("s0", attempt=2, host="h2"))
+
+
+def test_m13_a_narrowing_command_applies_and_a_newer_spec_widens(setup):
+    org, trust, signer, _clock = setup
+    now = int(time.time())
+    cmd = fo.sign({"kind": "command", "org": ORG, "doc_id": "command/1", "seq": 1,
+                   "issued_at": now - 5, "not_after": now + 300, "namespace": NS,
+                   "action": "pause", "swarm": "bot", "spec_seq": 1,
+                   "selector": {"lane": "answers"}}, org.op_sk)
+    assert signer.take_command({"doc": cmd, "chain": [org.admin, org.op]}) is None
+    assert "held" in signer.sign(_spawn("s0"))["refused"]
+    wider = _spec(org, {**SPEC, "lanes": {"answers": {"replicas": 3}}}, 2)
+    # not yet named by fresh word: not taken
+    assert signer.take_spec(wider) is not None
+    trust.ingest(org.bundle(wider))
+    assert signer.take_spec(wider) is None
+    for i, host in enumerate(("h1", "h2", "h1")):
+        assert "signed" in signer.sign(_spawn(f"s{i}", host=host))
+    # an older version never comes back
+    assert signer.take_spec(_spec(org, SPEC, 1)) is not None
+
+
+def _command(org: OrgKit, action: str, selector: dict, doc: str, *, ns: str = NS,
+             params: dict | None = None) -> dict:
+    now = int(time.time())
+    body = {"kind": "command", "org": ORG, "doc_id": doc, "seq": 1, "issued_at": now - 5,
+            "not_after": now + 300, "namespace": ns, "action": action, "swarm": "bot",
+            "spec_seq": 1, "selector": selector}
+    if params is not None:
+        body["params"] = params
+    return {"doc": fo.sign(body, org.op_sk), "chain": [org.admin, org.op]}
+
+
+def test_m13_a_live_attempt_is_not_respawned_past_replicas(setup):
+    _org, _trust, signer, _clock = setup
+    signer.sign(_spawn("s0"))
+    signer.sign(_spawn("s1", host="h2"))
+    assert "fence it first" in signer.sign(_spawn("s0", attempt=2, host="h2"))["refused"]
+
+
+def test_m13_only_the_checked_fields_are_signed_and_the_labels_are_its_own(setup):
+    _org, _trust, signer, clock = setup
+    out = signer.sign(_spawn("s0", labels={"lane": "other", "host": "h9"}, env={"X": "1"},
+                             scope={"repo": "x"}))
+    body = out["signed"]["doc"]["body"]
+    assert "env" not in body and "x" not in str(body.get("scope"))
+    assert body["labels"]["lane"] == "answers" and body["labels"]["host"] == "h1"
+    lease = signer.sign({"kind": "lease_order", "slot": "s0", "attempt": 1,
+                         "until": clock.t + 60, "host": "h2"})
+    assert lease["signed"]["doc"]["body"]["host"] == "h1"
+
+
+def test_m13_holds_bind_the_signer_itself(setup):
+    org, _trust, signer, clock = setup
+    signer.sign(_spawn("s0"))
+    assert signer.take_command(_command(org, "stop", {"host": "h2"}, "c1")) is None
+    assert "held" in signer.sign(_spawn("s1", host="h2"))["refused"]
+    assert signer.take_command(_command(org, "stop", {"lane": "answers"}, "c2")) is None
+    lease = {"kind": "lease_order", "slot": "s0", "attempt": 1, "until": clock.t + 60}
+    assert signer.sign(lease)["refused"] == "stopped"
+
+
+def test_m13_a_scale_down_ends_the_leases_past_the_count(setup):
+    org, _trust, signer, clock = setup
+    signer.sign(_spawn("s0"))
+    signer.sign(_spawn("s1", host="h2"))
+    assert signer.take_command(_command(org, "scale_down", {"lane": "answers"}, "c1",
+                                        params={"replicas": 1})) is None
+    lease = {"kind": "lease_order", "attempt": 1, "until": clock.t + 60}
+    assert "signed" in signer.sign({**lease, "slot": "s0"})
+    assert "beyond replicas" in signer.sign({**lease, "slot": "s1"})["refused"]
+
+
+def test_m13_a_command_from_outside_the_swarm_s_namespace_is_refused(setup):
+    org, _trust, signer, _clock = setup
+    other = _command(org, "halt_merge_train", {}, "c1", ns="operator/ada/other")
+    assert "namespace" in signer.take_command(other)
+
+
+def test_m13_an_order_it_cannot_sign_takes_no_replica(setup):
+    _org, _trust, signer, _clock = setup
+    assert "refused" in signer.sign(_spawn("s0", attempt=1.0))
+    assert "s0" not in signer.attempts
+
+
+def test_m13_a_restart_keeps_narrowing_attempts_and_sequence(setup, tmp_path):
+    org, trust, _signer, clock = setup
+    sk, chain = _service(org, "signer-2", "signer")
+    path = tmp_path / "signer.json"
+
+    def make():
+        return SwarmSigner(trust, "bot", NS, signer_sk=sk, signer_chain=chain, repo=REPO,
+                           hosts=HOSTS, main_sha=lambda: MAIN, clock=clock,
+                           state_path=path)
+
+    first = make()
+    env = _spec(org, SPEC, 1)            # signed anew: the org's word names this one
+    trust.ingest(org.bundle(env))
+    assert first.take_spec(env) is None
+    first.sign(_spawn("s0"))
+    assert first.take_command(_command(org, "halt_merge_train", {}, "c1")) is None
+    again = make()
+    assert again.effective.merge_halted
+    assert again.attempts["s0"].live
+    lease = again.sign({"kind": "lease_order", "slot": "s0", "attempt": 1,
+                        "until": clock.t + 60})
+    assert lease["signed"]["doc"]["body"]["seq"] == 2
+    head = "b" * 40
+    merge = {"kind": "merge_order", "repo": REPO, "head_sha": head, "base_sha": MAIN,
+             "slot": "s0", "gate": _gate(org, head)}
+    assert "halted" in again.sign(merge)["refused"]
+
+
+def _delegate(org: OrgKit, constraints: dict, *, not_after: int | None = None):
+    sk, pk = fo.new_key()
+    now = int(time.time())
+    cert = fo.sign(fo.cert_body(ORG, "ops-1", "ops-agent", pk, "service", issuer_id="ada",
+                                issuer_serial="op-1", not_before=now - DAY,
+                                not_after=not_after or now + DAY, service_kind="ops_delegate",
+                                constraints=constraints), org.op_sk)
+    return sk, [org.admin, org.op, cert]
+
+
+def _ops_command(sk, chain, action: str, selector: dict, doc: str, scope: dict,
+                 params: dict | None = None) -> dict:
+    now = int(time.time())
+    body = {"kind": "command", "org": ORG, "doc_id": doc, "seq": 1, "issued_at": now - 5,
+            "not_after": now + 300, "namespace": NS, "action": action, "swarm": "bot",
+            "spec_seq": 1, "selector": selector, "scope": scope}
+    if params is not None:
+        body["params"] = params
+    return {"doc": fo.sign(body, sk), "chain": chain}
+
+
+def test_m13b_an_ops_agent_narrows_within_its_delegation(setup):
+    org, _trust, signer, _clock = setup
+    sk, chain = _delegate(org, {"lane": "answers"})
+    scope = {"lane": "answers"}
+    assert signer.take_command(_ops_command(sk, chain, "throttle", {"lane": "answers"}, "o1",
+                                            scope, {"open_prs_per_agent": 0})) is None
+    assert signer.effective.lanes["answers"].open_prs_per_agent == 0
+    # beyond its lane: the whole swarm
+    assert "outside" in signer.take_command(_ops_command(sk, chain, "stop", {}, "o2", scope))
+
+
+def test_m13b_an_ops_agent_widens_nothing(setup):
+    org, _trust, signer, _clock = setup
+    sk, chain = _delegate(org, {"lane": "answers"})
+    scope = {"lane": "answers"}
+    for action in ("resume", "lift_breaker"):
+        assert signer.take_command(_ops_command(sk, chain, action, {"lane": "answers"},
+                                                f"w-{action}", scope)) is not None
+    now = int(time.time())
+    spec = fo.sign({"kind": "spec", "org": ORG, "doc_id": "spec/bot", "seq": 2,
+                    "issued_at": now - 5, "not_after": now + DAY, "namespace": NS,
+                    "scope": scope, **SPEC}, sk)
+    assert signer.take_spec({"doc": spec, "chain": chain}) is not None
+
+
+def test_m13b_an_expired_delegation_signs_nothing(setup):
+    org, _trust, signer, _clock = setup
+    now = int(time.time())
+    sk, chain = _delegate(org, {"lane": "answers"}, not_after=now - 60)
+    cmd = _ops_command(sk, chain, "pause", {"lane": "answers"}, "e1", {"lane": "answers"})
+    assert signer.take_command(cmd) is not None
+    assert "pause" not in signer.effective.lanes["answers"].held
+
+
+def test_m13b_a_lane_bound_delegate_reaches_no_further(setup):
+    org, _trust, signer, _clock = setup
+    sk, chain = _delegate(org, {"lane": "answers"})
+    halt = _ops_command(sk, chain, "halt_merge_train", {"lane": "answers"}, "h1",
+                        {"lane": "answers"})
+    assert "whole swarm" in signer.take_command(halt)
+    sk2, chain2 = _delegate(org, {"swarm": "other"})
+    other = _ops_command(sk2, chain2, "pause", {"lane": "answers"}, "h2", {"swarm": "other"})
+    assert "another swarm" in signer.take_command(other)
+
+
+def test_m13_a_spawn_asked_again_gets_the_same_signature(setup):
+    _org, _trust, signer, _clock = setup
+    first = signer.sign(_spawn("s0"))
+    again = signer.sign(_spawn("s0"))
+    assert again["signed"] == first["signed"]
+    out = signer.sign(_spawn("s0", attempt=2, host="h2"))
+    assert out["held"] == {"attempt": 1, "live": True}

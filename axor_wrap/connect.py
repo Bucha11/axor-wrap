@@ -32,7 +32,7 @@ import contextlib
 import json
 import urllib.error
 import urllib.request
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from axor_wrap.errors import ConnectorError, PlaneExtraNotInstalledError
 
@@ -220,6 +220,7 @@ class PlaneConnector:
         *,
         operator_keys: dict[str, str] | None = None,
         require_signed: bool = False,
+        command_verifier: Any = None,  # noqa: ANN401 - (command, version, delta) -> reason
         run_id: str | None = None,
         local_budget_cap: int | None = None,
         test_bench: bool = False,
@@ -228,11 +229,12 @@ class PlaneConnector:
     ) -> None:
         self.backend_url = backend_url.rstrip("/")
         self.node_id = node_id
+        self._require_signed = require_signed
         # the caller's own dict, not a copy: a keyset it changes (a coding
         # sidecar adding a vouched key, dropping a revoked one) is the one
         # this node's commands verify against
         self._operator_keys = operator_keys if operator_keys is not None else {}
-        self._require_signed = require_signed
+        self._command_verifier = command_verifier
         self._run_id = run_id
         self._local_budget_cap = local_budget_cap
         self._test_bench = test_bench
@@ -285,6 +287,7 @@ class PlaneConnector:
             node_id=self.node_id,
             operator_pubkeys=self._operator_keys,
             require_signed=self._require_signed,
+            command_verifier=self._command_verifier,
             test_bench=self._test_bench,
             local_budget_cap=self._local_budget_cap,
         )

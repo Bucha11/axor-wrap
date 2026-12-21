@@ -180,6 +180,18 @@ def _work(worker: Any, stop: threading.Event) -> None:  # noqa: ANN401
             backoff = min(backoff * 2, RETRY_MAX_S)
 
 
+def _stop_on_term() -> None:
+    """A TERM (kill, a service manager) ends the daemon as Ctrl+C does: through
+    its finally, which ends the programs it started. Without this Python dies
+    at once and they run on, beside the ones the next daemon starts."""
+    import signal
+
+    def _interrupt(*_: object) -> None:
+        raise KeyboardInterrupt
+
+    signal.signal(signal.SIGTERM, _interrupt)
+
+
 def main() -> int:
     from axor_wrap import connection
     from axor_wrap.machine import machine_id
@@ -213,6 +225,13 @@ def main() -> int:
              f"compare with Settings → runners before accepting a new key there")
     stop = threading.Event()
     threading.Thread(target=_work, args=(worker, stop), name="axor-jobs", daemon=True).start()
+    # the programs this machine signed a Start for, until the console's Stop
+    from axor_wrap.agents import programs_here
+
+    _stop_on_term()
+    programs = threading.Thread(target=programs_here.run, name="axor-programs", daemon=True,
+                                args=(programs_here.Programs(http), stop))
+    programs.start()
     # the console's "Pair a phone", for the browser on this machine only
     from axor_wrap.remote import local
 
@@ -227,7 +246,11 @@ def main() -> int:
     except KeyboardInterrupt:
         pass
     finally:
+        import signal
+
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)   # a second TERM does not cut the cleanup short
         stop.set()
+        programs.join(timeout=40)      # its runs end with it, not orphaned
         if api is not None:
             api.close()
     return 0

@@ -3,7 +3,7 @@
 Everything that makes a compromised backend harmless lives here, adapter-side
 (protocol sections 3-6, 8):
 
-- Commands are verified end-to-end against operator pubkeys from LOCAL config;
+- Commands are verified end-to-end under the org root pinned in LOCAL config;
   the channel's own auth is irrelevant to integrity. **Snapshots too** (v0.3):
   the snapshot carries the signed command behind each key it asserts, because
   a channel with one verified path and one unverified path has no verified
@@ -22,10 +22,10 @@ to flush (telemetry direction owns durability, protocol section 5).
 """
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
+from typing import Any
 
-from axor_core.kernel.jcs import canonicalize
 from axor_core.kernel.state import Excision, Injection, excision_refused_refs
 
 
@@ -33,15 +33,9 @@ from axor_core.kernel.state import Excision, Injection, excision_refused_refs
 class AppliedEffect:
     """What applying one downstream message did — mirrored upstream."""
 
-    kind: str  # applied | noop_absorbed | noop_stale | rejected_widening | sig_invalid
+    kind: str  # applied | noop_absorbed | noop_stale | rejected_widening |
+    #            rejected_malformed | sig_invalid
     detail: str = ""
-
-
-def _canonical(value: dict) -> bytes:
-    """RFC 8785 canonical bytes for a signed payload — the one implementation
-    the backend also uses (axor_core.kernel.jcs), so both sides agree byte for
-    byte and floats are rejected consistently."""
-    return canonicalize(value)
 
 
 def _verify_ed25519(pubkey_hex: str, message: bytes, sig_hex: str) -> bool:
@@ -69,9 +63,13 @@ class PlaneSession:
     # Operator pubkeys come from LOCAL adapter config, never over the channel
     # (protocol section 6) — a compromised backend must not swap keys.
     operator_pubkeys: dict[str, str] = field(default_factory=dict)
-    # signed posture even with no key left (every one revoked): then nothing
-    # verifies, rather than everything applying unsigned
+    # signed posture with no org root to check by: then nothing verifies,
+    # rather than everything applying unsigned
     require_signed: bool = False
+    # the org root pinned from LOCAL config (plan O3), never over the channel
+    # (protocol section 6): checks a command — ``{"doc", "chain"}`` — for this
+    # node's version and delta, None when it holds, else why not
+    command_verifier: Callable[[Any, int, dict, bool], str | None] | None = None
     test_bench: bool = False
     local_budget_cap: int | None = None
 
@@ -79,6 +77,8 @@ class PlaneSession:
     paused: bool = False
     stopped: bool = False
     budget_cap_calls: int | None = None
+    # the operator's level floor (plan G7): raise-only, enforced HERE
+    level_floor: int | None = None
     _pending_injection: Injection | None = None
     _pending_excision: Excision | None = None
     _pending_replan: dict | None = None
@@ -87,6 +87,10 @@ class PlaneSession:
     outbox: list[dict] = field(default_factory=list)
 
     def __post_init__(self) -> None:
+        if self.command_verifier is None and (self.operator_pubkeys or self.require_signed):
+            from axor_wrap.agents.operator_keys import command_verifier
+
+            self.command_verifier = command_verifier(self.operator_pubkeys, self.node_id)
         self.budget_cap_calls = self.local_budget_cap
 
     # ── downstream application ────────────────────────────────────────────────
@@ -117,33 +121,33 @@ class PlaneSession:
         partial apply would be the backend choosing which half of an operator's
         command takes effect.
 
-        With no operator pubkeys configured (the open dev posture, where nothing
-        is signed and the deployment is told so loudly), it stays LWW as before.
+        With no org root pinned and no operator keys (the open dev posture, where nothing is signed
+        and the deployment is told so loudly), it stays LWW as before.
         """
-        if not self.operator_pubkeys and not self.require_signed:
+        if self.command_verifier is None and not self.require_signed:
             return self._apply(version, state, signed=False)
 
         verified: list[tuple[int, dict]] = []
+        # in version order: who holds the node is decided as the commands
+        # were given, whatever order the plane lists them in
+        commands = sorted(commands, key=lambda c: c.get("version")
+                          if isinstance(c, dict) and isinstance(c.get("version"), int)
+                          else -1)
         for command in commands:
             # Everything here came off the wire from the party this check
             # exists to distrust, so a command that is not even shaped like one
             # is refused rather than allowed to raise out of the transport.
             try:
-                entry_version = int(command["version"])
-                delta = dict(command["delta"])
-                operator = command["operator"]
-                timestamp = command["timestamp"]
-                sig = command["sig"]
-            except (KeyError, TypeError, ValueError):
+                entry_version = command["version"]
+                delta = command["delta"]
+                if not isinstance(entry_version, int) or not isinstance(delta, dict):
+                    raise TypeError
+            except (KeyError, TypeError):
                 effect = AppliedEffect("sig_invalid", "malformed command entry")
                 self._report(effect, version)
                 return effect
-            if not isinstance(operator, str) or not isinstance(sig, str) \
-                    or not isinstance(timestamp, str):
-                effect = AppliedEffect("sig_invalid", "malformed command entry")
-                self._report(effect, version)
-                return effect
-            effect = self._verify(entry_version, delta, operator, timestamp, sig)
+            effect = self._verify(entry_version, delta, command.get("command") or command,
+                                  replay=True)
             if effect is not None:
                 self._report(effect, version)
                 return effect
@@ -183,31 +187,31 @@ class PlaneSession:
         self.applied_version = max(self.applied_version, version)
         return applied
 
-    def apply_delta(
-        self, version: int, delta: dict, operator: str, timestamp: str, sig: str
-    ) -> AppliedEffect:
-        """A pushed command. Signature is verified against local keys over the
-        canonical (node_id, version, delta, timestamp) — protocol section 6."""
-        rejected = self._verify(version, delta, operator, timestamp, sig)
+    def apply_delta(self, version: int, delta: dict, command: Any = None,  # noqa: ANN401
+                    timestamp: str = "", sig: str = "") -> AppliedEffect:
+        """A pushed command: ``command`` is the signed document behind it, or
+        the operator who signed it (with ``timestamp`` and ``sig``), checked
+        by ``command_verifier`` (protocol section 6)."""
+        if isinstance(command, str):
+            command = {"operator": command, "timestamp": timestamp, "sig": sig}
+        rejected = self._verify(version, delta, command)
         if rejected is not None:
             self._report(rejected, version)
             return rejected
         return self._apply(version, delta, signed=True)
 
-    def _verify(
-        self, version: int, body: dict, operator: str, timestamp: str, sig: str
-    ) -> AppliedEffect | None:
-        """None when the signature is good (or nothing is signed here)."""
-        if not self.operator_pubkeys and not self.require_signed:
-            return None
-        pubkey = self.operator_pubkeys.get(operator)
-        message = _canonical({
-            "node_id": self.node_id, "version": version,
-            "body": body, "timestamp": timestamp,
-        })
-        if pubkey is None or not _verify_ed25519(pubkey, message, sig):
-            return AppliedEffect("sig_invalid", f"operator={operator!r}")
-        return None
+    def _verify(self, version: int, body: dict, command: Any,  # noqa: ANN401
+                replay: bool = False) -> AppliedEffect | None:
+        """None when the command holds (or nothing is signed here).
+        ``replay``: a snapshot entry, checked as signed when it narrows."""
+        if self.command_verifier is None:
+            return AppliedEffect("sig_invalid", "signed posture, and no org root to check by") \
+                if self.require_signed else None
+        try:
+            why = self.command_verifier(command, version, body, replay)
+        except Exception:  # noqa: BLE001 - a verifier that fails refuses
+            why = "the command could not be checked"
+        return None if why is None else AppliedEffect("sig_invalid", why)
 
     def _apply(self, version: int, state: dict, signed: bool) -> AppliedEffect:
         if version <= self.applied_version:
@@ -220,23 +224,37 @@ class PlaneSession:
             self._report(effect, version)
             return effect
 
+        # every lattice field is checked BEFORE anything is applied: a command
+        # one of whose fields would widen is refused whole — but for its stop
+        # or pause, which hold: nobody's brake is lost to a number beside it
+        if self._widens(state):
+            self.stopped = self.stopped or state.get("stopped") is True
+            self.paused = self.paused or state.get("paused") is True
+        cap = state.get("budget_cap_calls")
+        if cap is not None:
+            if not isinstance(cap, int) or isinstance(cap, bool) or cap < 0:
+                return self._refuse(version, "rejected_malformed", f"budget_cap_calls {cap!r}")
+            if self.budget_cap_calls is not None and cap > self.budget_cap_calls:
+                # Narrowing-only, enforced HERE — not in backend validation.
+                return self._refuse(version, "rejected_widening",
+                                    f"cap {cap} > local cap {self.budget_cap_calls}")
+        floor = state.get("level_floor")
+        if floor is not None:
+            if not isinstance(floor, int) or isinstance(floor, bool) or not 0 <= floor <= 4:
+                return self._refuse(version, "rejected_malformed", f"level_floor {floor!r}")
+            if self.level_floor is not None and floor < self.level_floor:
+                # raise-only, enforced HERE — the backend never checks the lattice
+                return self._refuse(version, "rejected_widening",
+                                    f"level floor {floor} < local floor {self.level_floor}")
+
         if "stopped" in state:
             self.stopped = bool(state["stopped"])
         if "paused" in state:
             self.paused = bool(state["paused"])
-
-        if "budget_cap_calls" in state and state["budget_cap_calls"] is not None:
-            requested = int(state["budget_cap_calls"])
-            current = self.budget_cap_calls
-            if current is not None and requested > current:
-                # Narrowing-only, enforced HERE — not in backend validation.
-                effect = AppliedEffect(
-                    "rejected_widening",
-                    f"cap {requested} > local cap {current}",
-                )
-                self._report(effect, version)
-                return effect
-            self.budget_cap_calls = requested
+        if cap is not None:
+            self.budget_cap_calls = cap
+        if floor is not None:
+            self.level_floor = floor
 
         if state.get("replan"):
             # Replan is a one-shot operator directive (not a lattice field): "drop
@@ -281,6 +299,16 @@ class PlaneSession:
             )
 
         effect = AppliedEffect("applied")
+        self._report(effect, version)
+        return effect
+
+    def _widens(self, state: dict) -> bool:
+        cap, floor = state.get("budget_cap_calls"), state.get("level_floor")
+        return (isinstance(cap, int) and self.budget_cap_calls is not None and cap > self.budget_cap_calls) or \
+            (isinstance(floor, int) and self.level_floor is not None and floor < self.level_floor)
+
+    def _refuse(self, version: int, kind: str, detail: str) -> AppliedEffect:
+        effect = AppliedEffect(kind, detail)
         self._report(effect, version)
         return effect
 

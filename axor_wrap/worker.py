@@ -80,7 +80,7 @@ AGENT_NAMES = {"claude-code": "Claude Code", "codex": "Codex", "qwen-code": "Qwe
 EVAL_AGENTS = ("claude-code", "codex")
 _INSTALL_HINT = "pip install 'axor-wrap[eval]'"
 KINDS = ("skill_eval", "tree_run", "setup_health", "skill_check", "skill_try", "skill_share",
-         "recipe_draft")
+         "recipe_draft", "program_plan")
 # the kinds that run through axor-eval, and the module each needs
 _EVAL_KINDS = {"skill_eval": "axor_eval.skills", "setup_health": "axor_eval.setup_health"}
 # every kind that needs a module this install may not have
@@ -189,7 +189,7 @@ def agents_of(kind: str, spec: dict) -> list[str]:
         nodes = spec.get("nodes") if isinstance(spec.get("nodes"), dict) else {}
         return sorted({n.get("agent") for n in nodes.values()
                        if isinstance(n, dict) and n.get("agent") in AGENT_BINARIES})
-    if kind in ("skill_eval", "setup_health", "skill_try", "recipe_draft"):
+    if kind in ("skill_eval", "setup_health", "skill_try", "recipe_draft", "program_plan"):
         agent = spec.get("agent") or "claude-code"
         return [agent] if agent in AGENT_BINARIES else []
     return []
@@ -410,6 +410,15 @@ def run_recipe_draft(job: dict) -> dict:
     if agent not in AGENT_BINARIES:
         raise ValueError(f"agent is one of {', '.join(AGENT_BINARIES)}")
     return draft_recipe(str(spec.get("text") or ""), agent=agent)
+
+
+def run_program_plan(job: dict, root: Path) -> dict:
+    """Checkpoints for a swarm's work (axor_wrap.agents.program_plan):
+    {checks, asks, agent}, for the console's Start form."""
+    from axor_wrap.agents.program_plan import draft_plan
+
+    spec = job.get("spec") or {}
+    return draft_plan(spec, root, agent=spec.get("agent") or "claude-code")
 
 
 def drop_paid_fallbacks(spec: Any, plane_url: str, key: str) -> str:  # noqa: ANN401 - TreeSpec
@@ -695,6 +704,7 @@ class Worker:
                  run_health: Callable[..., str] = run_setup_health,
                  run_skill: Callable[..., dict] = run_skill_job,
                  run_draft: Callable[..., dict] = run_recipe_draft,
+                 run_plan: Callable[..., dict] = run_program_plan,
                  kinds: list[str] | None = None,
                  machine: str | None = None,
                  repos: Callable[[], list[Path]] | None = None,
@@ -711,6 +721,7 @@ class Worker:
         self.run_health = run_health
         self.run_skill = run_skill
         self.run_draft = run_draft
+        self.run_plan = run_plan
         self.kinds = kinds_here() if kinds is None else kinds
         self._repos = repos or (lambda: [root.resolve()] if root else [])
         self._labels: dict[str, str] = {}
@@ -1065,6 +1076,8 @@ class Worker:
                     result = self.run_skill(job, root, self.plane_url, self.key)
                 elif kind == "recipe_draft":
                     result = self.run_draft(job)
+                elif kind == "program_plan":
+                    result = self.run_plan(job, root)
                 else:
                     with _trial_env():
                         eval_id = self.run(job, root, on_trial, self.plane_url, self.key,

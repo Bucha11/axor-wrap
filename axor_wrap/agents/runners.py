@@ -47,9 +47,70 @@ _QWEN_DEFAULTS = {"linux": "/etc/qwen-code/system-defaults.json",
                   "win32": "C:\\ProgramData\\qwen-code\\system-defaults.json"}
 
 
+def _snapshot_of(cwd: str) -> str:
+    """The files of ``cwd``'s checkout as they are at the start of a run —
+    tracked changes and untracked files too, what git ignores left out — as a
+    git tree id (written to the object store, the checkout's index
+    untouched); "" outside git. A run's W1 base: a file dirty before it
+    started is not a writer nobody saw."""
+    import subprocess
+    import tempfile
+
+    try:
+        top = subprocess.run(["git", "-C", cwd, "rev-parse", "--show-toplevel"],
+                             capture_output=True, text=True, timeout=10).stdout.strip()
+        if not top:
+            return ""
+        index = subprocess.run(["git", "-C", top, "rev-parse", "--path-format=absolute",
+                                "--git-path", "index"], capture_output=True, text=True,
+                               timeout=10).stdout.strip()
+        with tempfile.TemporaryDirectory() as tmp:
+            env = {**os.environ, "GIT_INDEX_FILE": os.path.join(tmp, "index")}
+            if index and os.path.isfile(index):
+                # the checkout's own index, copied: its stat data spares
+                # re-hashing every tracked file
+                import shutil
+
+                shutil.copyfile(index, env["GIT_INDEX_FILE"])
+            else:
+                subprocess.run(["git", "-C", top, "read-tree", "HEAD"], env=env,
+                               capture_output=True, timeout=30)
+            subprocess.run(["git", "-C", top, "add", "-A"], env=env, capture_output=True,
+                           timeout=120, check=True)
+            out = subprocess.run(["git", "-C", top, "write-tree"], env=env,
+                                 capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    sha = out.stdout.strip()
+    return sha if out.returncode == 0 and len(sha) in (40, 64) else ""
+
+
+def _toplevel(cwd: str) -> str:
+    """The top of the git repository ``cwd`` is in; ``cwd`` when none."""
+    import subprocess
+
+    try:
+        out = subprocess.run(["git", "-C", cwd, "rev-parse", "--show-toplevel"],
+                             capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        return cwd
+    return out.stdout.strip() if out.returncode == 0 and out.stdout.strip() else cwd
+
+
+def _egress() -> list[str]:
+    """The hosts the signed spawn order lets this slot reach (``AXOR_EGRESS``),
+    each checked as a host name, so nothing else rides into the settings."""
+    from axor_core.kernel.swarm import _HOST
+
+    raw = os.environ.get("AXOR_EGRESS", "")
+    return sorted({h for h in raw.split(",") if h and _HOST.fullmatch(h)})
+
+
 def _claude_hooks() -> str:
     """The axor hooks as a ``--settings`` JSON string, so a node is governed
-    whether or not the workspace has them installed."""
+    whether or not the workspace has them installed. On a swarm host
+    (``AXOR_SANDBOX=1``, plan K1/H3) also Claude Code's own sandbox, strict,
+    and no tool may read the sign-in's folder, nor axor's (the swarm's keys)."""
     command = hook_command("claude-code")
     hooks: dict = {}
     for event in events_for("claude-code"):
@@ -58,7 +119,20 @@ def _claude_hooks() -> str:
             entry = {"matcher": "*", **entry}
         hooks[event] = [entry]
     # and on, whatever the workspace's own settings say (axor_wrap.agents.hooks_on)
-    return json.dumps({"hooks": hooks, "disableAllHooks": False})
+    settings: dict = {"hooks": hooks, "disableAllHooks": False}
+    if os.environ.get("AXOR_SANDBOX") == "1":
+        folder = os.environ.get("CLAUDE_CONFIG_DIR") or "~/.claude"
+        # a permission rule's absolute path starts with //; one / is the project's
+        rule = "/" + folder if folder.startswith("/") else folder
+        settings["sandbox"] = {"enabled": True, "autoAllowBashIfSandboxed": True,
+                               "allowUnsandboxedCommands": False, "failIfUnavailable": True,
+                               "filesystem": {"denyRead": [folder, "~/.axor"]},
+                               # the forge, so a lane can push and open its PRs
+                               "network": {"allowedDomains": ["github.com", "api.github.com",
+                                                              *_egress()]}}
+        settings["permissions"] = {"deny": [f"{verb}({r}/**)" for r in (rule, "~/.axor")
+                                            for verb in ("Read", "Edit")]}
+    return json.dumps(settings)
 
 
 def qwen_settings(env: dict, context_store: str = "", ask_file: str = "") -> dict:
@@ -183,6 +257,33 @@ def parse_output(agent: str, stdout: str, last_message: str = "") -> tuple[str, 
                 "agent_message", "assistant_message") and item.get("text"):
             text = str(item["text"])
     return text, usage
+
+
+def session_of(agent: str, stdout: str) -> str:
+    """The id of the session a run was, to resume it by; "" when it said none."""
+    for line in [stdout] if agent == "claude-code" else stdout.splitlines():
+        try:
+            data = json.loads(line)
+        except ValueError:
+            continue
+        got = data.get("session_id" if agent == "claude-code" else "thread_id") \
+            if isinstance(data, dict) else None
+        if isinstance(got, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}", got):
+            return got
+    return ""
+
+
+def ask_again_argv(agent: str, session: str, model: str, question: str) -> list[str]:
+    """One question to a finished session, in a copy of it where the CLI makes
+    one, with nothing it can change: Claude Code with no tools (so no hook has
+    anything to govern), Codex in its read-only sandbox."""
+    if agent == "claude-code":
+        return ["claude", "-p", question, "--resume", session, "--fork-session",
+                "--output-format", "json", "--tools", "", "--strict-mcp-config",
+                "--settings", json.dumps({"disableAllHooks": True}),
+                *(["--model", model] if model else [])]
+    return ["codex", "exec", "--json", "--skip-git-repo-check", "--sandbox", "read-only",
+            *(["-m", model] if model else []), "resume", session, question]
 
 
 def _qwen_result(stdout: str) -> dict | None:
@@ -332,8 +433,15 @@ class CliAgent(Invokable):
         fallback_env: dict | None = None,
         account_env: dict | None = None,
         fallback_label: str = "",
+        protected: tuple[str, ...] = (),
+        run_base: str = "",
     ) -> None:
         self.context_store = context_store
+        # plan W1: the commit a tree's files are judged against — the tree's
+        # own base, so what an earlier node merged keeps its provenance
+        self.run_base = run_base
+        # paths the run may not write (plan E2), on top of its policy's
+        self.protected = tuple(protected)
         # the agent that runs the node when its own could not work at all, and
         # (node_id, what happened, who runs it instead) once it did
         self.fallback, self.fallback_model = fallback, fallback_model
@@ -353,6 +461,10 @@ class CliAgent(Invokable):
         self._report_fn = report
         self._env = env
         self._reports: dict[str, dict] = {}
+
+    # the last session a run here was (agent, its id): a swarm's slot runs one
+    # agent in a process of its own and asks it once more when it is done
+    last_session: tuple[str, str] = ("", "")
 
     @property
     def label(self) -> str:
@@ -411,6 +523,7 @@ class CliAgent(Invokable):
                     last = fh.read()
                 stdout, stderr = out.decode(errors="replace"), err.decode(errors="replace")
                 text, usage = parse_output(who, stdout, last)
+                CliAgent.last_session = (who, session_of(who, stdout))
                 why = unavailable(who, proc.returncode or 0, stdout, stderr)
                 if proc.returncode != 0 and not text.strip():
                     text = f"{EXITED} — {label} exited {proc.returncode}: {last_lines(stderr)}]"
@@ -441,6 +554,11 @@ class CliAgent(Invokable):
             "AXOR_ACCESS": "read" if self.read_only else "write",
             "AXOR_CONTEXT_STORE": self.context_store,
         })
+        protected = tuple(dict.fromkeys((
+            *self.protected,
+            *(getattr(getattr(envelope, "policy", None), "denied_write_paths", ()) or ()))))
+        if protected:
+            env["AXOR_PROTECTED_PATHS"] = "\n".join(protected)
         # the context server imports this axor_wrap from wherever it was loaded
         package_parent = str(__import__("pathlib").Path(__file__).resolve().parents[2])
         env["PYTHONPATH"] = os.pathsep.join(
@@ -452,6 +570,17 @@ class CliAgent(Invokable):
                 cwd = self.on_start(envelope.node_id, envelope.task, parent) or cwd
             except Exception:  # noqa: BLE001 - a view, never the run
                 pass
+        # the run's own token (plan G6), told to the sidecar before it starts
+        from axor_wrap.agents import client
+
+        client.issue_node(client.workspace_root(cwd), envelope.node_id, env)
+        base = self.run_base or _snapshot_of(cwd)
+        if base:
+            env["AXOR_RUN_BASE"] = base     # plan W1: what its files were at the start
+        if "AXOR_PROTECTED_PATHS" in env:
+            # protected entries are read from the top of the run's repository,
+            # wherever the agent cd's to
+            env["AXOR_PROTECTED_ROOT"] = _toplevel(cwd)
         text, usage, why, asked = await self._run(
             envelope.task, {**env, **(self.account_env or {})}, cwd=cwd)
         if why is not None:

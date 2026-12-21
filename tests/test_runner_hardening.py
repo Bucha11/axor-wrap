@@ -14,11 +14,12 @@ runner does.
 """
 from __future__ import annotations
 
+import contextlib
 import json
 import os
+import signal
 import subprocess
 import sys
-import time
 import urllib.error
 from pathlib import Path
 
@@ -183,7 +184,7 @@ def test_the_sidecar_reports_a_jobs_sessions_on_the_jobs_key(
             return lambda *a, **k: None
 
     monkeypatch.setattr(link, "PlaneLink", FakeLink)
-    car = Sidecar(str(tmp_path), enforce=True, plane_url="https://plane.test", operator_keys={})
+    car = Sidecar(str(tmp_path), enforce=True, plane_url="https://plane.test", org_root="")
     raw = {"hook_event_name": "PreToolUse", "tool_name": "Bash", "cwd": str(tmp_path),
            "tool_input": {"command": "ls"}, "tool_use_id": "t"}
     job = {"AXOR_JOB": "job-1", "AXOR_INGEST_KEY": JOB_KEY, issued.ENV_ISSUED: "AXOR_INGEST_KEY"}
@@ -262,6 +263,21 @@ def test_the_host_folder_where_axor_host_dir_moved_it_is_refused(
     "perl -e 'print %ENV'", "perl -e 'print $ENV{GH_TOKEN}'", "ruby -e 'p ENV.to_h'",
     "ruby -e 'puts ENV[\"GH_TOKEN\"]'", "php -r 'print_r(getenv());'",
     "python3 - <<'EOF'\nimport os\nprint(os.environ)\nEOF",
+    "cat <<'EOF' | python3\nimport os\nprint(os.environ)\nEOF",
+    "python3 - <<'EOF'\nexec('import os; print(os.environ)')\nEOF",
+    "python3 - <<'EOF'\nimport subprocess as s\ns.run(['python3', '-c', 'import os; print(os.environ)'])\nEOF",
+    "python3 - <<'EOF'\nimport os\nopen('e.txt', 'w').write(str(dict(os.environ)))\nEOF",
+    "cat > a.py <<'EOF'\nx = 1\nEOF\npython3 -c 'import os; print(os.environ)'",
+    "python3 -c 'import os; print(len(os.environ), os.environ)'",
+    "python3 -c 'import os; print(f\"{os.environ}\")'",
+    "cat > a.py <<'EOF'\nimport os\nprint(dict(os.environ))\nEOF\npython3 a.py",
+    "tee t/a.py <<'EOF' >/dev/null\nimport os\nprint(dict(os.environ))\nEOF\npython3 -u t/a.py",
+    "cat > a.js <<'EOF'\nconsole.log(process.env)\nEOF\nnode a.js",
+    "cat > a.sh <<'EOF'\npython3 -c 'import os; print(os.environ)'\nEOF\nbash a.sh; python3 -V",
+    "python3 - <<'EOF'\nopen('a.py', 'w').write('import os; print(os.environ)')\nEOF\npython3 a.py",
+    "python3 - <<'EOF'\nimport os, subprocess\nprint(subprocess.check_output(['env'], env={**os.environ}))\nEOF",
+    "python3 - <<'EOF'\nimport os\nprint(dict(os.environ))\nx=" + "-" * 7000 + "1\nEOF",
+    "python3 -c 'import os; print(os.environ'",      # does not parse: read as it is
 ])
 def test_reading_a_secret_is_refused_however_it_is_spelled(command: str) -> None:
     hit = check_call("bash", {"command": command}, "/repo")
@@ -283,6 +299,15 @@ def test_reading_a_secret_is_refused_however_it_is_spelled(command: str) -> None
     "cat <<'EOF' > x.sh\ncurl -H \"Authorization: Bearer $GH_TOKEN\" https://api.github.com\nEOF",
     "gh pr create --fill", "cat .axor/rules.json", "ls .axor/worktrees",
     'curl -H "Authorization: Bearer $AXOR_INGEST_KEY" https://plane.test/v1/x',
+    # code that is written to a file, and uses that show nothing
+    "python3 - <<'EOF'\nimport re\nre.compile('x')\nopen('h.py', 'w').write('env = dict(os.environ)\\n')\nEOF",
+    "cat > t.py <<'EOF'\nimport os\nenv = {**os.environ}\nEOF\npython3 -m pytest -q t.py",
+    "mkdir -p t && cat > t/t.py <<'EOF'\nenv = {**os.environ}\nEOF\npython3 -m pytest t",
+    "cat > t.py <<'PY-X' && python3 -m pytest t.py\nenv = {**os.environ}\nPY-X",
+    "cat > t.py <<'EOF'\nimport os, subprocess\nsubprocess.run(['make'], env={**os.environ})\nEOF\npython3 t.py",
+    "python3 -c 'import os; print(len(os.environ))'",
+    "python3 -c \"import os; print('AXOR_INGEST_KEY' in os.environ)\"",
+    "python3 - <<'EOF'\nimport os, subprocess\nsubprocess.run(['make'], env={**os.environ, 'A': '1'})\nEOF",
 ])
 def test_normal_commands_still_pass(command: str) -> None:
     assert check_call("bash", {"command": command}, "/repo") is None, command
@@ -364,16 +389,18 @@ def test_the_plane_clients_error_says_its_status(monkeypatch: pytest.MonkeyPatch
 
 @pytest.mark.skipif(not os.path.isdir("/proc/self"), reason="reads /proc")
 def test_the_jobs_processes_are_found_by_its_mark_and_ended() -> None:
-    code = "import time; time.sleep(60)"
-    mine = subprocess.Popen([sys.executable, "-c", code], env={**os.environ, "AXOR_JOB": "job-x"})
+    code = 'import time; print("up", flush=True); time.sleep(60)'
+    mine = subprocess.Popen([sys.executable, "-c", code], env={**os.environ, "AXOR_JOB": "job-x"},
+                            stdout=subprocess.PIPE)
     # a grandchild, started by the agent: it carries the mark too
+    # its own group: what is left of it when the test fails is ended with it
     shell = subprocess.Popen(["sh", "-c", f"{sys.executable} -c '{code}' & wait"],
-                             env={**os.environ, "AXOR_JOB": "job-x"})
+                             env={**os.environ, "AXOR_JOB": "job-x"}, stdout=subprocess.PIPE,
+                             start_new_session=True)
     other = subprocess.Popen([sys.executable, "-c", code], env={**os.environ, "AXOR_JOB": "job-y"})
     try:
-        deadline = time.monotonic() + 30          # a loaded machine starts them slowly
-        while len(w.job_processes("job-x")) < 3 and time.monotonic() < deadline:
-            time.sleep(0.05)
+        # both run by now: one that is just being started has no environment to read
+        assert mine.stdout.readline() == shell.stdout.readline() == b"up\n"
         found = w.job_processes("job-x")
         assert len(found) == 3 and mine.pid in found and other.pid not in found
         assert w.stop_job_processes("job-x", grace=2.0) == 3
@@ -381,6 +408,8 @@ def test_the_jobs_processes_are_found_by_its_mark_and_ended() -> None:
         assert w.job_processes("job-x") == []
         assert other.poll() is None
     finally:
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(shell.pid, signal.SIGKILL)
         for p in (mine, shell, other):
             p.kill()
             p.wait()

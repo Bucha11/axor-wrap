@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.5.87 — unreleased
+
+### Added
+
+- **A swarm of agents works on one feature, from the console or a phone.** Say what to build, split it into parts, sign it on your laptop from the paired phone: agents work in worktrees of their own, another agent reviews each change, your check runs in a sandbox on the merged result, and it all lands on `program/<name>`. When it is done, one more signature runs every check again and opens the pull request. The laptop has to be on; needs `bubblewrap` and `socat` on Linux.
+- `axor-wrap keys`, `swarm` and `program` do the same from a terminal.
+
+### Changed
+
+- A command an outside page gave is refused also when it was written to a script or a Makefile / package.json target and run from there.
+- `kill` ends the daemon as Ctrl+C does, with what it started.
+
 ## 0.5.86 — 2026-12-21
 
 ### Security

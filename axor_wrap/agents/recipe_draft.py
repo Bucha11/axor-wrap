@@ -61,7 +61,7 @@ Description:
 """
 
 
-def _json_object(answer: str) -> dict[str, Any]:
+def json_object(answer: str, what: str = "a recipe") -> dict[str, Any]:
     """The JSON object in an agent's answer: the whole answer, a fenced block,
     or the span from the first { to the last }."""
     fenced = re.search(r"```(?:json)?\s*(\{.*\})\s*```", answer, re.S)
@@ -73,14 +73,14 @@ def _json_object(answer: str) -> dict[str, Any]:
             continue
         if isinstance(value, dict):
             return value
-    raise DraftError("The agent did not answer with a recipe — describe it again, "
-                        "perhaps in other words")
+    raise DraftError(f"The agent did not answer with {what} — describe it again, "
+                     "perhaps in other words")
 
 
 def read_draft(answer: str) -> dict[str, Any]:
     """A recipe from the agent's answer: {name, about, nodes}, its nodes
     checked as a queued tree's are (no command: a node is an agent)."""
-    found = _json_object(answer)
+    found = json_object(answer)
     nodes = found.get("nodes")
     if not isinstance(nodes, dict) or not 1 <= len(nodes) <= MAX_NODES:
         raise DraftError(f"The agent's recipe has no nodes, or more than {MAX_NODES} — "
@@ -100,7 +100,23 @@ def read_draft(answer: str) -> dict[str, Any]:
 def draft_recipe(text: str, *, agent: str = "claude-code") -> dict[str, Any]:
     """Ask the agent for a recipe described by ``text``; what read_draft
     makes of its answer, and the answer itself."""
+    work = Path(tempfile.mkdtemp(prefix="axor-recipe-"))
+    try:
+        answer = ask_once(agent, PROMPT.format(text=text, max_nodes=MAX_NODES), work,
+                          role="recipe-draft")
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+        forget_sessions_in(work)
+    return {**read_draft(answer), "agent": agent}
+
+
+def ask_once(agent: str, prompt: str, work: Path, *, role: str) -> str:
+    """One read-only run of ``agent`` in ``work``, governed as any node: its answer."""
     from axor_wrap.agents import client
+    from axor_wrap.agents.contract import refusal
+
+    if (why := refusal(agent)) is not None:      # plan R1: only a governed runtime
+        raise ValueError(why)
     from axor_wrap.agents.runners import (
         QWEN_DEFAULTS_ENV,
         default_argv,
@@ -110,19 +126,18 @@ def draft_recipe(text: str, *, agent: str = "claude-code") -> dict[str, Any]:
     )
     from axor_wrap.windows import cli_argv
 
-    work = Path(tempfile.mkdtemp(prefix="axor-recipe-"))
     env = dict(os.environ)
-    env.update({"AXOR_NODE_ID": f"recipe-draft.{agent}.{uuid.uuid4().hex[:8]}",
-                "AXOR_ROLE": "recipe-draft"})
+    env.update({"AXOR_NODE_ID": f"{role}.{agent}.{uuid.uuid4().hex[:8]}",
+                "AXOR_ROLE": role, "AXOR_ACCESS": "read"})
     client.ensure_sidecar(client.workspace_root(str(work)))
+    client.issue_node(client.workspace_root(str(work)), env["AXOR_NODE_ID"], env)
     fd, last = tempfile.mkstemp(prefix="axor-last-", suffix=".txt")
     os.close(fd)
     settings = write_qwen_settings(env) if agent == "qwen-code" else ""
     if settings:
         env[QWEN_DEFAULTS_ENV] = settings
-    argv, env = governed(agent, default_argv(
-        agent, "", PROMPT.format(text=text, max_nodes=MAX_NODES), read_only=True,
-        last_message_file=last), env)
+    argv, env = governed(agent, default_argv(agent, "", prompt, read_only=True,
+                                             last_message_file=last), env)
     argv = cli_argv(argv)
     try:
         proc = subprocess.run(argv, cwd=work, env=env, stdin=subprocess.DEVNULL,
@@ -137,12 +152,10 @@ def draft_recipe(text: str, *, agent: str = "claude-code") -> dict[str, Any]:
         os.unlink(last)
         if settings:
             os.unlink(settings)
-        shutil.rmtree(work, ignore_errors=True)
-        _forget_sessions_in(work)
-    return {**read_draft(answer), "agent": agent}
+    return answer
 
 
-def _forget_sessions_in(work: Path) -> None:
+def forget_sessions_in(work: Path) -> None:
     """The draft's own agent session (its hooks recorded it, in a scratch
     folder now gone) is no session of the person's: off the machine's list."""
     from axor_wrap.remote import registry

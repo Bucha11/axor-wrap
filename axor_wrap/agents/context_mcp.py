@@ -13,6 +13,9 @@ is how it pulls the rest. Two tools:
   file, the agent is told to end its turn, and the tree waits for the
   person's answer, which starts a new run of the step (agents.tree).
 
+…and, where there is a sandbox, ``try_out(script)``: a shell script run on a
+copy of the node's worktree (:mod:`axor_wrap.agents.try_out`).
+
 Every answer carries ``provenance``: whether the item (or any result) is
 untrusted. The sidecar reads that from the tool's response and marks the pull
 as an untrusted read in the puller's session — so untrusted context reaches a
@@ -23,9 +26,11 @@ Run by the agent CLI: ``python -m axor_wrap.agents.context_mcp <store.json> [<as
 from __future__ import annotations
 
 import json
+import signal
 import sys
 from typing import Any
 
+from axor_wrap.agents import try_out
 from axor_wrap.agents.context import ContextStore
 
 PROTOCOL = "2025-06-18"
@@ -50,6 +55,13 @@ ASK_TOOL = {
                    "once. The tree waits for their answer and runs this step again with it.",
     "inputSchema": {"type": "object", "properties": {"question": {"type": "string"}},
                     "required": ["question"]}}
+TRY_TOOL = {
+    "name": "try_out",
+    "description": "Run a shell script on a copy of your worktree, to see what the code does. "
+                   "Offline, without git, at most 90 seconds; the copy is gone afterwards and "
+                   "nothing here changes. Returns the exit code and the output.",
+    "inputSchema": {"type": "object", "properties": {"script": {"type": "string"}},
+                    "required": ["script"]}}
 ASKED = ("Your question is with the person. End your turn now, saying only that you wait "
          "for their answer: this step runs again with it.")
 MAX_QUESTION = 2000
@@ -96,7 +108,8 @@ def handle(store_path: str, request: dict, ask_file: str = "") -> dict | None:
                        "capabilities": {"tools": {}},
                        "serverInfo": {"name": "axor_context", "version": "1"}}
     elif method == "tools/list":
-        result = {"tools": [*TOOLS, ASK_TOOL] if ask_file else TOOLS}
+        result = {"tools": [*TOOLS, *([ASK_TOOL] if ask_file else []),
+                            *([TRY_TOOL] if try_out.available() else [])]}
     elif method == "tools/call":
         params = request.get("params") or {}
         args = params.get("arguments") or {}
@@ -111,6 +124,13 @@ def handle(store_path: str, request: dict, ask_file: str = "") -> dict | None:
             return {"jsonrpc": "2.0", "id": rid, "result": {
                 "content": [{"type": "text", "text": json.dumps(body)}],
                 "isError": "error" in body}}
+        if params.get("name") == "try_out":
+            code, out = try_out.run_script(str(args.get("script") or ""))
+            # the worktree's own code, offline: nothing outside in what it says
+            body = {"exit": code, "output": out, "provenance": {"untrusted": False, "sources": []}}
+            return {"jsonrpc": "2.0", "id": rid, "result": {
+                "content": [{"type": "text", "text": json.dumps(body, ensure_ascii=False)}],
+                "isError": code is None}}
         store = ContextStore.load(store_path)   # re-read: the tree moves on
         if params.get("name") == "search":
             body = _search(store, str(args.get("query", "")), int(args.get("limit", 10)))
@@ -135,6 +155,7 @@ def main(argv: list[str] | None = None) -> int:
         print("usage: python -m axor_wrap.agents.context_mcp <store.json> [<ask file>]",
               file=sys.stderr)
         return 2
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))      # a script's copy goes with it
     for line in sys.stdin:
         line = line.strip()
         if not line:

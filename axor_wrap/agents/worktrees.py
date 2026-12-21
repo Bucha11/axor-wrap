@@ -20,6 +20,7 @@ into the tree branch here (``git merge --no-ff``), not by an agent.
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import re
 import shlex
@@ -62,7 +63,19 @@ def _who(cwd: str | Path) -> list[str]:
     return ["-c", "user.name=axor-wrap", "-c", "user.email=axor-wrap@localhost"]
 
 
-def commit_all(cwd: str | Path, message: str, leave: tuple[str, ...] = ()) -> bool:
+def trailers(root: str, attempt: str = "") -> str:
+    """A commit's provenance (plan W3): ``Axor-Root`` names whose work it
+    holds (the tree run and its nodes), ``Axor-Attempt`` the attempt — the
+    edge git is between agents, read back by whoever builds on it."""
+    def one(value: str) -> str:
+        return " ".join(str(value).split())[:200]
+
+    lines = [f"Axor-Root: {one(root)}"] + ([f"Axor-Attempt: {one(attempt)}"] if attempt else [])
+    return "\n".join(lines)
+
+
+def commit_all(cwd: str | Path, message: str, leave: tuple[str, ...] = (),
+               trailer: str = "") -> bool:
     """Commit everything in the worktree at ``cwd`` but the paths in
     ``leave``; True when there was something to commit. The repository's own
     commit hooks are not run: nobody is there to answer them."""
@@ -70,8 +83,13 @@ def commit_all(cwd: str | Path, message: str, leave: tuple[str, ...] = ()) -> bo
     git(cwd, "add", "-A", *spec)
     if not git(cwd, "diff", "--cached", "--name-only", check=False):
         return False
-    git(cwd, *_who(cwd), "commit", "-q", "--no-verify", "-m", message)
+    git(cwd, *_who(cwd), "commit", "-q", "--no-verify", "-m",
+        f"{message}\n\n{trailer}" if trailer else message)
     return True
+
+
+class NotAccepted(GitError):
+    """A merge of a commit no check accepted (plan W3, E7)."""
 
 
 def numstat(cwd: str | Path, a: str, b: str) -> list[dict]:
@@ -163,7 +181,7 @@ class TreeGit:
             top = git(folder, "rev-parse", "--show-toplevel")
             git(top, "add", "-A")
             git(top, *_who(top), "commit", "-q", "--allow-empty", "--no-verify",
-                "-m", "axor: the folder before the tree")
+                "-m", f"axor: the folder before the tree\n\n{trailers(tree_run)}")
             notes.append(f"{top} became a git repository: its files are the base commit")
         top = Path(git(folder, "rev-parse", "--show-toplevel"))
         sub = os.path.relpath(Path(folder).resolve(), top.resolve())
@@ -206,7 +224,8 @@ class TreeGit:
 
     def commit_stage(self, names: list[str]) -> None:
         commit_all(self.path, f"axor {self.tree_run}: {', '.join(names)}",
-                   self._ours.get(self.path, ()))
+                   self._ours.get(self.path, ()),
+                   trailers(f"{self.tree_run}/{','.join(names)}"))
 
     # ── a node run side by side, one worktree per run ───────────────────────
 
@@ -222,15 +241,29 @@ class TreeGit:
         self.attempts[node] = made
         return made
 
-    async def collect(self, node: str) -> list[Attempt]:
-        """Each run's changes committed on its branch; the check run in each."""
+    async def collect(self, node: str, accept: dict | None = None,
+                      protected: tuple[str, ...] = ()) -> list[Attempt]:
+        """Each run's changes committed on its branch, then checked — on a clean
+        checkout of that commit with the eval files from where the run started
+        (run_accept), never in the worktree the run's agent held. ``accept`` is
+        the node's own check, else the tree's. A run whose commit touches a
+        ``protected`` path fails, whatever its check says (plan E2b)."""
+        command = (accept or {}).get("command") or self.check
+        eval_files = tuple((accept or {}).get("eval_files") or DEFAULT_EVAL_FILES)
         for a in self.attempts.get(node, []):
             commit_all(a.path, f"axor {self.tree_run}: {node} {a.run}",
-                       self._ours.get(a.path, ()))
+                       self._ours.get(a.path, ()),
+                       trailers(f"{self.tree_run}/{node}", f"{node}-{a.run}"))
             a.head = git(a.path, "rev-parse", "HEAD")
             a.stat = numstat(self.repo, a.fork, a.head)
-            if self.check:
-                a.check = await run_check(self.check, a.workdir)
+            hit = touched_protected(self.repo, a.fork, a.head, protected)
+            if hit:
+                a.check = {"ok": False, "at_sha": a.head, "protected_touched": hit,
+                           "tail": f"it changed {', '.join(hit[:5])}, which no node may "
+                                   "change"}
+            elif command:
+                a.check = await run_accept(self.repo, a.head, a.fork, command,
+                                           eval_files=eval_files, sub=self.sub)
         return self.attempts.get(node, [])
 
     def diff(self, a: Attempt, limit: int = MAX_DIFF) -> str:
@@ -238,12 +271,26 @@ class TreeGit:
 
     def merge(self, a: Attempt) -> bool:
         """The chosen attempt merged into the tree branch; False on a conflict
-        (the merge is undone)."""
+        (the merge is undone). The gate (plan W3, E7): only the commit that was
+        collected — and, with a check, the one the check passed at — is
+        merged, never whatever its branch points at now; anything else raises
+        :class:`NotAccepted`."""
+        if a.check is not None:
+            if not a.check.get("ok") or not a.check.get("at_sha") \
+                    or a.check["at_sha"] != a.head:
+                raise NotAccepted(f"{a.node} {a.run}: its commit was not accepted by its check")
+            what = a.check["at_sha"]
+        else:
+            what = a.head
+        if not what or git(self.repo, "rev-parse", "--verify", "-q", f"{what}^{{commit}}",
+                           check=False) != what:
+            raise NotAccepted(f"{a.node} {a.run}: no collected commit to merge")
         self.commit_stage([f"before keeping {a.node} {a.run}"])
-        msg = f"Keep {a.node} {a.run} of {self.tree_run} ({a.branch})"
+        msg = f"Keep {a.node} {a.run} of {self.tree_run} ({a.branch})\n\n" + trailers(
+            f"{self.tree_run}/{a.node}", f"{a.node}-{a.run}")
         try:
             git(self.path, *_who(self.path), "merge", "--no-ff", "--no-verify", "-q",
-                "-m", msg, a.branch)
+                "-m", msg, what)
         except GitError:
             git(self.path, "merge", "--abort", check=False)
             return False
@@ -302,6 +349,105 @@ def fit(result: dict) -> dict:
         result["notes"].append("the diff and part of the file list did not fit the result: "
                                f"the branch {result['branch']} has them")
     return result
+
+
+# What a check reads, by default: its tests and their configuration. A child
+# that edits these in its own worktree changes its own verdict, so acceptance
+# takes them from the commit the child started from. Python's layout only:
+# for another stack (package.json scripts, a Makefile, jest/vitest config) a
+# node names its eval_files itself.
+DEFAULT_EVAL_FILES = ("tests", "test", "conftest.py", "pytest.ini", "tox.ini",
+                      "setup.cfg", "pyproject.toml")
+
+
+def is_eval_path(path: str, eval_files: tuple[str, ...]) -> bool:
+    """Whether a repo-relative path is one the check reads. A spec with a slash
+    is a path from the top (that file, or everything under it); a bare name is
+    any path component — ``tests`` matches ``pkg/sub/tests/x.py``, and
+    ``conftest.py`` matches one in any folder."""
+    parts = path.split("/")
+    for spec in eval_files:
+        spec = spec.strip("/")
+        if "/" in spec:
+            if path == spec or path.startswith(spec + "/"):
+                return True
+        elif spec in parts:
+            return True
+    return False
+
+
+def _files(repo: str | Path, rev: str) -> dict[str, str]:
+    """path -> object id of every file at ``rev``; NUL-separated, so no name is
+    quoted or mangled."""
+    out = git(repo, "ls-tree", "-r", "-z", rev, check=False)
+    files = {}
+    for entry in out.split("\0"):
+        if "\t" in entry:
+            meta, path = entry.split("\t", 1)
+            files[path] = meta.split()[2]
+    return files
+
+
+def eval_ref(repo: str | Path, base: str, command: str,
+             eval_files: tuple[str, ...] = DEFAULT_EVAL_FILES, runner: str = "parent") -> str:
+    """A hash of what the acceptance check is: the command, the object ids of
+    the eval files at ``base``, and the runner. The same check always hashes
+    the same; changing any of them changes it."""
+    import hashlib
+
+    ids = sorted(f"{p}={oid}" for p, oid in _files(repo, base).items()
+                 if is_eval_path(p, eval_files))
+    body = json.dumps({"command": command, "files": ids, "runner": runner}, sort_keys=True)
+    return "sha256:" + hashlib.sha256(body.encode()).hexdigest()
+
+
+def touched_protected(repo: str | Path, base: str, sha: str,
+                      protected: tuple[str, ...]) -> list[str]:
+    """The protected paths whose content differs between ``base`` and ``sha``
+    (added, changed, deleted or renamed away)."""
+    if not protected:
+        return []
+    before, after = _files(repo, base), _files(repo, sha)
+    return sorted(p for p in set(before) | set(after)
+                  if is_eval_path(p, protected) and before.get(p) != after.get(p))
+
+
+async def run_accept(repo: str | Path, sha: str, base: str, command: str, *,
+                     eval_files: tuple[str, ...] = DEFAULT_EVAL_FILES, sub: str = "",
+                     timeout: float = CHECK_TIMEOUT_S) -> dict:
+    """Acceptance of the commit ``sha``, never of a worktree a child holds: a
+    fresh detached checkout of ``sha``, every eval file put back exactly as it
+    is at ``base`` (the commit the child started from) — changed, renamed away,
+    deleted or newly added ones alike — the check run there, the checkout
+    removed. ``{ok, tail, at_sha, eval_ref, touched_eval_files}``. A git
+    failure is a rejection, not a crash."""
+    import shutil
+    import tempfile
+
+    ref = ""
+    touched: list[str] = []
+    tmp = Path(tempfile.mkdtemp(prefix="axor-accept-"))
+    path = tmp / "co"
+    at_sha = ""
+    try:
+        at_sha = git(repo, "rev-parse", f"{sha}^{{commit}}")
+        ref = eval_ref(repo, base, command, eval_files)
+        git(repo, "worktree", "add", "-q", "--detach", str(path), at_sha)
+        before, after = _files(repo, base), _files(repo, at_sha)
+        touched = sorted(p for p in set(before) | set(after)
+                         if is_eval_path(p, eval_files) and before.get(p) != after.get(p))
+        for p in touched:
+            if p in before:
+                git(path, "--literal-pathspecs", "checkout", "-q", base, "--", p)
+            else:
+                (path / p).unlink(missing_ok=True)
+        result = await run_check(command, path / sub if sub else path, timeout)
+    except GitError as exc:
+        result = {"ok": False, "tail": f"the clean checkout could not be made: {exc}"}
+    finally:
+        git(repo, "worktree", "remove", "--force", str(path), check=False)
+        shutil.rmtree(tmp, ignore_errors=True)
+    return {**result, "at_sha": at_sha, "eval_ref": ref, "touched_eval_files": touched}
 
 
 async def run_check(command: str, cwd: Path, timeout: float = CHECK_TIMEOUT_S) -> dict:

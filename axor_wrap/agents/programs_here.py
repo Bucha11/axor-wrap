@@ -1,0 +1,219 @@
+"""The programs this machine runs: what the console's Start asked and this
+machine's Keys signed, kept running by the daemon until the console's Stop.
+
+``keys sign`` of a launch writes an entry here (``~/.axor/programs.json``):
+the program, its swarm, the checkout and the gate's check, and when it was
+signed and the program version it signed. The daemon keeps one ``axor-wrap
+program run`` per entry, started again when it ends, and ends it when the
+plane says that version was stopped. The plane can only stop: running again
+takes a new signature (a new version, which the plane runs).
+"""
+from __future__ import annotations
+
+import logging
+import shutil
+import subprocess
+import sys
+import threading
+import time
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
+
+from axor_wrap.windows import read_list, write_private
+
+log = logging.getLogger(__name__)
+PASS_S = 15.0
+RESTART_S = 60.0
+
+
+def path() -> Path:
+    return Path.home() / ".axor" / "programs.json"
+
+
+def entries() -> list[dict]:
+    return [e for e in read_list(path()) if isinstance(e, dict) and e.get("program")]
+
+
+def keep(entry: dict) -> None:
+    """Run ``entry`` here, in place of any earlier one for its program."""
+    write_private(path(), [*[e for e in entries() if e["program"] != entry["program"]], entry])
+
+
+_CLI = [sys.executable, "-c", "from axor_wrap.cli import main; raise SystemExit(main())"]
+
+
+def finish(entry: dict, head: str) -> None:
+    """The checks at ``head`` and the PR, in a process of its own: they take longer
+    than a phone waits for its answer."""
+    argv = [*_CLI, "program", "finish", entry["program"], "--checkout", entry["checkout"],
+            "--check", entry["check"], "--yes", "--head", head, "--report"]
+    with open(Path.home() / ".axor" / f"program-{entry['program']}.log", "a", encoding="utf-8") as out:
+        subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT,
+                         cwd=entry["checkout"], start_new_session=True)
+
+
+def command(entry: dict) -> list[str]:
+    argv = [*_CLI, "program", "run", entry["program"], "--swarm", entry["swarm"],
+            "--checkout", entry["checkout"], "--check", entry["check"],
+            "--slots", str(entry.get("slots", 4))]
+    if entry.get("agent"):
+        return [*argv, "--agent", entry["agent"]]
+    return [*argv, "--runtimes", ",".join(entry.get("runtimes") or [])]
+
+
+class Programs:
+    """One pass at a time (:meth:`step`): start what should run, end what was
+    stopped, start again what a new Start replaced."""
+
+    def __init__(self, call: Callable, *, spawn: Callable[[dict], Any] | None = None,
+                 clock: Callable[[], float] = time.time) -> None:
+        self.call, self.clock = call, clock
+        self.spawn = spawn or _spawn
+        self.running: dict[str, tuple[Any, dict]] = {}     # program -> (process, its entry)
+        self.taken_over: set[str] = set()    # looked at: no earlier daemon's process runs them
+        self.started: dict[str, float] = {}                # program -> last start
+        self.finished: dict[str, bool] = {}                # program -> all its work merged
+
+    def _runs(self, entry: dict) -> bool | None:
+        """Whether the plane lets this signed version run (None: no word).
+        Stop holds for the version it was pressed on; a new version runs."""
+        try:
+            got = self.call("GET", f"/v1/programs/{entry['program']}", None)
+        except Exception:  # noqa: BLE001 - the plane away: keep what runs as it is
+            return None
+        self.finished[entry["program"]] = self._done(entry, got)
+        seq = (got.get("program") or {}).get("seq")
+        if got.get("stopped_at") is not None and seq == entry.get("seq"):
+            keep({**entry, "stopped": True})     # for good: only a new Start, signed, runs again
+        return got.get("stopped_at") is None and seq == entry.get("seq")
+
+    def _done(self, entry: dict, got: dict) -> bool:
+        """All its work merged: every gate a workstream names is reached, in a
+        report that came after this version was signed."""
+        try:
+            signed, ago = entry.get("signed_at"), got.get("reported_ago")
+            if not isinstance(signed, (int, float)) or not isinstance(ago, (int, float)) \
+                    or isinstance(ago, bool) or self.clock() - ago <= signed:
+                return False
+            streams = got.get("workstreams")
+            streams = list(streams.values()) if isinstance(streams, dict) else streams
+            gates = got.get("gates")
+            if isinstance(gates, list):          # the plane's own shape: [{"id", "reached"}]
+                gates = {g["id"]: g for g in gates if isinstance(g, dict) and "id" in g}
+            if not streams or not isinstance(gates, dict):
+                return False
+            for ws in streams:
+                for gate in (ws.get("gates") or []):
+                    reached = gates.get(gate)
+                    if not isinstance(reached, dict) or reached.get("reached") is None:
+                        return False
+            return True
+        except Exception:  # noqa: BLE001 - a report not understood is not a finished one
+            return False
+
+    def step(self) -> None:
+        wanted = {e["program"]: e for e in entries()}
+        for program in list(self.running):
+            if program not in wanted:
+                self._end(program, "no longer kept here")
+        for program, entry in wanted.items():
+            try:
+                self._one(program, entry)
+            except Exception:  # noqa: BLE001 - one bad entry does not hold the others
+                log.exception("program %s", program)
+
+    def _one(self, program: str, entry: dict) -> None:
+        proc, was = self.running.get(program, (None, None))
+        if proc is None and program not in self.taken_over:
+            from axor_wrap.agents.swarm_run import end_other
+
+            end_other(program)
+            self.taken_over.add(program)
+        if entry.get("stopped"):
+            if proc is not None:
+                self._end(program, "stopped from the console")
+            return
+        if proc is not None and was != entry:
+            self._end(program, "a new Start replaced it")
+            self.started.pop(program, None)      # the new one starts now
+            proc = None
+        runs = self._runs(entry)
+        if runs is False:
+            if proc is not None:
+                self._end(program, "stopped from the console")
+            return
+        if proc is not None and proc.poll() is None:
+            return
+        if proc is not None:
+            log.warning("program %s ended (%s)", program, proc.poll())
+            self.running.pop(program)
+        if runs is None or self.finished.get(program) or self.clock() - self.started.get(program, -RESTART_S) < RESTART_S:
+            return                           # no word, or it ended just now: not in a loop
+        log.info("program %s starts on swarm %s", program, entry["swarm"])
+        self.started[program] = self.clock()
+        self.running[program] = (self.spawn(entry), entry)
+
+    def _end(self, program: str, why: str) -> None:
+        proc, _ = self.running.pop(program)
+        log.info("program %s ends: %s", program, why)
+        proc.terminate()
+        try:
+            proc.wait(timeout=30)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+
+    def stop_all(self) -> None:
+        """All asked at once, then waited for: one slow to end does not leave
+        the next one running past the daemon's wait."""
+        procs = []
+        for program in list(self.running):
+            log.info("program %s ends: the daemon stops", program)
+            procs.append(self.running.pop(program)[0])
+        for proc in procs:
+            proc.terminate()
+        until = time.monotonic() + 30
+        for proc in procs:
+            try:
+                proc.wait(timeout=max(0.1, until - time.monotonic()))
+            except subprocess.TimeoutExpired:
+                proc.kill()
+
+
+def _spawn(entry: dict) -> Any:  # noqa: ANN401
+    out = Path.home() / ".axor" / f"program-{entry['program']}.log"
+    with open(out, "a", encoding="utf-8") as log_file:
+        return subprocess.Popen(command(entry), stdout=log_file, stderr=subprocess.STDOUT,
+                                cwd=entry["checkout"])
+
+
+def run(programs: Programs, stop: threading.Event) -> None:
+    try:
+        while not stop.is_set():
+            try:
+                programs.step()
+            except Exception:  # noqa: BLE001 - one bad pass does not end them
+                log.exception("a programs pass failed")
+            stop.wait(PASS_S)
+    finally:
+        programs.stop_all()
+
+
+def entry(swarm: str, request: dict, *, runtimes: list[str], now: float) -> dict:
+    """What ``keys sign`` keeps for a launch it signed."""
+    checkout = Path(request["checkout"]).expanduser()
+    if not (checkout / ".git").exists():
+        raise SystemExit(f"{checkout} is not a git checkout on this machine")
+    if sys.platform == "win32":
+        raise SystemExit("a swarm's checks run in a sandbox, and Windows has none: "
+                         "run axor-wrap and the repository in WSL")
+    missing = [t for t in ("bwrap", "socat") if not shutil.which(t)] \
+        if sys.platform == "linux" and "claude-code" in runtimes else []
+    if missing:                        # it would refuse to start, attempt after attempt
+        raise SystemExit("Claude Code's sandbox needs a tool this machine does not have: "
+                         f"install it first (apt install {' '.join(missing)})"
+                         .replace("apt install bwrap", "apt install bubblewrap"))
+    return {"program": swarm, "swarm": swarm, "checkout": str(checkout),
+            "check": str(request["check"]), "slots": int(request.get("slots", 4)),
+            "runtimes": runtimes, "signed_at": now}
+

@@ -65,6 +65,7 @@ def _start_sidecar(root: str, path: str) -> None:
     # not the job's, and stopping the job's processes must not stop it
     env = issued.without(dict(os.environ))
     env.pop("AXOR_JOB", None)
+    env.pop("AXOR_NODE_TOKEN", None)     # a run's, never the sidecar's
     env["PYTHONPATH"] = os.pathsep.join(
         p for p in (package_parent, env.get("PYTHONPATH", "")) if p)
     with open(log, "ab") as out:
@@ -111,21 +112,56 @@ def _request(path: str, message: dict, timeout: float) -> dict:
     return json.loads(buf)
 
 
+# the tokens this process issued to the runs it started (plan G6): what it
+# asks the sidecar about them, or holds them, with
+_TOKENS: dict[str, str] = {}
+
+
+def issue_node(root: str, node_id: str, env: dict) -> None:
+    """A new run of ``node_id``: a token of its own, told to the workspace's
+    sidecar now and to the run's hooks in ``env`` (AXOR_NODE_TOKEN, a secret
+    name the rules refuse to print). Events that name the node without it are
+    not the node's. An unreachable sidecar learns it from the first event."""
+    import secrets
+
+    token = _TOKENS.setdefault(node_id, secrets.token_hex(32))
+    env["AXOR_NODE_TOKEN"] = token
+    try:
+        # what the node is called on the board, and the tree's board limits,
+        # from the runner — never from the hook's environment (plan B1)
+        said = _request(socket_path(root), {"op": "register", "node_id": node_id,
+                                            "token": token, "role": env.get("AXOR_ROLE", ""),
+                                            "board": env.get("AXOR_BOARD", "{}"),
+                                            # the runner's word (a peer's task), not the hook's
+                                            **({"task_from": env["AXOR_TASK_FROM"]}
+                                               if env.get("AXOR_TASK_FROM") else {})}, 5.0)
+    except (OSError, ValueError):
+        return      # no sidecar yet: the run's first event tells it
+    if said.get("ok") is False:
+        # another process registered this node first: its hooks would be
+        # refused on every call — say so now, not by a silent stall
+        raise RuntimeError(f"axor: node {node_id} was registered with another token; "
+                           "this run cannot be governed as it")
+
+
 def node_report(root: str, node_id: str) -> dict:
     """What the sidecar saw a tree node do (see Sidecar.node_report). An
     unreachable sidecar reports an unknown node."""
     try:
-        return _request(socket_path(root), {"op": "node_report", "node_id": node_id}, 10.0)
+        return _request(socket_path(root), {"op": "node_report", "node_id": node_id,
+                                            "token": _TOKENS.get(node_id, "")}, 10.0)
     except (OSError, ValueError):
         return {"known": False, "calls": [], "sources": []}
 
 
-def hold(root: str, node_ids: list[str], state: str) -> dict:
-    """A tree's orchestrator passes its root's pause / stop to the nodes it runs
-    (see Sidecar.hold). An unreachable sidecar holds nothing."""
+def hold(root: str, node_ids: list[str], state: str, floor: int | None = None) -> dict:
+    """A tree's orchestrator passes its root's pause / stop and level floor to
+    the nodes it runs (see Sidecar.hold). An unreachable sidecar holds nothing."""
     try:
         return _request(socket_path(root), {"op": "hold", "node_ids": node_ids,
-                                            "state": state}, 10.0)
+                                            "state": state, "floor": floor,
+                                            "tokens": {n: _TOKENS[n] for n in node_ids
+                                                       if n in _TOKENS}}, 10.0)
     except (OSError, ValueError):
         return {"held": {}}
 
