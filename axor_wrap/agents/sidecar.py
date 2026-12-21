@@ -569,6 +569,10 @@ class Sidecar:
             # provider's session says which (its evidence names it), and
             # every Claude Code session its provider's region (data residency)
             more = {**({"job": job} if job else {}),
+                    # a tree run's agent says whose it is: its node id is the
+                    # kernel's (node_…), which says nothing on the plane
+                    **({"parent": event.parent_node or event.tree_run}
+                       if event.tree_run else {}),
                     **({"backend": event.backend} if event.backend else {}),
                     **({"provider": event.provider, "region": event.region}
                        if event.provider else {})}
