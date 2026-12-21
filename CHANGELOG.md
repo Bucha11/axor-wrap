@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.5.87 — unreleased
+## 0.5.87 — 2026-12-22
 
 ### Added
 
@@ -11,6 +11,7 @@
 
 - A command an outside page gave is refused also when it was written to a script or a Makefile / package.json target and run from there.
 - `kill` ends the daemon as Ctrl+C does, with what it started.
+- A swarm runs on Linux and macOS; on Windows it says that it needs WSL.
 
 ## 0.5.86 — 2026-12-21
 
