@@ -187,10 +187,13 @@ class PlaneSession:
         self.applied_version = max(self.applied_version, version)
         return applied
 
-    def apply_delta(self, version: int, delta: dict,
-                    command: Any = None) -> AppliedEffect:  # noqa: ANN401
-        """A pushed command: ``command`` is the signed document behind it,
-        checked by ``command_verifier`` (protocol section 6)."""
+    def apply_delta(self, version: int, delta: dict, command: Any = None,  # noqa: ANN401
+                    timestamp: str = "", sig: str = "") -> AppliedEffect:
+        """A pushed command: ``command`` is the signed document behind it, or
+        the operator who signed it (with ``timestamp`` and ``sig``), checked
+        by ``command_verifier`` (protocol section 6)."""
+        if isinstance(command, str):
+            command = {"operator": command, "timestamp": timestamp, "sig": sig}
         rejected = self._verify(version, delta, command)
         if rejected is not None:
             self._report(rejected, version)
@@ -222,7 +225,11 @@ class PlaneSession:
             return effect
 
         # every lattice field is checked BEFORE anything is applied: a command
-        # one of whose fields would widen is refused whole, never half-applied
+        # one of whose fields would widen is refused whole — but for its stop
+        # or pause, which hold: nobody's brake is lost to a number beside it
+        if self._widens(state):
+            self.stopped = self.stopped or state.get("stopped") is True
+            self.paused = self.paused or state.get("paused") is True
         cap = state.get("budget_cap_calls")
         if cap is not None:
             if not isinstance(cap, int) or isinstance(cap, bool) or cap < 0:
@@ -294,6 +301,11 @@ class PlaneSession:
         effect = AppliedEffect("applied")
         self._report(effect, version)
         return effect
+
+    def _widens(self, state: dict) -> bool:
+        cap, floor = state.get("budget_cap_calls"), state.get("level_floor")
+        return (isinstance(cap, int) and self.budget_cap_calls is not None and cap > self.budget_cap_calls) or \
+            (isinstance(floor, int) and self.level_floor is not None and floor < self.level_floor)
 
     def _refuse(self, version: int, kind: str, detail: str) -> AppliedEffect:
         effect = AppliedEffect(kind, detail)

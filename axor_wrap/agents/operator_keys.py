@@ -34,7 +34,7 @@ def operator_keys() -> dict[str, str]:
             value = json.loads(raw)
         except ValueError:
             value = None
-        if isinstance(value, dict):
+        if isinstance(value, dict) and value:       # an empty one opens nothing
             return {str(k): str(v) for k, v in value.items()}
         # unreadable: never a silent fall to the open posture — the saved keys
         import logging

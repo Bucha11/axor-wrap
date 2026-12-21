@@ -750,7 +750,8 @@ def _cmd_connect(args: argparse.Namespace) -> int:
         keys[op] = hexkey.lower()
     why = ""
     saved = old.get("operator_keys") if old.get("url") == url else None
-    if not keys and not root and not old.get("org_root") and (args.key or not saved):
+    if not keys and not root and not (
+            old.get("org_root") and old.get("url") == url) and (args.key or not saved):
         # the operators' keys the plane lists, pinned as if passed with
         # --operator-key (trust on first use: compare the fingerprint); a
         # re-run without --key keeps what is pinned
