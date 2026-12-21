@@ -21,6 +21,7 @@ from axor_wrap.agents.events import parse_event
 from axor_wrap.remote import accounts, profiles, providers, registry, terminal
 from axor_wrap.remote.devices import Device, HostKey
 from axor_wrap.remote.host import Host
+from tests import kept
 from tests.test_providers import (  # noqa: F401 - fixtures
     ACCOUNT_ID,
     KEY,
@@ -144,7 +145,7 @@ def test_an_ended_session_resumes_in_a_new_pane_in_its_folder_with_its_account()
     assert argv == ["wezterm", "cli", "spawn", "--cwd", "/home/ada/api", "--", "env",
                     # a recorded folder is a path of the machine's own: \ on Windows
                     f"CLAUDE_CONFIG_DIR={os.path.normpath('/home/ada/.claude-work')}",
-                    "claude", "--resume", "s1"]
+                    *kept.claude("--resume", "s1")]
     # the same row, live again: found in its new pane before the agent's first hook
     (s,) = host.snapshot()
     assert (s["id"], s["status"], s["controllable"]) == ("claude-code:s1", "done", True)
@@ -180,7 +181,7 @@ def test_a_session_ended_long_ago_stays_listed_for_a_day_without_its_chat(
     history = host._history("claude-code:s1")  # noqa: SLF001 - what a phone that opens it gets
     assert [e["text"] for e in history[0]["events"]] == ["hi"]
     assert _resume(host, plane)["ok"]
-    assert [argv for _, _, argv, _ in spawner.spawned] == [["claude", "--resume", "s1"]]
+    assert [argv for _, _, argv, _ in spawner.spawned] == [kept.claude("--resume", "s1")]
     gone = _resume(host, plane, session="claude-code:other", seq=2)
     assert not gone["ok"] and "no longer has that session" in gone["error"]
 
@@ -200,7 +201,7 @@ def test_a_pane_left_with_only_its_shell_is_resumed() -> None:
     run, plane = _Runner(front=""), _Plane()         # the agent died without a SessionEnd
     host = _host(plane, run)
     assert _resume(host, plane)["ok"]
-    assert run.spawned()[0][-3:] == ["claude", "--resume", "s1"]
+    assert run.spawned()[0][-5:] == kept.claude("--resume", "s1")
 
 
 # ── a read-only session (a terminal Axor cannot type into) ───────────────────
@@ -217,7 +218,7 @@ def test_a_read_only_session_resumes_once_its_turn_is_over() -> None:
     (argv,) = run.spawned()
     # its own account's folder: nothing to name
     assert argv == ["wezterm", "cli", "spawn", "--cwd", "/home/ada/api", "--",
-                    "claude", "--resume", "s1"]
+                    *kept.claude("--resume", "s1")]
 
 
 def test_one_tap_opens_one_pane_while_it_starts() -> None:
@@ -278,7 +279,7 @@ def test_a_provider_sessions_resume_carries_its_key_sealed_and_obeys_the_policy(
     assert s["account"] == ACCOUNT_ID
     assert _resume(host, plane)["ok"]
     ((_, _, argv, env),) = spawner.spawned
-    assert argv == ["claude", "--resume", "s1"]
+    assert argv == kept.claude("--resume", "s1")
     assert env["ANTHROPIC_BASE_URL"] == DEEPSEEK and env[providers.ENV_NAME] == ACCOUNT_ID
     assert KEY not in json.dumps(spawner.spawned)
     # the team turned China's providers off: not resumed on it

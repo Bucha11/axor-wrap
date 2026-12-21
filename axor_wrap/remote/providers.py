@@ -483,6 +483,7 @@ class Accounts:
         # the team's coding policy (its `providers` rule), asked of the plane
         # at most every POLICY_TTL seconds; an outage keeps the last answer
         self._policy: tuple[float, dict | None] = (0.0, None)
+        self._policy_seq = 0
 
     def configure(self, http: Callable[[str, str, dict | None], dict], machine: str,
                   private: Callable[[], Any]) -> None:
@@ -491,8 +492,8 @@ class Accounts:
 
     def policy(self) -> dict | None:
         """The team's coding policy as this machine takes it: with an org root
-        pinned, a provider turned back on only from a signed policy
-        (axor_wrap.agents.signed.trusted_policy)."""
+        pinned, or operator keys, a provider turned back on only from a signed
+        policy (axor_wrap.agents.signed, .operator_keys)."""
         import time
 
         fetched, policy = self._policy
@@ -503,6 +504,7 @@ class Accounts:
         except Exception:  # noqa: BLE001 - an outage keeps the last answer
             answer = None
         if isinstance(answer, dict):
+            from axor_wrap.agents import operator_keys as operators
             from axor_wrap.agents.signed import (
                 OrgTrust,
                 org_root,
@@ -515,6 +517,8 @@ class Accounts:
             if pinned:
                 policy, _ = trusted_policy(
                     OrgTrust(pinned, policy_namespace=policy_namespace()), answer)
+            elif keys := operators.operator_keys():
+                policy, self._policy_seq, _ = operators.trusted_policy(keys, answer, self._policy_seq)
         self._policy = (time.time(), policy)
         return policy
 

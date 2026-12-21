@@ -97,6 +97,9 @@ def _build_parser() -> argparse.ArgumentParser:
     p_conn = sub.add_parser("connect", help="connect this machine to a Control Plane, once")
     p_conn.add_argument("url", nargs="?", help="the plane's address, e.g. https://plane.useaxor.net")
     p_conn.add_argument("--key", default=None, help="a key from the plane's Connect page")
+    p_conn.add_argument("--operator-key", action="append", default=[], metavar="OP=HEX",
+                        help="an operator's ed25519 public key (repeatable): with one, the "
+                             "sidecar takes only what an operator signed as widening")
     p_conn.add_argument("--org-root", default=None, metavar="FINGERPRINT",
                         help="the org's root fingerprint (sha256:…), from axor Keys or the "
                              "printed kit — never from the plane: with it, the sidecar takes "
@@ -713,13 +716,6 @@ def _cmd_connect(args: argparse.Namespace) -> int:
     url = args.url.rstrip("/")
     if "://" not in url:
         url = f"https://{url}"
-    from axor_wrap.remote import invite
-
-    try:
-        args.key, code = invite.split_key(args.key)
-    except ValueError as exc:
-        print(f"error: {exc}", file=sys.stderr)
-        return EXIT_EMPTY
     key = args.key or connection.saved_key(url)
     try:
         connection.check(url, key)
@@ -741,11 +737,34 @@ def _cmd_connect(args: argparse.Namespace) -> int:
         print(f"error: --policy-namespace {ns!r} is 'org' or 'operator/<id>'", file=sys.stderr)
         return EXIT_EMPTY
     old = connection.load()
+    keys: dict[str, str] = {}
+    for item in args.operator_key:
+        op, _, hexkey = item.partition("=")
+        try:
+            ok = bool(op) and len(bytes.fromhex(hexkey)) == 32
+        except ValueError:
+            ok = False
+        if not ok:
+            print(f"error: --operator-key {item!r} is OP=<64 hex digits>", file=sys.stderr)
+            return EXIT_EMPTY
+        keys[op] = hexkey.lower()
+    why = ""
+    saved = old.get("operator_keys") if old.get("url") == url else None
+    if not keys and not root and not old.get("org_root") and (args.key or not saved):
+        # the operators' keys the plane lists, pinned as if passed with
+        # --operator-key (trust on first use: compare the fingerprint); a
+        # re-run without --key keeps what is pinned
+        try:
+            keys = connection.fetch_operator_keys(url, key)
+        except connection.ConnectError as exc:
+            why = str(exc)
+        else:
+            why = "" if keys else "the plane lists none"
     from axor_wrap.agents.repo import _git
 
     top = _git(str(Path.cwd()), "rev-parse", "--show-toplevel")
     # git says C:/… on Windows: kept as the system writes it
-    where = connection.save(url, key, org_root=root or None, policy_namespace=ns,
+    where = connection.save(url, key, operator_keys=keys or None, org_root=root or None, policy_namespace=ns,
                             repo=os.path.normpath(top) if top else None)
     # the id this machine reports as, settled before the service starts the
     # daemon: a new team runner's is its own (axor_wrap.machine)
@@ -758,23 +777,27 @@ def _cmd_connect(args: argparse.Namespace) -> int:
           f"(saved in {where})")
     from axor_wrap.agents.signed import root_fingerprint_words
 
+    from axor_wrap.agents.operator_keys import fingerprint
+
     pinned = str(connection.load().get("org_root") or "")
+    keys = connection.load().get("operator_keys") or {}
     print(f"signed posture: org root {root_fingerprint_words(pinned)} — compare it with "
           f"axor Keys or the printed kit; rules, team skills and notes widen only when a "
           f"certificate chain to that root signed them" if pinned else
-          "open posture: no org root pinned — the plane's word is taken as it is "
-          "(add --org-root <fingerprint> to require signatures)")
-    knows = _accept_invite(url, key, code) if runner and code else []
+          f"signed posture: {len(keys)} operator key(s), fingerprint {fingerprint(keys)} — "
+          f"compare it with the plane's Connect page; rules, team skills and notes widen "
+          f"only when an operator signed them" if keys else
+          "open posture: no operator keys — the plane's word is taken as it is "
+          "(add --operator-key OP=HEX to require signatures)" + (f" — {why}" if why else ""))
     _install_hooks()
     if not args.no_service:
         from axor_wrap import service
 
         service.install_main(service.manager())
     if runner:
-        # the team's machine: the plane pairs no person's phone with it
-        print("a team runner — it takes the jobs the team queues from the console; "
-              + (f"and chats with {', '.join(knows)}: New session, this machine" if knows else
-                 "no phone is paired with it"))
+        # the team's machine: who may use it is the workspace's (remote.team)
+        print("a team runner — whoever the workspace lets use its runners queues jobs on it "
+              "and chats with its agents from the console, with nothing to pair")
         from axor_wrap.issued import own_seal_fingerprint
 
         fp = own_seal_fingerprint()
@@ -784,21 +807,6 @@ def _cmd_connect(args: argparse.Namespace) -> int:
     else:
         _offer_pairing()
     return EXIT_OK
-
-
-def _accept_invite(url: str, key: str | None, code: str) -> list[str]:
-    """The devices the install command names, paired; connecting never fails
-    on it — the runner takes its jobs without them."""
-    from axor_wrap.machine import machine_id
-    from axor_wrap.remote import invite
-    from axor_wrap.worker import http_client
-
-    try:
-        found = invite.accept(http_client(url, key), machine_id(), code)
-    except Exception as exc:  # noqa: BLE001 - said; the rest of connect goes on
-        print(f"your phone is not paired with this machine: {exc}")
-        return []
-    return [repr(d.label) for d in found]
 
 
 PAIR_LATER = "Sessions → Pair a phone, in the plane's console on this laptop"
@@ -856,6 +864,12 @@ def _install_hooks() -> None:
                and has_hooks(a, repo) for a in AGENTS):
             print(f"{repo}: project hooks for axor found — they stay; "
                   "each event is still judged once")
+    from axor_wrap.agents.hooks_on import switched_off, warning
+
+    for folder in [Path.home(), *_repos_here()]:
+        off = switched_off(folder)
+        if off:
+            print(f"WARNING: {warning(folder, off)}")
     from axor_wrap.remote import accounts
 
     found = [a for a in AGENTS if agent_on_path(a)]

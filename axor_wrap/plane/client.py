@@ -782,7 +782,8 @@ class PlaneClient:
         elif event_name == "delta":
             self.session.apply_delta(
                 int(data["version"]), data.get("delta", data.get("state", {})),
-                data.get("command"),
+                # signed under the org root, or by an operator's key
+                data.get("command") or {k: data.get(k) for k in ("operator", "timestamp", "sig")},
             )
         elif event_name == "fact" and self._on_fact is not None:
             self._on_fact(data.get("fact", {}))

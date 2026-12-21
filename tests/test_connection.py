@@ -159,12 +159,12 @@ def test_connect_pins_the_org_root_given(
     assert "signed posture: org root abab abab" in capsys.readouterr().out
 
 
-def test_connect_without_a_root_is_the_open_posture(
+def test_connect_without_a_root_takes_the_operators_keys_the_plane_lists(
         keyed_plane: tuple[str, dict], capsys: pytest.CaptureFixture[str]) -> None:
     url, _ = keyed_plane
     assert main(["connect", url, "--key", "good"]) == 0
-    assert "org_root" not in connection.load()
-    assert "open posture" in capsys.readouterr().out
+    assert "org_root" not in connection.load() and connection.load()["operator_keys"]
+    assert "operator key(s), fingerprint" in capsys.readouterr().out
 
 
 def test_a_malformed_root_is_refused(keyed_plane: tuple[str, dict]) -> None:
@@ -263,44 +263,7 @@ def test_a_team_runner_offers_no_phone_to_pair(
         monkeypatch.setattr(host, "pair_main", lambda *a, **k: pytest.fail("a runner pairs no phone"))
         assert main(["connect", url, "--key", "runner-key"]) == 0
         out = capsys.readouterr().out
-        assert "a team runner — it takes the jobs the team queues from the console" in out
+        assert "a team runner — whoever the workspace lets use its runners queues jobs" in out
         assert "scan with your phone" not in out and "pair your phone later" not in out
     finally:
         srv.shutdown()
-
-
-def test_a_runners_command_pairs_the_phone_and_never_sends_the_code(
-        home: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
-    pytest.importorskip("cryptography")
-    from axor_wrap.remote.devices import Devices
-
-    v = json.loads((Path(__file__).parent / "fixtures" / "invite-v1.json").read_text(encoding="utf-8"))
-    monkeypatch.setenv("AXOR_HOST_DIR", str(home / "host"))
-    seen: list[str] = []
-    answers = {"/v1/coding/policy": {}, "/v1/auth/status": {"runner": True},
-               "/v1/runners/invite": {"box": v["box"]}}
-
-    class H(http.server.BaseHTTPRequestHandler):
-        def do_GET(self) -> None:  # noqa: N802
-            seen.append(f"{self.path} {self.headers.get('Authorization')}")
-            self.send_response(200 if self.path in answers else 404)
-            self.end_headers()
-            self.wfile.write(json.dumps(answers.get(self.path, {})).encode())
-
-        def log_message(self, *a: object) -> None:
-            pass
-
-    srv = http.server.HTTPServer(("127.0.0.1", 0), H)
-    threading.Thread(target=srv.serve_forever, daemon=True).start()
-    url = f"http://127.0.0.1:{srv.server_port}"
-    try:
-        assert main(["connect", url, "--key", f"good+{v['code'][:-1]}"]) != 0      # cut short
-        assert not seen and connection.plane_url() is None
-        assert main(["connect", url, "--key", f"good+{v['code']}"]) == 0
-    finally:
-        srv.shutdown()
-    assert connection.ingest_key() == "good"
-    assert list(Devices().load()) == [v["devices"][0]["id"]]
-    assert "chats with" in capsys.readouterr().out
-    assert any("/v1/runners/invite Bearer good" in s for s in seen)
-    assert not any(v["code"][:8] in s for s in seen)

@@ -93,7 +93,7 @@ _BASE = frozenset({
     # the connection to the plane and the daemon's own places
     "AXOR_PLANE_URL", "AXOR_INGEST_KEY", "AXOR_CONNECTION_FILE", "AXOR_HOST_DIR",
     "AXOR_HOST_CONFIG", "AXOR_PROJECTS_DIR", "AXOR_PTY_DIR", "AXOR_SUPERVISOR_PID",
-    "AXOR_ORG_ROOT",
+    "AXOR_ORG_ROOT", "AXOR_OPERATOR_KEYS",
     "AXOR_FAIL_CLOSED",
 })
 

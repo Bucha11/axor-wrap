@@ -407,10 +407,23 @@ def test_the_daemon_gates_a_server_added_after_connect(tmp_path: Path, monkeypat
     assert entry["args"][entry["args"].index("--") + 1:] == ["npx", "-y", "some-server"]
 
 
-def test_a_paired_device_cannot_widen_the_team_policy_on_this_machine() -> None:
+def test_a_paired_device_cannot_widen_the_team_policy_under_an_org_root(monkeypatch) -> None:
     """Plan O1: what widens the team's policy is taken only signed under the
     org root; a paired device holds no operator key there yet."""
+    monkeypatch.setenv("AXOR_ORG_ROOT", "sha256:" + "00" * 32)
     host = _host(Plane())
     doc = {"kind": "coding_policy", "org": "o", "seq": 3, "rules": {"allow": ["secrets"]}}
     out = host.handle({"type": "policy_approve", "payload": doc, "seq": 1})
     assert out["ok"] is False and "org root" in out["error"]
+
+
+def test_a_paired_device_approves_the_team_policy_on_this_machine() -> None:
+    from axor_wrap.agents.operator_keys import approved_policy
+
+    assert Device(id="d", label="p", pub="k", rights="control").may("policy_approve")
+    assert not Device(id="d", label="p", pub="k", rights="view").may("policy_approve")
+    host = _host(Plane())
+    doc = {"kind": "coding_policy", "org": "o", "seq": 3, "rules": {"allow": ["secrets"]}}
+    assert host.handle({"type": "policy_approve", "payload": doc, "seq": 1})["ok"] is True
+    assert approved_policy() == doc
+    assert host.handle({"type": "policy_approve", "payload": {"seq": 4}, "seq": 2})["ok"] is False

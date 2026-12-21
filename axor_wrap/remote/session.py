@@ -409,6 +409,18 @@ def _unseal() -> bool:
     return True
 
 
+def _governed(agent: str, binary: str, args: Sequence[str]) -> list[str]:
+    """The agent's command line, its hooks kept on whatever the folder's own
+    settings say (axor_wrap.agents.hooks_on); what goes in the environment is
+    put in this process's, which the agent inherits."""
+    from axor_wrap.agents.hooks_on import kept
+
+    program = cli_argv([binary])
+    args, extra = kept(agent, args, os.environ, program=program)
+    os.environ.update(extra)
+    return [*program, *args]
+
+
 def provider_exec(agent: str, args: Sequence[str]) -> int:
     """``axor-wrap provider-exec``: open the key, then become the agent."""
     binary_name = AGENT_BINARIES.get(agent, agent)
@@ -418,7 +430,7 @@ def provider_exec(agent: str, args: Sequence[str]) -> int:
         return 127
     if not _unseal():
         return 1
-    return _plainly(cli_argv([binary, *args]))
+    return _plainly(_governed(agent, binary, args))
 
 
 def main(agent: str, args: Sequence[str]) -> int:
@@ -430,7 +442,7 @@ def main(agent: str, args: Sequence[str]) -> int:
         print(f"axor-wrap session: {binary_name} is not on PATH", file=sys.stderr)
         return 127
     # Windows: npm's claude.cmd run as the node script it wraps (no cmd.exe)
-    argv = cli_argv([binary, *args])
+    argv = _governed(agent, binary, args)
     if os.environ.get(ENV_SESSION):
         # already inside a wrapper (a nested shell, the shim twice): no second one
         return _plainly(argv)

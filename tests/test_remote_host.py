@@ -18,6 +18,7 @@ from axor_wrap.agents.events import parse_event
 from axor_wrap.remote import profiles, registry, terminal, transcript
 from axor_wrap.remote.host import Host
 from axor_wrap.remote.transcript import Reader
+from tests import kept
 
 
 @pytest.fixture(autouse=True)
@@ -451,7 +452,8 @@ def test_the_host_types_what_the_owner_sent() -> None:
     assert [(r["ref"], r["ok"]) for r in results] == [
         (1, True), (2, True), (3, False), (4, True), (5, True), (6, False)]
     assert host.inbox_after == 6
-    sent = [argv[2:] for argv, _ in run.calls if argv[0] == "wezterm" and argv[2] != "list"]
+    sent = [argv[2:] for argv, _ in run.calls if argv[0] == "wezterm"
+            and argv[2] not in ("list", "get-text")]   # its screen, read before typing
     assert sent[0] == ["send-text", "--pane-id", "7", "--", "run it"]
     assert sent[1] == ["send-text", "--pane-id", "7", "--no-paste", "--", "\r"]
     assert sent[2] == ["send-text", "--pane-id", "7", "--no-paste", "--", "\x1b"]
@@ -536,7 +538,7 @@ def test_a_spawn_prompt_cannot_pass_flags_to_the_agent(posix_wezterm: None) -> N
     assert not refused["ok"] and "flag" in refused["error"]
     assert done["ok"]
     (argv, _env), = [c for c in run.calls if c[0][2] == "spawn"]
-    assert argv[-2:] == ["claude", "fix the -v flag"]
+    assert argv[-4:] == kept.claude("fix the -v flag")
 
 
 def test_a_spawn_in_a_new_folder_makes_it_by_name(posix_wezterm: None, tmp_path: Path,

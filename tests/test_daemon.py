@@ -44,7 +44,30 @@ def test_the_repositories_are_connects_and_each_one_a_session_ran_in(tmp_path: P
     _session(web, "s2")
     _session(tmp_path / "gone", "s3")           # no folder any more
     found = daemon.known_repos()
-    assert found[0] == home and sorted(found[1:]) == [api, web]   # connect's first
+    assert sorted(found) == [api, home, web]
+
+
+def test_the_one_a_session_last_ran_in_comes_first(tmp_path: Path) -> None:
+    old, new, idle = (_git_repo(tmp_path / n) for n in ("old", "new", "idle"))
+    daemon.repos_path().parent.mkdir(parents=True, exist_ok=True)
+    daemon.repos_path().write_text(json.dumps({"repos": [str(idle), str(old), str(new)]}))
+    records = [{"cwd": str(old), "updated": 100.0}, {"cwd": str(new / "src"), "updated": 300.0},
+               {"cwd": str(old), "started": 200.0}]
+    assert daemon.known_repos(sessions=lambda: records) == [new, old, idle]
+
+
+def test_an_agents_worktree_is_no_repository_of_its_own(tmp_path: Path) -> None:
+    api = _git_repo(tmp_path / "api")
+    subprocess.run(["git", "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-q",
+                    "--allow-empty", "-m", "x"], cwd=api, check=True)
+    tree = tmp_path / "api-fix"
+    subprocess.run(["git", "worktree", "add", "-q", str(tree)], cwd=api, check=True)
+    _session(api, "s1")
+    _session(tree, "s2")                        # an agent at work in its copy
+    assert daemon.known_repos() == [api]
+    # connect's own folder is served even when it is a worktree
+    connection.save("https://plane.test", "k", repo=str(tree.resolve()))
+    assert sorted(daemon.known_repos()) == sorted([api, tree.resolve()])
 
 
 def test_a_repository_seen_once_stays_while_its_folder_is_there(tmp_path: Path) -> None:
@@ -78,6 +101,7 @@ def test_a_swarm_agents_worktree_is_never_served(tmp_path: Path, monkeypatch: py
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
     tree = tmp_path / "home" / ".cache" / "axor" / "worktrees" / "big" / "build_c_0.1.abc"
     tree.mkdir(parents=True)
+    (tree / ".git").write_text(f"gitdir: {api}/.git/worktrees/build_c_0\n")
     assert daemon.known_repos(sessions=lambda: [{"cwd": str(tree)}], toplevel=str) == [api]
 
 

@@ -60,6 +60,9 @@ class PlaneSession:
     """Adapter-local plane state for one node."""
 
     node_id: str
+    # Operator pubkeys come from LOCAL adapter config, never over the channel
+    # (protocol section 6) — a compromised backend must not swap keys.
+    operator_pubkeys: dict[str, str] = field(default_factory=dict)
     # signed posture with no org root to check by: then nothing verifies,
     # rather than everything applying unsigned
     require_signed: bool = False
@@ -84,6 +87,10 @@ class PlaneSession:
     outbox: list[dict] = field(default_factory=list)
 
     def __post_init__(self) -> None:
+        if self.command_verifier is None and (self.operator_pubkeys or self.require_signed):
+            from axor_wrap.agents.operator_keys import command_verifier
+
+            self.command_verifier = command_verifier(self.operator_pubkeys, self.node_id)
         self.budget_cap_calls = self.local_budget_cap
 
     # ── downstream application ────────────────────────────────────────────────
@@ -114,7 +121,7 @@ class PlaneSession:
         partial apply would be the backend choosing which half of an operator's
         command takes effect.
 
-        With no org root pinned (the open dev posture, where nothing is signed
+        With no org root pinned and no operator keys (the open dev posture, where nothing is signed
         and the deployment is told so loudly), it stays LWW as before.
         """
         if self.command_verifier is None and not self.require_signed:
@@ -139,7 +146,8 @@ class PlaneSession:
                 effect = AppliedEffect("sig_invalid", "malformed command entry")
                 self._report(effect, version)
                 return effect
-            effect = self._verify(entry_version, delta, command.get("command"), replay=True)
+            effect = self._verify(entry_version, delta, command.get("command") or command,
+                                  replay=True)
             if effect is not None:
                 self._report(effect, version)
                 return effect

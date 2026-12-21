@@ -13,6 +13,8 @@ import pytest
 pytest.importorskip("cryptography")
 
 from axor_wrap.agents.events import parse_event  # noqa: E402
+from axor_wrap import machine as machine_mod  # noqa: E402
+from axor_wrap.remote import team
 from axor_wrap.remote import e2e, registry, terminal  # noqa: E402
 from axor_wrap.remote.devices import Device, Devices, HostKey  # noqa: E402
 from axor_wrap.remote.host import Host  # noqa: E402
@@ -1010,3 +1012,93 @@ def test_a_push_names_the_session_by_its_topic_and_its_folder_below(tmp_path: Pa
     host.notify({**session, "topic": ""}, "done")      # no topic yet: its folder
     inner = e2e.open_sealed(phone.key, e2e.H2P, MACHINE, phone.id, plane.notices[1]["sealed"])
     assert inner["title"].endswith("· api") and inner["body"] == "claude-code · Bash"
+
+
+# ── a team runner's people (axor_wrap.remote.team) ───────────────────────────
+class Workspace(Plane):
+    """A plane that names these devices in its answer to a heartbeat."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.people: list[dict] = []
+
+    def __call__(self, method: str, path: str, body: dict | None) -> dict:
+        if path == "/v1/machines/heartbeat":
+            return {"chat_devices": self.people}
+        return super().__call__(method, path, body)
+
+
+def _named(phone: Phone, person: str) -> dict:
+    return {"id": phone.id, "pub": phone.pub, "label": "Phone", "person": person}
+
+
+def _runner(monkeypatch: pytest.MonkeyPatch, yes: bool = True) -> None:
+    monkeypatch.setattr(machine_mod, "load", lambda: {"runner": "ak_1"} if yes else {})
+
+
+def test_a_laptop_takes_no_device_from_the_plane(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _runner(monkeypatch, yes=False)
+    host = _host(Workspace(), Runner())
+    phone = Phone(host.host_key.public_b64())
+    team.take({"chat_devices": [_named(phone, "ann@acme.io")]})
+    assert Devices().load() == {}
+    # one that was a runner and is a laptop now keeps none of the team's
+    Devices().add(Device(id=phone.id, label="x", pub=phone.pub, person="ann@acme.io"))
+    team.take({})
+    assert Devices().load() == {}
+
+
+def test_a_colleague_chats_until_the_workspace_says_no(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _runner(monkeypatch)
+    _session(tmp_path)
+    plane, run = Workspace(), Runner()
+    host = _host(plane, run)
+    ann = Phone(host.host_key.public_b64())
+    paired = Phone(host.host_key.public_b64(), "d-00000000000000ff")
+    Devices().add(Device(id=paired.id, label="mine", pub=paired.pub, rights="control"))
+    host.tick()
+    plane.people = [_named(ann, "ann@acme.io"), {"id": "d-1", "pub": "x"}, "junk"]
+    plane.commands = [{"type": "people", "seq": 1}]      # told at once, not at the next heartbeat
+    host.poll_inbox()
+    assert set(Devices().load()) == {ann.id, paired.id}
+    host.tick()
+    assert any(f["type"] == "chat" for f in ann.read(plane.posted))
+    plane.commands = [ann.send({"type": "text", "session": "claude-code:s1", "text": "go on"})]
+    host.poll_inbox()
+    wrote = typed(run)
+    assert wrote
+    host.heartbeat()                                     # her counter is kept
+    assert Devices().load()[ann.id].last_n > 0
+
+    plane.people = []
+    host.heartbeat()
+    assert set(Devices().load()) == {paired.id}          # the one paired here stays
+    plane.commands = [ann.send({"type": "text", "session": "claude-code:s1", "text": "again"})]
+    host.poll_inbox()
+    assert typed(run) == wrote
+
+
+def test_a_message_says_who_wrote_it_and_only_they_hear_when_it_waits(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _runner(monkeypatch)
+    _session(tmp_path)
+    plane = Workspace()
+    host = _host(plane, Runner())
+    ann = Phone(host.host_key.public_b64())
+    bob = Phone(host.host_key.public_b64(), "d-00000000000000bb")
+    plane.people = [_named(ann, "ann@acme.io"), _named(bob, "bob@acme.io")]
+    host.heartbeat()
+    host.tick()
+    plane.commands = [ann.send({"type": "text", "session": "claude-code:s1", "text": "go  on"})]
+    host.poll_inbox()
+    with (tmp_path / "s.jsonl").open("a") as f:
+        f.write(json.dumps({"type": "user", "uuid": "u2", "message": {
+            "role": "user", "content": "go on"}}) + "\n")
+    plane.posted.clear()
+    host.tick()
+    for phone in (ann, bob):
+        (event,) = [e for f in phone.read(plane.posted) if f["type"] == "chat" for e in f["events"]]
+        assert (event["text"], event["by"]) == ("go on", "ann@acme.io")
+    host.notify(host.snapshot()[0], "asks")
+    assert [n["device"] for n in plane.notices] == [ann.id]
+    assert "go on" not in team.Authors().path.read_text()

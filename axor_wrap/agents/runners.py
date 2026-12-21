@@ -118,7 +118,8 @@ def _claude_hooks() -> str:
         if event in ("PreToolUse", "PostToolUse", "PostToolUseFailure"):
             entry = {"matcher": "*", **entry}
         hooks[event] = [entry]
-    settings: dict = {"hooks": hooks}
+    # and on, whatever the workspace's own settings say (axor_wrap.agents.hooks_on)
+    settings: dict = {"hooks": hooks, "disableAllHooks": False}
     if os.environ.get("AXOR_SANDBOX") == "1":
         folder = os.environ.get("CLAUDE_CONFIG_DIR") or "~/.claude"
         # a permission rule's absolute path starts with //; one / is the project's
@@ -387,6 +388,19 @@ def unavailable(agent: str, returncode: int, stdout: str, stderr: str) -> str | 
     return next((kind for kind, pattern in _UNAVAILABLE if pattern.search(text)), None)
 
 
+def governed(agent: str, argv: list[str], env: dict) -> tuple[list[str], dict]:
+    """The command line and environment of a run, its hooks kept on whatever
+    the workspace's own settings say (axor_wrap.agents.hooks_on). A node's own
+    command that is not the agent's CLI is left as it is."""
+    from axor_wrap.agents.hooks_on import kept
+    from axor_wrap.agents.install import BINARIES
+
+    if not argv or os.path.splitext(os.path.basename(argv[0]))[0] != BINARIES.get(agent):
+        return argv, env
+    args, extra = kept(agent, argv[1:], env, program=cli_argv([argv[0]]))
+    return [argv[0], *args], {**env, **extra}
+
+
 def write_qwen_settings(env: dict, context_store: str = "", ask_file: str = "") -> str:
     """:func:`qwen_settings` in a file of its own (the caller removes it)."""
     fd, path = tempfile.mkstemp(prefix="axor-qwen-", suffix=".json")
@@ -412,7 +426,7 @@ class CliAgent(Invokable):
         report: Callable[[str], dict] | None = None,
         env: dict | None = None,
         context_store: str = "",
-        on_start: Callable[[str, str], str | None] | None = None,
+        on_start: Callable[[str, str, str], str | None] | None = None,
         fallback: str = "",
         fallback_model: str = "",
         on_fallback: Callable[[str, str, str], None] | None = None,
@@ -489,6 +503,7 @@ class CliAgent(Invokable):
                 # a provider account's endpoint, whatever sign-in the person's
                 # own Qwen Code settings chose
                 argv[1:1] = ["--auth-type", "openai"]
+        argv, env = await asyncio.to_thread(governed, who, argv, env)
         why: str | None = None
         asked = ""
         try:
@@ -525,10 +540,15 @@ class CliAgent(Invokable):
 
     async def stream(self, envelope: Any) -> AsyncIterator[ExecutorEvent]:
         lineage = getattr(envelope, "lineage", None)
+        # its parent as the plane knows it: the tree run for the root's own
+        # children (the kernel's root is the run there), else the node above
+        parent = (getattr(lineage, "parent_id", "") or "")
+        if self.tree_run and getattr(lineage, "depth", 1) <= 1:
+            parent = self.tree_run
         env = dict(self._env if self._env is not None else os.environ)
         env.update({
             "AXOR_NODE_ID": envelope.node_id,
-            "AXOR_PARENT_NODE": (getattr(lineage, "parent_id", "") or ""),
+            "AXOR_PARENT_NODE": parent,
             "AXOR_TREE_RUN": self.tree_run,
             "AXOR_ROLE": self.role,
             "AXOR_ACCESS": "read" if self.read_only else "write",
@@ -547,7 +567,7 @@ class CliAgent(Invokable):
         cwd = self.workspace
         if self.on_start is not None:
             try:
-                cwd = self.on_start(envelope.node_id, envelope.task) or cwd
+                cwd = self.on_start(envelope.node_id, envelope.task, parent) or cwd
             except Exception:  # noqa: BLE001 - a view, never the run
                 pass
         # the run's own token (plan G6), told to the sidecar before it starts

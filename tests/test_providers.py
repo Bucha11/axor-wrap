@@ -23,6 +23,7 @@ from axor_wrap.agents.events import backend, parse_event
 from axor_wrap.remote import accounts, profiles, providers, registry, spawn, terminal, transcript
 from axor_wrap.remote.devices import HostKey
 from axor_wrap.remote.host import Host
+from tests import kept
 from tests.test_tree import spec, workspace  # noqa: F401 - a tree and its workspace
 
 KEY = "sk-fake-provider-key-for-tests-0000000000"
@@ -176,7 +177,7 @@ def test_a_new_session_of_a_provider_account_starts_with_its_preset_and_no_plain
     assert [p["id"] for p in beat["providers"]][0] == "deepseek"
     assert [r["ok"] for r in host.poll_inbox()] == [True]
     agent, argv, env = spawner.spawned[0]
-    assert argv == ["claude"]
+    assert argv == kept.claude()
     assert env["ANTHROPIC_BASE_URL"] == "https://api.deepseek.com/anthropic"
     assert env["ANTHROPIC_MODEL"] == "deepseek-flash"
     assert env["ANTHROPIC_API_KEY"] == ""

@@ -423,6 +423,7 @@ def try_skill(skill_dir: Path, *, agent: str = "claude-code", task: str = "",
     from axor_wrap.agents.runners import (
         QWEN_DEFAULTS_ENV,
         default_argv,
+        governed,
         parse_output,
         write_qwen_settings,
     )
@@ -454,8 +455,10 @@ def try_skill(skill_dir: Path, *, agent: str = "claude-code", task: str = "",
     if settings:
         # Qwen Code: the axor hooks come in a settings file of the run's own
         env[QWEN_DEFAULTS_ENV] = settings
-    argv = cli_argv(default_argv(agent, model, task or default_task(agent, name), read_only=False,
-                                 last_message_file=last))
+    argv, env = governed(agent, default_argv(
+        agent, model, task or default_task(agent, name), read_only=False,
+        last_message_file=last), env)
+    argv = cli_argv(argv)
     try:
         proc = subprocess.run(argv, cwd=work, env=env, stdin=subprocess.DEVNULL,
                               capture_output=True, text=True, timeout=timeout, check=False)

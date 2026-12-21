@@ -1,5 +1,49 @@
 # Changelog
 
+## 0.5.86 — 2026-12-21
+
+### Security
+
+- **A repository can no longer switch Axor off for the sessions Axor starts.** Each agent lets a project's own file turn every hook off, the axor ones among them: `"disableAllHooks": true` in `.claude/settings.json`, `.claude/settings.local.json` or `.qwen/settings.json`, `[features] hooks = false` in a trusted project's `.codex/config.toml`, `QWEN_CODE_SAFE_MODE=1` in `.qwen/.env`. A session in such a repository ran with nothing refused and nothing recorded. Agents started from a terminal through the shim, from the phone, by a job or a tree run now start with that overridden. Your own `--settings` are kept, with the hooks on; `AXOR_SHIM=0`, `--bare` and `--safe-mode` still do what you asked.
+- **Repositories that do this are named.** A session Axor does not start (an IDE extension's, a desktop app's) is still open to it, so `axor-wrap connect`, `axor-wrap host doctor` and the daemon's log warn about each such repository, and the heartbeat reports the files to the Control Plane.
+
+### Changed
+
+- Where the shim adds no wrapper (tmux, WezTerm, a pipe, a session inside a session) the agent now starts through axor-wrap, about 0.2 s later, to have its hooks kept on. The daemon brings shims written by an older version up to date as it starts.
+- An agent writing `.qwen/.env` is asked about as for its other settings (`agent_config`).
+
+## 0.5.85 — 2026-12-21
+
+### Changed
+
+- **A slash command shows in the session's chat.** `/model opus`, `/effort high` — typed on the laptop or sent from the phone — are the person's line in the chat, and what Claude Code printed for it ("Set model to Opus 5.5…") a note under it. They were left out, so one sent from the phone stayed "sent" for good. A slash command is still no session's title.
+
+## 0.5.84 — 2026-12-21
+
+### Fixed
+
+- **A file the agent sends you downloads on the phone, wherever it lies.** A file sent with Claude Code's SendUserFile outside the session's folder (a résumé in Documents) showed a download that refused it: only the session's folder was served. A file the session's agent sent its person now downloads from where it is, still never a secret's file and at most the usual size; any other file outside the folder is still refused. The chat's tool row names the file sent.
+
+## 0.5.83 — 2026-12-21
+
+### Fixed
+
+- **New session lists the folders you work in, the latest first.** The machine listed every repository it had ever seen in the order it first saw them, and most of them were copies agents made with `git worktree add`; the folders actually in use were far down. A worktree is no longer listed as a repository of its own (except the folder `connect` was run in), and the repository a session last ran in comes first.
+- **A tree run's agents say whose they are.** They report under the kernel's node ids (`node_…`), and the plane tied them to their run only from what the run sent when it ended: a run stopped or killed left them tied to nothing, and the Control Plane listed them as production agents. Each agent's profile now names its parent (the tree run, or the node above it), and the run ties each child to its parent as it starts.
+
+## 0.5.82 — 2026-12-21
+
+### Fixed
+
+- **A session that stops at Claude Code's sign-in says so.** A new session started from the phone sat at the login on the laptop, shown as done, and each message sent to it was typed into the login and lost while the phone showed it sent. Now a message is typed only where Claude Code can take it: when its screen asks for a login, or shows a menu instead of its message box, the phone is told so in words and nothing is typed. A new session that stops at the sign-in before its first message pushes "Needs a login" to its person, once.
+
+## 0.5.81 — 2026-12-20
+
+### Changed
+
+- **Everyone the workspace lets use its runners chats with one, with nothing to pair.** The plane names their devices to a machine connected as a runner, and takes them back when the permission goes. A laptop never takes a device from the plane: there a person pairs each one. This replaces 0.5.80's code in the install command.
+- On a runner a message says who wrote it, and only those who wrote in a session are pushed when it waits or finishes.
+
 ## 0.5.80 — 2026-12-20
 
 ### Added

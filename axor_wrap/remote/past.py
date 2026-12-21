@@ -165,8 +165,10 @@ def _claude(base: Path, folder: str, limit: int, only: str | None) -> list[dict[
                        b'"type":"summary"')
         if not _in_folder(lines, folder):
             continue
+        # what the person asked: a slash command (/clear, /model opus) is none
         prompts = [e["text"] for ln in lines
-                   for e in transcript_mod.claude_events(ln) if e["role"] == "user"]
+                   for e in transcript_mod.claude_events(ln)
+                   if e["role"] == "user" and not e["text"].startswith("/")]
         if not prompts:
             continue            # nothing was asked in it: Claude Code lists none such
         named = {kind: next((str(ln[key]) for ln in reversed(lines)

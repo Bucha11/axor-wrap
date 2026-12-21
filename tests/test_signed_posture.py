@@ -405,7 +405,7 @@ def test_the_sidecar_s_links_check_commands_by_the_org_root(monkeypatch, org) ->
     seen: dict = {}
 
     class _Link:
-        def __init__(self, url, node_id, require_signed=False, command_verifier=None):
+        def __init__(self, url, node_id, operator_keys=None, require_signed=False, command_verifier=None):
             seen.update(require=require_signed, verify=command_verifier)
 
     monkeypatch.setattr("axor_wrap.plane.link.PlaneLink", _Link)

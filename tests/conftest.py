@@ -183,3 +183,10 @@ def _trust_node_commands(monkeypatch: pytest.MonkeyPatch) -> None:
     """The stand-in agents tests run as tree nodes fire the hooks themselves:
     the operator's opt-in (plan R1) for them."""
     monkeypatch.setenv("AXOR_TRUST_NODE_COMMANDS", "1")
+
+
+@pytest.fixture(autouse=True)
+def _no_cli_asked(monkeypatch: pytest.MonkeyPatch) -> None:
+    """No test asks an agent CLI installed on this machine what it supports
+    (test_hooks_stay_on does, with its own stand-in)."""
+    monkeypatch.setattr("axor_wrap.agents.hooks_on._asked", lambda argv, env: "")

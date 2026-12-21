@@ -16,6 +16,7 @@ from pathlib import Path
 import pytest
 
 from axor_wrap.remote import session, terminal
+from tests import kept
 
 pytestmark = pytest.mark.skipif(sys.platform == "win32", reason="POSIX pty")
 
@@ -190,16 +191,16 @@ def test_the_shim_wraps_an_interactive_agent_and_steps_aside_otherwise(
     # a person at a terminal: wrapped — the agent gets a session socket
     out = _run_in_pty([str(done["shim"]), "hi"], env)
     assert "REAL claude hi session=" in out and "session=none" not in out
-    # piped (claude -p … | jq): untouched, and the shim is off PATH for the agent
+    # piped (claude -p … | jq): no wrapper round it, its hooks kept on
     piped = subprocess.run([str(done["shim"]), "-p", "x"], env=env, capture_output=True,
                            text=True, timeout=30).stdout
-    assert "REAL claude -p x session=none" in piped and bin_dir not in piped
-    # in WezTerm the host types natively: untouched
+    assert f"REAL claude {' '.join(kept.on())} -p x session=none" in piped
+    # in WezTerm the host types natively: no wrapper
     out = _run_in_pty([str(done["shim"])], {**env, "WEZTERM_PANE": "3"})
     assert "session=none" in out
-    # and AXOR_SHIM=0 for one command
+    # AXOR_SHIM=0 for one command: untouched, and the shim is off PATH for the agent
     out = _run_in_pty([str(done["shim"])], {**env, "AXOR_SHIM": "0"})
-    assert "session=none" in out
+    assert "session=none" in out and "--settings" not in out and bin_dir not in out
 
     gone = shim.uninstall("claude-code", home=home)
     assert gone["shim"] and not done["shim"].exists()

@@ -120,6 +120,7 @@ def ask_once(agent: str, prompt: str, work: Path, *, role: str) -> str:
     from axor_wrap.agents.runners import (
         QWEN_DEFAULTS_ENV,
         default_argv,
+        governed,
         parse_output,
         write_qwen_settings,
     )
@@ -135,7 +136,9 @@ def ask_once(agent: str, prompt: str, work: Path, *, role: str) -> str:
     settings = write_qwen_settings(env) if agent == "qwen-code" else ""
     if settings:
         env[QWEN_DEFAULTS_ENV] = settings
-    argv = cli_argv(default_argv(agent, "", prompt, read_only=True, last_message_file=last))
+    argv, env = governed(agent, default_argv(agent, "", prompt, read_only=True,
+                                             last_message_file=last), env)
+    argv = cli_argv(argv)
     try:
         proc = subprocess.run(argv, cwd=work, env=env, stdin=subprocess.DEVNULL,
                               capture_output=True, text=True, timeout=TIMEOUT_S, check=False)

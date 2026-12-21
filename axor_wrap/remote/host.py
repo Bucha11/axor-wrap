@@ -35,12 +35,11 @@ from axor_wrap.machine import machine_id  # noqa: F401 - this machine's one id, 
 from axor_wrap.remote import accounts as accounts_mod
 from axor_wrap.remote import devices as devices_mod
 from axor_wrap.remote import changes as changes_mod
-from axor_wrap.remote import e2e, past, profiles, prompts, providers, registry, spawn, terminal
+from axor_wrap.remote import e2e, past, profiles, prompts, providers, registry, spawn, team, terminal
 from axor_wrap.remote import transcript as transcript_mod
 from axor_wrap.remote import uploads as uploads_mod
-from axor_wrap.remote.invite import Invites
 from axor_wrap.remote.transcript import Reader
-from axor_wrap.windows import host_name, host_slug, machine_traits
+from axor_wrap.windows import cli_argv, host_name, host_slug, machine_traits
 
 HEARTBEAT_S = 15.0
 # a pair's note to a session whose turn is over: asked about this often, and
@@ -48,6 +47,11 @@ HEARTBEAT_S = 15.0
 NOTES_WAKE_S = 10.0
 NOTE_WAKE_TEXT = "Axor: a note from the pair session is waiting for you."
 NOTE_WAKE_AGENTS = ("claude-code", "codex", "qwen-code")
+# a new session stopped at Claude Code's sign-in: looked for this often, for
+# this long after the host first sees it, and said in these words
+LOGIN_LOOK_S = 10.0
+LOGIN_WINDOW_S = 30 * 60.0
+LOGIN_WORDS = "Claude Code on this machine needs a login"
 HEARTBEAT_RETRY_S = 5.0     # after a heartbeat the plane did not take
 ALIVE_TTL_S = 10.0     # how long "this pane still answers" is trusted
 ACCOUNTS_S = 30.0      # how long the accounts found on disk are trusted
@@ -154,7 +158,6 @@ class Host:
         # (docs/remote-sessions-e2e-v0.1.md); the clear protocol is a dev mode
         self.devices = devices or devices_mod.Devices()
         self.host_key = host_key or devices_mod.HostKey()
-        self.invites = Invites()
         self.plaintext = bool(spawn.settings_root().get("plaintext")) if plaintext is None \
             else plaintext
         self._keys: dict[tuple[str, str], bytes] = {}     # (device id, pub) -> pair key
@@ -169,6 +172,9 @@ class Host:
         self._last_devices: tuple[bool, list[dict[str, Any]]] | None = None
         self._devices_at = 0.0
         self._seen_devices: set[str] = set()
+        # a team runner's: who wrote what, and who takes part in a session
+        self.authors = team.Authors()
+        self._taking_part: dict[str, set[str]] = {}
         # the plane keeps what it was told in memory: when it restarted (a new
         # `boot` in its answer) or a post did not go through, everything goes
         # out again at the next tick
@@ -179,6 +185,11 @@ class Host:
         # the status each session had at the last tick: a push goes out when
         # one turns to asks / permission, or from working to done; not while it stays
         self._statuses: dict[str, str] | None = None
+        # new sessions as first seen (id -> when), and those whose person
+        # heard that it waits for a sign-in
+        self._login_seen: dict[str, float] = {}
+        self._login_told: set[str] = set()
+        self._login_looked = 0.0
         # sessions with a commit or a pull request under way (one at a time each)
         self._git_busy: set[str] = set()
         # the folders each session's agent worked in, read from its transcript
@@ -228,6 +239,7 @@ class Host:
             "accounts": accounts_mod.report(), "seal_key": seal_key,
             "providers": providers.public(), **machine_traits()})
         providers.PLANE.on_heartbeat(answer)
+        team.take(answer, self.devices)
 
     def post(self, frames: list[dict[str, Any]]) -> None:
         """In requests of at most MAX_FRAMES frames and BATCH_BYTES bytes."""
@@ -471,6 +483,7 @@ class Host:
             self.prompts.clear()
         self._seen_devices = paired
         self._notify_turns(sessions)
+        self._tell_login(sessions)
         self._wake_for_notes(sessions)
         asked, seen = self._look_for_prompts(sessions)
         wire = [{k: v for k, v in s.items() if not k.startswith("_")} for s in sessions]
@@ -489,7 +502,7 @@ class Host:
                 reader = self.readers[s["id"]] = Reader(s["_transcript"], s["agent"])
             events = reader.read()
             if events or first:
-                fit = _fit(events, TAIL_BYTES if first else CHAT_BYTES)
+                fit = self._signed(s["id"], _fit(events, TAIL_BYTES if first else CHAT_BYTES))
                 # cut short: the phone starts over from these, with no gap
                 frames.append({"type": "chat", "session": s["id"], "events": fit,
                                "reset": first or len(fit) < len(events),
@@ -590,7 +603,8 @@ class Host:
     # (a turn that ended — `done` — pushes nothing: no category for it yet)
     _NOTICE = {"asks": ("session_waiting", "Waits for you"),
                "permission": ("session_permission", "Asks for permission"),
-               "done": ("session_done", "Done")}
+               "done": ("session_done", "Done"),
+               "login": ("session_waiting", "Needs a login")}
 
     def _notify_turns(self, sessions: list[dict[str, Any]]) -> None:
         now = {s["id"]: s["status"] for s in sessions}
@@ -607,6 +621,36 @@ class Host:
             if not profiles.notify_now(s.get("_notify"), self._local_minutes()):
                 continue                    # the profile's quiet hours
             self.notify(s, status)
+
+    def _tell_login(self, sessions: list[dict[str, Any]]) -> None:
+        """A session started a moment ago that stopped at Claude Code's
+        sign-in before its first message (no transcript yet): its person
+        hears it once. It used to sit there, shown done, its messages lost."""
+        now = self._clock()
+        if self.plaintext or now - self._login_looked < LOGIN_LOOK_S:
+            return
+        self._login_looked = now
+        with self._lock:
+            panes = dict(self.panes)
+        live = {s["id"] for s in sessions}
+        for sid in [k for k in self._login_seen if k not in live]:
+            del self._login_seen[sid]
+            self._login_told.discard(sid)
+        for s in sessions:
+            sid, pane = s["id"], panes.get(s["id"])
+            if pane is None or s["agent"] != "claude-code" or s["profile"] is None \
+                    or sid in self._login_told \
+                    or now - self._login_seen.setdefault(sid, now) > LOGIN_WINDOW_S \
+                    or (s["_transcript"] and os.path.exists(s["_transcript"])):
+                continue
+            try:
+                screen = self._backend(pane).screen(pane)
+            except terminal.TerminalError:
+                continue
+            if prompts.wants_login(screen, s["agent"]):
+                self._login_told.add(sid)
+                _say(f"{LOGIN_WORDS}: {s['title']}")
+                self.notify(s, "login")
 
     def _wake_for_notes(self, sessions: list[dict[str, Any]]) -> None:
         """A session whose turn is over takes a pair's notes only at its next
@@ -661,6 +705,8 @@ class Host:
                  "tag": tag}
         sent = 0
         for device in self._paired().values():
+            if device.person and device.person not in self._taking_part.get(session["id"], ()):
+                continue        # a runner's session of someone else's: not their business
             # sealed as h2p, not h2d: the plane cannot pass a notice off as a feed frame
             sealed = e2e.seal(self._pair_key(device), e2e.H2P, self.machine, device.id,
                               self._counter.next(), inner)
@@ -672,6 +718,15 @@ class Host:
             except Exception as exc:  # noqa: BLE001 - a push is never worth stopping for
                 _say(f"push to {devices_mod.printable(device.label) or device.id}: {exc}")
         return sent
+
+    def _signed(self, sid: str, events: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """A chat's events with who wrote them, where it is known: on a team
+        runner. Whoever wrote in a session hears when it waits."""
+        out = self.authors.sign(sid, events)
+        people = {e["by"] for e in out if e.get("by")}
+        if people:
+            self._taking_part.setdefault(sid, set()).update(people)
+        return out
 
     # ── who may see it ───────────────────────────────────────────────────────
     def _paired(self) -> dict[str, devices_mod.Device]:
@@ -792,6 +847,13 @@ class Host:
         if kind in ("sign_show", "sign"):
             raise ValueError("a request is signed only from a paired device, sealed")
         if kind == "policy_approve":
+            from axor_wrap.agents.operator_keys import approve_policy
+            from axor_wrap.agents.signed import org_root
+
+            if not org_root():
+                _say(f"the team's policy v{approve_policy(command.get('payload'))}: approved "
+                     f"from a paired device")
+                return
             # a paired device holds no operator key under the org root yet:
             # what widens the team's policy is taken only signed there (plan
             # O1); what narrows reaches the machine without anyone's approval
@@ -829,6 +891,7 @@ class Host:
             mid = f"{sid}/{command.get('mid')}" if command.get("mid") else ""
             if mid and mid in self._typed_ids:
                 return {"again": True}
+            self._ready_for_text(backend, pane, session)
             text = str(command.get("text") or "")
             files = command.get("files")
             if files:
@@ -858,6 +921,23 @@ class Host:
             self._answer(backend, pane, session, command)
         else:
             raise ValueError(f"unknown command {kind!r}")
+
+    @staticmethod
+    def _ready_for_text(backend: Any, pane: terminal.Pane,  # noqa: ANN401
+                        session: dict[str, Any]) -> None:
+        """Type only into the agent's message box: a message typed into its
+        login, or into a dialog, was lost there while the phone showed it sent."""
+        try:
+            screen = backend.screen(pane)
+        except terminal.TerminalError:
+            return                      # not read: typed as before
+        if prompts.wants_login(screen, session["agent"]):
+            raise ValueError(f"{LOGIN_WORDS} — run /login in its terminal on that machine; "
+                             "nothing was typed")
+        if prompts.parse_screen(screen, session["agent"]) is not None \
+                and not prompts.takes_message(screen, session["agent"]):
+            raise ValueError("the agent shows a menu, not its message box — answer it on "
+                             "its screen (Terminal); nothing was typed")
 
     def _rename_or_delete(self, kind: str, command: dict[str, Any]) -> None:
         """A name for a session (its record's, shown instead of its folder's),
@@ -1005,6 +1085,14 @@ class Host:
         from axor_wrap.agents.sidecar import ENV_EVAL_TRIAL
 
         env = dict(env)
+        from axor_wrap.agents.hooks_on import kept
+        from axor_wrap.remote.session import real_binary
+
+        # no file in the folder switches the axor hooks off
+        args, extra = kept(agent, argv[1:], {**os.environ, **env},
+                           program=cli_argv([real_binary(argv[0]) or argv[0]]), session=True)
+        argv = [argv[0], *args]
+        env.update(extra)
         # the folder picked on the phone is its owner's "Yes, I trust this folder"
         accounts_mod.trust_folder(agent, cwd, env)
         if os.environ.get(ENV_EVAL_TRIAL):
@@ -1189,6 +1277,9 @@ class Host:
         for command in got.get("commands") or []:
             if command.get("type") == "sealed":
                 results += self._sealed_command(command)
+            elif command.get("type") == "people":
+                # someone's device was added (a team runner): its answer names it
+                self.heartbeat()
             elif self.plaintext:
                 results.append(self.handle(command))
             # else: a clear command while encrypting — the plane should not
@@ -1235,10 +1326,7 @@ class Host:
                        "sessions": [{k: v for k, v in s.items() if not k.startswith("_")}
                                     for s in self.snapshot()]},
                       *[{"type": "prompt", "session": sid, **p} for sid, p in list(self.prompts.items())],
-                      *[{"type": "invite", "code": c} for c in self.invites.of(device.id)],
                       {"type": "result", "ref": seq, **echo, "ok": True, "error": None}]
-        elif kind == "invite":
-            return self._invite(command, device, seq, echo)
         elif kind == "history":
             # the chat answering it names the command too: the phone tells it
             # from the tick's chat frames, which it holds until the answer is in
@@ -1295,7 +1383,15 @@ class Host:
                              name=f"axor-git-{kind}", daemon=True).start()
             return []
         else:
+            if device.person and kind in ("text", "spawn"):
+                # before it is typed: the next look at the transcript may have it
+                self.authors.wrote(str(command.get("session") or "") if kind == "text" else "",
+                                   str(command.get("text" if kind == "text" else "prompt") or ""),
+                                   device.person)
             frames = [{**self.handle({**command, "seq": seq}), **echo}]
+            if device.person and frames[0].get("typed"):     # with its files' paths
+                self.authors.wrote(str(command.get("session") or ""), frames[0]["typed"],
+                                   device.person)
         return self.emit(frames, only=device)
 
     def _govern(self, command: dict[str, Any], envelope: dict[str, Any],
@@ -1428,25 +1524,6 @@ class Host:
             _say(f"audit of {kind}: {exc}")
         return sent
 
-    def _invite(self, command: dict[str, Any], device: devices_mod.Device, seq: int,
-                echo: dict[str, Any]) -> list[dict[str, Any]]:
-        """A paired device sets up a new machine: it gets the keys of the
-        devices paired here that may do all it may, and they get its code
-        (axor_wrap.remote.invite) — now, and with each sync for a while."""
-        trusted = [d for d in self._paired().values() if d.may("invite")]
-        try:
-            self.invites.add(command.get("code"), [d.id for d in trusted])
-        except ValueError as exc:
-            return self.emit([{"type": "result", "ref": seq, **echo, "ok": False,
-                               "error": str(exc)}], only=device)
-        sent = self.emit([{"type": "result", "ref": seq, **echo, "ok": True, "error": None,
-                           "devices": [{"id": d.id, "pub": d.pub, "label": d.label}
-                                       for d in trusted]}], only=device)
-        for other in trusted:
-            if other.id != device.id:
-                sent += self.emit([{"type": "invite", "code": command["code"]}], only=other)
-        return sent
-
     def _rights(self, command: dict[str, Any], seq: int) -> dict[str, Any]:
         target = str(command.get("device") or "")
         allow_spawn = command.get("allow_spawn", False)
@@ -1518,9 +1595,12 @@ class Host:
         try:
             folder = Path(cwd).resolve()
             p = (folder / Path(path).expanduser()).resolve()
-            p.relative_to(folder)
         except (OSError, ValueError, RuntimeError):
             raise ValueError("only a file in this session's folder can be downloaded") from None
+        if not p.is_relative_to(folder) and not self._sent(session, p):
+            # outside it: only one the agent sent its person (SendUserFile)
+            raise ValueError("only a file in this session's folder, or one its agent sent "
+                             "you, can be downloaded")
         from axor_wrap.agents import rules
         if rules._secret_path(rules._slash(str(p))) or rules.DOTENV.search(p.name):
             raise ValueError("that file holds secrets: it stays on the laptop")
@@ -1545,6 +1625,23 @@ class Host:
         return {"file": {"name": p.name, "type": kind, "size": len(data),
                          "data": base64.b64encode(data[offset:offset + IMAGE_PIECE]).decode()}}
 
+    @staticmethod
+    def _sent(session: dict[str, Any], p: Path) -> bool:
+        """Whether the session's agent sent its person the file ``p``."""
+        def same(x: str) -> str:
+            return os.path.normcase(os.path.normpath(x))
+
+        transcript = str(session.get("_transcript") or "")
+        if not transcript:
+            return False
+        for f in transcript_mod.sent_files(transcript):
+            try:
+                if same(str(Path(f).expanduser().resolve())) == same(str(p)):
+                    return True
+            except (OSError, ValueError, RuntimeError):
+                continue
+        return False
+
     def _history(self, sid: str, after: Any = None) -> list[dict[str, Any]]:  # noqa: ANN401
         """The chat after the phone's cursor (what it has cached), read from
         there; with none, or one that no longer fits the transcript, the
@@ -1567,7 +1664,7 @@ class Host:
             if reader is None:
                 reader = Reader(path, session["agent"])
             events = reader.read()
-            fit = _fit(events)
+            fit = self._signed(sid, _fit(events))
             out.append({"type": "chat", "session": sid, "events": fit,
                         "reset": reset or len(fit) < len(events), "cursor": reader.cursor()})
         if pane is not None:
@@ -1905,6 +2002,14 @@ def doctor() -> int:
     found = accounts_mod.detect()
     words = [f"{a['name']} ({a['id']})" for a in found]
     print(f"accounts   {', '.join(words) or 'none found'}")
+    from axor_wrap.agents.hooks_on import switched_off, warning
+    from axor_wrap.daemon import known_repos
+
+    for folder in [Path.home(), *known_repos()]:
+        off = switched_off(folder)
+        if off:
+            ok = False
+            print(f"WARNING    {warning(folder, off)}")
     configured = profiles.load()
     print(f"profiles   {profiles.config_path()}: "
           f"{'none (every session is default)' if configured is None else len(configured)}")

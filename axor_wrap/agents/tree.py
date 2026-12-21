@@ -494,9 +494,10 @@ class TreeExecutor(Invokable):
 
     # ── the Control-Plane view ───────────────────────────────────────────────
 
-    def note_start(self, node_id: str, task: str) -> str | None:
+    def note_start(self, node_id: str, task: str, parent: str = "") -> str | None:
         """A child started (its executor says so, with the kernel's node id);
         where it works, when that is a worktree of its own."""
+        self._spawned(node_id, parent)
         queue = self._asked.get(task)
         if not queue:
             return None
@@ -510,6 +511,24 @@ class TreeExecutor(Invokable):
         except Exception:  # noqa: BLE001 - a view, never where the run works
             pass
         return self._where.get((name, i))
+
+    def _spawned(self, node_id: str, parent: str) -> None:
+        """Tie the child to its parent on the plane as it starts: its agent
+        reports under the kernel's node id, and a run that never ended (stopped,
+        killed) left dozens of such nodes tied to nothing — listed as
+        production agents. The run's end says them all again; the plane keeps
+        one edge per pair."""
+        post = getattr(getattr(self.plane, "connector", None), "post_trace", None)
+        send = getattr(self.plane, "submit", None)
+        run = getattr(self.plane, "node_id", "")
+        if not parent or post is None or send is None or not run:
+            return
+        line = {"kind": "node_spawned", "payload": {"child_id": node_id, "parent_id": parent,
+                                                    "edge_kind": "delegation", "tree_run": run}}
+        try:
+            send(lambda: post([line], run))
+        except Exception:  # noqa: BLE001 - a view, never where the run works
+            pass
 
     def _say(self, line: str) -> None:
         """A line for the run's result and its owner."""

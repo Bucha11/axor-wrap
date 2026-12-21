@@ -335,12 +335,22 @@ every session, whatever asked for it (`axor_wrap/agents/rules.py`):
 | `writes_outside` | Write `/etc/…`, `~/…` outside the repository | the repository, `/tmp` |
 | `destructive` | `rm -rf ~`, `rm -rf` outside the repository, `git push --force`, `mkfs` | `rm -rf node_modules`, `--force-with-lease` |
 | `privilege` | `sudo`, `su`, `doas` | |
-| `agent_config` | editing `.claude/settings*.json`, `.codex/hooks.json`, `.axor/rules.json` | |
+| `agent_config` | editing `.claude/settings*.json`, `.codex/hooks.json`, `.qwen/settings.json`, `.axor/rules.json` | |
 
 A repository that needs one turns it off by id in `.axor/rules.json`
 (`{"allow": ["force_push"]}`) or `AXOR_ALLOW_RULES`; `agent_config` cannot be
 turned off from inside the workspace. A refusal tells the agent which rule and
 how to allow it, and ships to the plane with gate `consequence`.
+
+**A repository cannot switch the hooks off** in a session Axor starts — from a
+terminal (the shim), from the phone, a job's or a tree run's. Claude Code and
+Qwen Code read `disableAllHooks` from the repository's settings, Codex
+`[features] hooks` from a trusted project's `.codex/config.toml`; Axor starts
+each of them with that overridden. A session it does not start — an IDE
+extension's with its own copy of the agent, a desktop app's — is not covered:
+`axor-wrap connect`, `axor-wrap host doctor` and the daemon's log warn about
+each repository whose files do this. `AXOR_SHIM=0`, `--bare` and `--safe-mode`
+on your own command line still do what you asked.
 
 ### Skills turned off for the team
 

@@ -725,6 +725,7 @@ class Worker:
         self.kinds = kinds_here() if kinds is None else kinds
         self._repos = repos or (lambda: [root.resolve()] if root else [])
         self._labels: dict[str, str] = {}
+        self._hooks_off: dict[str, list[str]] = {}
         self.sleep = sleep
         self._passed: set[str] = set()
         # the key a team runner's secrets are sealed to (axor_wrap.issued)
@@ -758,15 +759,27 @@ class Worker:
         return self._labels[str(path)]
 
     def repos(self) -> list[dict]:
-        """The repositories this worker serves, as its heartbeat says them."""
-        return [{"path": str(p), "label": self._label(p), "skills": skills_in(p)}
-                for p in self._repos()]
+        """The repositories this worker serves, as its heartbeat says them;
+        ``hooks_off``: its files that switch an agent's hooks off."""
+        from axor_wrap.agents.hooks_on import switched_off, warning
+
+        out, off = [], {}
+        for p in self._repos():
+            files = switched_off(p)
+            out.append({"path": str(p), "label": self._label(p), "skills": skills_in(p),
+                        **({"hooks_off": files} if files else {})})
+            if files:
+                off[str(p)] = files
+                if self._hooks_off.get(str(p)) != files:       # once, not at every beat
+                    _say(f"WARNING: {warning(p, files)}")
+        self._hooks_off = off
+        return out
 
     def heartbeat(self, sessions: int | None = None) -> None:
         """``sessions``: the host's working sessions, when the daemon beats for
         it (a lone worker leaves the plane's last count)."""
         extra = {} if sessions is None else {"sessions": sessions}
-        from axor_wrap.remote import providers
+        from axor_wrap.remote import providers, team
 
         answer = self.http("POST", "/v1/machines/heartbeat", {
             "machine_id": self.machine, "host": host_name(), **extra,
@@ -776,6 +789,8 @@ class Worker:
             "providers": providers.public(), **machine_traits()})
         # provider accounts held for this machine: fetched again when they changed
         providers.PLANE.on_heartbeat(answer)
+        # a team runner: the devices of the people who may chat with it
+        team.take(answer)
 
     def repo_for(self, spec: dict) -> Path:
         """Where a job runs: a new folder it asks for, made here; the

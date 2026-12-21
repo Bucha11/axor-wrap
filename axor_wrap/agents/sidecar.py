@@ -37,6 +37,7 @@ from pathlib import Path
 from typing import Any
 
 from axor_wrap.agents import checks, own_rules, rules, taxonomy, team_skills
+from axor_wrap.agents import operator_keys as operators
 from axor_wrap.agents.repo import repo_identity
 from axor_wrap.agents.events import CLAUDE_LIKE, OWN_PROGRAM, HookEvent
 from axor_wrap.windows import IS_WINDOWS, host_slug, protect, runtime_dir, user_tag
@@ -535,6 +536,7 @@ class Sidecar:
         enforce: bool | None = None,
         plane_url: str | None = None,
         link_factory: Callable[[str], Any] | None = None,
+        operator_keys: dict[str, str] | None = None,
         org_root: str | None = None,
     ) -> None:
         from axor_core.taint.engine import TaintEngine
@@ -565,10 +567,19 @@ class Sidecar:
             if pinned else None
         # the operator keys as the certificates now stand: notes and board
         # posts verify against them (commands go by chain, OrgTrust)
-        self.operator_keys: dict[str, str] = self.org.operator_keys() if self.org else {}
+        # with no root pinned, the operators' keys of this machine's config
+        # (axor_wrap.agents.operator_keys) are the roots what it trusts grows from
+        self._root_keys: dict[str, str] = {}
+        if self.org is None:
+            self._root_keys = dict(operators.operator_keys() if operator_keys is None
+                                   else operator_keys)
+        self._revoked: set[str] = set()
+        self._policy_seq = 0
+        self.operator_keys: dict[str, str] = self.org.operator_keys() if self.org \
+            else dict(self._root_keys)
         # pinned, always signed: every operator revoked leaves a sidecar that
         # trusts nobody, never one that trusts the plane
-        self.signed_posture = self.org is not None
+        self.signed_posture = self.org is not None or bool(self._root_keys)
         # ONE ledger for every agent in the workspace: a value one agent fetched
         # is the same value in another's call. What a session's MODEL was shown
         # (the context root, its trusted values, its outstanding secrets) is its
@@ -701,6 +712,10 @@ class Sidecar:
             # provider's session says which (its evidence names it), and
             # every Claude Code session its provider's region (data residency)
             more = {**({"job": job} if job else {}),
+                    # a tree run's agent says whose it is: its node id is the
+                    # kernel's (node_…), which says nothing on the plane
+                    **({"parent": event.parent_node or event.tree_run}
+                       if event.tree_run else {}),
                     **({"backend": event.backend} if event.backend else {}),
                     **({"provider": event.provider, "region": event.region}
                        if event.provider else {})}
@@ -800,7 +815,7 @@ class Sidecar:
                     return org.verify_command(command, node_id, version, delta, spaces,
                                               replay=replay)
 
-            return PlaneLink(self.plane_url, node_id,
+            return PlaneLink(self.plane_url, node_id, operator_keys=self.operator_keys,
                              require_signed=self.signed_posture, command_verifier=verifier,
                              **({"ingest_key": key} if key else {}))
         except Exception as exc:  # noqa: BLE001 - a plane outage must not stop the agent
@@ -865,7 +880,14 @@ class Sidecar:
                 answer = None
         if isinstance(answer, dict):
             policy = answer
-            if self.signed_posture:
+            if self.org is None and self.signed_posture:
+                trusted = operators.apply_operators(self._root_keys, answer.get("operators"),
+                                                    self._revoked)
+                self.operator_keys.clear()
+                self.operator_keys.update(trusted)
+                policy, self._policy_seq, _ = operators.trusted_policy(
+                    self.operator_keys, answer, self._policy_seq)
+            elif self.org is not None:
                 from axor_wrap.agents.signed import trusted_policy
 
                 policy, _ = trusted_policy(self.org, answer)
