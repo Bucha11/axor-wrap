@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.5.85 — 2026-12-21
+
+### Changed
+
+- **A slash command shows in the session's chat.** `/model opus`, `/effort high` — typed on the laptop or sent from the phone — are the person's line in the chat, and what Claude Code printed for it ("Set model to Opus 5.5…") a note under it. They were left out, so one sent from the phone stayed "sent" for good. A slash command is still no session's title.
+
 ## 0.5.84 — 2026-12-21
 
 ### Fixed
