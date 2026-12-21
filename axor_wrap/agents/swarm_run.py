@@ -85,7 +85,33 @@ def only_one(program: str) -> Any:  # noqa: ANN401
     except OSError:
         fh.close()
         return None
+    write_private(state_dir(f"program-{program}") / "run.pid", {"pid": os.getpid()})
     return fh
+
+
+def end_other(program: str, *, wait_s: float = 30.0) -> bool:
+    """End the process that runs ``program`` here and is no child of this one: a
+    daemon that was killed left it, and nobody could stop it. Its state is kept
+    as it goes, so the next one goes on. Whether there was one."""
+    held = only_one(program)
+    if held is not None:
+        held.close()
+        return False
+    try:
+        pid = int(json.loads((state_dir(f"program-{program}") / "run.pid").read_text())["pid"])
+        log.warning("program %s runs in process %d of an earlier daemon: ended", program, pid)
+        os.kill(pid, signal.SIGTERM)
+        until = time.monotonic() + wait_s
+        while time.monotonic() < until:
+            held = only_one(program)
+            if held is not None:
+                held.close()
+                return True
+            time.sleep(0.2)
+        os.kill(pid, getattr(signal, "SIGKILL", signal.SIGTERM))
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        log.warning("program %s: the process that runs it was not ended: %s", program, exc)
+    return True
 
 
 def state_dir(swarm: str) -> Path:

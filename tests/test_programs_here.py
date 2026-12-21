@@ -235,3 +235,26 @@ def test_the_daemon_stopping_asks_every_program_at_once() -> None:
     p.running = {"a": (Slow("a"), {}), "b": (Slow("b"), {})}
     p.stop_all()
     assert said[:2] == ["term a", "term b"] and not p.running and "kill a" not in said
+
+
+def test_a_program_an_earlier_daemon_left_running_is_ended_and_taken_over(tmp_path, monkeypatch):
+    """The daemon was killed: its program's process went on, out of Stop's reach."""
+    import sys
+    import time
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    code = ("import time\nfrom axor_wrap.agents.swarm_run import only_one\nheld = only_one('bot')\n"
+            "print('up', flush=True)\ntime.sleep(60)\n")
+    left = subprocess.Popen([sys.executable, "-c", code], stdout=subprocess.PIPE)
+    try:
+        assert left.stdout.readline() == b"up\n"
+        ph.keep({"program": "bot", "swarm": "bot", "checkout": str(tmp_path), "check": "true", "seq": 1})
+        started = []
+        programs = ph.Programs(lambda *_: {"program": {"seq": 1}, "stopped_at": None},
+                               spawn=lambda e: started.append(e) or SimpleNamespace(poll=lambda: None),
+                               clock=time.time)
+        programs.step()
+        assert left.wait(5) is not None and len(started) == 1
+    finally:
+        left.kill()
+        left.wait()

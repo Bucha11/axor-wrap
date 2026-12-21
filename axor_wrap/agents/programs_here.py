@@ -71,6 +71,7 @@ class Programs:
         self.call, self.clock = call, clock
         self.spawn = spawn or _spawn
         self.running: dict[str, tuple[Any, dict]] = {}     # program -> (process, its entry)
+        self.taken_over: set[str] = set()    # looked at: no earlier daemon's process runs them
         self.started: dict[str, float] = {}                # program -> last start
         self.finished: dict[str, bool] = {}                # program -> all its work merged
 
@@ -124,6 +125,11 @@ class Programs:
 
     def _one(self, program: str, entry: dict) -> None:
         proc, was = self.running.get(program, (None, None))
+        if proc is None and program not in self.taken_over:
+            from axor_wrap.agents.swarm_run import end_other
+
+            end_other(program)
+            self.taken_over.add(program)
         if entry.get("stopped"):
             if proc is not None:
                 self._end(program, "stopped from the console")
