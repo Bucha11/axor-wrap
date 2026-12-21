@@ -11,15 +11,13 @@
 """
 from __future__ import annotations
 
-import shutil
 import subprocess
-import tempfile
 import time
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from axor_wrap.agents.program_gate import Check, _git
+from axor_wrap.agents.program_gate import Check, ProgramGateRunner, _git
 
 
 def gate_identity(keys: dict, program: str, *, now: int | None = None) -> dict:
@@ -45,24 +43,22 @@ def gate_identity(keys: dict, program: str, *, now: int | None = None) -> dict:
     return held
 
 
-def final_check(program: Any, repo: Path, check: Check) -> tuple[str, list[str]]:  # noqa: ANN401
+def final_check(program: Any, repo: Path, check: Check, base: str = "main") -> tuple[str, list[str]]:  # noqa: ANN401
     """The integration head, and every gate before the approval that does
     not pass there (empty: they all do)."""
     got = _git(repo, "rev-parse", f"refs/heads/{program.integration_branch}", check=False)
     if got.returncode != 0:
         raise SystemExit(f"no {program.integration_branch} in {repo}")
     head = got.stdout.strip()
-    tree = Path(tempfile.mkdtemp(prefix="program-final-"))
-    failed: list[str] = []
-    try:
-        _git(repo, "worktree", "add", "--quiet", "--detach", str(tree), head)
-        for gate in program.route.gates[:-1]:
-            passed, saw = check(tree, gate.id)
-            if not passed:
-                failed.append(saw)
-    finally:
-        _git(repo, "worktree", "remove", "--force", str(tree), check=False)
-        shutil.rmtree(tree, ignore_errors=True)
+    since = _git(repo, "merge-base", base, head, check=False).stdout.strip()
+    if not since:
+        raise SystemExit(f"{base} is not in {repo}, or shares no history with the program")
+    runner = ProgramGateRunner(program, repo, check, holder=lambda _w: None, admitted=lambda _m: None)
+    failed = []
+    for gate in program.route.gates[:-1]:
+        passed, saw = runner._gate(gate.id, since, head)   # all it asks, the held-out checks too
+        if not passed:
+            failed.append(saw)
     return head, failed
 
 
@@ -87,7 +83,7 @@ def finish(keys: dict, program: Any, repo: Path, check: Check, *,  # noqa: ANN40
     def authority(doc: dict, chain: list) -> Any:  # noqa: ANN401
         return ko.chain_valid(root, chain, doc, now, None, fo.verify)
 
-    head, failed = final_check(program, repo, check)
+    head, failed = final_check(program, repo, check, base)
     if failed:
         raise SystemExit("the integration head does not pass:\n  " + "\n  ".join(failed))
     base_sha = _git(repo, "merge-base", base, head, check=False).stdout.strip()

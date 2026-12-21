@@ -124,9 +124,10 @@ def brief(task: dict, focus: str = "", runtime: str = "") -> str:
 
 
 def verdict_of(answer: str) -> str:
-    """A reviewer's last word: approve | changes, "" when it gave none."""
-    last = next((s.strip(" *_`") for s in reversed(answer.splitlines()) if s.strip(" *_`")), "")
-    got = _VERDICT.fullmatch(last)
+    """A reviewer's last word: approve | changes, "" when it gave none, or
+    said more after it. Markdown around it changes nothing."""
+    lines = [s for line in answer.splitlines() if (s := re.sub(r"[*_`#>]", "", line).strip())]
+    got = _VERDICT.fullmatch(lines[-1]) if lines else None
     return got.group(1).lower() if got else ""
 
 

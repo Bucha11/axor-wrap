@@ -41,7 +41,7 @@ def run_in_copy(command: list[str], tree: Path, *, timeout: float = TIMEOUT_S) -
         if argv is None:
             return None, "there is no sandbox on this machine (bwrap or sandbox-exec)"
         with open(scratch / "out", "w+b") as out:
-            done = subprocess.run(argv, cwd=copy, env=_check_env(True), stdin=subprocess.DEVNULL,
+            done = subprocess.run(argv, cwd=copy, env=_check_env(True, copy), stdin=subprocess.DEVNULL,
                                   stdout=out, stderr=subprocess.STDOUT, timeout=timeout, check=False)
             return done.returncode, _ends(out)
     except subprocess.TimeoutExpired:

@@ -92,6 +92,8 @@ def _parsed(command: str) -> str:
     """The lines the shell runs: none from the line where a quote is left open
     (the shell refuses that line; the lines before it ran). A here-document's
     text opens no quote (``it's``): its quotes are taken out."""
+    if "'" not in command and '"' not in command:
+        return command
     if "<<" in command:
         command = _HEREDOC.sub(lambda m: m[1] + m[4].replace("'", " ").replace('"', " "), command)
     at = 0

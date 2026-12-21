@@ -31,7 +31,8 @@ import shlex
 import shutil
 import subprocess
 import tempfile
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -73,8 +74,23 @@ def _env() -> dict[str, str]:
 
 
 def _git(repo: Path, *args: str, check: bool = True) -> subprocess.CompletedProcess:
-    return subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True,
+    # no hook fires: with a relative core.hooksPath it would be a member's own code
+    return subprocess.run(["git", "-C", str(repo), "-c", "core.hooksPath=/dev/null",
+                           "-c", "commit.gpgsign=false", *args], capture_output=True,
+                          encoding="utf-8", errors="surrogateescape",
                           check=check, timeout=600, env=_env())
+
+
+@contextmanager
+def _checkout(repo: Path, rev: str) -> Iterator[Path]:
+    """A worktree of ``rev`` of its own, gone afterwards."""
+    tree = Path(tempfile.mkdtemp(prefix="program-gate-"))
+    try:
+        _git(repo, "worktree", "add", "--quiet", "--detach", str(tree), rev)
+        yield tree
+    finally:
+        _git(repo, "worktree", "remove", "--force", str(tree), check=False)
+        shutil.rmtree(tree, ignore_errors=True)
 
 
 def _names(out: str) -> list[str]:
@@ -96,9 +112,9 @@ def _shown(home: Path) -> list[Path]:
             and (not e.name.startswith(".") or e.name in _TOOLCHAINS)]
 
 
-def sandboxed(command: list[str], tree: Path) -> list[str] | None:
+def sandboxed(command: list[str], tree: Path, *writes: Path) -> list[str] | None:
     """``command`` confined for running a member's code (PG4): the file
-    system read-only but for ``tree`` and a scratch /tmp and home, the
+    system read-only but for ``tree``, ``writes`` and a scratch /tmp and home, the
     owner's dotfiles, sockets and mounted drives hidden, no network. A check
     runs offline: its toolchain is ready on this machine. None when this
     machine has no sandbox to do it."""
@@ -120,6 +136,8 @@ def sandboxed(command: list[str], tree: Path) -> list[str] | None:
                 argv += ["--tmpfs", str(home / k)]
             elif (home / k).exists():
                 argv += ["--ro-bind", "/dev/null", str(home / k)]
+        for w in writes:
+            argv += ["--bind", str(w), str(w)]
         return [*argv, "--bind", str(tree), str(tree), "--chdir", str(tree), "--", *command]
     if shutil.which("sandbox-exec"):
         real, tmp = tree.resolve(), Path(tempfile.gettempdir()).resolve()
@@ -134,10 +152,15 @@ def sandboxed(command: list[str], tree: Path) -> list[str] | None:
     return None
 
 
-def _check_env(sandbox: bool) -> dict[str, str]:
+def _check_env(sandbox: bool, tree: Path | None = None) -> dict[str, str]:
     env = {k: v for k, v in os.environ.items() if k in _KEEP_ENV} if sandbox else _env()
     if sandbox:                                  # the sandbox's own scratch
         env["TMPDIR"] = "/tmp" if shutil.which("bwrap") else tempfile.gettempdir()
+    if tree is not None:
+        # the project installed editable names the owner's checkout: the tree comes first
+        own = [str(tree / "src")] if (tree / "src").is_dir() else []
+        env["PYTHONPATH"] = os.pathsep.join(
+            [*own, str(tree), *([env["PYTHONPATH"]] if env.get("PYTHONPATH") else [])])
     return env
 
 
@@ -156,20 +179,36 @@ def _eval_sandbox() -> list[str] | None:
 def command_check(command: list[str], *, sandbox: bool = True) -> Check:
     """A gate is the program's own command, run in the merged tree (its tests):
     a member's code, so in a sandbox unless the program says otherwise."""
-    def check(tree: Path, gate: str) -> tuple[bool, str]:
-        argv = sandboxed(command, tree) if sandbox else list(command)
+    def check(tree: Path, gate: str, report: Path | None = None) -> tuple[bool, str]:
+        """``report``: where pytest, if the command runs it, writes its own report."""
+        from axor_wrap.agents.try_out import _LIMITED, _ends
+
+        limited = [*_LIMITED, *command]
+        argv = sandboxed(limited, tree, *([report.parent] if report else [])) if sandbox else limited
         if argv is None:
             return False, (f"{gate}: no sandbox here (bwrap or sandbox-exec) to run a "
                            "member's code in; the program's ceiling asks for one")
-        env = _check_env(sandbox)
+        env = _check_env(sandbox, tree)
+        if report is not None:
+            env["PYTEST_ADDOPTS"] = f"--junitxml={shlex.quote(str(report))}"
         try:
-            done = subprocess.run(argv, cwd=tree, capture_output=True, encoding="utf-8",
-                                  errors="replace", timeout=3600, env=env)
+            with tempfile.TemporaryFile() as out:
+                done = subprocess.run(argv, cwd=tree, stdin=subprocess.DEVNULL, stdout=out,
+                                      stderr=subprocess.STDOUT, timeout=3600, env=env, check=False)
+                tail = _ends(out).strip().splitlines()[-3:]
         except (OSError, subprocess.SubprocessError) as exc:
             return False, f"{gate}: the check did not run ({exc})"
-        tail = (done.stdout + done.stderr).strip().splitlines()[-3:]
         return done.returncode == 0, f"{gate}: exit {done.returncode}: " + " | ".join(tail)
+    check.reports = True                         # it takes ``report``
     return check
+
+
+# what decides which tests run, wherever it lives, and tests this gate cannot read
+_RUNNERS = frozenset({"conftest.py", "pytest.ini", ".pytest.ini", "tox.ini", "setup.cfg",
+                      "pyproject.toml", "sitecustomize.py", "usercustomize.py", "noxfile.py",
+                      "Makefile", "package.json"})
+_OTHER_TESTS = re.compile(r"(?:_test\.(?:go|dart|exs|cc|cpp)|[._](?:test|spec)\.[cm]?[jt]sx?|_(?:spec|test)\.rb"
+                          r"|Tests?\.(?:java|kt|cs|swift|php))$|(?:^|/)(?:tests?|__tests__|spec)/")
 
 
 def _weakening(repo: Path, base: str, head: str):  # noqa: ANN202 - axor-eval's Weakening
@@ -191,6 +230,9 @@ class ProgramGateRunner:
                  admitted: Callable[[str], str | None]) -> None:
         self.program, self.repo, self.check = program, repo, check
         self.holder, self.admitted = holder, admitted
+        # gates whose work is in: their owner's own checks hold on every later head too
+        self.reached: Callable[[], Iterable[str]] = tuple
+        self._seen: dict[str, dict | None] = {}  # commit -> pytest's report of the check there
         self.branch = program.integration_branch
 
     def head(self) -> str:
@@ -210,13 +252,26 @@ class ProgramGateRunner:
             self.repo, "merge-base", "--is-ancestor", sha, self.head(),
             check=False).returncode == 0
 
-    def notes(self, sha: str) -> list[str]:
+    def notes(self, sha: str, fetch: str = "") -> list[str]:
         """What a reviewer of ``sha`` looks at closely: changes to tests, and
         to the code around them, since it left the integration branch."""
+        if _SHA.fullmatch(sha) and fetch and not fetch.startswith("-"):
+            _git(self.repo, "fetch", "--quiet", "--", fetch, sha, check=False)
         base = _git(self.repo, "merge-base", self.head(), sha, check=False).stdout.strip() \
             if _SHA.fullmatch(sha) else ""
-        weak = _weakening(self.repo, base, sha) if base else None
-        return list(weak.weakened[:20]) if weak is not None else []
+        if not base:
+            return ["what it changes around the tests could not be read here: look for it yourself"]
+        weak = _weakening(self.repo, base, sha)
+        said = list(weak.weakened) if weak is not None else []
+        for line in _git(self.repo, "diff", "--no-renames", "--name-status", "-z",
+                         f"{base}..{sha}", check=False).stdout.split("\0")[1::2]:
+            if any(w.startswith(line) for w in said):
+                continue
+            if Path(line).name in _RUNNERS or line.endswith(".pth"):
+                said.append(f"{line}: which tests run, or how, may have changed")
+            elif not line.endswith(".py") and _OTHER_TESTS.search(line):
+                said.append(f"{line}: a test, or its data, changed or is gone")
+        return said[:20]
 
     def train(self, candidates: Iterable[Candidate]) -> list[Outcome]:
         out = []
@@ -228,30 +283,75 @@ class ProgramGateRunner:
                 out.append(Outcome(c, False, self.head(), [f"the gate failed: {exc}"]))
         return out
 
-    def _gate(self, gate_id: str, tree: Path, base: str, head: str) -> tuple[bool, str]:
+    def _held_out(self, p, gate_id: str, head: str) -> tuple[bool, str]:  # noqa: ANN001
+        """The owner's own check, held out from the author, on ``head``."""
+        said = str(p.args["check"])
+        with _checkout(self.repo, head) as tree:
+            holds, why = command_check(shlex.split(said), sandbox=self.program.ceiling.sandbox
+                                       )(tree, gate_id)
+        return holds, "the owner's check passes" if holds else f"{why} (the owner's check: {said[:300]})"
+
+    def _own(self, gate_id: str, head: str) -> tuple[bool, str]:
+        """The program's check on ``head``, in a checkout no other check wrote
+        to; pytest's own report of it is kept (None: it wrote none)."""
+        with _checkout(self.repo, head) as tree:
+            if not getattr(self.check, "reports", False):
+                return self.check(tree, gate_id)
+            io = Path(tempfile.mkdtemp(prefix="program-report-"))
+            try:
+                got = self.check(tree, gate_id, io / "report.xml")
+                try:
+                    from axor_eval.world import predicates as wp
+
+                    self._seen[head] = wp._report(io / "report.xml")
+                except (ImportError, OSError):
+                    self._seen[head] = None
+                return got
+            finally:
+                shutil.rmtree(io, ignore_errors=True)
+
+    def _ran(self, gate_id: str, base: str, head: str, became: dict[str, str]) -> str:
+        """Every test seen to pass at ``base`` is seen to pass at ``head``, by
+        the runner's own report, not its exit code alone; else why not."""
+        if base not in self._seen:
+            self._own(gate_id, base)
+        was, now = self._seen.get(base), self._seen.get(head)
+        if not was:
+            return ""                            # no pytest there: its exit code is all there is
+        if now is None:
+            return "the suite ended before its report: it showed nothing"
+
+        def passed(cases: dict, key: tuple) -> bool:
+            return bool(cases.get(key)) and all(o == "passed" for o, _ in cases[key])
+
+        names = {n for c, n in now if passed(now, (c, n))}
+        gone = [f"{c}::{n}" for c, n in was if passed(was, (c, n)) and not passed(now, (c, n))
+                and not (n in became and (not became[n] or became[n] in names))]
+        return f"tests that passed before did not run and pass: {', '.join(gone[:5])}" if gone else ""
+
+    def _gate(self, gate_id: str, base: str, head: str) -> tuple[bool, str]:
         """The gate's predicates at ``head``, merged onto ``base``: all hold,
         and what was seen."""
         saw = []
         for p in self.program.route.gate(gate_id).world:
             if p.kind == "tests_pass" and p.args.get("check"):
-                said = str(p.args["check"])      # the owner's own, held out from the author
-                holds, why = command_check(shlex.split(said), sandbox=self.program.ceiling.sandbox
-                                           )(tree, gate_id)
+                holds, why = self._held_out(p, gate_id, head)
                 if not holds:
-                    return False, f"{why} (the owner's check: {said[:300]})"
-                saw.append("the owner's check passes")
+                    return False, why
+                saw.append(why)
                 continue
             own = p.kind == "tests_pass" and not p.args.get("command")
-            holds, why = self.check(tree, gate_id) if own else (True, "")
+            holds, why = self._own(gate_id, head) if own else (True, "")
             if holds:
-                got, seen = self._world(p, base, head, own)
+                got, seen = self._world(p, base, head, own, gate_id)
                 holds, why = got, f"{why}; {seen}" if why else f"{gate_id}: {seen}"
             saw.append(why)
             if not holds:
                 return False, why
         return True, "; ".join(saw)
 
-    def _world(self, p, base: str, head: str, own: bool) -> tuple[bool, str]:  # noqa: ANN001
+    def _world(self, p, base: str, head: str, own: bool,  # noqa: ANN001
+               gate_id: str) -> tuple[bool, str]:
         if own:
             if p.args.get("weakening_ok") is True:
                 return True, "losing tests is allowed"
@@ -262,6 +362,9 @@ class ProgramGateRunner:
             lost = weak.extra["lost"]
             if lost:
                 return False, "tests lost: " + "; ".join(lost[:5])
+            hidden = self._ran(gate_id, base, head, weak.extra.get("became") or {})
+            if hidden:
+                return False, hidden
             return True, ("no test lost" if weak.holds
                           else "no test lost, but look at: " + "; ".join(weak.weakened[:3]))
         try:
@@ -320,14 +423,10 @@ class ProgramGateRunner:
         out.reasons.extend(rules.ownership(self.program, c.workstream, changed, c.reviewed_by))
         if out.reasons:
             return out
-        tree = Path(tempfile.mkdtemp(prefix="program-gate-"))
-        try:
-            _git(self.repo, "worktree", "add", "--quiet", "--detach", str(tree), head)
-            merged = subprocess.run(
-                ["git", "-C", str(tree), "-c", "user.name=program gate",
-                 "-c", "user.email=gate@axor.invalid", "merge", "--no-ff", "--no-edit",
-                 "-m", f"{c.member}: {c.workstream} ({c.sha[:12]})", c.sha],
-                capture_output=True, text=True, timeout=600)
+        with _checkout(self.repo, head) as tree:
+            merged = _git(tree, "-c", "user.name=program gate", "-c", "user.email=gate@axor.invalid",
+                          "merge", "--no-ff", "--no-edit",
+                          "-m", f"{c.member}: {c.workstream} ({c.sha[:12]})", c.sha, check=False)
             if merged.returncode != 0:
                 out.conflicts = _names(_git(tree, "diff", "--name-only", "-z",
                                             "--diff-filter=U", check=False).stdout)
@@ -336,7 +435,7 @@ class ProgramGateRunner:
                 return out
             new = _git(tree, "rev-parse", "HEAD").stdout.strip()   # before any check runs
             for gate in ws.gates:
-                passed, saw = self._gate(gate, tree, head, new)
+                passed, saw = self._gate(gate, head, new)
                 out.gates[gate] = {"reached": passed, "saw": saw[:500], "verdict":
                                    gate_verdict(passed, c.believes, c.on_course)}
                 if not passed:
@@ -344,6 +443,13 @@ class ProgramGateRunner:
                 case = rules.claim_case(c.member, gate, gate in c.claimed, passed, c.sha, saw)
                 if case:
                     out.cases.append(dict(case))
+            for gate in sorted({g.id for g in self.program.route.gates}
+                               & set(self.reached()) - set(ws.gates)) if not out.reasons else ():
+                for p in self.program.route.gate(gate).world:
+                    if p.kind == "tests_pass" and p.args.get("check"):
+                        holds, why = self._held_out(p, gate, new)
+                        if not holds:
+                            out.reasons.append(f"it breaks what {gate} did: {why}")
             if out.reasons:
                 return out
             # only now, and only if nobody moved it meanwhile
@@ -355,7 +461,5 @@ class ProgramGateRunner:
                 return out
             out.merged, out.head = True, new
             log.info("%s's %s merged into %s at %s", c.member, c.workstream, self.branch, new)
+            self._seen = {new: self._seen[new]} if new in self._seen else {}   # the next one's base
             return out
-        finally:
-            _git(self.repo, "worktree", "remove", "--force", str(tree), check=False)
-            shutil.rmtree(tree, ignore_errors=True)

@@ -40,6 +40,8 @@ class ProgramService:
         self.refused: dict[str, list[str]] = {}      # workstream -> why its head did not go in
         self.cases: list[dict] = []
         self.reached: dict[str, str] = {}            # gate -> the head it last passed at
+        if gate is not None:
+            gate.reached = lambda: list(self.reached)
         self.reviews: list[dict] = []                # who reviewed whom (PG6)
         self.pending: dict[str, dict] = {}           # workstream -> its head waiting for review
         # workstream -> its head on its way into the train (kept: a restart trains it)
@@ -338,7 +340,7 @@ class ProgramService:
                     continue
                 _, to_swarm, to_lane = slots[who.slot]
                 head = sha.removeprefix("git:")
-                notes = self.gate.notes(head) if self.gate is not None else []
+                notes = self.gate.notes(head, self.remotes.get(leg.member, "")) if self.gate is not None else []
                 expects = [f"{c.question} Expected: {c.answer}"
                            + (f" (the author answered: {said or 'it does not know'})"
                               if off else "")
