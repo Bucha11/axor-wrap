@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.5.86 — 2026-12-21
+
+### Security
+
+- **A repository can no longer switch Axor off for the sessions Axor starts.** Each agent lets a project's own file turn every hook off, the axor ones among them: `"disableAllHooks": true` in `.claude/settings.json`, `.claude/settings.local.json` or `.qwen/settings.json`, `[features] hooks = false` in a trusted project's `.codex/config.toml`, `QWEN_CODE_SAFE_MODE=1` in `.qwen/.env`. A session in such a repository ran with nothing refused and nothing recorded. Agents started from a terminal through the shim, from the phone, by a job or a tree run now start with that overridden. Your own `--settings` are kept, with the hooks on; `AXOR_SHIM=0`, `--bare` and `--safe-mode` still do what you asked.
+- **Repositories that do this are named.** A session Axor does not start (an IDE extension's, a desktop app's) is still open to it, so `axor-wrap connect`, `axor-wrap host doctor` and the daemon's log warn about each such repository, and the heartbeat reports the files to the Control Plane.
+
+### Changed
+
+- Where the shim adds no wrapper (tmux, WezTerm, a pipe, a session inside a session) the agent now starts through axor-wrap, about 0.2 s later, to have its hooks kept on. The daemon brings shims written by an older version up to date as it starts.
+- An agent writing `.qwen/.env` is asked about as for its other settings (`agent_config`).
+
 ## 0.5.85 — 2026-12-21
 
 ### Changed

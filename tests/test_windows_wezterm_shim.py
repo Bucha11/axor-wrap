@@ -23,6 +23,7 @@ from axor_wrap.agents.events import HookEvent
 from axor_wrap.remote import registry, session, shim, terminal
 from axor_wrap.remote.host import Host
 from axor_wrap.remote.terminal import AGENT_ANCHOR, Pane
+from tests import kept
 
 on_windows = pytest.mark.skipif(not windows.IS_WINDOWS, reason="needs native Windows")
 WEZ = r"C:\Program Files\WezTerm\wezterm.exe"
@@ -369,13 +370,17 @@ def test_the_shim_wraps_an_interactive_agent_and_steps_aside_otherwise(
     monkeypatch.setattr(session, "_plainly", lambda argv: ran.append(("plain", argv)) or 3)
     monkeypatch.setattr(session, "real_binary", lambda name: rf"C:\npm\{name}.exe")
     monkeypatch.setattr(windows, "cli_argv", lambda argv: argv)
+    monkeypatch.setattr(session, "cli_argv", lambda argv: argv)
     args = ["-p", 'say "hi" & del * | 100%', ""]
     code = shim.run("claude", args)
     if wrapped:
         assert (code, ran) == (0, [("session", "claude-code", args)])
     else:
-        assert (code, ran) == (3, [("plain", [r"C:\npm\claude.exe", *args])])
-        assert os.environ["PATH"] == npm                             # the shim is off PATH
+        off = env.get("AXOR_SHIM") == "0"
+        assert (code, ran) == (3, [("plain", [r"C:\npm\claude.exe",
+                                              *([] if off else kept.on()), *args])])
+        if off:
+            assert os.environ["PATH"] == npm                         # the shim is off PATH
 
 
 def test_the_launcher_named_claude_is_the_shim_on_windows_only(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -423,4 +428,9 @@ def test_the_installed_shim_passes_the_arguments_through_untouched(
     env.pop("AXOR_SESSION", None)
     r = subprocess.run([str(done["shim"]), *args], env=env, capture_output=True, timeout=60)
     assert r.returncode == 0, r.stderr
-    assert json.loads(out.read_text(encoding="utf-8")) == {"argv": args, "session": ""}
+    got = json.loads(out.read_text(encoding="utf-8"))
+    # after what keeps its hooks on (a file: no quotes for a terminal to lose)
+    flag, file, *rest = got["argv"]
+    assert flag == "--settings"
+    assert json.loads(Path(file).read_text(encoding="utf-8")) == {"disableAllHooks": False}
+    assert (rest, got["session"]) == (args, "")

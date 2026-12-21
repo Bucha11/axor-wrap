@@ -337,7 +337,10 @@ def test_new_session_starts_qwen_code_with_its_prompt_kept_open(
     assert argv == ["qwen", "--auth-type", "openai", "-i", "fix the tests"]
     assert env["OPENAI_BASE_URL"] == "https://dashscope-intl.aliyuncs.com/compatible-mode/v1"
     assert env[providers.ENV_VAR] == "OPENAI_API_KEY" and KEY not in json.dumps(spawner.spawned)
-    assert spawner.spawned[1][1:] == (["qwen"], {})
+    argv, env = spawner.spawned[1][1:]
+    # nothing but what keeps its hooks on (axor_wrap.agents.hooks_on)
+    assert argv == ["qwen"]
+    assert set(env) == {"QWEN_CODE_SAFE_MODE", "QWEN_CODE_SYSTEM_SETTINGS_PATH"}
     assert AGENT_BINARIES["qwen-code"] == "qwen"
 
 

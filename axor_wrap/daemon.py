@@ -194,6 +194,10 @@ def main() -> int:
     if not url or not key:
         _say("not connected — run `axor-wrap connect <plane url> --key <key>` first")
         return 2
+    from axor_wrap.remote import shim
+
+    for path in shim.refresh():
+        _say(f"shim {path} brought up to date")
     http = http_client(url, key)
     machine = machine_id()
     worker = machine_worker(http, url, key, machine)

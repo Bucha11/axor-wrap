@@ -154,3 +154,10 @@ def _no_windows_profiles(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Non
     """In WSL no test finds the real Windows daemon's bridge folder
     (/mnt/c/Users/<user>/.axor/wsl-bridge): only a test's own."""
     monkeypatch.setattr("axor_wrap.remote.wsl_bridge.USERS_ROOT", tmp_path / "windows-users")
+
+
+@pytest.fixture(autouse=True)
+def _no_cli_asked(monkeypatch: pytest.MonkeyPatch) -> None:
+    """No test asks an agent CLI installed on this machine what it supports
+    (test_hooks_stay_on does, with its own stand-in)."""
+    monkeypatch.setattr("axor_wrap.agents.hooks_on._asked", lambda argv, env: "")

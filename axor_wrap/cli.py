@@ -397,6 +397,12 @@ def _install_hooks() -> None:
                and has_hooks(a, repo) for a in AGENTS):
             print(f"{repo}: project hooks for axor found — they stay; "
                   "each event is still judged once")
+    from axor_wrap.agents.hooks_on import switched_off, warning
+
+    for folder in [Path.home(), *_repos_here()]:
+        off = switched_off(folder)
+        if off:
+            print(f"WARNING: {warning(folder, off)}")
     from axor_wrap.remote import accounts
 
     found = [a for a in AGENTS if agent_on_path(a)]

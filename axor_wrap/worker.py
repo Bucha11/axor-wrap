@@ -714,6 +714,7 @@ class Worker:
         self.kinds = kinds_here() if kinds is None else kinds
         self._repos = repos or (lambda: [root.resolve()] if root else [])
         self._labels: dict[str, str] = {}
+        self._hooks_off: dict[str, list[str]] = {}
         self.sleep = sleep
         self._passed: set[str] = set()
         # the key a team runner's secrets are sealed to (axor_wrap.issued)
@@ -747,9 +748,21 @@ class Worker:
         return self._labels[str(path)]
 
     def repos(self) -> list[dict]:
-        """The repositories this worker serves, as its heartbeat says them."""
-        return [{"path": str(p), "label": self._label(p), "skills": skills_in(p)}
-                for p in self._repos()]
+        """The repositories this worker serves, as its heartbeat says them;
+        ``hooks_off``: its files that switch an agent's hooks off."""
+        from axor_wrap.agents.hooks_on import switched_off, warning
+
+        out, off = [], {}
+        for p in self._repos():
+            files = switched_off(p)
+            out.append({"path": str(p), "label": self._label(p), "skills": skills_in(p),
+                        **({"hooks_off": files} if files else {})})
+            if files:
+                off[str(p)] = files
+                if self._hooks_off.get(str(p)) != files:       # once, not at every beat
+                    _say(f"WARNING: {warning(p, files)}")
+        self._hooks_off = off
+        return out
 
     def heartbeat(self, sessions: int | None = None) -> None:
         """``sessions``: the host's working sessions, when the daemon beats for
