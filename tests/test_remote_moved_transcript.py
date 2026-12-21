@@ -25,6 +25,7 @@ import pytest
 from axor_wrap.agents.events import parse_event
 from axor_wrap.remote import past, registry
 from axor_wrap.remote.host import HOLDER_S
+from tests import kept
 from tests.test_remote_e2e import Plane
 from tests.test_remote_folder_sessions import (  # noqa: F401 - fixtures
     WORK,
@@ -163,7 +164,7 @@ def test_its_only_row_reads_the_conversation_and_resumes_it(
     frames = _ask(host, plane, phone, {"type": "resume", "session": f"claude-code:{B}"})
     assert next(f for f in frames if f["type"] == "result")["ok"]
     (argv,) = run.spawned()
-    assert argv[-3:] == ["claude", "--resume", A]
+    assert argv[-5:] == kept.claude("--resume", A)
     # the conversation's own record from now on, live in the new pane; no row for B
     own = registry.load(f"claude-code:{A}")
     assert (own["transcript_path"], own["terminal"], own["cwd"]) == (
@@ -181,7 +182,7 @@ def test_its_conversation_is_resumed_from_its_own_record_when_there_is_one(
     host.snapshot()
     frames = _ask(host, plane, phone, {"type": "resume", "session": f"claude-code:{B}"})
     assert next(f for f in frames if f["type"] == "result")["ok"]
-    assert [argv for _, _, argv, _ in spawner.spawned] == [["claude", "--resume", A]]
+    assert [argv for _, _, argv, _ in spawner.spawned] == [kept.claude("--resume", A)]
     assert registry.load(f"claude-code:{A}")["status"] == "done"
 
 

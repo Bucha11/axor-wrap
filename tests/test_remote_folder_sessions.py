@@ -17,6 +17,7 @@ import pytest
 from axor_wrap.remote import past, profiles, providers, registry
 from axor_wrap.remote.devices import Device, Devices, HostKey
 from axor_wrap.remote.host import Host
+from tests import kept
 from tests.test_providers import (  # noqa: F401 - fixtures
     ACCOUNT_ID,
     KEY,
@@ -382,7 +383,7 @@ def test_a_session_axor_never_saw_resumes_in_a_new_pane_and_its_row_turns_live(
     assert _continue(host, plane, phone, folder)["ok"]
     (argv,) = run.spawned()
     assert argv == ["wezterm", "cli", "spawn", "--cwd", folder, "--", "env",
-                    f"CLAUDE_CONFIG_DIR={base}", "claude", "--resume", S1]
+                    f"CLAUDE_CONFIG_DIR={base}", *kept.claude("--resume", S1)]
     rec = registry.load(f"claude-code:{S1}")
     assert (rec["cwd"], rec["transcript_path"], rec["status"], rec["terminal"]) == (
         folder, str(path), "done", {"WEZTERM_PANE": "12"})
@@ -448,7 +449,7 @@ def test_a_session_axor_knows_resumes_from_its_own_record(tmp_path: Path, folder
     registry.end("claude-code", S1)
     assert _continue(host, plane, phone, folder)["ok"]
     ((agent, cwd, argv, env),) = spawner.spawned
-    assert (cwd, argv, env) == (folder, ["claude", "--resume", S1],
+    assert (cwd, argv, env) == (folder, kept.claude("--resume", S1),
                                 {"CLAUDE_CONFIG_DIR": os.path.normpath(str(base))})
     assert registry.load(f"claude-code:{S1}")["status"] == "done"
 
@@ -500,7 +501,7 @@ def test_a_provider_accounts_session_resumes_with_its_key_sealed_and_its_policy(
     assert [s["title"] for s in frame["sessions"]] == ["on deepseek"]
     assert _continue(host, plane, phone, folder, account=ACCOUNT_ID)["ok"]
     ((_, _, argv, env),) = spawner.spawned
-    assert argv == ["claude", "--resume", S1] and env[providers.ENV_NAME] == ACCOUNT_ID
+    assert argv == kept.claude("--resume", S1) and env[providers.ENV_NAME] == ACCOUNT_ID
     assert KEY not in json.dumps(spawner.spawned)
     assert registry.load(f"claude-code:{S1}")["profile_inputs"]["provider"] == "deepseek"
     plane.policy = {"providers": {"off": [], "regions_off": ["cn"]}}

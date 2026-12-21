@@ -57,7 +57,8 @@ def _claude_hooks() -> str:
         if event in ("PreToolUse", "PostToolUse", "PostToolUseFailure"):
             entry = {"matcher": "*", **entry}
         hooks[event] = [entry]
-    return json.dumps({"hooks": hooks})
+    # and on, whatever the workspace's own settings say (axor_wrap.agents.hooks_on)
+    return json.dumps({"hooks": hooks, "disableAllHooks": False})
 
 
 def qwen_settings(env: dict, context_store: str = "", ask_file: str = "") -> dict:
@@ -286,6 +287,19 @@ def unavailable(agent: str, returncode: int, stdout: str, stderr: str) -> str | 
     return next((kind for kind, pattern in _UNAVAILABLE if pattern.search(text)), None)
 
 
+def governed(agent: str, argv: list[str], env: dict) -> tuple[list[str], dict]:
+    """The command line and environment of a run, its hooks kept on whatever
+    the workspace's own settings say (axor_wrap.agents.hooks_on). A node's own
+    command that is not the agent's CLI is left as it is."""
+    from axor_wrap.agents.hooks_on import kept
+    from axor_wrap.agents.install import BINARIES
+
+    if not argv or os.path.splitext(os.path.basename(argv[0]))[0] != BINARIES.get(agent):
+        return argv, env
+    args, extra = kept(agent, argv[1:], env, program=cli_argv([argv[0]]))
+    return [argv[0], *args], {**env, **extra}
+
+
 def write_qwen_settings(env: dict, context_store: str = "", ask_file: str = "") -> str:
     """:func:`qwen_settings` in a file of its own (the caller removes it)."""
     fd, path = tempfile.mkstemp(prefix="axor-qwen-", suffix=".json")
@@ -377,6 +391,7 @@ class CliAgent(Invokable):
                 # a provider account's endpoint, whatever sign-in the person's
                 # own Qwen Code settings chose
                 argv[1:1] = ["--auth-type", "openai"]
+        argv, env = await asyncio.to_thread(governed, who, argv, env)
         why: str | None = None
         asked = ""
         try:

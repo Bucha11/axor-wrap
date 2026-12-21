@@ -90,7 +90,7 @@ PROFILES = (".bashrc", ".bash_profile", ".profile", ".zshrc", ".zprofile", ".zsh
             ".config/fish/config.fish")
 AGENT_CONFIG = re.compile(
     r"(?:^|/)\.claude/settings(?:\.local)?\.json$|(?:^|/)\.codex/(?:hooks\.json|config\.toml)$"
-    r"|(?:^|/)\.qwen/settings\.json$|(?:^|/)\.axor/rules\.json$")
+    r"|(?:^|/)\.qwen/(?:settings\.json|\.env)$|(?:^|/)\.axor/rules\.json$")
 PERSIST_CMD = re.compile(
     r"\bcrontab\s+(?!-l\b)|\bsystemctl\s+(?:--user\s+)?enable\b|\blaunchctl\s+(?:load|bootstrap)\b")
 SYSTEM_DIRS = ("/etc/", "/usr/", "/bin/", "/sbin/", "/lib/", "/opt/", "/boot/", "/Library/",

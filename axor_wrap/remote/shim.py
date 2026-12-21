@@ -4,14 +4,17 @@ without an alias, in any terminal, an IDE's included.
 
 ``axor-wrap connect`` (or ``axor-wrap agents install <agent> --shim``) writes ``~/.axor/bin/claude`` (or
 ``codex``) and puts ``~/.axor/bin`` first on PATH in the shell's rc files. The
-shim steps aside — runs the real binary untouched — when wrapping would add
-nothing or get in the way:
+shim steps aside — becomes the real binary, no wrapper round it — when wrapping
+would add nothing or get in the way:
 
 * already wrapped (``AXOR_SESSION``), or a terminal ``axor-wrap host`` types
   into natively (WezTerm, tmux);
-* not interactive (``claude -p … | jq``: no terminal on stdin or stdout);
-* ``AXOR_SHIM=0`` for one command;
-* axor-wrap is gone (its Python is not there): the agent still starts.
+* not interactive (``claude -p … | jq``: no terminal on stdin or stdout).
+
+There the agent still gets what keeps its hooks on in a repository that
+switches them off (axor_wrap.agents.hooks_on). It runs untouched with
+``AXOR_SHIM=0`` (for one command), and when axor-wrap is gone (its Python is
+not there): the agent still starts.
 
 The real binary is found on PATH with ``~/.axor/bin`` left out, so the shim
 never runs itself.
@@ -28,6 +31,7 @@ the folder goes first on the user's PATH (HKCU, never the machine's).
 from __future__ import annotations
 
 import os
+import re
 import shlex
 import sys
 from pathlib import Path
@@ -49,12 +53,14 @@ def _script(agent: str, binary: str, python: str) -> str:
 # Runs {binary} inside `axor-wrap session` so axor-wrap host can type into it
 # from your phone; steps aside when that adds nothing (see axor_wrap/remote/shim.py).
 shim_dir=$(cd "$(dirname "$0")" && pwd -P)
-if [ -n "$AXOR_SESSION" ] || [ -n "$WEZTERM_PANE" ] || [ -n "$TMUX_PANE" ] \\
-   || [ "${{AXOR_SHIM:-1}}" = "0" ] || [ ! -t 0 ] || [ ! -t 1 ] \\
-   || [ ! -x {shlex.quote(python)} ]; then
+if [ "${{AXOR_SHIM:-1}}" = "0" ] || [ ! -x {shlex.quote(python)} ]; then
   PATH=$(printf '%s' "$PATH" | tr ':' '\\n' | grep -vxF "$shim_dir" | paste -sd: -)
   export PATH
   exec {binary} "$@"
+fi
+if [ -n "$AXOR_SESSION" ] || [ -n "$WEZTERM_PANE" ] || [ -n "$TMUX_PANE" ] \\
+   || [ ! -t 0 ] || [ ! -t 1 ]; then
+  exec {shlex.quote(python)} -P -m axor_wrap.cli provider-exec {agent} -- "$@"
 fi
 exec {shlex.quote(python)} -P -m axor_wrap.cli session {agent} -- "$@"
 """
@@ -95,6 +101,34 @@ def install(agent: str, *, home: Path | None = None, python: str | None = None) 
         rc.write_text(text + ("" if text.endswith("\n") or not text else "\n") + block)
         touched.append(rc)
     return {"shim": shim, "rc": touched}
+
+
+def refresh(*, home: Path | None = None) -> list[Path]:
+    """The shims an older axor-wrap wrote, written again as this one writes
+    them (the daemon, as it starts: an update takes effect without installing
+    again). Each keeps the Python it names; Windows' run this package as it is."""
+    if IS_WINDOWS:
+        return []
+    done = []
+    for agent, binary in AGENT_BINARIES.items():
+        shim = (home or Path.home()) / ".axor" / "bin" / binary
+        try:
+            text = shim.read_text(errors="replace")
+            named = re.search(r"^exec (.+) -P -m axor_wrap\.cli session ", text, re.M)
+            if SHIM_TAG not in text or named is None:
+                continue
+            new = _script(agent, binary, shlex.split(named.group(1))[0])
+            if new == text:
+                continue
+            # a new file in its place: a shell may be reading the old one
+            tmp = shim.with_name(f".{binary}-{os.getpid()}")
+            tmp.write_text(new)
+            tmp.chmod(0o755)
+            os.replace(tmp, shim)
+        except (OSError, ValueError):
+            continue
+        done.append(shim)
+    return done
 
 
 def uninstall(agent: str, *, home: Path | None = None) -> dict:
@@ -203,6 +237,8 @@ def run(binary: str, args: list[str]) -> int:
     interactive = all(f is not None and f.isatty() for f in (sys.stdin, sys.stdout))
     if (env.get("AXOR_SESSION") or env.get("WEZTERM_PANE") or env.get("TMUX_PANE")
             or env.get("AXOR_SHIM") == "0" or not interactive):
+        if env.get("AXOR_SHIM") != "0":
+            return session.provider_exec(agent, args)
         mine = os.path.realpath(shim_dir())
         env["PATH"] = os.pathsep.join(d for d in env.get("PATH", "").split(os.pathsep)
                                       if d and os.path.realpath(d) != mine)

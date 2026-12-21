@@ -39,7 +39,7 @@ from axor_wrap.remote import e2e, past, profiles, prompts, providers, registry, 
 from axor_wrap.remote import transcript as transcript_mod
 from axor_wrap.remote import uploads as uploads_mod
 from axor_wrap.remote.transcript import Reader
-from axor_wrap.windows import host_name, host_slug, machine_traits
+from axor_wrap.windows import cli_argv, host_name, host_slug, machine_traits
 
 HEARTBEAT_S = 15.0
 # a pair's note to a session whose turn is over: asked about this often, and
@@ -1076,6 +1076,14 @@ class Host:
         from axor_wrap.agents.sidecar import ENV_EVAL_TRIAL
 
         env = dict(env)
+        from axor_wrap.agents.hooks_on import kept
+        from axor_wrap.remote.session import real_binary
+
+        # no file in the folder switches the axor hooks off
+        args, extra = kept(agent, argv[1:], {**os.environ, **env},
+                           program=cli_argv([real_binary(argv[0]) or argv[0]]), session=True)
+        argv = [argv[0], *args]
+        env.update(extra)
         # the folder picked on the phone is its owner's "Yes, I trust this folder"
         accounts_mod.trust_folder(agent, cwd, env)
         if os.environ.get(ENV_EVAL_TRIAL):
@@ -1942,6 +1950,14 @@ def doctor() -> int:
     found = accounts_mod.detect()
     words = [f"{a['name']} ({a['id']})" for a in found]
     print(f"accounts   {', '.join(words) or 'none found'}")
+    from axor_wrap.agents.hooks_on import switched_off, warning
+    from axor_wrap.daemon import known_repos
+
+    for folder in [Path.home(), *known_repos()]:
+        off = switched_off(folder)
+        if off:
+            ok = False
+            print(f"WARNING    {warning(folder, off)}")
     configured = profiles.load()
     print(f"profiles   {profiles.config_path()}: "
           f"{'none (every session is default)' if configured is None else len(configured)}")

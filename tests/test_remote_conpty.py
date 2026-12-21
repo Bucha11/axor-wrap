@@ -27,6 +27,7 @@ from axor_wrap import windows
 from axor_wrap.agents import sidecar
 from axor_wrap.remote import conpty, session, spawn, term_spawners, terminal
 from axor_wrap.remote.devices import Device, Devices, HostKey
+from tests import kept
 
 on_windows = pytest.mark.skipif(not windows.IS_WINDOWS, reason="needs native Windows")
 
@@ -133,7 +134,7 @@ def test_inside_a_wrapper_the_agent_runs_plainly_and_its_code_comes_back(
     monkeypatch.setattr(subprocess, "call", lambda argv: ran.append(argv) or 5)
     monkeypatch.setenv(session.ENV_SESSION, "elsewhere")
     assert session.main("claude-code", ["-p", "a & b"]) == 5
-    assert ran == [["node.exe", "cli.js", "-p", "a & b"]]
+    assert ran == [["node.exe", "cli.js", *kept.on(), "-p", "a & b"]]
 
 
 # ── the real thing ───────────────────────────────────────────────────────────
