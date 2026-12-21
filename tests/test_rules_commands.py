@@ -156,7 +156,7 @@ def test_a_huge_expression_is_not_slow():
     t = time.time()
     code = "x = " + " + ".join(["'a'"] * 20000) + "; open(x, 'w')"
     _rule("python3 -c \"" + code + "\"")
-    assert time.time() - t < 3
+    assert time.time() - t < (15 if os.name == "nt" else 3)     # its hosted runners are slow
 
 
 @pytest.mark.parametrize("command", [

@@ -39,7 +39,8 @@ def _signer(owner, tmp_path) -> SwarmSigner:
 
 
 def test_init_keeps_the_keys_to_this_user_and_never_overwrites(owner):
-    assert stat.S_IMODE(keys.path().stat().st_mode) == 0o600
+    if os.name == "posix":                      # Windows: an ACL (windows.write_private)
+        assert stat.S_IMODE(keys.path().stat().st_mode) == 0o600
     assert keys.load()["pinned"] == owner["pinned"].strip()
     with pytest.raises(SystemExit, match="not overwriting"):
         keys.init("acme", "ada")

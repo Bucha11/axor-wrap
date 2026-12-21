@@ -1628,7 +1628,7 @@ class Sidecar:
     def _dir_roots(self, folder: str) -> list:
         """A search over a folder (Grep, Glob, ls): the roots of the tainted
         files under it whose bytes are still what was recorded."""
-        top = folder.rstrip("/") + "/"
+        top = os.path.join(folder, "")
         out = []
         for path, blob in list(self._tainted_paths.items()):
             if path.startswith(top) and _blob_id(path) == blob and blob in self.blobs:
@@ -1696,7 +1696,10 @@ class Sidecar:
 
         real = os.path.realpath(path)
         top = self._top_of(os.path.dirname(real))
-        if not top or not real.startswith(top.rstrip("/") + "/"):
+        # git says C:/x where Windows says C: and a backslash, in what case it likes
+        top = os.path.realpath(top) if top else ""
+        if not top or not os.path.normcase(real).startswith(
+                os.path.normcase(top).rstrip(os.sep) + os.sep):
             return _OUTSIDE
         key = (top, session.run_base)
         if key not in self._base_blobs:

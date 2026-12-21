@@ -66,6 +66,10 @@ def test_not_runs(repo: Path, line: str) -> None:
     assert _run(repo, line) == []
 
 
+# the hosted Windows runners are several times slower
+SLOW = 5 if os.name == "nt" else 1
+
+
 def test_never_raises_and_fast(repo: Path) -> None:
     assert files_run(None, str(repo)) == []  # type: ignore[arg-type]
     for big in ("a;" * 500_000, "a " * 500_000, "bash a.sh && " * 80_000,
@@ -73,7 +77,7 @@ def test_never_raises_and_fast(repo: Path) -> None:
         for fn in (files_run, target_lines):
             t = time.process_time()
             fn(big, str(repo))
-            assert time.process_time() - t < 1.0
+            assert time.process_time() - t < 1.0 * SLOW
 
 
 def test_make(repo: Path) -> None:
@@ -120,9 +124,9 @@ def test_npm_prefix_and_unreadable(repo: Path) -> None:
 
 def test_target_lines_many_make_words_is_fast(repo: Path) -> None:
     (repo / "Makefile").write_text("a:\n\techo a\n")
-    t = time.time()
+    t = time.process_time()
     out = target_lines("make a;" * 200000, str(repo))
-    assert time.time() - t < 3
+    assert time.process_time() - t < 3 * SLOW
     assert out[:1] == ["echo a"]
 
 

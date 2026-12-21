@@ -27,7 +27,7 @@ def repo(tmp_path):
     git("-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "init")
     base = subprocess.run(["git", "rev-parse", "HEAD"], cwd=tmp_path, capture_output=True,
                           text=True).stdout.strip()
-    return str(tmp_path), base
+    return tmp_path.as_posix(), base         # as a shell line names it, on Windows too
 
 
 def _car(root):

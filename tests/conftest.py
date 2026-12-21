@@ -190,3 +190,26 @@ def _no_cli_asked(monkeypatch: pytest.MonkeyPatch) -> None:
     """No test asks an agent CLI installed on this machine what it supports
     (test_hooks_stay_on does, with its own stand-in)."""
     monkeypatch.setattr("axor_wrap.agents.hooks_on._asked", lambda argv, env: "")
+
+
+# a swarm's program runs its checks in a sandbox and its agents in process
+# groups: Linux and macOS (programs_here.entry refuses it on Windows, in words)
+_NOT_ON_WINDOWS = (
+    "test_program_gate.py", "test_program_gate_honest.py", "test_program_finish.py",
+    "test_program_run.py", "test_solo.py", "test_swarm_recovery.py", "test_programs_here.py",
+    "test_a_restarted_host_kills_the_agents_it_left_behind",
+    "test_a_term_ends_the_daemon_through_its_finally",
+    "test_the_gate_refuses_a_head_that_drops_a_test_and_names_the_belief_gap",
+    "test_a_route_s_own_pytest_command_runs_in_the_sandbox_and_its_report_is_read",
+    "test_a_head_merged_before_a_crash_is_in_and_one_with_no_change_says_so",
+    "test_a_check_that_prints_bytes_is_still_read",
+    "test_worktrees_review_the_named_head_resume_stopped_work_and_bring_in_merged_work",
+)
+
+
+def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
+    if os.name != "nt":
+        return
+    for item in items:
+        if any(name in item.nodeid for name in _NOT_ON_WINDOWS):
+            item.add_marker(pytest.mark.skip(reason="a swarm's program does not run on Windows"))

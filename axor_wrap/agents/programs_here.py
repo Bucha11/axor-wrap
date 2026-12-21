@@ -204,6 +204,9 @@ def entry(swarm: str, request: dict, *, runtimes: list[str], now: float) -> dict
     checkout = Path(request["checkout"]).expanduser()
     if not (checkout / ".git").exists():
         raise SystemExit(f"{checkout} is not a git checkout on this machine")
+    if sys.platform == "win32":
+        raise SystemExit("a swarm's checks run in a sandbox, and Windows has none: "
+                         "run axor-wrap and the repository in WSL")
     missing = [t for t in ("bwrap", "socat") if not shutil.which(t)] \
         if sys.platform == "linux" and "claude-code" in runtimes else []
     if missing:                        # it would refuse to start, attempt after attempt
