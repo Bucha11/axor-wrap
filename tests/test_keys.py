@@ -3,6 +3,7 @@ command shown in words, signed, and taken by the client's signer through the
 plane."""
 from __future__ import annotations
 
+import os
 import stat
 import time
 
