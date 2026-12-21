@@ -49,7 +49,7 @@ wheels = [
 
 [[package]]
 name = "axor-wrap"
-version = "0.5.81"
+version = "0.5.82"
 source = { editable = "." }
 dependencies = [
     { name = "axor-core" },

@@ -451,7 +451,8 @@ def test_the_host_types_what_the_owner_sent() -> None:
     assert [(r["ref"], r["ok"]) for r in results] == [
         (1, True), (2, True), (3, False), (4, True), (5, True), (6, False)]
     assert host.inbox_after == 6
-    sent = [argv[2:] for argv, _ in run.calls if argv[0] == "wezterm" and argv[2] != "list"]
+    sent = [argv[2:] for argv, _ in run.calls if argv[0] == "wezterm"
+            and argv[2] not in ("list", "get-text")]   # its screen, read before typing
     assert sent[0] == ["send-text", "--pane-id", "7", "--", "run it"]
     assert sent[1] == ["send-text", "--pane-id", "7", "--no-paste", "--", "\r"]
     assert sent[2] == ["send-text", "--pane-id", "7", "--no-paste", "--", "\x1b"]

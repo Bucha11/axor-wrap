@@ -273,3 +273,43 @@ def build(session: str, agent: str, screen: str, calls: list[dict[str, Any]] | N
         if menu["submit"]:
             out["submit"] = True
     return out
+
+
+# ── a screen that takes no message: a sign-in, a dialog ─────────────────────
+# Claude Code's message box: a rule, then the line its cursor is on
+_BOX = re.compile(r"^\s*❯(?:\s|$)")
+# its top rule, with the session's name in it when it has one ("──── Billing plan ─")
+_BOX_RULE = re.compile(r"^\s*─{8,}(?:\s.*\s─+)?\s*$")
+# Claude Code asks its person to sign in: its login menu, its browser step,
+# the notice under its box. Only the box and what is under it is read (or, with
+# no box, the screen): an old "Please run /login" up in the chat is history.
+_LOGIN = re.compile(r"Select login method:|Paste code here if prompted|Browser didn't open\?|"
+                    r"(?:Not logged in|Login expired|OAuth token revoked|Invalid API key)"
+                    r" · |Please run /login")
+
+
+def _box_at(lines: list[str]) -> int | None:
+    """Where Claude Code's message box starts: the last rule with its ❯ line
+    right under it."""
+    for i in range(len(lines) - 2, -1, -1):
+        if _BOX_RULE.match(lines[i]) and _BOX.match(lines[i + 1]):
+            return i
+    return None
+
+
+def takes_message(screen: str, agent: str) -> bool:
+    """Whether the screen shows the agent's message box, so typed text goes
+    to it. Claude Code only: a dialog (a login, a menu) has none, and text
+    typed into it is lost or picks an option."""
+    if agent != "claude-code":
+        return True
+    return _box_at(screen.splitlines()) is not None
+
+
+def wants_login(screen: str, agent: str) -> bool:
+    """Whether Claude Code, as the screen shows it now, waits for a sign-in."""
+    if agent != "claude-code":
+        return False
+    lines = screen.splitlines()
+    at = _box_at(lines)
+    return bool(_LOGIN.search("\n".join(lines if at is None else lines[at:])))

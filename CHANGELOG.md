@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.5.82 — 2026-12-21
+
+### Fixed
+
+- **A session that stops at Claude Code's sign-in says so.** A new session started from the phone sat at the login on the laptop, shown as done, and each message sent to it was typed into the login and lost while the phone showed it sent. Now a message is typed only where Claude Code can take it: when its screen asks for a login, or shows a menu instead of its message box, the phone is told so in words and nothing is typed. A new session that stops at the sign-in before its first message pushes "Needs a login" to its person, once.
+
 ## 0.5.81 — 2026-12-20
 
 ### Changed
