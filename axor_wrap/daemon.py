@@ -95,10 +95,36 @@ def _temporary(folder: str) -> bool:
     return here == tmp or here.startswith(tmp + os.sep)
 
 
+def _worktree(folder: str) -> bool:
+    """A checkout made with ``git worktree add`` (an agent's, a tree run's):
+    its ``.git`` is a file naming the main repository's ``worktrees/`` entry.
+    The main checkout is the repository; these copies are not listed."""
+    try:
+        text = Path(folder, ".git").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return False                    # a directory (the main checkout), or none
+    return "/worktrees/" in text.replace("\\", "/")
+
+
+def _last_used(repos: list[str], records: list[dict[str, Any]]) -> list[str]:
+    """The repositories, the one a session last ran in first; those with no
+    session in the registry after them, as they were."""
+    when: dict[str, float] = {}
+    for rec in records:
+        cwd = str(rec.get("cwd") or "")
+        t = float(rec.get("updated") or rec.get("started") or 0)
+        for r in repos:
+            if cwd and _under(cwd, r) and t > when.get(r, 0):
+                when[r] = t
+    return sorted(repos, key=lambda r: -when.get(r, 0))
+
+
 def known_repos(*, sessions: Callable[[], list[dict[str, Any]]] = registry.load_all,
                 toplevel: Callable[[str], str] = _toplevel) -> list[Path]:
     """The repositories this machine serves: connect's, those remembered,
-    and the one each agent session works in; only those still on disk."""
+    and the one each agent session works in; only those still on disk, and
+    no worktree but connect's own. The one a session last ran in comes first:
+    the phone's New session lists them so."""
     from axor_wrap import connection
 
     try:
@@ -109,14 +135,16 @@ def known_repos(*, sessions: Callable[[], list[dict[str, Any]]] = registry.load_
     home = _native(connection.repo() or "")
     if home and home not in found:
         found.insert(0, home)
-    for rec in sessions():
+    records = sessions()
+    for rec in records:
         cwd = str(rec.get("cwd") or "")
         if not cwd or any(_under(cwd, r) for r in found):
             continue
         top = _native(toplevel(cwd))
         if top and top not in found:
             found.append(top)
-    out = [r for r in found if os.path.isabs(r) and os.path.isdir(r) and not _temporary(r)]
+    out = [r for r in found if os.path.isabs(r) and os.path.isdir(r) and not _temporary(r)
+           and (r == home or not _worktree(r))]
     if out != seen:
         # the host's heartbeat and the worker's both get here: a whole file or none
         with contextlib.suppress(OSError):
@@ -124,7 +152,7 @@ def known_repos(*, sessions: Callable[[], list[dict[str, Any]]] = registry.load_
             tmp = repos_path().with_name(f".repos-{os.getpid()}-{threading.get_ident()}")
             tmp.write_text(json.dumps({"repos": out}), encoding="utf-8")
             os.replace(tmp, repos_path())
-    return [Path(r) for r in out]
+    return [Path(r) for r in _last_used(out, records)]
 
 
 def machine_worker(http: Any, url: str, key: str, machine: str) -> Any:  # noqa: ANN401

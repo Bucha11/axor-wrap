@@ -1,9 +1,10 @@
 # Changelog
 
-## Unreleased
+## 0.5.83 — 2026-12-21
 
 ### Fixed
 
+- **New session lists the folders you work in, the latest first.** The machine listed every repository it had ever seen in the order it first saw them, and most of them were copies agents made with `git worktree add`; the folders actually in use were far down. A worktree is no longer listed as a repository of its own (except the folder `connect` was run in), and the repository a session last ran in comes first.
 - **A tree run's agents say whose they are.** They report under the kernel's node ids (`node_…`), and the plane tied them to their run only from what the run sent when it ended: a run stopped or killed left them tied to nothing, and the Control Plane listed them as production agents. Each agent's profile now names its parent (the tree run, or the node above it), and the run ties each child to its parent as it starts.
 
 ## 0.5.82 — 2026-12-21
