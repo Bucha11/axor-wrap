@@ -89,6 +89,28 @@ def _event(eid: str, role: str, text: str, ts: str, tool: str = "",
 _NOTE = re.compile(r"<(summary|event|status|result)>(.*?)</\1>", re.S)
 
 
+_COMMAND = re.compile(r"<command-name>\s*(/?[\w:.-]+)\s*</command-name>")
+_COMMAND_ARGS = re.compile(r"<command-args>(.*?)</command-args>", re.S)
+_COMMAND_OUT = re.compile(r"\A<local-command-stdout>(.*?)</local-command-stdout>\s*\Z", re.S)
+_ANSI = re.compile(r"\x1b\[[0-9;]*m")
+
+
+def _slash(uid: str, text: str, ts: str) -> list[dict[str, Any]]:
+    """A slash command typed into Claude Code (``/model opus``, from the
+    laptop or sent from the phone) as the person's own line, and what it
+    printed as a note: they were dropped, and a command sent from the phone
+    stayed "sent" in its chat for good."""
+    m = _COMMAND.search(text)
+    if m and text.startswith("<command-name>"):
+        name = m[1] if m[1].startswith("/") else f"/{m[1]}"
+        a = _COMMAND_ARGS.search(text)
+        args = a[1].strip() if a else ""
+        return [_event(uid, "user", f"{name} {args}".strip(), ts)]
+    out = _COMMAND_OUT.match(text)
+    said = _ANSI.sub("", out[1]).strip() if out else ""
+    return [_event(uid, "tool", said, ts, "notification")] if said else []
+
+
 _BASH_IN = re.compile(r"\A<bash-input>(.*?)</bash-input>\s*\Z", re.S)
 _BASH_OUT = re.compile(r"\A<bash-stdout>(.*?)</bash-stdout>\s*(?:<bash-stderr>(.*?)</bash-stderr>)?\s*\Z", re.S)
 
@@ -161,6 +183,9 @@ def claude_events(line: dict[str, Any]) -> list[dict[str, Any]]:
     content = msg.get("content")
     if isinstance(content, str):
         text = _unpasted(content) if kind == "user" else content.strip()
+        if kind == "user" and (text.startswith("<command-name>")
+                               or text.startswith("<local-command-stdout>")):
+            return _slash(uid, text, ts)
         if not text or text.startswith("<command-") or text.startswith("<local-command"):
             return []
         bash = _bash_mode(uid, text, ts) if kind == "user" else None
@@ -343,7 +368,9 @@ def topic(path: str, agent: str) -> str:
     if not text:
         for n, line in enumerate(lines):
             events = events_of(agent, line, n)
-            text = next((e["text"] for e in events if e["role"] == "user"), "")
+            # a slash command (/login, /model opus) is no topic
+            text = next((e["text"] for e in events if e["role"] == "user"
+                         and not e["text"].startswith("/")), "")
             if text:
                 break
     return _cut(" ".join(untagged(text).split()), TOPIC_LEN)

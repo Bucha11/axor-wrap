@@ -122,3 +122,19 @@ def test_a_long_answer_reaches_the_phone_whole() -> None:
             "message": {"role": "assistant", "content": [{"type": "text", "text": text}]}}
     [event] = claude_events(line)
     assert event["text"] == text.strip()
+
+
+def test_a_slash_command_is_the_persons_line_and_what_it_printed_a_note() -> None:
+    # /model sent from the phone stayed "sent" for good: the chat dropped it
+    [said] = claude_events(_line("<command-name>/model</command-name>\n            "
+                                 "<command-message>model</command-message>\n"
+                                 "            <command-args>opus</command-args>"))
+    assert (said["role"], said["text"]) == ("user", "/model opus")
+    [out] = claude_events(_line("<local-command-stdout>Set model to `Opus 5.5` and saved as your "
+                                "default for new sessions</local-command-stdout>"))
+    assert (out["role"], out["tool"]) == ("tool", "notification")
+    assert out["text"].startswith("Set model to `Opus 5.5`")
+    [bare] = claude_events(_line("<command-name>/clear</command-name>"))
+    assert bare["text"] == "/clear"
+    assert claude_events(_line("<local-command-stdout></local-command-stdout>")) == []
+    assert claude_events(_line("<local-command-caveat>run directly</local-command-caveat>")) == []
