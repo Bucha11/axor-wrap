@@ -414,3 +414,107 @@ def test_a_phone_that_syncs_gets_the_open_prompt_again() -> None:
     plane.commands = [phone.send({"type": "sync", "id": "c-s"})]
     host.poll_inbox()
     assert [f["type"] for f in phone.read(plane.posted)] == ["sessions", "prompt", "result"]
+
+
+# ── a screen that takes no message: Claude Code's sign-in, a dialog ─────────
+@pytest.mark.parametrize("name", ["claude-login-menu.txt", "claude-not-logged-in.txt"])
+def test_claude_codes_sign_in_is_seen(name: str) -> None:
+    assert prompts.wants_login(screen(name), "claude-code")
+
+
+def test_an_old_login_error_up_in_the_chat_is_history() -> None:
+    signed_in = screen("claude-not-logged-in.txt").replace("Not logged in · run /login", "")
+    assert "Please run /login" in signed_in             # up in the chat
+    assert not prompts.wants_login(signed_in, "claude-code")
+    assert prompts.takes_message(signed_in, "claude-code")
+
+
+@pytest.mark.parametrize("name", ["claude-idle.txt", "claude-not-logged-in.txt"])
+def test_claude_codes_message_box_takes_a_message(name: str) -> None:
+    assert prompts.takes_message(screen(name), "claude-code")
+
+
+def test_a_named_sessions_box_takes_a_message() -> None:
+    named = "⏺ Done.\n\n──────────────── Billing plan ─\n❯\xa0\n────────────────\n" \
+            "  ⏵⏵ auto mode on (shift+tab to cycle)\n"
+    assert prompts.takes_message(named, "claude-code")
+
+
+@pytest.mark.parametrize("name", ["claude-login-menu.txt", "claude-first-run.txt",
+                                  "claude-permission-bash.txt", "claude-ask-question.txt",
+                                  "claude-plan.txt"])
+def test_a_dialog_takes_no_message(name: str) -> None:
+    assert not prompts.takes_message(screen(name), "claude-code")
+
+
+def test_other_agents_screens_are_not_judged() -> None:
+    assert prompts.takes_message(screen("codex-approval.txt"), "codex")
+    assert not prompts.wants_login(screen("claude-login-menu.txt"), "codex")
+
+
+def _say(host: Host, plane: Plane, phone: Phone, text: str = "hello") -> dict:
+    plane.posted.clear()
+    plane.commands = [phone.send({"type": "text", "session": "claude-code:s1", "text": text,
+                                  "mid": "m-1"})]
+    host.poll_inbox()
+    (result,) = [f for f in phone.read(plane.posted) if f["type"] == "result"]
+    return result
+
+
+@pytest.mark.parametrize(("name", "words"), [
+    ("claude-login-menu.txt", "needs a login — run /login"),
+    ("claude-not-logged-in.txt", "needs a login — run /login"),
+    ("claude-permission-bash.txt", "shows a menu, not its message box"),
+])
+def test_a_message_is_not_typed_where_the_agent_cannot_take_it(name: str, words: str) -> None:
+    _record("SessionStart")
+    pane = Pane(screen(name))
+    host, phone, plane = _laptop(pane)
+    host.tick()
+    result = _say(host, plane, phone)
+    assert not result["ok"] and words in result["error"]
+    assert "nothing was typed" in result["error"]
+    assert pane.typed == []
+
+    pane.screen = screen("claude-idle.txt")              # signed in: the same message goes
+    assert _say(host, plane, phone)["ok"]
+    assert pane.typed == ["text:hello", "key:\r"]
+
+
+class Pushes(Plane):
+    def __init__(self) -> None:
+        super().__init__()
+        self.pushed: list[dict] = []
+
+    def __call__(self, method: str, path: str, body: dict | None) -> dict:
+        if path.endswith("/notify"):
+            self.pushed.append(body)
+        return super().__call__(method, path, body)
+
+
+def test_a_new_session_stopped_at_its_sign_in_is_told_once(tmp_path: Path) -> None:
+    _record("SessionStart", transcript_path=str(tmp_path / "s1.jsonl"))   # no message yet
+    pane = Pane(screen("claude-login-menu.txt"))
+    plane = Pushes()
+    host = Host(plane, machine=MACHINE, backends=[Wez(pane)], load_profiles=lambda: None,
+                plaintext=False)
+    phone = Phone(host.host_key.public_b64())
+    Devices().add(Device(id=phone.id, label="iPhone", pub=phone.pub, rights="control"))
+    now = [1000.0]
+    host._clock = lambda: now[0]
+    host.tick()
+    (push,) = plane.pushed
+    assert push["kind"] == "session_waiting" and push["device"] == phone.id
+    inner = e2e.open_sealed(phone.key, e2e.H2P, MACHINE, phone.id, push["sealed"])
+    assert inner["title"].startswith("Needs a login · ")
+
+    now[0] += 60
+    host.tick()
+    assert len(plane.pushed) == 1                       # once
+
+    # a session already under way, or one whose screen takes messages: nothing
+    (tmp_path / "s2.jsonl").write_text("{}\n")
+    _record("SessionStart", session="s2", transcript_path=str(tmp_path / "s2.jsonl"))
+    now[0] += 60
+    host.tick()
+    assert len(plane.pushed) == 1

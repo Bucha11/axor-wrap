@@ -47,6 +47,11 @@ HEARTBEAT_S = 15.0
 NOTES_WAKE_S = 10.0
 NOTE_WAKE_TEXT = "Axor: a note from the pair session is waiting for you."
 NOTE_WAKE_AGENTS = ("claude-code", "codex", "qwen-code")
+# a new session stopped at Claude Code's sign-in: looked for this often, for
+# this long after the host first sees it, and said in these words
+LOGIN_LOOK_S = 10.0
+LOGIN_WINDOW_S = 30 * 60.0
+LOGIN_WORDS = "Claude Code on this machine needs a login"
 HEARTBEAT_RETRY_S = 5.0     # after a heartbeat the plane did not take
 ALIVE_TTL_S = 10.0     # how long "this pane still answers" is trusted
 ACCOUNTS_S = 30.0      # how long the accounts found on disk are trusted
@@ -180,6 +185,11 @@ class Host:
         # the status each session had at the last tick: a push goes out when
         # one turns to asks / permission, or from working to done; not while it stays
         self._statuses: dict[str, str] | None = None
+        # new sessions as first seen (id -> when), and those whose person
+        # heard that it waits for a sign-in
+        self._login_seen: dict[str, float] = {}
+        self._login_told: set[str] = set()
+        self._login_looked = 0.0
         # sessions with a commit or a pull request under way (one at a time each)
         self._git_busy: set[str] = set()
         # the folders each session's agent worked in, read from its transcript
@@ -473,6 +483,7 @@ class Host:
             self.prompts.clear()
         self._seen_devices = paired
         self._notify_turns(sessions)
+        self._tell_login(sessions)
         self._wake_for_notes(sessions)
         asked, seen = self._look_for_prompts(sessions)
         wire = [{k: v for k, v in s.items() if not k.startswith("_")} for s in sessions]
@@ -592,7 +603,8 @@ class Host:
     # (a turn that ended — `done` — pushes nothing: no category for it yet)
     _NOTICE = {"asks": ("session_waiting", "Waits for you"),
                "permission": ("session_permission", "Asks for permission"),
-               "done": ("session_done", "Done")}
+               "done": ("session_done", "Done"),
+               "login": ("session_waiting", "Needs a login")}
 
     def _notify_turns(self, sessions: list[dict[str, Any]]) -> None:
         now = {s["id"]: s["status"] for s in sessions}
@@ -609,6 +621,36 @@ class Host:
             if not profiles.notify_now(s.get("_notify"), self._local_minutes()):
                 continue                    # the profile's quiet hours
             self.notify(s, status)
+
+    def _tell_login(self, sessions: list[dict[str, Any]]) -> None:
+        """A session started a moment ago that stopped at Claude Code's
+        sign-in before its first message (no transcript yet): its person
+        hears it once. It used to sit there, shown done, its messages lost."""
+        now = self._clock()
+        if self.plaintext or now - self._login_looked < LOGIN_LOOK_S:
+            return
+        self._login_looked = now
+        with self._lock:
+            panes = dict(self.panes)
+        live = {s["id"] for s in sessions}
+        for sid in [k for k in self._login_seen if k not in live]:
+            del self._login_seen[sid]
+            self._login_told.discard(sid)
+        for s in sessions:
+            sid, pane = s["id"], panes.get(s["id"])
+            if pane is None or s["agent"] != "claude-code" or s["profile"] is None \
+                    or sid in self._login_told \
+                    or now - self._login_seen.setdefault(sid, now) > LOGIN_WINDOW_S \
+                    or (s["_transcript"] and os.path.exists(s["_transcript"])):
+                continue
+            try:
+                screen = self._backend(pane).screen(pane)
+            except terminal.TerminalError:
+                continue
+            if prompts.wants_login(screen, s["agent"]):
+                self._login_told.add(sid)
+                _say(f"{LOGIN_WORDS}: {s['title']}")
+                self.notify(s, "login")
 
     def _wake_for_notes(self, sessions: list[dict[str, Any]]) -> None:
         """A session whose turn is over takes a pair's notes only at its next
@@ -840,6 +882,7 @@ class Host:
             mid = f"{sid}/{command.get('mid')}" if command.get("mid") else ""
             if mid and mid in self._typed_ids:
                 return {"again": True}
+            self._ready_for_text(backend, pane, session)
             text = str(command.get("text") or "")
             files = command.get("files")
             if files:
@@ -869,6 +912,23 @@ class Host:
             self._answer(backend, pane, session, command)
         else:
             raise ValueError(f"unknown command {kind!r}")
+
+    @staticmethod
+    def _ready_for_text(backend: Any, pane: terminal.Pane,  # noqa: ANN401
+                        session: dict[str, Any]) -> None:
+        """Type only into the agent's message box: a message typed into its
+        login, or into a dialog, was lost there while the phone showed it sent."""
+        try:
+            screen = backend.screen(pane)
+        except terminal.TerminalError:
+            return                      # not read: typed as before
+        if prompts.wants_login(screen, session["agent"]):
+            raise ValueError(f"{LOGIN_WORDS} — run /login in its terminal on that machine; "
+                             "nothing was typed")
+        if prompts.parse_screen(screen, session["agent"]) is not None \
+                and not prompts.takes_message(screen, session["agent"]):
+            raise ValueError("the agent shows a menu, not its message box — answer it on "
+                             "its screen (Terminal); nothing was typed")
 
     def _rename_or_delete(self, kind: str, command: dict[str, Any]) -> None:
         """A name for a session (its record's, shown instead of its folder's),
