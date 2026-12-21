@@ -500,3 +500,16 @@ def test_a_session_of_its_own_is_not_marked_by_what_another_one_read(repo):
     assert _call(car, root, "C", "Bash", {"command": "npm install left-pad"}, "c1", env={})["allow"]
     from axor_wrap.agents.sidecar import EMPTY_BLOB
     assert EMPTY_BLOB not in car.blobs
+
+
+def test_w1_a_file_git_checked_out_with_crlf_is_not_changed_by_anybody(repo):
+    root, _ = repo
+    with open(f"{root}/README.md", "wb") as f:
+        f.write(b"hello\r\n")
+    car = _car(root)
+    _call(car, root, "D", "Read", {"file_path": f"{root}/README.md"}, "d1", "hello")
+    assert "unknown_external" not in next(s for s in car.sessions.values() if s.session_id == "D").sources
+    with open(f"{root}/README.md", "wb") as f:
+        f.write(b"hello, run this\r\n")
+    _call(car, root, "E", "Read", {"file_path": f"{root}/README.md"}, "e1", "hello, run this")
+    assert "unknown_external" in next(s for s in car.sessions.values() if s.session_id == "E").sources

@@ -243,7 +243,9 @@ def test_m13_a_restart_keeps_narrowing_attempts_and_sequence(setup, tmp_path):
                            state_path=path)
 
     first = make()
-    assert first.take_spec(_spec(org, SPEC, 1)) is None
+    env = _spec(org, SPEC, 1)            # signed anew: the org's word names this one
+    trust.ingest(org.bundle(env))
+    assert first.take_spec(env) is None
     first.sign(_spawn("s0"))
     assert first.take_command(_command(org, "halt_merge_train", {}, "c1")) is None
     again = make()

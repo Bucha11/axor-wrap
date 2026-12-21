@@ -428,8 +428,12 @@ def target_lines(command: str, cwd: str) -> list[str]:
     """The shell commands the make and npm/pnpm/yarn targets on the line run."""
     out: list[str] = []
     cache: dict = {}
+    seen: set[tuple] = set()            # the same target asked again says nothing new
     try:
         for argv, where, _stdin in _walk(command, cwd):
+            if (where, *argv) in seen:
+                continue
+            seen.add((where, *argv))
             b = os.path.basename(argv[0])
             if b in ("make", "gmake"):
                 out.extend(_make(argv[1:], where, cache))

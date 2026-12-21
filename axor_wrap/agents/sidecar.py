@@ -392,9 +392,10 @@ def state_dir() -> Path:
 EMPTY_BLOB = "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391"
 
 
-def _blob_id(path: str) -> str | None:
+def _blob_id(path: str, *, lf: bool = False) -> str | None:
     """``path``'s git blob id as it is now; "" when it does not exist, None
-    when it cannot be read whole (too large, not a file, unreadable)."""
+    when it cannot be read whole (too large, not a file, unreadable). ``lf``:
+    as git keeps a file it checked out with CRLF (core.autocrlf, on Windows)."""
     try:
         # the file a link names: a link planted in its place is no way round
         fd = os.open(os.path.realpath(path), os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
@@ -408,6 +409,14 @@ def _blob_id(path: str) -> str | None:
         info = os.fstat(fd)
         if not _stat.S_ISREG(info.st_mode) or info.st_size > BLOB_MAX:
             return None
+        if lf:
+            with os.fdopen(fd, "rb") as fh:
+                fd = -1
+                data = fh.read()
+            if b"\r\n" not in data or b"\0" in data[:8000]:
+                return None
+            data = data.replace(b"\r\n", b"\n")
+            return hashlib.sha1(b"blob %d\0" % len(data) + data, usedforsecurity=False).hexdigest()
         digest = hashlib.sha1(b"blob %d\0" % info.st_size, usedforsecurity=False)
         seen = 0
         with os.fdopen(fd, "rb") as fh:
@@ -1673,7 +1682,8 @@ class Sidecar:
         base = self._base_blob(session, path)
         if base is _OUTSIDE:
             return None
-        if now is None or base != now:
+        if now is None or (
+                base != now and (base is None or base != _blob_id(path, lf=True))):
             return CausalRoot.cross_process_in()          # W1: a writer nobody saw
         return None
 
