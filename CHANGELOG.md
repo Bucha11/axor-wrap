@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.5.84 — 2026-12-21
+
+### Fixed
+
+- **A file the agent sends you downloads on the phone, wherever it lies.** A file sent with Claude Code's SendUserFile outside the session's folder (a résumé in Documents) showed a download that refused it: only the session's folder was served. A file the session's agent sent its person now downloads from where it is, still never a secret's file and at most the usual size; any other file outside the folder is still refused. The chat's tool row names the file sent.
+
 ## 0.5.83 — 2026-12-21
 
 ### Fixed

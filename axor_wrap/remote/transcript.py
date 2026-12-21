@@ -71,7 +71,7 @@ def _tool_summary(name: str, args: Any) -> str:  # noqa: ANN401
             return f"{name}: {_cut(args, 300)}"
     if isinstance(args, dict):
         for key in ("command", "cmd", "file_path", "path", "pattern", "url", "query",
-                    "description", "prompt"):
+                    "description", "prompt", "files"):
             value = args.get(key)
             if isinstance(value, list):
                 value = " ".join(map(str, value))
@@ -604,6 +604,38 @@ def _paths_in(value: Any, out: set[str]) -> None:  # noqa: ANN401 - transcript J
     elif isinstance(value, list):
         for v in value:
             _paths_in(v, out)
+
+
+# Claude Code's tool that sends its person a file (``files``: their paths)
+SEND_FILE_TOOLS = ("SendUserFile",)
+
+
+def sent_files(path: str) -> set[str]:
+    """The files a session's agent sent its person with SendUserFile, as its
+    transcript names them: each may be downloaded wherever it lies, as the
+    agent meant it for them."""
+    out: set[str] = set()
+    try:
+        with open(path, "rb") as f:
+            for raw in f:
+                if b"SendUserFile" not in raw:
+                    continue
+                try:
+                    entry = json.loads(raw)
+                except ValueError:
+                    continue
+                content = (entry.get("message") or {}).get("content") \
+                    if isinstance(entry, dict) and isinstance(entry.get("message"), dict) else None
+                for block in content if isinstance(content, list) else []:
+                    if isinstance(block, dict) and block.get("type") == "tool_use" \
+                            and block.get("name") in SEND_FILE_TOOLS \
+                            and isinstance(block.get("input"), dict):
+                        files = block["input"].get("files")
+                        out.update(str(x) for x in files if isinstance(x, str)) \
+                            if isinstance(files, list) else None
+    except OSError:
+        pass
+    return out
 
 
 class Folders:
