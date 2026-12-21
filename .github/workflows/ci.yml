@@ -44,8 +44,16 @@ jobs:
         # deps go in directly rather than via the [plane] extra.
         run: |
           pip install "axor-core @ git+https://github.com/Bucha11/axor-core@main"
+          pip install --no-deps "axor-eval @ git+https://github.com/Bucha11/axor-eval@main"
           pip install -e ".[dev]"
           pip install "httpx>=0.27" "cryptography>=42.0"
+
+      - name: The sandbox a program's checks run in
+        if: runner.os == 'Linux'
+        # Ubuntu 24.04 lets no unprivileged program make a user namespace
+        run: |
+          sudo apt-get update -q && sudo apt-get install -yq bubblewrap socat
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
 
       - name: Lint
         run: ruff check axor_wrap/ tests/ --quiet
