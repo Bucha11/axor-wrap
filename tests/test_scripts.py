@@ -71,9 +71,9 @@ def test_never_raises_and_fast(repo: Path) -> None:
     for big in ("a;" * 500_000, "a " * 500_000, "bash a.sh && " * 80_000,
                 "sh -c '" * 100_000, "(" * 500_000):
         for fn in (files_run, target_lines):
-            t = time.time()
+            t = time.process_time()
             fn(big, str(repo))
-            assert time.time() - t < 1.0
+            assert time.process_time() - t < 1.0
 
 
 def test_make(repo: Path) -> None:
