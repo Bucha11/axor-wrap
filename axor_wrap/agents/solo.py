@@ -39,10 +39,10 @@ class Solo:
 
         self.keys, self.program, self.swarm, self.call = keys, program, swarm, call
         docs = call("GET", f"/v1/swarms/{swarm}/documents", None)
-        try:
-            spec = sw.parse_signed_spec(docs["spec"]["doc"]["body"])
-        except (KeyError, TypeError):
-            spec = sw.Refusal("no spec")
+        trust = OrgTrust(keys["pinned"])
+        trust.ingest({"root": [keys["genesis"]]})
+        body = trust.spec(swarm, docs, owner=keys["operator"])
+        spec = sw.parse_signed_spec(body)
         if isinstance(spec, sw.Refusal):
             raise ValueError(f"swarm {swarm} has no spec in force: {spec.reason}")
         if not (spec.peers.get(f"program-{program}") or {}).get("receive_lanes"):
@@ -51,15 +51,15 @@ class Solo:
         self.service = pr.gateway_service(keys, program, checkout, check,
                                           branch_from="refs/heads/main")
         self.gateway = sg.GatewayService(
-            sg.make_gateway(swarm, docs), sg.inbox_for(swarm), host="127.0.0.1", port=0,
+            sg.make_gateway(swarm, body), sg.inbox_for(swarm), host="127.0.0.1", port=0,
             card=lambda: swarm_run.swarm_card(swarm, docs, endpoint=self.gateway.server.url))
         self.signer = swarm_run.make_signer(
             keys, swarm, {host: HostInfo(spec.pools[0])},
             repo=self.service.pgw.program.repo, main_sha=swarm_run.git_main(checkout))
         self.host = swarm_run.SwarmHost(
-            OrgTrust(keys["pinned"]), swarm, host, spec.pools[0], slots, call, start,
+            trust, swarm, host, spec.pools[0], slots, call, start,
             cursor_path=swarm_run.state_dir(swarm) / f"host-{host}.json",
-            inbox=sg.inbox_for(swarm), workdir=checkout)
+            inbox=sg.inbox_for(swarm), workdir=checkout, owner=keys["operator"])
         self.peer = spec.peers[f"program-{program}"]
         self.docs = docs
 

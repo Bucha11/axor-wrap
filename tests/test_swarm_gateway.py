@@ -42,7 +42,7 @@ def test_f2_a_peer_task_reaches_a_lane_s_agent_and_its_result_goes_back(tmp_path
                          text=True, check=True).stdout.strip()
 
     theirs_docs = _docs("theirs", "ours", receive_lanes=["answers"])
-    service = sg.GatewayService(sg.make_gateway("theirs", theirs_docs), sg.inbox_for("theirs"),
+    service = sg.GatewayService(sg.make_gateway("theirs", theirs_docs["spec"]["doc"]["body"]), sg.inbox_for("theirs"),
                                 host="127.0.0.1", port=0,
                                 card=swarm_run.swarm_card("theirs", theirs_docs))
     service.server.start()
@@ -57,7 +57,7 @@ def test_f2_a_peer_task_reaches_a_lane_s_agent_and_its_result_goes_back(tmp_path
         service.step()
 
     try:
-        ours = sg.make_gateway("ours", _docs("ours", "theirs", send_lanes=["asks"]))
+        ours = sg.make_gateway("ours", _docs("ours", "theirs", send_lanes=["asks"])["spec"]["doc"]["body"])
         got = sg.ask(ours, "theirs", service.server.url, from_lane="asks", lane="answers",
                      text="why is test_login flaky?", wait_s=30, sleep=agent_works, poll_s=0)
     finally:
@@ -73,12 +73,12 @@ def test_f2_asking_a_lane_the_peer_does_not_take_is_refused(tmp_path, monkeypatc
 
     monkeypatch.setenv("HOME", str(tmp_path))
     theirs_docs = _docs("theirs", "ours")                     # takes nothing from us
-    service = sg.GatewayService(sg.make_gateway("theirs", theirs_docs), sg.inbox_for("theirs"),
+    service = sg.GatewayService(sg.make_gateway("theirs", theirs_docs["spec"]["doc"]["body"]), sg.inbox_for("theirs"),
                                 host="127.0.0.1", port=0,
                                 card=swarm_run.swarm_card("theirs", theirs_docs))
     service.server.start()
     try:
-        ours = sg.make_gateway("ours", _docs("ours", "theirs", send_lanes=["asks"]))
+        ours = sg.make_gateway("ours", _docs("ours", "theirs", send_lanes=["asks"])["spec"]["doc"]["body"])
         with pytest.raises(PeerRefused):
             sg.ask(ours, "theirs", service.server.url, from_lane="asks", lane="answers",
                    text="x", wait_s=1, poll_s=0)

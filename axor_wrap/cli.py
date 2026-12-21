@@ -357,10 +357,18 @@ def _cmd_swarm(args: argparse.Namespace) -> int:
         from axor_core.federation.peer_http import PeerRefused
 
         from axor_wrap.agents import swarm_gateway as sg
+        from axor_wrap.agents.signed import OrgTrust, org_root
 
+        pinned = org_root()
+        if not pinned:
+            print("no org root pinned: run `axor-wrap connect <url> --org-root <fingerprint>` "
+                  "(axor-wrap keys show prints it)", file=sys.stderr)
+            return 2
         docs = call("GET", f"/v1/swarms/{args.swarm}/documents", None)
+        trust = OrgTrust(pinned)
+        trust.ingest(docs.get("org"))
         try:
-            gateway = sg.make_gateway(args.swarm, docs)
+            gateway = sg.make_gateway(args.swarm, trust.spec(args.swarm, docs))
             if args.swarm_command == "ask":
                 print(json.dumps(sg.ask(gateway, args.peer, args.url, from_lane=args.from_lane,
                                         lane=args.lane, text=args.text, wait_s=args.wait),

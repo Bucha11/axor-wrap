@@ -79,7 +79,7 @@ def test_pg11_a_colleague_joins_takes_a_workstream_and_its_head_trains_in(tmp_pa
     service.start()
 
     docs = _member_docs(bob, "bob-swarm", gateway_key)
-    bob_gw = sg.GatewayService(sg.make_gateway("bob-swarm", docs), sg.inbox_for("bob-swarm"),
+    bob_gw = sg.GatewayService(sg.make_gateway("bob-swarm", docs["spec"]["doc"]["body"]), sg.inbox_for("bob-swarm"),
                                host="127.0.0.1", port=0)
     bob_gw.server.start()
     try:
@@ -220,7 +220,7 @@ def _two_members(tmp_path, monkeypatch):
     gws = {}
     for who, keys in (("ada", ada), ("bob", bob)):
         docs = _member_docs(keys, f"{who}-swarm", gateway_key)
-        gws[who] = sg.GatewayService(sg.make_gateway(f"{who}-swarm", docs),
+        gws[who] = sg.GatewayService(sg.make_gateway(f"{who}-swarm", docs["spec"]["doc"]["body"]),
                                      sg.inbox_for(f"{who}-swarm"), host="127.0.0.1", port=0)
         gws[who].server.start()
         gws[who].docs = docs

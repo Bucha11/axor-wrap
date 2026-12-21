@@ -261,7 +261,9 @@ class SwarmHost:
                  call: Callable, start: Callable[[dict], Any],
                  clock: Callable[[], float] = time.time,
                  cursor_path: Path | None = None, inbox: Any = None,  # noqa: ANN401
-                 workdir: Path | None = None, own_peer: str = "") -> None:
+                 workdir: Path | None = None, own_peer: str = "", owner: str = "") -> None:
+        # the operator whose swarm this is, when known; else the first one seen here
+        self.owner, self._owner_ns = owner, ""
         # the gateway of the program this machine's owner signed and runs alone
         self.own_peer = own_peer
         self.trust, self.swarm, self.name, self.pool, self.slots = trust, swarm, name, pool, slots
@@ -329,6 +331,9 @@ class SwarmHost:
         if got.role != "service:signer" or body.get("swarm") != self.swarm or \
                 body.get("host") != self.name:
             log.warning("an order not from this swarm's signer, or not for this host")
+            return None
+        if got.namespace != self._owner_ns:
+            log.warning("an order of %s, who does not own this swarm", got.signer)
             return None
         return body
 
@@ -509,14 +514,13 @@ class SwarmHost:
                 self.trust.ingest(docs["org"])
             except Exception:  # noqa: BLE001 - the plane's input never stops a pass
                 log.exception("the org's word from the plane could not be taken")
-        try:
-            body = docs["spec"]["doc"]["body"]
-            self.focus = {k: str(v.get("focus", "")) for k, v in body["lanes"].items()}
-            # lanes a peer (a program's gateway) gives tasks to: an agent per task
-            self.task_lanes = {str(lane) for p in (body.get("peers") or {}).values()
-                               for lane in (p.get("receive_lanes") or [])}
-        except (TypeError, KeyError, AttributeError):
-            pass
+        # one that does not hold ends the pass: no order runs on words nobody signed
+        body = self.trust.spec(self.swarm, docs, owner=self.owner, now=int(self.clock()))
+        self._owner_ns = "/".join(body["namespace"].split("/")[:2])
+        self.focus = {k: str(v.get("focus", "")) for k, v in body["lanes"].items()}
+        # lanes a peer (a program's gateway) gives tasks to: an agent per task
+        self.task_lanes = {str(lane) for p in (body.get("peers") or {}).values()
+                           for lane in (p.get("receive_lanes") or [])}
 
     def step(self) -> None:
         base = f"/v1/swarms/{self.swarm}"

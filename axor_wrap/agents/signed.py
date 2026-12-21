@@ -332,6 +332,54 @@ class OrgTrust:
 
     # ── the root and the CRL ─────────────────────────────────────────────────
 
+    def spec(self, swarm: str, documents: Any, *, owner: str = "",  # noqa: ANN401
+             now: int | None = None) -> dict:
+        """The body of the swarm's spec among ``documents`` (the plane's), when
+        an operator of this org signed it for this swarm: ``owner``'s when
+        given, else the one this machine first saw, and never an older version
+        than it saw. Raises ValueError saying why not. Whoever takes a spec
+        from the plane takes it here."""
+        from axor_core.kernel import org as ko
+
+        from axor_wrap.agents.swarm_run import state_dir
+        from axor_wrap.windows import write_private
+
+        now = int(time.time()) if now is None else now
+        env = documents.get("spec") if isinstance(documents, dict) else None
+        if not env:
+            raise ValueError(f"swarm {swarm} has no spec in force")
+        root = self.root(now)
+        if isinstance(root, ko.Refusal):
+            raise ValueError(f"no org root: {root.reason}")
+        try:
+            body = env["doc"]["body"]
+            got = ko.chain_valid(root, env["chain"], env["doc"], now, self.state["crl"], _fo_verify)
+            ns, seq = str(body["namespace"]), body["seq"]
+        except (TypeError, KeyError, AttributeError, ValueError):
+            raise ValueError(f"swarm {swarm}'s spec is not a signed document") from None
+        if isinstance(got, ko.Refusal):
+            raise ValueError(f"swarm {swarm}'s spec does not hold: {got.reason}")
+        if body.get("kind") != "spec" or body.get("swarm") != swarm or \
+                not isinstance(seq, int) or isinstance(seq, bool) or \
+                ns != f"{got.namespace}/swarm/{swarm}":
+            raise ValueError(f"the document is not swarm {swarm}'s spec")
+        path = state_dir(swarm) / "spec-seen.json"
+        try:
+            seen = json.loads(path.read_text(encoding="utf-8"))
+            was, last = str(seen["namespace"]), int(seen["seq"])
+        except FileNotFoundError:
+            was, last = "", 0
+        except (OSError, ValueError, KeyError, TypeError):
+            raise ValueError(f"{path} cannot be read: which version holds is not known") from None
+        wanted = f"operator/{owner}/swarm/{swarm}" if owner else was
+        if wanted and ns != wanted:
+            raise ValueError(f"swarm {swarm}'s spec is {got.signer}'s, not its owner's")
+        if ns == was and seq < last:
+            raise ValueError(f"swarm {swarm}'s spec {seq} is older than {last}, seen here before")
+        if (ns, seq) != (was, last):
+            write_private(path, {"namespace": ns, "seq": seq})
+        return body
+
     def root(self, now: int | None = None):  # noqa: ANN201 - RootState | Refusal
         from axor_core.kernel import org as ko
 

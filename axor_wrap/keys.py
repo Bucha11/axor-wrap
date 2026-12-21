@@ -464,8 +464,13 @@ def _confirm(lines: list[str], yes: bool | Ask) -> bool:
     return input("sign? [y/N] ").strip().lower() in ("y", "yes")
 
 
-def _in_force(call: Any, swarm: str) -> tuple[dict | None, list]:  # noqa: ANN401
-    """The spec body in force on the plane (or None) and its commands."""
+def _in_force(call: Any, keys: dict, swarm: str) -> tuple[dict | None, list]:  # noqa: ANN401
+    """The spec body in force (or None) and its commands: what this operator
+    signed, by their own keys' word, not the plane's. A version the plane
+    shows that does not hold is no version: then all of a new one is shown."""
+    from axor_core.kernel import org as ko
+
+    from axor_wrap.agents.signed import _fo_verify
     from axor_wrap.worker import WorkerError
 
     try:
@@ -473,18 +478,34 @@ def _in_force(call: Any, swarm: str) -> tuple[dict | None, list]:  # noqa: ANN40
     except WorkerError as exc:
         if exc.status != 404:
             raise
-        return None, []
-    env = held.get("spec")
-    return (env["doc"]["body"] if env else None), list(held.get("commands") or [])
+        held = {}
+    now = int(time.time())
+    root = ko.root_state([keys["genesis"]], keys["pinned"], now, _fo_verify, {})
+
+    def mine(env: Any, kind: str) -> dict | None:  # noqa: ANN401
+        try:
+            body = env["doc"]["body"]
+            holds = ko.chain_valid(root, env["chain"], env["doc"], now, None, _fo_verify,
+                                   as_signed=True)
+        except (TypeError, KeyError, AttributeError, ValueError):
+            return None
+        return body if isinstance(holds, ko.Authority) and body.get("kind") == kind and \
+            body.get("swarm") == swarm and body.get("namespace") == namespace(keys, swarm) else None
+
+    shown = mine(held.get("spec"), "spec")
+    last = ((keys.get("last") or {}).get("spec") or {}).get(swarm)      # signed on this machine
+    if last is not None and (shown is None or shown["seq"] < last["seq"]):
+        shown = last
+    return shown, [c for c in held.get("commands") or [] if mine(c, "command")]
 
 
 def _post_spec(call: Any, keys: dict, swarm: str, new: dict, yes: bool | Ask) -> bool:  # noqa: ANN401
     """Show a spec version against the one in force, ask, sign, post."""
     from axor_core.kernel import swarm as sw
 
-    old, commands = _in_force(call, swarm)
+    old, commands = _in_force(call, keys, swarm)
     new = {**{k: v for k, v in new.items() if k in sw._SPEC_KEYS}, "swarm": swarm}
-    if not _confirm([f"swarm {swarm}:", *describe_spec(old, new, commands)], yes):
+    if not _confirm([f"swarm {swarm}:", *describe_spec(old, new, commands), _mark(new)], yes):
         return False
     # never behind what this machine signed: a plane that lost the swarm, or
     # two signatures in one second, would leave it waiting
@@ -493,8 +514,10 @@ def _post_spec(call: Any, keys: dict, swarm: str, new: dict, yes: bool | Ask) ->
     now = max(int(time.time()), last["issued_at"] + 1)
     if keys.get("ceiling"):            # a new swarm is under the org ceiling from its start
         call("POST", f"/v1/swarms/{swarm}/ceiling", keys["ceiling"])
-    call("POST", f"/v1/swarms/{swarm}/spec", sign_spec(keys, swarm, new, seq, now=now))
+    signed = sign_spec(keys, swarm, new, seq, now=now)
+    call("POST", f"/v1/swarms/{swarm}/spec", signed)
     last["issued_at"], last["seq"][swarm] = now, seq
+    last.setdefault("spec", {})[swarm] = signed["doc"]["body"]
     _save(keys)
     print(f"signed and posted: spec {swarm} version {seq}")
     return True
@@ -503,7 +526,7 @@ def _post_spec(call: Any, keys: dict, swarm: str, new: dict, yes: bool | Ask) ->
 def _post_command(call: Any, keys: dict, swarm: str, action: str, selector: Any,  # noqa: ANN401
                   params: Any, yes: bool | Ask) -> bool:  # noqa: ANN401
     """Show a command and how many agents it reaches, ask, sign, post."""
-    old, _ = _in_force(call, swarm)
+    old, _ = _in_force(call, keys, swarm)
     if old is None:
         raise SystemExit(f"swarm {swarm} has no spec in force: nothing to command")
     if not isinstance(selector, dict) or not isinstance(params or {}, dict):
@@ -575,7 +598,7 @@ def _post_launch(call: Any, keys: dict, swarm: str, r: dict,  # noqa: ANN401
     spec["peers"] = {f"program-{swarm}": {
         "level": "L2", "public_key": fo.public_of(federation_key(f"program-{swarm}")),
         "receive_lanes": sorted(spec.get("lanes") or {})}}
-    old, commands = _in_force(call, swarm)
+    old, commands = _in_force(call, keys, swarm)
     lines = [f"start: swarm {swarm} works on {task.get('repo')}: {task.get('feature') or ''}",
              *[line for ws, paths in work["workstreams"].items() for line in (
                  f"  workstream {ws}: {', '.join(paths)}"
@@ -588,7 +611,9 @@ def _post_launch(call: Any, keys: dict, swarm: str, r: dict,  # noqa: ANN401
              f"reviewed by another lane, merged into program/{swarm}; main only by your PR",
              f"  agents: {', '.join(runtimes)} (these CLIs, signed in on this machine), "
              f"{run['slots']} at once",
-             f"swarm {swarm}:", *describe_spec(old, {**spec, "swarm": swarm}, commands)]
+             f"swarm {swarm}:", *describe_spec(old, {**spec, "swarm": swarm}, commands),
+             _mark({"spec": spec, "run": {k: v for k, v in run.items() if k != "signed_at"},
+                    "program": body})]
     if not _confirm(lines, yes) or not _post_spec(call, keys, swarm, spec, True):
         return False
     run["seq"] = seq = max(_program_seq(call, swarm), _kept_seq(swarm)) + 1
@@ -627,6 +652,13 @@ class Shown(Unanswered):
     def __init__(self, lines: list[str]) -> None:
         super().__init__("shown")
         self.lines = lines
+
+
+def _mark(signed: Any) -> str:  # noqa: ANN401
+    """The whole of what is signed, in one line: two that read alike and are
+    not the same document never have the same yes."""
+    text = json.dumps(signed, sort_keys=True, default=str)
+    return f"fingerprint of the whole document: {hashlib.sha256(text.encode()).hexdigest()[:16]}"
 
 
 def digest(lines: list[str]) -> str:

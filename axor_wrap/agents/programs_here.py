@@ -71,6 +71,8 @@ class Programs:
             return None
         self.finished[entry["program"]] = self._done(entry, got)
         seq = (got.get("program") or {}).get("seq")
+        if got.get("stopped_at") is not None and seq == entry.get("seq"):
+            keep({**entry, "stopped": True})     # for good: only a new Start, signed, runs again
         return got.get("stopped_at") is None and seq == entry.get("seq")
 
     def _done(self, entry: dict, got: dict) -> bool:
@@ -110,6 +112,10 @@ class Programs:
 
     def _one(self, program: str, entry: dict) -> None:
         proc, was = self.running.get(program, (None, None))
+        if entry.get("stopped"):
+            if proc is not None:
+                self._end(program, "stopped from the console")
+            return
         if proc is not None and was != entry:
             self._end(program, "a new Start replaced it")
             self.started.pop(program, None)      # the new one starts now

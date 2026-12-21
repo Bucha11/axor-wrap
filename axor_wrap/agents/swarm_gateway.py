@@ -27,20 +27,13 @@ log = logging.getLogger(__name__)
 POLL_S = 2.0
 
 
-def _spec_body(documents: dict) -> dict:
-    spec = (documents.get("spec") or {}).get("doc", {}).get("body")
-    if not spec:
-        raise ValueError("the swarm has no spec in force")
-    return spec
-
-
-def make_gateway(swarm: str, documents: dict) -> Any:  # noqa: ANN401
+def make_gateway(swarm: str, body: dict) -> Any:  # noqa: ANN401
+    """``body``: the swarm's spec as OrgTrust.spec verified it: it says who the peers are."""
     from axor_core.federation.swarm_gateway import SwarmGateway
     from axor_core.kernel import swarm as sw
 
     from axor_wrap.agents.swarm_run import federation_key
 
-    body = _spec_body(documents)
     spec = sw.parse_signed_spec(body)
     if isinstance(spec, sw.Refusal):
         raise ValueError(f"the swarm's spec does not hold: {spec.reason}")
