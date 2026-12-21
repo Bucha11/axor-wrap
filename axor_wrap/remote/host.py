@@ -1566,9 +1566,12 @@ class Host:
         try:
             folder = Path(cwd).resolve()
             p = (folder / Path(path).expanduser()).resolve()
-            p.relative_to(folder)
         except (OSError, ValueError, RuntimeError):
             raise ValueError("only a file in this session's folder can be downloaded") from None
+        if not p.is_relative_to(folder) and not self._sent(session, p):
+            # outside it: only one the agent sent its person (SendUserFile)
+            raise ValueError("only a file in this session's folder, or one its agent sent "
+                             "you, can be downloaded")
         from axor_wrap.agents import rules
         if rules._secret_path(rules._slash(str(p))) or rules.DOTENV.search(p.name):
             raise ValueError("that file holds secrets: it stays on the laptop")
@@ -1592,6 +1595,23 @@ class Host:
             raise ValueError("no such piece of that file")
         return {"file": {"name": p.name, "type": kind, "size": len(data),
                          "data": base64.b64encode(data[offset:offset + IMAGE_PIECE]).decode()}}
+
+    @staticmethod
+    def _sent(session: dict[str, Any], p: Path) -> bool:
+        """Whether the session's agent sent its person the file ``p``."""
+        def same(x: str) -> str:
+            return os.path.normcase(os.path.normpath(x))
+
+        transcript = str(session.get("_transcript") or "")
+        if not transcript:
+            return False
+        for f in transcript_mod.sent_files(transcript):
+            try:
+                if same(str(Path(f).expanduser().resolve())) == same(str(p)):
+                    return True
+            except (OSError, ValueError, RuntimeError):
+                continue
+        return False
 
     def _history(self, sid: str, after: Any = None) -> list[dict[str, Any]]:  # noqa: ANN401
         """The chat after the phone's cursor (what it has cached), read from

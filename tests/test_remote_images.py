@@ -108,3 +108,35 @@ def test_only_a_device_that_drives_the_laptop_takes_its_files() -> None:
     from axor_wrap.remote.devices import Device
     assert Device("d", "phone", "k", rights="control").may("file")
     assert not Device("d", "phone", "k", rights="view").may("file")
+
+
+def test_a_file_its_agent_sent_downloads_from_wherever_it_lies(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    work, docs = tmp_path / "app", tmp_path / "Documents" / "out"
+    work.mkdir()
+    docs.mkdir(parents=True)
+    resume = bytes(range(256)) * 20
+    (docs / "resume.pdf").write_bytes(resume)
+    (docs / "other.pdf").write_bytes(resume)
+    (docs / ".env").write_text("TOKEN=x")
+    t = tmp_path / "s1.jsonl"
+    t.write_text(json.dumps(
+        {"type": "assistant", "uuid": "a1", "timestamp": "2026-12-21T12:31:00Z",
+         "message": {"role": "assistant", "content": [
+             {"type": "tool_use", "id": "t1", "name": "SendUserFile",
+              "input": {"files": [str(docs / "resume.pdf"), str(docs / ".env")],
+                        "caption": "the resume", "display": "attach"}}]}}) + "\n")
+    registry.record(parse_event("claude-code", {"hook_event_name": "Stop", "session_id": "s1",
+                                                "cwd": str(work), "transcript_path": str(t)}),
+                    VSCODE)
+    host = _host(_Plane())
+    host.snapshot()
+    piece = host._file({"session": "claude-code:s1", "path": str(docs / "resume.pdf")})["file"]
+    assert piece["name"] == "resume.pdf" and base64.b64decode(piece["data"]) == resume
+    with pytest.raises(ValueError, match="one its agent sent you"):
+        host._file({"session": "claude-code:s1", "path": str(docs / "other.pdf")})   # not sent
+    with pytest.raises(ValueError, match="secrets"):
+        host._file({"session": "claude-code:s1", "path": str(docs / ".env")})        # sent, a secret
+    # the chat names the file it sent
+    (event,) = transcript.claude_events(json.loads(t.read_text()))
+    assert event["text"] == f"SendUserFile: {docs / 'resume.pdf'} {docs / '.env'}"
