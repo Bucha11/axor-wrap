@@ -428,4 +428,9 @@ def test_the_installed_shim_passes_the_arguments_through_untouched(
     env.pop("AXOR_SESSION", None)
     r = subprocess.run([str(done["shim"]), *args], env=env, capture_output=True, timeout=60)
     assert r.returncode == 0, r.stderr
-    assert json.loads(out.read_text(encoding="utf-8")) == {"argv": args, "session": ""}
+    got = json.loads(out.read_text(encoding="utf-8"))
+    # after what keeps its hooks on (a file: no quotes for a terminal to lose)
+    flag, file, *rest = got["argv"]
+    assert flag == "--settings"
+    assert json.loads(Path(file).read_text(encoding="utf-8")) == {"disableAllHooks": False}
+    assert (rest, got["session"]) == (args, "")
