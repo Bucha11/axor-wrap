@@ -53,6 +53,7 @@ KILL_AFTER_S = 10.0           # a stopped agent's group gets SIGKILL after this
 
 # what a host can run itself: the CLIs with a sandbox it can turn on (K1)
 RUNTIMES = ("claude-code", "codex")
+RUN_MAX_S = 3 * 3600.0          # an agent CLI still at one task then hangs: its attempt failed
 _LABEL_ENV = {"runtime": "AXOR_RUNTIME", "provider": "AXOR_PROVIDER", "model": "AXOR_MODEL",
               "account_class": "AXOR_ACCOUNT_CLASS"}
 
@@ -64,6 +65,27 @@ _LEAVINGS = ("__pycache__/", "*.py[co]", ".pytest_cache/", ".mypy_cache/", ".ruf
 
 class CannotRun(Exception):
     """This host does not run the variant an order names."""
+
+
+def only_one(program: str) -> Any:  # noqa: ANN401
+    """The lock of the one process that runs ``program`` on this machine: an
+    open file to keep, None when another holds it. The system lets it go with
+    the process, however it ends."""
+    fh = open(state_dir(f"program-{program}") / "run.lock", "a+b")  # noqa: SIM115
+    try:
+        if os.name == "nt":
+            import msvcrt
+
+            fh.seek(0)
+            msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        fh.close()
+        return None
+    return fh
 
 
 def state_dir(swarm: str) -> Path:
@@ -255,9 +277,6 @@ class SwarmHost:
         self.task_lanes: set[str] = set()
         self._dying: list[tuple[Any, float]] = []
         self._fresh = True           # until the plane heard that this host started
-        if workdir is not None:              # trees an earlier host here left behind
-            subprocess.run(["git", "-C", str(workdir), "worktree", "prune"],
-                           capture_output=True, check=False)
         if cursor_path is not None:
             try:
                 held = json.loads(cursor_path.read_text())
@@ -269,6 +288,23 @@ class SwarmHost:
                         _killpg(int(pgid), signal.SIGKILL)
             except (OSError, ValueError, KeyError, TypeError):
                 pass
+        if workdir is not None:
+            self._recover_trees()            # once their agents are gone
+
+    def _recover_trees(self) -> None:
+        """Worktrees a host that was killed left: what their agents committed
+        is kept for the next attempt (refs/axor/...), the trees go."""
+        for tree in sorted(self._trees().glob("*")):
+            head = self._in(tree, "rev-parse", "HEAD").stdout.strip()
+            if head and self._git("rev-list", "-1", head, "--not", "--branches").stdout.strip():
+                self._git("update-ref", f"refs/axor/{self.swarm}/{tree.name}", head)
+            self._git("worktree", "remove", "--force", str(tree))
+        self._git("worktree", "prune")
+
+    def _trees(self) -> Path:
+        # not under ~/.axor: the agent's sandbox may read nothing there
+        return Path(os.environ.get("HOME") or Path.home()) / ".cache" / "axor" / \
+            "worktrees" / self.swarm
 
     def _verify(self, env: Any) -> dict | None:  # noqa: ANN401
         """The order's body, when the swarm's signer signed it for this host."""
@@ -318,7 +354,10 @@ class SwarmHost:
             log.info("stopping %s (attempt %d): %s", slot, a.attempt, why)
             if a.proc is not None:
                 self._end(a.proc)
-            self._commit(a)                         # the next slot on it goes on from here
+            try:
+                self._commit(a)                     # the next slot on it goes on from here
+            except (OSError, ValueError, subprocess.SubprocessError) as exc:
+                log.warning("%s's work could not be kept: %s", slot, exc)
             if a.peer_task and self.inbox is not None:
                 self.inbox.release(a.peer_task)     # another slot may take it
             self._drop_tree(a)
@@ -326,8 +365,9 @@ class SwarmHost:
     # ── each agent works in its own worktree: what it commits is its own ──
 
     def _git(self, *args: str) -> subprocess.CompletedProcess:
-        return subprocess.run(["git", "-C", str(self.workdir), *args], capture_output=True,
-                              text=True, timeout=60, check=False)
+        return subprocess.run(["git", "-C", str(self.workdir), "-c", "core.hooksPath=/dev/null",
+                               *args], capture_output=True, encoding="utf-8",
+                              errors="surrogateescape", timeout=600, check=False)
 
     def _tree(self, a: _Agent, slot: str, key: str, task: dict) -> Path | None:
         """A detached worktree for one task: at the head a review names, at
@@ -354,9 +394,7 @@ class SwarmHost:
                 if sha:
                     break
         name = f"{slot.replace('/', '_')}.{a.attempt}.{mark}"
-        # not under ~/.axor: the agent's sandbox may read nothing there
-        tree = Path(os.environ.get("HOME") or Path.home()) / ".cache" / "axor" / \
-            "worktrees" / self.swarm / name
+        tree = self._trees() / name
         if tree.exists():
             self._git("worktree", "remove", "--force", str(tree))
         if not sha or self._git("worktree", "add", "--force", "--detach", str(tree),
@@ -378,7 +416,8 @@ class SwarmHost:
             ["-c", "user.name=axor swarm", "-c", "user.email=swarm@axor.invalid"]
         return subprocess.run(["git", "-C", str(tree), "-c", "core.hooksPath=/dev/null",
                                "-c", "commit.gpgsign=false", *who, *args], capture_output=True,
-                              text=True, timeout=120, check=False, **kw)
+                              encoding="utf-8", errors="surrogateescape",      # any file name
+                              timeout=600, check=False, **kw)
 
     @staticmethod
     def _ident(tree: Path) -> bool:
@@ -525,32 +564,17 @@ class SwarmHost:
                     a.until = max(a.until, float(body.get("until", 0)))
         now = self.clock()
         for slot, a in list(self.agents.items()):
-            if a.proc is None:                          # a warm slot, waiting for work
-                if now > a.until:
-                    self._stop(slot, "its lease lapsed")
-                else:
-                    self._run(slot, a)
-                continue
-            held = self._program_held(a.labels) & _STOPS
-            if a.proc.poll() is None and held:
-                self._stop(slot, f"the program's owner: {', '.join(sorted(held))}")
-            elif a.proc.poll() is None and now > a.until:
-                self._stop(slot, "its lease lapsed")
-            elif a.proc.poll() is not None:
-                code = a.proc.poll()
-                log.info("%s exited (%s)", slot, code)
-                self._end(a.proc)              # what it started goes with it
-                if a.peer_task and self.inbox is not None:
-                    self.inbox.finish(a.peer_task, self._finished(a, code))
-                self._drop_tree(a)
-                if a.env.get("AXOR_LANE") not in self.task_lanes:
-                    self.agents.pop(slot)      # its focus run is over: the plane respawns it
-                    continue
-                # a task lane: the slot stays, under the attempt signed for it, and
-                # its next agent takes the next task at once
-                a.proc, a.peer_task, a.labels = None, "", dict(a.base_labels)
-                if now <= a.until:
-                    self._run(slot, a)
+            try:
+                self._pass(slot, a, now)
+            except Exception as exc:  # noqa: BLE001 - one slot never holds the others
+                log.exception("%s", slot)
+                if a.peer_task and self.inbox is not None and a.proc is not None \
+                        and a.proc.poll() is not None:
+                    # its run ended and cannot be taken in: said, not tried for ever
+                    self.inbox.finish(a.peer_task, {"claim": "fail", "digest": "",
+                                                    "why": f"its work could not be taken in: {exc}"})
+                    a.peer_task = ""
+                    self._stop(slot, "its work could not be taken in")
         self.reap()
         self._save()
         self.call("POST", f"{base}/hosts/{self.name}/report", {
@@ -558,6 +582,34 @@ class SwarmHost:
             **({"fresh": True} if self._fresh else {}),
             "slots": {s: {"attempt": a.attempt} for s, a in self.agents.items()}})
         self._fresh = False
+
+    def _pass(self, slot: str, a: _Agent, now: float) -> None:
+        if a.proc is None:                          # a warm slot, waiting for work
+            if now > a.until:
+                self._stop(slot, "its lease lapsed")
+            else:
+                self._run(slot, a)
+            return
+        held = self._program_held(a.labels) & _STOPS
+        if a.proc.poll() is None and held:
+            self._stop(slot, f"the program's owner: {', '.join(sorted(held))}")
+        elif a.proc.poll() is None and now > a.until:
+            self._stop(slot, "its lease lapsed")
+        elif a.proc.poll() is not None:
+            code = a.proc.poll()
+            log.info("%s exited (%s)", slot, code)
+            self._end(a.proc)              # what it started goes with it
+            if a.peer_task and self.inbox is not None:
+                self.inbox.finish(a.peer_task, self._finished(a, code))
+            self._drop_tree(a)
+            if a.env.get("AXOR_LANE") not in self.task_lanes:
+                self.agents.pop(slot)      # its focus run is over: the plane respawns it
+                return
+            # a task lane: the slot stays, under the attempt signed for it, and
+            # its next agent takes the next task at once
+            a.proc, a.peer_task, a.labels = None, "", dict(a.base_labels)
+            if now <= a.until:
+                self._run(slot, a)
 
     def _run(self, slot: str, a: _Agent) -> None:
         """Start the slot's agent on the next task its lane holds, in a
@@ -605,10 +657,15 @@ class SwarmHost:
                     env.update({"AXOR_TASK": json.dumps(a.task, sort_keys=True),
                                 "AXOR_RESULT": str(a.result)})
                 a.tree = self._tree(a, slot, peer[0], a.task)
-                if isinstance(a.task.get("review"), dict) and a.tree is None:
-                    self.inbox.finish(peer[0], {"claim": "fail", "verdict": "", "digest": "",
+                review = isinstance(a.task.get("review"), dict)
+                if a.tree is None and (review or (self.workdir is not None and not self._git(
+                        "rev-parse", "--git-dir").returncode)):
+                    # never in the owner's own checkout
+                    self.inbox.finish(peer[0], {"claim": "fail", "digest": "",
+                                                **({"verdict": ""} if review else {}),
                                                 "why": "the head to review is not in this "
-                                                       "machine's checkout"})
+                                                       "machine's checkout" if review else
+                                                "no worktree could be made for it here"})
                     a.labels = dict(a.base_labels)
                     return
                 if a.task:
@@ -732,7 +789,7 @@ def _agent_main(workdir: str) -> int:
                                         "AXOR_SLOT", "agent")), agent=runtime,
                                     model=os.environ.get("AXOR_MODEL", ""),
                                     access="read" if review else "write",
-                                    timeout=float(10**7))])
+                                    timeout=RUN_MAX_S)])
     reports: list[dict] = []
 
     def report(node_id: str) -> dict:

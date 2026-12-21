@@ -567,6 +567,10 @@ def _program_run(args: argparse.Namespace, k: dict) -> int:
         return 2
     start = (swarm_run.shell_agent(args.agent, args.checkout) if args.agent
              else swarm_run.variant_agent(runtimes, args.checkout))
+    held = swarm_run.only_one(args.program)      # kept open as long as this runs
+    if held is None:
+        print(f"error: program {args.program} runs here already", file=sys.stderr)
+        return 2
     try:
         solo = Solo(k, args.program, args.swarm, call=http_client(url, key),
                     checkout=args.checkout, check=shlex.split(args.check), start=start,

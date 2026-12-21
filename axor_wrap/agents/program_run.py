@@ -142,7 +142,7 @@ class ProgramService:
                 leg.member, "agent", leg.workstream,
                 f"attempt {leg.attempt}: {str(got.get('claim', '?'))[:40]} at "
                 f"{str(got.get('digest', ''))[:80]}", labels=["status"])
-        except BoardError as exc:
+        except (BoardError, OSError, ValueError) as exc:
             log.warning("board: %s", exc)
 
     def join(self, request: Any) -> tuple[int, dict]:  # noqa: ANN401
@@ -238,10 +238,14 @@ class ProgramService:
                     else:
                         done.append((leg, got[0], ()))
             # after the results: work finished while this gateway was down counts
+            old = {ws: (leg.member, leg.task) for ws, leg in self.pgw.legs.items()
+                   if leg.status == LIVE and now >= leg.lease_until}
             for leg in self.pgw.expire(now=now, submit=self._submit):
                 if leg.status == LIVE:
                     log.info("%s moved to %s (attempt %d)", leg.workstream, leg.member,
                              leg.attempt)
+            for member, task in old.values():
+                self._cancel(member, task)   # its result would count for nothing
             back = self._reviews(done)
             for leg, why in back:            # kept: a crash before it goes back retries
                 self.refused[leg.workstream] = why
@@ -263,6 +267,13 @@ class ProgramService:
         for leg, why in back:
             self._back(leg, why)
         self.save()
+
+    def _cancel(self, member: str, task: Any) -> None:  # noqa: ANN401
+        """The member stops on a task that was taken from it; best effort."""
+        try:
+            self._client(self.pgw.members[member].swarm).cancel(task)
+        except Exception as exc:  # noqa: BLE001 - away, or never got it
+            log.warning("%s was not told its task is off: %s", member, exc)
 
     # ── PG6: a head is reviewed by another member (another family first) ────
 
@@ -353,6 +364,8 @@ class ProgramService:
                 got = self._client(self.pgw.members[pend["reviewer"]].swarm).result(pend["task"])
             except (PeerRefused, OSError, ValueError) as exc:
                 log.warning("review of %s: %s", ws, exc)
+                if "no such task" in str(exc):       # the reviewer lost it: asked anew
+                    pend.update(reviewer=None, task=None)
                 continue
             if got is None:
                 continue
@@ -527,7 +540,7 @@ class ProgramService:
                 head = self.gate.head() if self.gate is not None else ""
             except Exception:  # noqa: BLE001 - no integration branch yet
                 head = ""
-        return {"integration_head": head, "legs": legs, "members": members,
+        return {"seq": self.pgw.program.seq, "integration_head": head, "legs": legs, "members": members,
                 "reached": dict(self.reached),
                 "gates": {g: dict(f) for facts in self.facts.values() for g, f in facts.items()},
                 "reviews": [{"author": r["author"], "reviewer": r["reviewer"]}
