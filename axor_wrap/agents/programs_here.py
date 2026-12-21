@@ -40,9 +40,21 @@ def keep(entry: dict) -> None:
     write_private(path(), [*[e for e in entries() if e["program"] != entry["program"]], entry])
 
 
+_CLI = [sys.executable, "-c", "from axor_wrap.cli import main; raise SystemExit(main())"]
+
+
+def finish(entry: dict, head: str) -> None:
+    """The checks at ``head`` and the PR, in a process of its own: they take longer
+    than a phone waits for its answer."""
+    argv = [*_CLI, "program", "finish", entry["program"], "--checkout", entry["checkout"],
+            "--check", entry["check"], "--yes", "--head", head, "--report"]
+    with open(Path.home() / ".axor" / f"program-{entry['program']}.log", "a", encoding="utf-8") as out:
+        subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT,
+                         cwd=entry["checkout"], start_new_session=True)
+
+
 def command(entry: dict) -> list[str]:
-    argv = [sys.executable, "-c", "from axor_wrap.cli import main; raise SystemExit(main())",
-            "program", "run", entry["program"], "--swarm", entry["swarm"],
+    argv = [*_CLI, "program", "run", entry["program"], "--swarm", entry["swarm"],
             "--checkout", entry["checkout"], "--check", entry["check"],
             "--slots", str(entry.get("slots", 4))]
     if entry.get("agent"):

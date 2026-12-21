@@ -157,11 +157,62 @@ def _check_env(sandbox: bool, tree: Path | None = None) -> dict[str, str]:
     if sandbox:                                  # the sandbox's own scratch
         env["TMPDIR"] = "/tmp" if shutil.which("bwrap") else tempfile.gettempdir()
     if tree is not None:
-        # the project installed editable names the owner's checkout: the tree comes first
-        own = [str(tree / "src")] if (tree / "src").is_dir() else []
+        # a project installed editable names the owner's checkout: the tree's comes first
         env["PYTHONPATH"] = os.pathsep.join(
-            [*own, str(tree), *([env["PYTHONPATH"]] if env.get("PYTHONPATH") else [])])
+            [*_packages(tree), *([env["PYTHONPATH"]] if env.get("PYTHONPATH") else [])])
     return env
+
+
+def _packages(tree: Path) -> list[str]:
+    """Where the Python projects of ``tree`` keep their packages: its own
+    ``src`` and root, and those of the projects in it (a monorepo's)."""
+    roots = [tree]
+    for folder, inner, names in os.walk(tree):
+        deep = len(Path(folder).relative_to(tree).parts)
+        inner[:] = [] if deep >= 3 else sorted(
+            d for d in inner if not d.startswith(".") and d != "node_modules")
+        if deep and {"pyproject.toml", "setup.py", "setup.cfg"} & set(names):
+            roots.append(Path(folder))
+    return [str(p) for r in roots[:50] for p in ((r / "src", r) if (r / "src").is_dir() else (r,))]
+
+
+# every pytest process of a check says that it started and what came of each
+# test, in files of its own: one cut short started and reported nothing
+_REPORTER = """
+import os
+import pytest
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+
+@pytest.hookimpl(tryfirst=True)
+def pytest_configure(config):
+    if hasattr(config, "workerinput"):
+        return
+    name = os.path.join(HERE, f"{os.getpid()}-{id(config)}")
+    open(name + ".started", "w").close()
+    if not getattr(config.option, "xmlpath", None):
+        config.option.xmlpath = name + ".xml"
+    config._axor_done = name + ".done"
+
+@pytest.hookimpl(trylast=True)
+def pytest_unconfigure(config):
+    if hasattr(config, "_axor_done"):
+        open(config._axor_done, "w").close()
+"""
+_PLUGIN = "axor_gate_report"
+
+
+def _reports(io: Path) -> tuple[dict, int]:
+    """What every pytest process of a check reported, and how many ended before they did."""
+    try:
+        from axor_eval.world import predicates as wp
+    except ImportError:
+        return {}, 0
+    cases: dict = {}
+    for path in sorted(io.glob("*.xml")):
+        for key, got in (wp._report(path) or {}).items():
+            cases.setdefault(key, []).extend(got)
+    return cases, len(list(io.glob("*.started"))) - len(list(io.glob("*.done")))
 
 
 def _eval_sandbox() -> list[str] | None:
@@ -180,24 +231,29 @@ def command_check(command: list[str], *, sandbox: bool = True) -> Check:
     """A gate is the program's own command, run in the merged tree (its tests):
     a member's code, so in a sandbox unless the program says otherwise."""
     def check(tree: Path, gate: str, report: Path | None = None) -> tuple[bool, str]:
-        """``report``: where pytest, if the command runs it, writes its own report."""
+        """``report``: a folder where pytest, if the command runs it, says what ran."""
         from axor_wrap.agents.try_out import _LIMITED, _ends
 
         limited = [*_LIMITED, *command]
-        argv = sandboxed(limited, tree, *([report.parent] if report else [])) if sandbox else limited
+        argv = sandboxed(limited, tree, *([report] if report else [])) if sandbox else limited
         if argv is None:
             return False, (f"{gate}: no sandbox here (bwrap or sandbox-exec) to run a "
                            "member's code in; the program's ceiling asks for one")
         env = _check_env(sandbox, tree)
         if report is not None:
-            env["PYTEST_ADDOPTS"] = f"--junitxml={shlex.quote(str(report))}"
+            (report / f"{_PLUGIN}.py").write_text(_REPORTER, encoding="utf-8")
+            env["PYTEST_ADDOPTS"] = f"-p {_PLUGIN}"
+            env["PYTHONPATH"] += os.pathsep + str(report)
         try:
             with tempfile.TemporaryFile() as out:
                 done = subprocess.run(argv, cwd=tree, stdin=subprocess.DEVNULL, stdout=out,
                                       stderr=subprocess.STDOUT, timeout=3600, env=env, check=False)
-                tail = _ends(out).strip().splitlines()[-3:]
+                said = _ends(out).strip()
+                tail = said.splitlines()[-3:]
         except (OSError, subprocess.SubprocessError) as exc:
             return False, f"{gate}: the check did not run ({exc})"
+        if report is not None and done.returncode and f'"{_PLUGIN}"' in said:
+            return check(tree, gate)             # a Python of its own that takes no plugin
         return done.returncode == 0, f"{gate}: exit {done.returncode}: " + " | ".join(tail)
     check.reports = True                         # it takes ``report``
     return check
@@ -232,7 +288,8 @@ class ProgramGateRunner:
         self.holder, self.admitted = holder, admitted
         # gates whose work is in: their owner's own checks hold on every later head too
         self.reached: Callable[[], Iterable[str]] = tuple
-        self._seen: dict[str, dict | None] = {}  # commit -> pytest's report of the check there
+        # commit -> what pytest reported of the check there, how many runs of it were cut short
+        self._seen: dict[str, tuple[dict, int]] = {}
         self.branch = program.integration_branch
 
     def head(self) -> str:
@@ -293,45 +350,41 @@ class ProgramGateRunner:
 
     def _own(self, gate_id: str, head: str) -> tuple[bool, str]:
         """The program's check on ``head``, in a checkout no other check wrote
-        to; pytest's own report of it is kept (None: it wrote none)."""
+        to; pytest's own report of it is kept."""
         with _checkout(self.repo, head) as tree:
             if not getattr(self.check, "reports", False):
                 return self.check(tree, gate_id)
             io = Path(tempfile.mkdtemp(prefix="program-report-"))
             try:
-                got = self.check(tree, gate_id, io / "report.xml")
-                try:
-                    from axor_eval.world import predicates as wp
-
-                    self._seen[head] = wp._report(io / "report.xml")
-                except (ImportError, OSError):
-                    self._seen[head] = None
+                got = self.check(tree, gate_id, io)
+                self._seen[head] = _reports(io)
                 return got
             finally:
                 shutil.rmtree(io, ignore_errors=True)
 
-    def _ran(self, gate_id: str, base: str, head: str, became: dict[str, str]) -> str:
+    def _ran(self, gate_id: str, base: str, head: str, extra: dict) -> str:
         """Every test seen to pass at ``base`` is seen to pass at ``head``, by
         the runner's own report, not its exit code alone; else why not."""
         if base not in self._seen:
             self._own(gate_id, base)
-        was, now = self._seen.get(base), self._seen.get(head)
-        if not was:
-            return ""                            # no pytest there: its exit code is all there is
-        if now is None:
+        (was, cut), (now, cut_now) = self._seen.get(base, ({}, 0)), self._seen.get(head, ({}, 0))
+        if cut_now > cut:
             return "the suite ended before its report: it showed nothing"
 
-        def passed(cases: dict, key: tuple) -> bool:
-            return bool(cases.get(key)) and all(o == "passed" for o, _ in cases[key])
+        def passed(cases: dict) -> dict[str, int]:
+            out: dict[str, int] = {}             # a test's name -> in how many classes it passed
+            for (_c, n), got in cases.items():
+                out[n] = out.get(n, 0) + all(o == "passed" for o, _ in got)
+            return out
 
-        names = {n for c, n in now if passed(now, (c, n))}
-        gone = [f"{c}::{n}" for c, n in was if passed(was, (c, n)) and not passed(now, (c, n))
-                and not (n in became and (not became[n] or became[n] in names))]
+        before, after, became = passed(was), passed(now), extra.get("became") or {}
+        gone = [n for n in extra.get("names") or () if after.get(n, 0) < before.get(n, 0)
+                and not (n in became and (not became[n] or after.get(became[n], 0)))]
         return f"tests that passed before did not run and pass: {', '.join(gone[:5])}" if gone else ""
 
-    def _gate(self, gate_id: str, base: str, head: str) -> tuple[bool, str]:
+    def _gate(self, gate_id: str, base: str, head: str, *, lost: bool = True) -> tuple[bool, str]:
         """The gate's predicates at ``head``, merged onto ``base``: all hold,
-        and what was seen."""
+        and what was seen. ``lost``: no test was lost since ``base`` either."""
         saw = []
         for p in self.program.route.gate(gate_id).world:
             if p.kind == "tests_pass" and p.args.get("check"):
@@ -342,7 +395,7 @@ class ProgramGateRunner:
                 continue
             own = p.kind == "tests_pass" and not p.args.get("command")
             holds, why = self._own(gate_id, head) if own else (True, "")
-            if holds:
+            if holds and (lost or not own):
                 got, seen = self._world(p, base, head, own, gate_id)
                 holds, why = got, f"{why}; {seen}" if why else f"{gate_id}: {seen}"
             saw.append(why)
@@ -362,7 +415,7 @@ class ProgramGateRunner:
             lost = weak.extra["lost"]
             if lost:
                 return False, "tests lost: " + "; ".join(lost[:5])
-            hidden = self._ran(gate_id, base, head, weak.extra.get("became") or {})
+            hidden = self._ran(gate_id, base, head, weak.extra)
             if hidden:
                 return False, hidden
             return True, ("no test lost" if weak.holds
@@ -448,7 +501,8 @@ class ProgramGateRunner:
                 for p in self.program.route.gate(gate).world:
                     if p.kind == "tests_pass" and p.args.get("check"):
                         holds, why = self._held_out(p, gate, new)
-                        if not holds:
+                        # one its owner changed since may fail on what is in already
+                        if not holds and self._held_out(p, gate, head)[0]:
                             out.reasons.append(f"it breaks what {gate} did: {why}")
             if out.reasons:
                 return out

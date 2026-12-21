@@ -306,7 +306,7 @@ class SwarmHost:
     def _trees(self) -> Path:
         # not under ~/.axor: the agent's sandbox may read nothing there
         return Path(os.environ.get("HOME") or Path.home()) / ".cache" / "axor" / \
-            "worktrees" / self.swarm
+            "worktrees" / self.swarm / self.name       # another host's are its own
 
     def _verify(self, env: Any) -> dict | None:  # noqa: ANN401
         """The order's body, when the swarm's signer signed it for this host."""
@@ -472,8 +472,9 @@ class SwarmHost:
             try:
                 said = json.loads(a.result.read_text(encoding="utf-8"))
             except (OSError, ValueError):
-                pass
-            a.result.unlink(missing_ok=True)
+                # its words are lost: a review that says nothing approves nothing
+                said = {"verdict": "", "why": "what its run said could not be read"} \
+                    if isinstance(a.task.get("review"), dict) else None
         said = {k: v for k, v in said.items() if k != "asks"} if isinstance(said, dict) else {}
         return {**said,
                 **checkout_result(a.tree or self.workdir or Path.cwd(), code)}
@@ -567,7 +568,12 @@ class SwarmHost:
                 if a is not None and a.attempt == attempt:
                     a.until = max(a.until, float(body.get("until", 0)))
         now = self.clock()
+        off = self.inbox.cancelled() if self.inbox is not None and any(
+            a.peer_task for a in self.agents.values()) else set()
         for slot, a in list(self.agents.items()):
+            if a.peer_task in off:
+                self._stop(slot, "its task was given to another")
+                continue
             try:
                 self._pass(slot, a, now)
             except Exception as exc:  # noqa: BLE001 - one slot never holds the others
@@ -605,6 +611,8 @@ class SwarmHost:
             self._end(a.proc)              # what it started goes with it
             if a.peer_task and self.inbox is not None:
                 self.inbox.finish(a.peer_task, self._finished(a, code))
+                if a.result is not None:       # read again until it is kept
+                    a.result.unlink(missing_ok=True)
             self._drop_tree(a)
             if a.env.get("AXOR_LANE") not in self.task_lanes:
                 self.agents.pop(slot)      # its focus run is over: the plane respawns it
@@ -666,7 +674,7 @@ class SwarmHost:
                         "rev-parse", "--git-dir").returncode)):
                     # never in the owner's own checkout
                     self.inbox.finish(peer[0], {"claim": "fail", "digest": "",
-                                                **({"verdict": ""} if review else {}),
+                                                **({"verdict": ""} if review else {"unavailable": True}),
                                                 "why": "the head to review is not in this "
                                                        "machine's checkout" if review else
                                                 "no worktree could be made for it here"})

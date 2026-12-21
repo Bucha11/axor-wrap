@@ -80,10 +80,12 @@ SECRET_ENV = re.compile(
     rf"|{PROC_ENVIRON.pattern}"
     # ...or printed by ps (`ps eww`, `ps auxe`, `ps -E`): every same-user
     # process's, a sibling node's token among them (plan G6)
-    # as the command itself (not `docker compose ps redis`), its options' values
-    # (`ps -u postgres`) left out
-    r"|(?:^|[;&|(`'\"])\s*(?:(?:sudo|command|env|exec|nohup|time|watch|xargs|timeout\s+\S+)\s+(?:-\S+\s+)*)*"
-    r"(?:/\S*/)?ps\s+(?:-\S*[uUCpPoOtgGsqk]\s+\S+\s+|-(?!\S*[uUCpPoOtgGsqk]\s)\S+\s+"
+    # not a container tool's own (`docker compose ps redis`), and an option's
+    # value (`ps -u postgres`) is no option
+    r"|(?:^|(?<!compose)(?<!docker)(?<!podman)(?<!container)[\s;&|(`'\"/])ps\s+"
+    r"(?:-(?!-)\S*[uUCpPoOtgGsqk]\s+\S+\s+|-(?!-)(?!\S*[uUCpPoOtgGsqk]\s)\S+\s+"
+    r"|--(?:user|User|group|Group|pid|ppid|quick-pid|tty|sid|format|sort|cols|columns|rows|lines|width)\s+\S+\s+"
+    r"|--(?!(?:user|User|group|Group|pid|ppid|quick-pid|tty|sid|format|sort|cols|columns|rows|lines|width)\s)\S+\s+"
     rf"|{_PS_BSD}+\s+)*(?:{_PS_BSD}*e{_PS_BSD}*|-E)(?=\s|$|[;&|)`'\"])"
     # the hook channel itself, from a tool: a hook run by hand, or the
     # sidecar's socket dialled, speaks with the run's token (plan G6)

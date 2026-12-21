@@ -64,3 +64,31 @@ def test_pg11_a_failing_gate_or_no_approval_ends_nothing(program_repo):
         pf.finish(keys, program, repo, command_check([sys.executable, "check.py"]),
                   approve=lambda *_: True, run=run)
     assert run.calls == []
+
+
+def test_from_a_phone_what_is_shown_is_what_goes_to_main(program_repo, monkeypatch):
+    """The laptop shows the head and what it changes; the yes starts the checks
+    at that head, in a process of its own."""
+    from types import SimpleNamespace
+
+    from axor_wrap.agents import program_run, programs_here
+
+    keys, program, repo, head = program_repo
+    monkeypatch.setattr(program_run, "gateway_for", lambda *_a, **_k: SimpleNamespace(program=program))
+    started = []
+    monkeypatch.setattr(programs_here, "finish", lambda entry, sha: started.append((entry["check"], sha)))
+    request = {"id": "r1", "kind": "finish"}
+
+    def call(method, path, body):
+        return {"requests": [request]} if method == "GET" else None
+
+    with pytest.raises(SystemExit, match="does not run on this computer"):
+        kk.sign_request(call, keys, "auth", "r1", True)
+    programs_here.keep({"program": "auth", "swarm": "auth", "checkout": str(repo), "check": "true", "seq": 1})
+    said = kk.show_request(call, keys, "auth", "r1")
+    assert any(head in line for line in said) and any("server/b.py" in line for line in said)
+    assert started == [] and said == kk.show_request(call, keys, "auth", "r1")
+    assert kk.sign_request(call, keys, "auth", "r1", lambda lines: lines == said)
+    assert started == [("true", head)]
+    _commit(repo, "program/auth", {"server/c.py": "y"}, start="program/auth")
+    assert kk.show_request(call, keys, "auth", "r1") != said

@@ -113,10 +113,14 @@ class Inbox:
             return [(k, dict(v)) for k, v in items.items() if v["status"] == "done"]
 
     def drop(self, key: str) -> None:
-        """Its peer cancelled it: no agent takes it now."""
+        """Its peer cancelled it: no agent takes it now, the one on it stops."""
         with self._held() as items:
-            if key in items and items[key]["status"] == "pending":
+            if key in items and items[key]["status"] in ("pending", "taken"):
                 items[key]["status"] = "cancelled"
+
+    def cancelled(self) -> set[str]:
+        with self._held() as items:
+            return {k for k, v in items.items() if v["status"] == "cancelled"}
 
     def drop_waiting(self) -> None:
         """The work asked for is another now: what no agent took goes."""

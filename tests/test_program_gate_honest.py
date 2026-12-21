@@ -142,3 +142,35 @@ def test_a_reviewer_is_told_of_other_tests_and_of_what_runs_them(make):
     ("End with VERDICT: approve or VERDICT: changes", ""), ("", "")])
 def test_a_verdict_is_read_through_its_markdown(said, want):
     assert verdict_of(said) == want
+
+
+MONO = {"packages/a/src/pa/__init__.py": "V = 1\n", "packages/a/pyproject.toml": "[project]\nname = 'pa'\n",
+        "packages/a/tests/test_a.py": "import pa\ndef test_a():\n    assert pa.V == 1\n", "web/a.ts": ""}
+# as `make test` in a repository of several packages: a pytest for each
+LOOP = ["sh", "-c", f"for p in packages/*; do {sys.executable} -m pytest -q -p no:cacheprovider $p || exit 1; done"]
+
+
+def test_a_check_of_several_pytest_runs_is_read_whole(make):
+    repo, runner = make(MONO, check=LOOP, own=["packages/**"])
+    b = {"packages/b/src/pb/__init__.py": "W = 1\n", "packages/b/pyproject.toml": "[project]\nname = 'pb'\n",
+         "packages/b/tests/test_b.py": "import pb\ndef test_b():\n    assert pb.W == 1\n"}
+    out = _go(runner, _commit(repo, "x", b))
+    assert out.merged, out.reasons
+    out = _go(runner, _commit(repo, "y", {"packages/a/src/pa/__init__.py": "V = 999\n",
+                                          "packages/a/tests/test_0.py": "import os\nos._exit(0)\n"}, start="program/auth"))
+    assert not out.merged and "showed nothing" in out.reasons[0]
+
+
+def test_a_test_renamed_then_edited_still_goes_to_main(make):
+    repo, runner = make()
+    assert _go(runner, _commit(repo, "x", {"server/tests/test_a.py": TEST.replace("test_f", "test_g")})).merged
+    edited = TEST.replace("test_f", "test_g").replace("== 1", "== 1 and f() < 2")
+    assert _go(runner, _commit(repo, "y", {"server/tests/test_a.py": edited}, start="program/auth")).merged
+    assert pf.final_check(runner.program, repo, runner.check)[1] == []
+
+
+def test_a_check_its_owner_changed_holds_nobody_else_up(make):
+    repo, runner = make(held_out="assert 0")          # fails on what is merged already
+    runner.reached = lambda: ["api"]
+    out = _go(runner, _commit(repo, "x", {"web/b.ts": "1"}), "ui")
+    assert out.merged, out.reasons

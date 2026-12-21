@@ -247,6 +247,8 @@ def _build_parser() -> argparse.ArgumentParser:
     pr_fin.add_argument("--remote", default="origin")
     pr_fin.add_argument("--base", default="main")
     pr_fin.add_argument("--yes", action="store_true", help="approve without asking")
+    pr_fin.add_argument("--head", default="", help="approve only this commit")
+    pr_fin.add_argument("--report", action="store_true", help="say on the program's page how it goes")
     pr_gw = pr_sub.add_parser("gateway", help="the program's gateway: members join, legs go "
                                               "to them, the program gate trains their heads")
     pr_gw.add_argument("program")
@@ -530,15 +532,29 @@ def _cmd_program(args: argparse.Namespace) -> int:
 
         def approve(head: str, stat: str) -> bool:
             print(f"program {args.program}: every gate passed at {head}\n{stat}")
+            if args.head and head != args.head:
+                raise SystemExit(f"the work moved on since you looked ({args.head[:12]}): look again")
             if args.yes:
                 return True
             return input("approve this diff and open the PR? [y/N] ").strip().lower() == "y"
 
-        print(program_finish.finish(k, program, args.checkout,
-                                    command_check(shlex.split(args.check),
-                                                  sandbox=program.ceiling.sandbox),
-                                    approve=approve,
-                                    remote=args.remote, base=args.base))
+        def say(state: str, **more: str) -> None:
+            if args.report:
+                keys._plane()("POST", f"/v1/programs/{args.program}/finish",
+                              {"seq": program.seq, "state": state, "head": args.head, **more})
+
+        say("checking")
+        try:
+            url = program_finish.finish(k, program, args.checkout,
+                                        command_check(shlex.split(args.check),
+                                                      sandbox=program.ceiling.sandbox),
+                                        approve=approve,
+                                        remote=args.remote, base=args.base)
+        except (SystemExit, Exception) as exc:
+            say("refused", why=str(exc) or type(exc).__name__)
+            raise
+        say("opened", url=url)
+        print(url)
         return 0
 
     host, _, port = args.listen.rpartition(":")

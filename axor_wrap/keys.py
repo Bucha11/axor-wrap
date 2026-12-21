@@ -624,6 +624,43 @@ def _post_launch(call: Any, keys: dict, swarm: str, r: dict,  # noqa: ANN401
     return True
 
 
+def _post_finish(keys: dict, program: str, yes: bool | Ask) -> bool:
+    """The program's work goes to main: shown here, then a process of its own
+    runs every check again at exactly the head shown and opens the PR; the
+    program's page says how it went."""
+    import subprocess
+
+    from axor_wrap.agents import program_run as pr
+    from axor_wrap.agents import programs_here
+
+    entry = next((e for e in programs_here.entries() if e["program"] == program), None)
+    if entry is None:
+        raise SystemExit(f"refused: program {program} does not run on this computer")
+    p = pr.gateway_for(keys, program).program
+
+    def git(*args: str) -> str:
+        got = subprocess.run(["git", "-C", entry["checkout"], *args], capture_output=True, text=True,
+                             timeout=60, check=False)
+        if got.returncode:
+            raise SystemExit(f"refused: {got.stderr.strip()[:300]}")
+        return got.stdout.strip()
+
+    head = git("rev-parse", f"refs/heads/{p.integration_branch}")
+    stat = git("diff", "--stat", f"main...{head}").splitlines()
+    if not _confirm([f"program {program} to main: {p.feature}",
+                     f"  {p.repo}: {p.integration_branch} at {head}",
+                     f"  every check runs again, then this computer pushes {p.integration_branch} "
+                     "to origin and opens a pull request; merging it stays yours",
+                     *(f"  {line.strip()}" for line in (stat if len(stat) <= 40 else
+                                                        [*stat[:39], "...", stat[-1]])),
+                     _mark({"program": program, "seq": p.seq, "head": head,
+                            "check": entry["check"]})], yes):
+        return False
+    programs_here.finish(entry, head)
+    print(f"checking program {program} at {head[:12]}; its page says how it went")
+    return True
+
+
 def _program_seq(call: Any, program: str) -> int:  # noqa: ANN401
     """The program version the plane holds (0: none)."""
     from axor_wrap.worker import WorkerError
@@ -682,6 +719,8 @@ def sign_request(call: Any, keys: dict, swarm: str, rid: str,  # noqa: ANN401
               if r["kind"] == "spec" else
               _post_launch(call, keys, swarm, r, yes)
               if r["kind"] == "launch" else
+              _post_finish(keys, swarm, yes)
+              if r["kind"] == "finish" else
               _post_command(call, keys, swarm, str(r.get("action")),
                             r.get("selector"), r.get("params"), yes))
     except Unanswered:
@@ -763,6 +802,7 @@ def run(args: Any) -> int:  # noqa: ANN401
                     n += 1
                     what = ("spec version" if r["kind"] == "spec" else
                             "start on this machine" if r["kind"] == "launch" else
+                            "check the work, open its PR" if r["kind"] == "finish" else
                             f"{r['action']} {json.dumps(r.get('selector'))}")
                     print(f"{swarm} {r['id']}: {what}  → axor-wrap keys sign {swarm} {r['id']}")
             if not n:

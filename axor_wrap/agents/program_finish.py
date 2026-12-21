@@ -56,7 +56,8 @@ def final_check(program: Any, repo: Path, check: Check, base: str = "main") -> t
     runner = ProgramGateRunner(program, repo, check, holder=lambda _w: None, admitted=lambda _m: None)
     failed = []
     for gate in program.route.gates[:-1]:
-        passed, saw = runner._gate(gate.id, since, head)   # all it asks, the held-out checks too
+        passed, saw = runner._gate(
+            gate.id, since, head, lost=False)    # lost tests were judged at each merge
         if not passed:
             failed.append(saw)
     return head, failed
@@ -127,8 +128,8 @@ def finish(keys: dict, program: Any, repo: Path, check: Check, *,  # noqa: ANN40
     if pushed.returncode != 0:
         raise SystemExit(f"push failed: {pushed.stderr.strip()[:300]}")
     pr = run(["gh", "pr", "create", "--repo", program.repo, "--base", base, "--head", branch,
-              "--title", f"{program.feature} (program {program.id})",
-              "--body", f"Program {program.id}: every gate passed at {head}, "
+              "--title", f"{program.feature.strip().splitlines()[0][:180]} (program {program.id})",
+              "--body", f"{program.feature.strip()[:20_000]}\n\nProgram {program.id}: every gate passed at {head}, "
                         f"approved by its owner.\n\n{stat}"],
              cwd=repo, capture_output=True, text=True)
     if pr.returncode != 0:

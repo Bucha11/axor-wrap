@@ -177,3 +177,20 @@ def test_a_full_disk_under_the_board_loses_no_result(solo, monkeypatch):
     finally:
         s.service.stop()
         s.gateway.server.stop()
+
+
+def test_a_task_given_to_another_stops_its_agent(world, tmp_path):
+    host = world[2]
+    _repo, started = _host(world, tmp_path)
+    host.inbox.drop("k1")
+    host.step()
+    assert started[0].code == -15 and host.inbox.all()[0][1]["status"] == "cancelled"
+
+
+def test_a_review_whose_words_are_lost_approves_nothing(world, tmp_path):
+    host = world[2]
+    _repo, started = _host(world, tmp_path)
+    agent = next(iter(host.agents.values()))
+    agent.task = {**agent.task, "review": {"workstream": "api"}}
+    agent.result.unlink()
+    assert host._finished(agent, 0)["verdict"] == ""

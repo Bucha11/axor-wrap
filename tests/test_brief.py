@@ -103,7 +103,7 @@ def test_a_slot_s_agent_works_from_the_brief_is_asked_after_and_its_work_committ
     host = swarm_run.SwarmHost.__new__(swarm_run.SwarmHost)
     a = swarm_run._Agent(1, 0.0, None, tree=repo, task=task, result=result)
     got = host._finished(a, 0)
-    assert got["claim"] == "pass" and not result.exists()
+    assert got["claim"] == "pass"
     if review:
         assert got["verdict"] == "changes" and "off by one" in got["why"]
         assert got["digest"] == f"git:{base}"
