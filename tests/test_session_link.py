@@ -88,3 +88,12 @@ def test_a_profile_that_cannot_be_said_opens_no_second_link(
                                       provider="anthropic", region="global"))
         assert "error" not in answer
     assert len(links) == 1
+
+
+def test_a_tree_runs_agent_says_its_tree_in_its_profile(
+        tmp_path: Any, links: list[FakeLink]) -> None:  # noqa: ANN401
+    car = Sidecar(str(tmp_path), plane_url="https://plane.test")
+    car.handle(HookEvent("claude-code", "session_start", "s-1", cwd=str(tmp_path),
+                         node_id="node_0a1b2c3d4e5f", parent_node="tree-t", tree_run="tree-t"))
+    assert links[0].node_id == "node_0a1b2c3d4e5f"
+    assert links[0].profiles == [{"parent": "tree-t"}]

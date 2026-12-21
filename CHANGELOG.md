@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- **A tree run's agents say whose they are.** They report under the kernel's node ids (`node_…`), and the plane tied them to their run only from what the run sent when it ended: a run stopped or killed left them tied to nothing, and the Control Plane listed them as production agents. Each agent's profile now names its parent (the tree run, or the node above it), and the run ties each child to its parent as it starts.
+
 ## 0.5.82 — 2026-12-21
 
 ### Fixed

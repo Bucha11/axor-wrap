@@ -311,7 +311,7 @@ class CliAgent(Invokable):
         report: Callable[[str], dict] | None = None,
         env: dict | None = None,
         context_store: str = "",
-        on_start: Callable[[str, str], str | None] | None = None,
+        on_start: Callable[[str, str, str], str | None] | None = None,
         fallback: str = "",
         fallback_model: str = "",
         on_fallback: Callable[[str, str, str], None] | None = None,
@@ -412,10 +412,15 @@ class CliAgent(Invokable):
 
     async def stream(self, envelope: Any) -> AsyncIterator[ExecutorEvent]:
         lineage = getattr(envelope, "lineage", None)
+        # its parent as the plane knows it: the tree run for the root's own
+        # children (the kernel's root is the run there), else the node above
+        parent = (getattr(lineage, "parent_id", "") or "")
+        if self.tree_run and getattr(lineage, "depth", 1) <= 1:
+            parent = self.tree_run
         env = dict(self._env if self._env is not None else os.environ)
         env.update({
             "AXOR_NODE_ID": envelope.node_id,
-            "AXOR_PARENT_NODE": (getattr(lineage, "parent_id", "") or ""),
+            "AXOR_PARENT_NODE": parent,
             "AXOR_TREE_RUN": self.tree_run,
             "AXOR_ROLE": self.role,
             "AXOR_ACCESS": "read" if self.read_only else "write",
@@ -429,7 +434,7 @@ class CliAgent(Invokable):
         cwd = self.workspace
         if self.on_start is not None:
             try:
-                cwd = self.on_start(envelope.node_id, envelope.task) or cwd
+                cwd = self.on_start(envelope.node_id, envelope.task, parent) or cwd
             except Exception:  # noqa: BLE001 - a view, never the run
                 pass
         text, usage, why, asked = await self._run(
