@@ -67,9 +67,10 @@ def final_check(program: Any, repo: Path, check: Check, base: str = "main") -> t
 def finish(keys: dict, program: Any, repo: Path, check: Check, *,  # noqa: ANN401
            approve: Callable[[str, str], bool], remote: str = "origin",
            base: str = "main", run: Callable[..., Any] = subprocess.run,
-           now: int | None = None, closes: int = 0) -> str:
+           now: int | None = None, closes: int = 0, title: str = "") -> str:
     """Check, sign, approve, end: the PR's URL, or SystemExit saying why not.
-    ``approve(head, summary)`` asks the owner; ``closes``: the issue it came from."""
+    ``approve(head, summary)`` asks the owner; ``closes``: the issue it came from, ``title`` its title.
+    ``base`` may be the remote's branch (``origin/main``)."""
     from axor_core.federation import org as fo
     from axor_core.kernel import org as ko
     from axor_core.kernel import program_gate as rules
@@ -128,8 +129,8 @@ def finish(keys: dict, program: Any, repo: Path, check: Check, *,  # noqa: ANN40
                  capture_output=True, text=True)
     if pushed.returncode != 0:
         raise SystemExit(f"push failed: {pushed.stderr.strip()[:300]}")
-    pr = run(["gh", "pr", "create", "--repo", program.repo, "--base", base, "--head", branch,
-              "--title", f"{program.feature.strip().splitlines()[0][:180]} (program {program.id})",
+    pr = run(["gh", "pr", "create", "--repo", program.repo, "--base", base.removeprefix(f"{remote}/"), "--head", branch,
+              "--title", title or f"{program.feature.strip().splitlines()[0][:180]} (program {program.id})",
               "--body", (f"Closes #{closes}" if closes else program.feature.strip()[:20_000])
                         + f"\n\nProgram {program.id}: every gate passed at {head}, "
                         + ("led here by the axor factory" if closes else "approved by its owner")

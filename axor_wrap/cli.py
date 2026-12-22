@@ -252,6 +252,7 @@ def _build_parser() -> argparse.ArgumentParser:
     pr_fin.add_argument("--yes", action="store_true", help="approve without asking")
     pr_fin.add_argument("--head", default="", help="approve only this commit")
     pr_fin.add_argument("--closes", type=int, default=0, help="the GitHub issue its PR closes")
+    pr_fin.add_argument("--title", default="", help="its PR's title")
     pr_fin.add_argument("--report", action="store_true", help="say on the program's page how it goes")
     pr_gw = pr_sub.add_parser("gateway", help="the program's gateway: members join, legs go "
                                               "to them, the program gate trains their heads")
@@ -272,6 +273,8 @@ def _build_parser() -> argparse.ArgumentParser:
     pr_run.add_argument("--check", required=True,
                         help='the gate command run in the merged tree, e.g. "pytest -q"')
     pr_run.add_argument("--slots", type=int, default=4, help="agents at once")
+    pr_run.add_argument("--branch-from", default="refs/heads/main",
+                        help="where the program's branch starts when it is not there")
     pr_run.add_argument("--agent", default="", help="run this command per task instead of "
                                                      "the variant's CLI (tests, other tools)")
     pr_run.add_argument("--runtimes", default="",
@@ -553,7 +556,8 @@ def _cmd_program(args: argparse.Namespace) -> int:
                                         command_check(shlex.split(args.check),
                                                       sandbox=program.ceiling.sandbox),
                                         approve=approve,
-                                        remote=args.remote, base=args.base, closes=args.closes)
+                                        remote=args.remote, base=args.base, closes=args.closes,
+                                        title=args.title)
         except (SystemExit, Exception) as exc:
             say("refused", why=str(exc) or type(exc).__name__)
             raise
@@ -602,7 +606,7 @@ def _program_run(args: argparse.Namespace, k: dict) -> int:
     try:
         solo = Solo(k, args.program, args.swarm, call=http_client(url, key),
                     checkout=args.checkout, check=shlex.split(args.check), start=start,
-                    slots=args.slots)
+                    slots=args.slots, branch_from=args.branch_from)
         print(f"program {args.program} on swarm {args.swarm}: up to {args.slots} agents")
         solo.run()
     except ValueError as exc:

@@ -28,7 +28,8 @@ class Solo:
 
     def __init__(self, keys: dict, program: str, swarm: str, *, call: Callable,
                  checkout: Path, check: list[str], start: Callable[[dict], Any],
-                 slots: int = 4, host: str = "local") -> None:
+                 slots: int = 4, host: str = "local",
+                 branch_from: str = "refs/heads/main") -> None:
         from axor_core.kernel import swarm as sw
 
         from axor_wrap.agents import program_run as pr
@@ -49,7 +50,7 @@ class Solo:
             raise ValueError(f"swarm {swarm}'s spec does not take program {program}'s tasks: "
                              f"sign it with the peer program-{program} and its lanes")
         self.service = pr.gateway_service(keys, program, checkout, check,
-                                          branch_from="refs/heads/main")
+                                          branch_from=branch_from)
         self.gateway = sg.GatewayService(
             sg.make_gateway(swarm, body), sg.inbox_for(swarm), host="127.0.0.1", port=0,
             card=lambda: swarm_run.swarm_card(swarm, docs, endpoint=self.gateway.server.url))
