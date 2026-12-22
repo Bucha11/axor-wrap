@@ -742,7 +742,7 @@ class Factory:
                                {k: str(w.get(k) or "")[:300] for k in ("gate", "verdict", "saw")} | {"at": w.get("at")}
                                for w in walk.get(ws, [])][-12:]} for ws, gates in (it.get("gates") or {}).items()]})
         try:
-            got = self.call("POST", f"/v1/factory/{board_id(repo)}", {
+            got = self.call("POST", f"/v1/factory/{board_id(repo)}/report", {
                 "repo": repo, "check": e["check"], "settings": e["settings"], "off": bool(e.get("off")),
                 "error": str(e.get("error") or ""), "held": self._held(e), "today": (e.get("days") or {}).get(_day(), 0),
                 "days": e.get("days") or {}, "issues": issues, "past": (e.get("past") or [])[-50:],
