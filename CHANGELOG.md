@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.5.90 — 2026-12-22
+
+### Changed
+
+- **The factory decides how an issue is worked on.** For `axor:ready` an agent first reads the issue and the code, read-only and in the sandbox, and chooses: one agent, a tree, or a swarm. An issue too big for one agent is split into parts with files of their own that wait for one another, and a last part sees that they fit. The choice and the parts are written to the issue; nothing waits for an answer. `axor:single`, `axor:tree` and `axor:swarm` still say it instead.
+- An agent gets the whole issue, up to 14,000 characters. Before, most of a long one was cut. Needs axor-core 0.13.14.
+
 ## 0.5.89 — 2026-12-22
 
 ### Added

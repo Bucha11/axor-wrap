@@ -661,15 +661,16 @@ def _post_factory(r: dict, yes: bool | Ask) -> bool:
         return True
     if agent.get("runtime") not in RUNTIMES:
         raise SystemExit(f"refused: name the agent CLI that works on them ({', '.join(RUNTIMES)})")
-    if mode not in factory.MODES:
-        raise SystemExit(f"refused: the way to work is one of {', '.join(factory.MODES)}")
+    if mode != factory.AUTO and mode not in factory.MODES:
+        raise SystemExit(f"refused: the way to work is one of {', '.join((factory.AUTO, *factory.MODES))}")
     run = programs_here.entry("factory", r, runtimes=[agent["runtime"]], now=time.time())
     why = program_gate.cannot_start(shlex.split(run["check"]), Path(run["checkout"]))
     if why:
         raise SystemExit(f"refused: {why}")
     entry = {"repo": repo, "checkout": run["checkout"], "check": run["check"], "agent": agent, "mode": mode}
     if not _confirm([f"work on the labelled issues of {repo}, in {run['checkout']}",
-                     f"  {factory.READY}: {mode} ({factory.MODES[mode]})",
+                     f"  {factory.READY}: " + ("an agent reads the issue and the code and decides which of these" if mode == factory.AUTO
+                                              else f"{mode} ({factory.MODES[mode]})"),
                      *(f"  axor:{m}: {words}" for m, words in factory.MODES.items()),
                      f"  agent: {' '.join(str(agent[k]) for k in ('runtime', 'model') if agent.get(k))}; "
                      "looked for once a minute with this computer's gh, which also makes these labels",
