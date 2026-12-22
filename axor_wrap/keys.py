@@ -15,8 +15,10 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import shlex
 import sys
+import threading
 import time
 import uuid
 from collections.abc import Callable
@@ -33,6 +35,9 @@ COMMAND_TTL = 30 * DAY
 def path() -> Path:
     home = Path(os.environ.get("HOME") or Path.home())
     return home / ".axor" / "keys" / "operator.json"
+
+
+SIGNING = threading.Lock()              # the daemon signs for a phone and for the factory
 
 
 def load(*, pending: bool = False) -> dict:
@@ -588,12 +593,18 @@ def _post_launch(call: Any, keys: dict, swarm: str, r: dict,  # noqa: ANN401
     if why:
         raise SystemExit(f"refused: {why}")
     body = pg.single_swarm(keys["operator"], swarm, **work, egress=spec.get("egress") or ())
+    alone = (spec.get("template") or {}).get("id") in ("single", "tree")
+    if alone:                                # nobody of the swarm is there to review it
+        body["ceiling"] = {**body["ceiling"], "cross_member_review": False}
     merged = pr.merged_here(swarm, work["feature"])
     runtimes = sorted({str(v.get("runtime")) for v in (spec.get("variants") or {}).values()
                        if isinstance(v, dict)} & set(RUNTIMES))
     if not runtimes:
         raise SystemExit(f"refused: no lane of {swarm} runs an agent CLI here "
                          f"({', '.join(RUNTIMES)}): give its variants a runtime")
+    if not r.get("issue"):                   # started again from the page: still that issue's work
+        held = next((e for e in programs_here.entries() if e["program"] == swarm), {})
+        r = {**r, "issue": held.get("issue")}
     run = programs_here.entry(swarm, r, runtimes=runtimes, now=time.time())
     why = program_gate.cannot_start(shlex.split(run["check"]), Path(run["checkout"]))
     if why:
@@ -603,16 +614,23 @@ def _post_launch(call: Any, keys: dict, swarm: str, r: dict,  # noqa: ANN401
         "level": "L2", "public_key": fo.public_of(federation_key(f"program-{swarm}")),
         "receive_lanes": sorted(spec.get("lanes") or {})}}
     old, commands = _in_force(call, keys, swarm)
-    lines = [f"start: swarm {swarm} works on {task.get('repo')}: {task.get('feature') or ''}",
+    # the task line by line, each marked: none of its lines reads as this machine's own
+    title, *more = str(task.get("feature") or "").splitlines() or [""]
+    lines = [f"start: swarm {swarm} works on {task.get('repo')}: {title}",
+             *(f"  | {line}" for line in more if line.strip()),
+             *([f"  its pull request closes issue #{run['issue']}"] if run.get("issue") else []),
              *[line for ws, paths in work["workstreams"].items() for line in (
                  f"  workstream {ws}: {', '.join(paths)}"
+                 + "".join(f" ({p} is not in the repository yet)" for p in paths
+                           if not re.search(r"[*?\[]", p) and not (Path(run["checkout"]) / p).exists())
                  + (f" (after {', '.join(work['after'][ws])})" if work["after"].get(ws) else "")
                  + (" - already merged: nothing runs on it again" if ws in merged else ""),
                  *(f"    its gate also runs `{c}` (sandboxed)" for c in work["checks"].get(ws, [])),
                  *(f"    its author is asked: {q['q']} Expected: {q['a']}"
                    for q in work["asks"].get(ws, [])))],
              f"  in {run['checkout']}, each head checked by `{run['check']}` (sandboxed), "
-             f"reviewed by another lane, merged into program/{swarm}; main only by your PR",
+             + ("NOT reviewed by another agent, " if alone else "reviewed by another lane, ")
+             + f"merged into program/{swarm}; main only by your PR",
              f"  agents: {', '.join(runtimes)} (these CLIs, signed in on this machine), "
              f"{run['slots']} at once",
              f"swarm {swarm}:", *describe_spec(old, {**spec, "swarm": swarm}, commands),
@@ -625,6 +643,44 @@ def _post_launch(call: Any, keys: dict, swarm: str, r: dict,  # noqa: ANN401
     programs_here.keep(run)
     print(f"started: this machine's daemon runs program {swarm} "
           "(stop it from the console)")
+    return True
+
+
+def _post_factory(r: dict, yes: bool | Ask) -> bool:
+    """Lead a repository's labelled issues to pull requests here, or stop
+    (agents/factory). This is the one signature: under it the labels start work."""
+    from axor_wrap.agents import factory, program_gate, programs_here
+    from axor_wrap.agents.swarm_run import RUNTIMES
+
+    repo, agent, mode = str(r.get("repo") or ""), r.get("agent") or {}, r.get("mode")
+    if not r.get("on"):
+        if not _confirm([f"stop taking the issues of {repo}: what was started goes on"], yes):
+            return False
+        if not factory.drop(repo):
+            raise SystemExit(f"refused: the issues of {repo} are not taken on this computer")
+        return True
+    if agent.get("runtime") not in RUNTIMES:
+        raise SystemExit(f"refused: name the agent CLI that works on them ({', '.join(RUNTIMES)})")
+    if mode not in factory.MODES:
+        raise SystemExit(f"refused: the way to work is one of {', '.join(factory.MODES)}")
+    run = programs_here.entry("factory", r, runtimes=[agent["runtime"]], now=time.time())
+    why = program_gate.cannot_start(shlex.split(run["check"]), Path(run["checkout"]))
+    if why:
+        raise SystemExit(f"refused: {why}")
+    entry = {"repo": repo, "checkout": run["checkout"], "check": run["check"], "agent": agent, "mode": mode}
+    if not _confirm([f"work on the labelled issues of {repo}, in {run['checkout']}",
+                     f"  {factory.READY}: {mode} ({factory.MODES[mode]})",
+                     *(f"  axor:{m}: {words}" for m, words in factory.MODES.items()),
+                     f"  agent: {' '.join(str(agent[k]) for k in ('runtime', 'model') if agent.get(k))}; "
+                     "looked for once a minute with this computer's gh, which also makes these labels",
+                     "  the label is the go: whoever may label an issue there starts agents on this computer",
+                     "  this computer then signs each issue's work, pushes its branch and opens its pull request by itself,",
+                     "  goes on when CI is red or a comment starts with @axor, and writes an agent's questions to the issue",
+                     f"  each change is checked by `{run['check']}` (sandboxed)",
+                     "  merging stays yours",
+                     _mark(entry)], yes):
+        return False
+    factory.keep(entry)
     return True
 
 
@@ -723,6 +779,8 @@ def sign_request(call: Any, keys: dict, swarm: str, rid: str,  # noqa: ANN401
               if r["kind"] == "spec" else
               _post_launch(call, keys, swarm, r, yes)
               if r["kind"] == "launch" else
+              _post_factory(r, yes)
+              if r["kind"] == "factory" else
               _post_finish(keys, swarm, yes)
               if r["kind"] == "finish" else
               _post_command(call, keys, swarm, str(r.get("action")),

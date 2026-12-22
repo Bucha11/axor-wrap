@@ -846,7 +846,7 @@ class TreeExecutor(Invokable):
             # tree waits for theirs (_answer_questions)
             question = str(outcome["output"]).partition("\n")[2].strip()
             outcome = {"status": "needs_you", "question": question,
-                       "reason": f"asks you: {' '.join(question.split())[:200]}"}
+                       "reason": f"asks you: {' '.join(question.split())[:1200]}"}
         self.outputs.setdefault(node.name, []).append({"index": i, **outcome})
         if outcome.get("status") == "ok":
             self.store.add_answer(node.name, i, node.out, outcome["output"])

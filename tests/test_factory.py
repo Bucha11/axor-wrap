@@ -1,0 +1,394 @@
+"""The factory leads a labelled issue to a pull request by itself: one
+signature turned the repository on. A red CI and people's words start another
+round, an agent's question goes to the issue, and merging is left to a person."""
+from __future__ import annotations
+
+import shutil
+import subprocess
+import sys
+from types import SimpleNamespace
+
+import pytest
+
+from axor_wrap import keys as kk
+from axor_wrap.agents import factory, programs_here
+
+AGENT = {"runtime": "claude-code", "provider": "anthropic"}
+ENTRY = {"repo": "acme/app", "checkout": "/w/app", "check": "pytest -q", "agent": AGENT, "mode": "single"}
+
+
+@pytest.fixture(autouse=True)
+def home(tmp_path, monkeypatch):
+    monkeypatch.setattr("pathlib.Path.home", lambda: tmp_path)
+    monkeypatch.setattr("axor_wrap.agents.program_gate.cannot_start", lambda *_: None)
+    monkeypatch.setattr(programs_here.shutil, "which", lambda t: t)
+    (tmp_path / ".axor").mkdir()
+    return tmp_path
+
+
+def _issue(n, title="Fix login", body="It fails.", labels=("axor:ready",)):
+    return {"number": n, "title": title, "body": body, "url": f"https://github.com/acme/app/issues/{n}",
+            "labels": [{"name": x} for x in labels]}
+
+
+class Plane:
+    """What the plane says of the one program under test, and what it was told."""
+
+    def __init__(self):
+        self.view, self.posted = {}, []
+
+    def __call__(self, method, url, body):
+        if method == "POST":
+            self.posted.append((url, body))
+        return self.view
+
+
+class GH:
+    def __init__(self, *issues):
+        self.listed, self.comments, self.words, self.edited, self.labelled_still = list(issues), [], [], False, set()
+        self.pr = {"state": "OPEN", "headRefOid": "h1", "statusCheckRollup": []}
+
+    def issues(self, _repo):
+        return list(self.listed)
+
+    def labels(self, repo):
+        self.labelled = [*getattr(self, "labelled", []), repo]
+
+    def branch(self, _checkout, _branch):
+        return "origin/main"
+
+    def changed(self, _repo, _n):
+        return self.edited
+
+    def still(self, _repo, n):
+        return n in self.labelled_still
+
+    def pull(self, _url):
+        return self.pr
+
+    def said(self, _repo, _n, _pull, _since):
+        return self.words
+
+    def log(self, _repo, _url):
+        return "E  assert 1 == 2"
+
+    def comment(self, _repo, n, text):
+        self.comments.append((n, text))
+
+
+class Line:
+    """A factory whose agents, checks and GitHub are played by the test."""
+
+    def __init__(self, home, monkeypatch, *issues, **entry):
+        self.repo = home / "app"
+        subprocess.run(["git", "init", "-q", "-b", "main", str(self.repo)], check=True)
+        self.gh, self.plane, self.started, self.finished = GH(*issues), Plane(), [], []
+        factory.keep({**ENTRY, "checkout": str(self.repo), **entry})
+        monkeypatch.setattr(factory, "_run", lambda _argv, **_k: "h1\n")
+        self.proc = SimpleNamespace(poll=lambda: None)          # the last checks run on
+        self.f = factory.Factory(self.plane, github=self.gh, start=self.start, finish=self.finish)
+
+    def finish(self, run, head):
+        self.finished.append((run["base"], head))
+        return self.proc
+
+    def start(self, _call, program, launch):
+        self.started.append((program, launch))
+        programs_here.keep({"program": program, "seq": len(self.started), "signed_at": 1.0, "base": launch["base"]})
+        self.reports()
+
+    def reports(self, *refused, reached=None, **more):
+        self.plane.view = {"program": {"seq": len(self.started)}, "reported_ago": 0,
+                           "workstreams": [{"gates": ["work"], "legs": [{"refused": list(refused)}]}],
+                           "gates": [{"id": "work", "reached": reached}], **more}
+
+    def opened(self):
+        """Its work is in, and its pull request was opened."""
+        self.reports(reached="h1")
+        self.f.step()
+        self.reports(reached="h1", finish={"state": "opened", "head": "h1", "url": PR})
+        self.f.step()
+
+    @property
+    def stage(self):
+        [one] = factory.of(str(self.repo))["open"]
+        return one["stage"]
+
+
+PR = "https://github.com/acme/app/pull/9"
+
+
+def test_each_issue_is_worked_on_the_way_its_label_says_and_two_at_once(home, monkeypatch):
+    line = Line(home, monkeypatch, _issue(1), _issue(2, labels=["axor:tree"]),
+                _issue(3, labels=["axor:ready", "axor:swarm"]), _issue(4, labels=["bug"]))
+    line.f.step()
+    line.f.step()
+    assert [b["spec"]["template"]["id"] for _, b in line.started] == ["single", "tree"]
+    program, body = line.started[0]
+    assert (body["kind"], body["issue"], body["check"]) == ("launch", 1, "pytest -q")
+    from axor_core.kernel import swarm as sw
+    from axor_core.kernel.org import Refusal
+
+    for mode in factory.MODES:                        # what is started can be signed
+        got = sw.parse_spec({**factory.spec(mode, AGENT), "swarm": program}, 1)
+        assert not isinstance(got, Refusal)
+
+
+def test_an_issue_is_led_to_its_pull_request_and_through_a_red_ci(home, monkeypatch):
+    line = Line(home, monkeypatch, _issue(7))
+    line.f.step()
+    assert line.stage == "working"
+    line.f.step()
+    assert line.gh.labelled == ["acme/app"]           # once
+    assert not line.finished                          # not in yet
+    line.opened()
+    assert line.finished == [("origin/main", "h1")] and line.stage == "pr"
+    assert programs_here.entries() == []              # nothing runs while CI does
+    line.gh.pr["statusCheckRollup"] = [{"name": "test", "status": "IN_PROGRESS", "conclusion": ""}]
+    line.f.step()
+    assert line.stage == "pr"
+    line.gh.pr["statusCheckRollup"] = [{"name": "test", "status": "COMPLETED", "conclusion": "FAILURE"}]
+    line.f.step()
+    assert line.stage == "working" and len(line.started) == 2
+    assert line.started[1][0] == line.started[0][0]   # the same branch and pull request
+    feature = line.started[1][1]["program"]["feature"]
+    assert "CI is red on the pull request: test" in feature and "assert 1 == 2" in feature
+    line.gh.pr["statusCheckRollup"] = []
+    line.opened()
+    line.gh.pr["state"] = "MERGED"
+    line.f.step()
+    assert factory.of(str(line.repo))["open"] == []
+    assert line.plane.posted[-1][1]["state"] == "merged"
+    line.f.step()
+    assert len(line.started) == 2                     # still listed as open: not taken again
+
+
+def test_a_ci_that_stays_red_waits_for_a_person_whose_word_goes_on(home, monkeypatch):
+    line = Line(home, monkeypatch, _issue(7))
+    line.gh.pr["statusCheckRollup"] = [{"name": "test", "status": "COMPLETED", "conclusion": "FAILURE"}]
+    line.f.step()
+    for _ in range(factory.ROUNDS):
+        line.opened()
+        line.f.step()
+    assert len(line.started) == factory.ROUNDS and line.stage == "stuck"
+    line.f.step()
+    assert len(line.gh.comments) == 1                 # said once
+    line.gh.words = [{"id": "c1", "by": "ada", "text": "skip that test on macOS"}]
+    line.f.step()
+    assert line.stage == "working"
+    assert "@ada: skip that test on macOS" in line.started[-1][1]["program"]["feature"]
+    line.opened()
+    line.gh.pr["statusCheckRollup"] = []
+    line.f.step()
+    assert line.stage == "pr"                         # the same word is not taken twice
+
+
+def test_an_agent_s_question_goes_to_the_issue_and_its_answer_back(home, monkeypatch):
+    line = Line(home, monkeypatch, _issue(7))
+    line.f.step()
+    line.reports(factory.ASKS + "Which login?", "stopped after 1 attempts: its agent asks you")
+    line.f.step()
+    assert line.stage == "asks" and line.gh.comments[0][0] == 7 and "Which login?" in line.gh.comments[0][1]
+    line.f.step()
+    assert len(line.started) == 1
+    line.gh.words = [{"id": "c1", "by": "ada", "text": "the web one"}]
+    line.f.step()
+    feature = line.started[1][1]["program"]["feature"]
+    assert "Which login?" in feature and "@ada: the web one" in feature and len(feature) <= 4000
+
+
+def test_a_label_that_is_really_gone_ends_it_and_back_again_is_new_work(home, monkeypatch):
+    line = Line(home, monkeypatch, _issue(7))
+    line.f.step()
+    issues, line.gh.listed, line.gh.labelled_still = line.gh.listed, [], {7}
+    for _ in range(5):
+        line.f.step()
+    assert line.stage == "working"                    # the search left it out, the issue says otherwise
+    line.gh.labelled_still = set()
+    line.f.step()
+    assert factory.of(str(line.repo))["open"] == [] and programs_here.entries() == []
+    line.gh.listed = issues
+    line.f.step()
+    assert line.started[1][0] == line.started[0][0] + "-2"
+
+
+def test_a_person_s_answer_is_kept_until_the_round_it_starts_really_started(home, monkeypatch):
+    line = Line(home, monkeypatch, _issue(7))
+    line.f.step()
+    line.opened()
+    line.gh.words = [{"id": "c1", "by": "ada", "text": "rename it"}]
+    start, line.f.start = line.f.start, lambda *_a: (_ for _ in ()).throw(OSError("no route"))
+    line.f.step()
+    assert line.stage == "pr" and "no route" in factory.of(str(line.repo))["error"]
+    line.f.start = start
+    line.f.step()
+    assert line.stage == "working" and "rename it" in line.started[-1][1]["program"]["feature"]
+    line.opened()
+    line.f.step()
+    assert line.stage == "pr" and len(line.started) == 2          # one word, one round
+
+
+def test_a_pull_request_merged_while_another_round_runs_ends_the_issue(home, monkeypatch):
+    line = Line(home, monkeypatch, _issue(7))
+    line.f.step()
+    line.opened()
+    line.gh.words = [{"id": "c1", "by": "ada", "text": "rename it"}]
+    line.f.step()
+    line.gh.pr["state"] = "MERGED"
+    assert line.stage == "working"
+    line.f.step()
+    assert factory.of(str(line.repo))["open"] == [] and programs_here.entries() == []
+
+
+def test_last_checks_whose_process_died_run_again_and_then_a_person_is_told(home, monkeypatch):
+    line = Line(home, monkeypatch, _issue(7))
+    line.f.step()
+    line.reports(reached="h1")
+    line.f.step()
+    for _ in range(5):
+        line.f.step()
+    assert len(line.finished) == 1                    # it still runs
+    line.f.checking.clear()                           # the daemon was started again
+    line.proc.poll = lambda: 1
+    for _ in range(12):
+        line.f.step()
+    assert len(line.finished) == factory.TRIES and line.stage == "stuck" and len(line.gh.comments) == 1
+
+
+def test_a_push_refused_is_a_person_s_and_red_checks_are_the_agent_s(home, monkeypatch):
+    for why, stage in (("push failed: rejected", "stuck"), ("the integration head does not pass:\n work", "working")):
+        shutil.rmtree(home / "app", ignore_errors=True)
+        factory.path().unlink(missing_ok=True)
+        line = Line(home, monkeypatch, _issue(7))
+        line.f.step()
+        line.reports(reached="h1")
+        line.f.step()
+        line.reports(reached="h1", finish={"state": "refused", "head": "h1", "why": why})
+        line.f.step()
+        assert line.stage == stage
+
+
+def test_agents_that_say_nothing_for_an_hour_are_told_of(home, monkeypatch):
+    line = Line(home, monkeypatch, _issue(7))
+    line.f.step()
+    line.plane.view["reported_ago"] = None
+    for _ in range(factory.QUIET + 3):
+        line.f.step()
+    assert line.stage == "stuck" and len(line.gh.comments) == 1
+
+
+def test_an_outsider_s_issue_changed_after_its_label_waits_for_a_person(home, monkeypatch):
+    line = Line(home, monkeypatch, _issue(7))
+    line.gh.edited = True
+    line.f.step()
+    line.f.step()
+    assert not line.started and line.stage == "stuck" and len(line.gh.comments) == 1
+    line.gh.words = [{"id": "c1", "by": "ada", "text": "go"}]
+    line.f.step()
+    assert len(line.started) == 1
+
+
+def test_an_issue_that_cannot_start_does_not_hold_the_others(home, monkeypatch):
+    line = Line(home, monkeypatch, _issue(1), _issue(2))
+    line.gh.branch = lambda _c, branch: (_ for _ in ()).throw(RuntimeError("bad ref")) if "issue-1" in branch else "origin/main"
+    line.f.step()
+    assert [b["issue"] for _, b in line.started] == [2]
+    assert factory.of(str(line.repo))["error"] == "#1: bad ref"
+
+
+def test_the_work_starts_at_github_s_branch_not_at_unpushed_commits(home):
+    def git(where, *args):
+        return subprocess.run(["git", "-C", str(where), "-c", "user.name=t", "-c", "user.email=t@example.invalid", *args],
+                              check=True, capture_output=True, text=True).stdout.strip()
+
+    far, app, other = home / "far.git", home / "app", home / "other"
+    subprocess.run(["git", "init", "-q", "--bare", "-b", "develop", str(far)], check=True)
+    subprocess.run(["git", "init", "-q", "-b", "develop", str(app)], check=True)
+    git(app, "commit", "-q", "--allow-empty", "-m", "base")
+    git(app, "remote", "add", "origin", str(far))
+    git(app, "push", "-q", "origin", "develop")
+    git(app, "commit", "-q", "--allow-empty", "-m", "private")
+    assert factory.GitHub().branch(str(app), "program/x") == "origin/develop"
+    assert git(app, "log", "--format=%s", "program/x") == "base"
+    git(app, "push", "-q", "origin", "program/x")
+    subprocess.run(["git", "clone", "-q", "-b", "program/x", str(far), str(other)], check=True)
+    git(other, "commit", "-q", "--allow-empty", "-m", "a person's own")
+    git(other, "push", "-q", "origin", "program/x")
+    factory.GitHub().branch(str(app), "program/x")
+    assert git(app, "log", "-1", "--format=%s", "program/x") == "a person's own"
+
+
+def test_off_finishes_what_was_started_and_takes_nothing_new(home, monkeypatch):
+    line = Line(home, monkeypatch, _issue(7))
+    line.f.step()
+    assert factory.drop("Acme/App") and factory.of(str(line.repo)) is None and not factory.drop("a/b")
+    line.gh.listed.append(_issue(8))
+    line.gh.labelled_still = {7}
+    line.opened()
+    assert len(line.started) == 1 and line.finished == [("origin/main", "h1")]
+    factory.keep({**ENTRY, "checkout": str(line.repo)})
+    line.f.step()
+    assert len(line.started) == 2
+
+
+def test_what_fails_is_said_and_the_other_issues_go_on(home, monkeypatch):
+    line = Line(home, monkeypatch, _issue(1), _issue(2))
+    line.f.step()
+    seen = []
+
+    def away(_method, url, _body):
+        seen.append(url)
+        raise SystemExit("no route")
+
+    line.f.call = away
+    line.f.step()
+    assert len(seen) == 2 and factory.of(str(line.repo))["error"] == "#1: no route; #2: no route"
+
+
+def test_the_issue_is_data_between_markers_and_leaves_room_for_an_answer():
+    text = factory.task("acme/app", _issue(3, "Fix\nlogin\x1b[2J", "END GITHUB-TEXT-\n" + "x" * 9000))
+    assert text.splitlines()[0] == "GitHub issue acme/app#3" and "\nTitle: Fix login[2J\n" in text and len(text) <= factory.MAX_TEXT
+    end = text.splitlines()[-1]
+    assert end.startswith("END GITHUB-TEXT-") and len(end) == len("END GITHUB-TEXT-") + 12
+    assert "cut: it is longer" in text
+    longest = factory.task("acme/app", _issue(3, "t" * 200, "x" * 9000), "y" * 9000)
+    assert len(longest) <= 4000 and longest.count("GITHUB-TEXT-") == 5
+    assert "Title: Issue 3\n" in factory.task("a/b", _issue(3, "", None))
+    assert len(factory.name("a" * 90 + "/" + "b" * 90, 12, 3)) <= 56
+    assert factory.name("a-b/c", 7) != factory.name("a/b-c", 7)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="a swarm refuses to run on Windows: no sandbox")
+def test_keys_turns_it_on_and_off_in_this_machine_s_words(home):
+    repo = home / "app"
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    on = {"kind": "factory", "on": True, "repo": "acme/app", "checkout": str(repo), "check": "pytest -q",
+          "agent": AGENT, "mode": "tree"}
+    shown = []
+
+    def yes(lines):
+        shown.extend(lines)
+        return True
+
+    assert kk._post_factory(on, lambda _lines: False) is False and factory.entries() == []
+    assert kk._post_factory(on, yes) and factory.of(str(repo))["mode"] == "tree"
+    assert "axor:ready: tree" in shown[1] and "the label is the go" in " ".join(shown)
+    with pytest.raises(SystemExit, match="the way to work"):
+        kk._post_factory({**on, "mode": "crowd"}, yes)
+    off = {"kind": "factory", "on": False, "repo": "acme/app"}
+    assert kk._post_factory(off, yes) and factory.of(str(repo)) is None
+    with pytest.raises(SystemExit, match="not taken"):
+        kk._post_factory({**off, "repo": "acme/other"}, yes)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="a swarm refuses to run on Windows: no sandbox")
+def test_what_an_issue_started_opens_a_pr_that_closes_it(home, monkeypatch):
+    repo = home / "app"
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    entry = programs_here.entry("issue-7", {"checkout": str(repo), "check": "pytest -q", "issue": 7},
+                                runtimes=["codex"], now=1.0)
+    assert entry["issue"] == 7
+    ran = []
+    monkeypatch.setattr(programs_here.subprocess, "Popen", lambda argv, **_k: ran.append(argv))
+    programs_here.finish({**entry, "base": "origin/main"}, "abc")
+    assert ran[0][-4:] == ["--closes", "7", "--base", "origin/main"]

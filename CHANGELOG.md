@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.5.89 — 2026-12-22
+
+### Added
+
+- **The factory: label a GitHub issue, and it is led to a pull request ready to merge.** Turn a repository on once, signed from the console or a phone; from then on the label is the go. The daemon looks once a minute with this machine's `gh`, signs and runs each issue's work, checks it in the sandbox, runs every check again and opens the pull request, which closes the issue. A red CI, a review asking for changes, a line comment or a comment starting with `@axor` starts another round on the same branch. An agent's question goes to the issue, and an `@axor` comment there answers it. After four rounds by itself it waits for a person. Merging stays a person's.
+- An issue is worked on the way its label says: `axor:single` (one agent), `axor:tree` (plan, build, review, mend), `axor:swarm` (one writes, another reviews), or `axor:ready` for the repository's usual way. Two issues of a repository at once.
+
+### Fixed
+
+- **An agent's question reaches its owner.** It stops its part at once and is shown whole. Before, it counted as a failed attempt, and work it left half done could go to review and be merged.
+- Signing a Start says which of its named files are not in the repository, and shows the task line by line.
+
 ## 0.5.88 — 2026-12-22
 
 ### Fixed

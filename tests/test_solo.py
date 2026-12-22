@@ -176,6 +176,21 @@ def test_a_refused_head_goes_back_with_the_gate_s_facts_until_the_attempts_run_o
     assert again.service.tries == {"api": 5}         # a restart does not start the count again
 
 
+def test_an_agent_s_question_stops_its_part_at_once_and_is_kept_whole(solo):
+    make, _ = solo
+    s, sent = make(), []
+    s.service.pgw.assign = lambda ws, **kw: sent.append(ws)
+
+    class Leg:
+        workstream, member = "api", "ada"
+
+    asked = "its agent's run failed: asks you: " + "Is the hyphen a typo? " * 40
+    s.service._back(Leg, ["no change was made", asked])
+    assert not sent and s.service._spent("api")
+    assert s.service.refused["api"][1] == asked
+    assert s.service.refused["api"][-1].startswith("stopped after 1 attempts: its agent asks you")
+
+
 def test_a_start_with_another_feature_begins_anew_the_same_one_goes_on(solo):
     make, _ = solo
     s = make()
@@ -235,6 +250,31 @@ def test_an_agent_out_of_quota_spends_no_attempt_and_the_review_gets_the_real_he
         step()
         step()
         assert "api" in s.service.merged and s.service.tries == {}
+    finally:
+        s.service.stop()
+        s.gateway.server.stop()
+
+
+def test_a_question_asked_half_way_is_neither_reviewed_nor_merged(solo):
+    make, repo = solo
+    s = make()
+    s.gateway.server.start()
+    s.service.start()
+    inbox = s.gateway.inbox
+    try:
+        s.join()
+        s.gateway.step()
+        s.service.step()
+        while (got := inbox.take("build", "b/0")) and json.loads(got[1]["text"])["workstream"] != "api":
+            pass
+        sha = _commit(repo, "w", {"server/half": "x"}, start="program/auth")
+        inbox.finish(got[0], {"digest": f"git:{sha}", "claim": "fail", "why": "asks you: Which database?"})
+        for _ in range(3):
+            s.gateway.step()
+            s.service.step()
+        assert inbox.take("review", "r/0") is None and "api" not in s.service.merged
+        assert s.service.refused["api"][0] == "its agent's run failed: asks you: Which database?"
+        assert s.service._spent("api")
     finally:
         s.service.stop()
         s.gateway.server.stop()

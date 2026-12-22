@@ -761,13 +761,15 @@ class Worker:
     def repos(self) -> list[dict]:
         """The repositories this worker serves, as its heartbeat says them;
         ``hooks_off``: its files that switch an agent's hooks off."""
+        from axor_wrap.agents import factory
         from axor_wrap.agents.hooks_on import switched_off, warning
 
         out, off = [], {}
         for p in self._repos():
             files = switched_off(p)
             out.append({"path": str(p), "label": self._label(p), "skills": skills_in(p),
-                        **({"hooks_off": files} if files else {})})
+                        **({"hooks_off": files} if files else {}),
+                        **({"factory": set_up} if (set_up := factory.of(str(p))) else {})})
             if files:
                 off[str(p)] = files
                 if self._hooks_off.get(str(p)) != files:       # once, not at every beat

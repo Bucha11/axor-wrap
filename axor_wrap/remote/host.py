@@ -1699,7 +1699,8 @@ class Host:
             if command.get("type") == "sign_show":
                 lines = kk.show_request(self.http, keys, swarm, rid)
                 return {"lines": lines, "digest": kk.digest(lines)}
-            signed = kk.sign_request(self.http, keys, swarm, rid, ask)
+            with kk.SIGNING:
+                signed = kk.sign_request(self.http, kk.load(), swarm, rid, ask)
         except (SystemExit, kk.Unanswered, WorkerError) as exc:
             raise ValueError(str(exc)) from None
         except Exception as exc:  # noqa: BLE001 - a request that does not hold: said, not raised

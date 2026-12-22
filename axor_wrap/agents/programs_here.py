@@ -35,28 +35,67 @@ def entries() -> list[dict]:
     return [e for e in read_list(path()) if isinstance(e, dict) and e.get("program")]
 
 
+_lock = threading.Lock()             # a signature, the factory and the programs' own pass write it
+
+
 def keep(entry: dict) -> None:
     """Run ``entry`` here, in place of any earlier one for its program."""
-    write_private(path(), [*[e for e in entries() if e["program"] != entry["program"]], entry])
+    with _lock:
+        write_private(path(), [*[e for e in entries() if e["program"] != entry["program"]], entry])
+
+
+def drop(program: str) -> None:
+    """No longer run here: its process ends with the daemon's next pass."""
+    with _lock:
+        write_private(path(), [e for e in entries() if e["program"] != program])
+
+
+def done(entry: dict, got: dict, now: float) -> bool:
+    """All its work merged: every gate a workstream names is reached, in a
+    report that came after this version was signed."""
+    try:
+        signed, ago = entry.get("signed_at"), got.get("reported_ago")
+        if not isinstance(signed, (int, float)) or not isinstance(ago, (int, float)) \
+                or isinstance(ago, bool) or now - ago <= signed:
+            return False
+        streams = got.get("workstreams")
+        streams = list(streams.values()) if isinstance(streams, dict) else streams
+        gates = got.get("gates")
+        if isinstance(gates, list):              # the plane's own shape: [{"id", "reached"}]
+            gates = {g["id"]: g for g in gates if isinstance(g, dict) and "id" in g}
+        if not streams or not isinstance(gates, dict):
+            return False
+        for ws in streams:
+            for gate in (ws.get("gates") or []):
+                reached = gates.get(gate)
+                if not isinstance(reached, dict) or reached.get("reached") is None:
+                    return False
+        return True
+    except Exception:  # noqa: BLE001 - a report not understood is not a finished one
+        return False
 
 
 _CLI = [sys.executable, "-c", "from axor_wrap.cli import main; raise SystemExit(main())"]
 
 
-def finish(entry: dict, head: str) -> None:
+def finish(entry: dict, head: str) -> subprocess.Popen:
     """The checks at ``head`` and the PR, in a process of its own: they take longer
     than a phone waits for its answer."""
     argv = [*_CLI, "program", "finish", entry["program"], "--checkout", entry["checkout"],
-            "--check", entry["check"], "--yes", "--head", head, "--report"]
+            "--check", entry["check"], "--yes", "--head", head, "--report",
+            *(["--closes", str(entry["issue"])] if entry.get("issue") else []),
+            *(["--base", entry["base"]] if entry.get("base") else []),
+            *(["--title", entry["title"]] if entry.get("title") else [])]
     with open(Path.home() / ".axor" / f"program-{entry['program']}.log", "a", encoding="utf-8") as out:
-        subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT,
+        return subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT,
                          cwd=entry["checkout"], start_new_session=True)
 
 
 def command(entry: dict) -> list[str]:
     argv = [*_CLI, "program", "run", entry["program"], "--swarm", entry["swarm"],
             "--checkout", entry["checkout"], "--check", entry["check"],
-            "--slots", str(entry.get("slots", 4))]
+            "--slots", str(entry.get("slots", 4)),
+            *(["--branch-from", entry["base"]] if entry.get("base") else [])]
     if entry.get("agent"):
         return [*argv, "--agent", entry["agent"]]
     return [*argv, "--runtimes", ",".join(entry.get("runtimes") or [])]
@@ -82,35 +121,11 @@ class Programs:
             got = self.call("GET", f"/v1/programs/{entry['program']}", None)
         except Exception:  # noqa: BLE001 - the plane away: keep what runs as it is
             return None
-        self.finished[entry["program"]] = self._done(entry, got)
+        self.finished[entry["program"]] = done(entry, got, self.clock())
         seq = (got.get("program") or {}).get("seq")
         if got.get("stopped_at") is not None and seq == entry.get("seq"):
             keep({**entry, "stopped": True})     # for good: only a new Start, signed, runs again
         return got.get("stopped_at") is None and seq == entry.get("seq")
-
-    def _done(self, entry: dict, got: dict) -> bool:
-        """All its work merged: every gate a workstream names is reached, in a
-        report that came after this version was signed."""
-        try:
-            signed, ago = entry.get("signed_at"), got.get("reported_ago")
-            if not isinstance(signed, (int, float)) or not isinstance(ago, (int, float)) \
-                    or isinstance(ago, bool) or self.clock() - ago <= signed:
-                return False
-            streams = got.get("workstreams")
-            streams = list(streams.values()) if isinstance(streams, dict) else streams
-            gates = got.get("gates")
-            if isinstance(gates, list):          # the plane's own shape: [{"id", "reached"}]
-                gates = {g["id"]: g for g in gates if isinstance(g, dict) and "id" in g}
-            if not streams or not isinstance(gates, dict):
-                return False
-            for ws in streams:
-                for gate in (ws.get("gates") or []):
-                    reached = gates.get(gate)
-                    if not isinstance(reached, dict) or reached.get("reached") is None:
-                        return False
-            return True
-        except Exception:  # noqa: BLE001 - a report not understood is not a finished one
-            return False
 
     def step(self) -> None:
         wanted = {e["program"]: e for e in entries()}
@@ -215,5 +230,8 @@ def entry(swarm: str, request: dict, *, runtimes: list[str], now: float) -> dict
                          .replace("apt install bwrap", "apt install bubblewrap"))
     return {"program": swarm, "swarm": swarm, "checkout": str(checkout),
             "check": str(request["check"]), "slots": int(request.get("slots", 4)),
-            "runtimes": runtimes, "signed_at": now}
+            "runtimes": runtimes, "signed_at": now,
+            **({"issue": n} if isinstance(n := request.get("issue"), int) else {}),
+            # the factory's own launch says these; the console's never does
+            **{k: str(request[k]) for k in ("base", "title") if request.get(k)}}
 

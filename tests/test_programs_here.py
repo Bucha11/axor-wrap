@@ -72,6 +72,33 @@ def test_keys_signs_a_launch_program_spec_and_the_run_kept_here(tmp_path, monkey
     assert posted["/v1/swarms/bot/requests/r1/close"] == {"status": "done"}
 
 
+def test_an_issue_s_work_keeps_its_issue_and_one_agent_alone_is_said_to_have_no_reviewer(
+        tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr("shutil.which", lambda tool, *a, **k: f"/usr/bin/{tool}")
+    monkeypatch.setenv("HOME", str(tmp_path))
+    kk.init("acme", "ada")
+    repo = tmp_path / "app"
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    ask = {**_launch(repo), "issue": 12}
+    ask["spec"] = {**ask["spec"], "template": {"id": "single", "version": "1"}}
+    posted = {}
+
+    def call(method, path, body):
+        if method == "POST":
+            posted[path] = body
+            return {}
+        return {"requests": [ask], "slots": []} if path == "/v1/swarms/bot" else {"spec": None, "commands": []}
+
+    monkeypatch.setattr(kk, "_plane", lambda: call)
+    sign = SimpleNamespace(keys_command="sign", swarm="bot", id="r1", yes=True)
+    assert kk.run(sign) == 0
+    assert posted["/v1/programs/bot"]["doc"]["body"]["ceiling"]["cross_member_review"] is False
+    assert "NOT reviewed by another agent" in capsys.readouterr().out
+    ask.pop("issue")                                  # started again from the page
+    assert kk.run(sign) == 0
+    assert ph.entries()[0]["issue"] == 12 and "closes issue #12" in capsys.readouterr().out
+
+
 class Proc:
     def __init__(self):
         self.code, self.ended = None, False
