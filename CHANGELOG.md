@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.5.89 — 2026-12-22
+
+### Added
+
+- **The factory: GitHub issues in, checked pull requests out.** Turn a repository on once, signed from the console or a phone. Every minute the daemon looks, with this machine's `gh`, for open issues labelled `axor:ready`, and asks for a signature of each. The repository's setting says how they are worked on: one agent, a tree (plan, build, review, mend) or a swarm; the label `axor:single`, `axor:tree` or `axor:swarm` says it for one issue. The pull request closes its issue. At most five at a time for a repository.
+
+### Fixed
+
+- **An agent's question reaches its owner.** It stops its part at once and is shown whole. Before, it counted as a failed attempt, and work it left half done could go to review and be merged.
+- Signing a Start says which of its named files are not in the repository, and shows the task line by line.
+
 ## 0.5.88 — 2026-12-22
 
 ### Fixed

@@ -589,12 +589,18 @@ def _post_launch(call: Any, keys: dict, swarm: str, r: dict,  # noqa: ANN401
     if why:
         raise SystemExit(f"refused: {why}")
     body = pg.single_swarm(keys["operator"], swarm, **work, egress=spec.get("egress") or ())
+    alone = (spec.get("template") or {}).get("id") in ("single", "tree")
+    if alone:                                # nobody of the swarm is there to review it
+        body["ceiling"] = {**body["ceiling"], "cross_member_review": False}
     merged = pr.merged_here(swarm, work["feature"])
     runtimes = sorted({str(v.get("runtime")) for v in (spec.get("variants") or {}).values()
                        if isinstance(v, dict)} & set(RUNTIMES))
     if not runtimes:
         raise SystemExit(f"refused: no lane of {swarm} runs an agent CLI here "
                          f"({', '.join(RUNTIMES)}): give its variants a runtime")
+    if not r.get("issue"):                   # started again from the page: still that issue's work
+        held = next((e for e in programs_here.entries() if e["program"] == swarm), {})
+        r = {**r, "issue": held.get("issue")}
     run = programs_here.entry(swarm, r, runtimes=runtimes, now=time.time())
     why = program_gate.cannot_start(shlex.split(run["check"]), Path(run["checkout"]))
     if why:
@@ -619,7 +625,8 @@ def _post_launch(call: Any, keys: dict, swarm: str, r: dict,  # noqa: ANN401
                  *(f"    its author is asked: {q['q']} Expected: {q['a']}"
                    for q in work["asks"].get(ws, [])))],
              f"  in {run['checkout']}, each head checked by `{run['check']}` (sandboxed), "
-             f"reviewed by another lane, merged into program/{swarm}; main only by your PR",
+             + ("NOT reviewed by another agent, " if alone else "reviewed by another lane, ")
+             + f"merged into program/{swarm}; main only by your PR",
              f"  agents: {', '.join(runtimes)} (these CLIs, signed in on this machine), "
              f"{run['slots']} at once",
              f"swarm {swarm}:", *describe_spec(old, {**spec, "swarm": swarm}, commands),
@@ -635,34 +642,38 @@ def _post_launch(call: Any, keys: dict, swarm: str, r: dict,  # noqa: ANN401
     return True
 
 
-def _post_issues(r: dict, yes: bool | Ask) -> bool:
-    """Take a repository's labelled issues here, or stop: each becomes a Start
-    of its own to sign (agents/issues_here)."""
-    from axor_wrap.agents import issues_here, program_gate, programs_here
+def _post_factory(r: dict, yes: bool | Ask) -> bool:
+    """Work on a repository's labelled issues here, or stop: each becomes a
+    Start of its own to sign (agents/factory)."""
+    from axor_wrap.agents import factory, program_gate, programs_here
     from axor_wrap.agents.swarm_run import RUNTIMES
 
-    repo = str(r.get("repo") or "")
+    repo, agent, mode = str(r.get("repo") or ""), r.get("agent") or {}, r.get("mode")
     if not r.get("on"):
         if not _confirm([f"stop taking the issues of {repo}: what was started goes on"], yes):
             return False
-        issues_here.drop(repo)
+        if not factory.drop(repo):
+            raise SystemExit(f"refused: the issues of {repo} are not taken on this computer")
         return True
-    runtimes = sorted({str(v.get("runtime")) for v in ((r.get("spec") or {}).get("variants") or {}).values()
-                       if isinstance(v, dict)} & set(RUNTIMES))
-    if not runtimes:
+    if agent.get("runtime") not in RUNTIMES:
         raise SystemExit(f"refused: name the agent CLI that works on them ({', '.join(RUNTIMES)})")
-    run = programs_here.entry("issues", r, runtimes=runtimes, now=time.time())
+    if mode not in factory.MODES:
+        raise SystemExit(f"refused: the way to work is one of {', '.join(factory.MODES)}")
+    run = programs_here.entry("factory", r, runtimes=[agent["runtime"]], now=time.time())
     why = program_gate.cannot_start(shlex.split(run["check"]), Path(run["checkout"]))
     if why:
         raise SystemExit(f"refused: {why}")
-    entry = {"repo": repo, "checkout": run["checkout"], "check": run["check"], "spec": r["spec"]}
-    if not _confirm([f"take the issues of {repo} labelled {issues_here.LABEL}, in {run['checkout']}",
-                     f"  looked for once a minute with this computer's gh; agents: {', '.join(runtimes)}",
+    entry = {"repo": repo, "checkout": run["checkout"], "check": run["check"], "agent": agent, "mode": mode}
+    if not _confirm([f"work on the labelled issues of {repo}, in {run['checkout']}",
+                     f"  {factory.READY}: {mode} ({factory.MODES[mode]})",
+                     *(f"  axor:{m}: {words}" for m, words in factory.MODES.items()),
+                     f"  agent: {' '.join(str(agent[k]) for k in ('runtime', 'model') if agent.get(k))}; "
+                     "looked for once a minute with this computer's gh",
                      f"  each change is checked by `{run['check']}` (sandboxed)",
                      "  nothing starts by itself: every issue asks you for a signature of its own",
                      _mark(entry)], yes):
         return False
-    issues_here.keep(entry)
+    factory.keep(entry)
     return True
 
 
@@ -761,8 +772,8 @@ def sign_request(call: Any, keys: dict, swarm: str, rid: str,  # noqa: ANN401
               if r["kind"] == "spec" else
               _post_launch(call, keys, swarm, r, yes)
               if r["kind"] == "launch" else
-              _post_issues(r, yes)
-              if r["kind"] == "issues" else
+              _post_factory(r, yes)
+              if r["kind"] == "factory" else
               _post_finish(keys, swarm, yes)
               if r["kind"] == "finish" else
               _post_command(call, keys, swarm, str(r.get("action")),
@@ -770,7 +781,7 @@ def sign_request(call: Any, keys: dict, swarm: str, rid: str,  # noqa: ANN401
     except Unanswered:
         raise
     except BaseException:
-        if closes:
+        if closes and not r.get("issue"):    # an issue's Start stays, to be signed once it can be
             _close(call, swarm, rid, ok=False)
         raise
     if closes:

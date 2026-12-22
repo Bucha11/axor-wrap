@@ -255,6 +255,31 @@ def test_an_agent_out_of_quota_spends_no_attempt_and_the_review_gets_the_real_he
         s.gateway.server.stop()
 
 
+def test_a_question_asked_half_way_is_neither_reviewed_nor_merged(solo):
+    make, repo = solo
+    s = make()
+    s.gateway.server.start()
+    s.service.start()
+    inbox = s.gateway.inbox
+    try:
+        s.join()
+        s.gateway.step()
+        s.service.step()
+        while (got := inbox.take("build", "b/0")) and json.loads(got[1]["text"])["workstream"] != "api":
+            pass
+        sha = _commit(repo, "w", {"server/half": "x"}, start="program/auth")
+        inbox.finish(got[0], {"digest": f"git:{sha}", "claim": "fail", "why": "asks you: Which database?"})
+        for _ in range(3):
+            s.gateway.step()
+            s.service.step()
+        assert inbox.take("review", "r/0") is None and "api" not in s.service.merged
+        assert s.service.refused["api"][0] == "its agent's run failed: asks you: Which database?"
+        assert s.service._spent("api")
+    finally:
+        s.service.stop()
+        s.gateway.server.stop()
+
+
 def test_a_restart_goes_on_with_tasks_running_and_results_not_read(solo):
     make, repo = solo
     s = make()

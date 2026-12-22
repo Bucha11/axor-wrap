@@ -24,6 +24,7 @@ from typing import Any
 log = logging.getLogger(__name__)
 JOIN_MAX_BYTES = 256_000
 RETRY_S = 900.0               # an agent out of quota or signed out is tried again after
+ASKS = "its agent's run failed: asks you: "
 REVIEW_ASKS = 2               # times more a review is asked for when none came
 
 
@@ -185,7 +186,7 @@ class ProgramService:
         from axor_core.federation.peer_http import PeerRefused
         from axor_core.federation.program_gateway import DONE, LIVE, Leg
 
-        done = []
+        done, asked = [], []
         with self._lock:
             now = self.clock()
             for ws in sorted(self.pgw.program.workstreams):
@@ -233,6 +234,10 @@ class ProgramService:
                         # no head to judge, no attempt spent: asked again later
                         self.refused[leg.workstream] = [str(got[0].get("why"))[:500]]
                         self.waits[leg.workstream] = now + RETRY_S
+                    elif isinstance(got[0], dict) and got[0].get("claim") != "pass" \
+                            and str(got[0].get("why", "")).startswith("asks you:"):
+                        # half done and waiting for its owner: nothing to review or merge
+                        asked.append((leg, [f"{ASKS}{str(got[0]['why'])[9:].strip()[:1300]}"]))
                     elif self._needs_review() and not (
                             self.gate is not None and self.gate.has(digest[4:])):
                         self.pending[leg.workstream] = {"result": got[0], "reviewer": None,
@@ -248,7 +253,7 @@ class ProgramService:
                              leg.attempt)
             for member, task in old.values():
                 self._cancel(member, task)   # its result would count for nothing
-            back = self._reviews(done)
+            back = [*asked, *self._reviews(done)]
             for leg, why in back:            # kept: a crash before it goes back retries
                 self.refused[leg.workstream] = why
             for leg, result, reviewed_by in done:
@@ -461,7 +466,7 @@ class ProgramService:
         with self._lock:
             self.tries[ws] = self.tries.get(ws, 0) + 1
             self.refused[ws] = why
-            if any(w.startswith("its agent's run failed: asks you:") for w in why):
+            if any(w.startswith(ASKS) for w in why):
                 # only the owner can answer: asked again, it would ask again
                 why.append(f"stopped after {self.tries[ws]} attempts: its agent asks you; answer "
                            "in the task and start it again")

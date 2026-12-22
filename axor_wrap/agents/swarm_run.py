@@ -577,7 +577,7 @@ class SwarmHost:
                 labels = body.get("labels") or {}
                 env = {"AXOR_SWARM": self.swarm, "AXOR_SLOT": slot,
                        "AXOR_LANE": str(body.get("lane")), "AXOR_VARIANT": str(body.get("variant")),
-                       "AXOR_ATTEMPT": str(attempt),
+                       "AXOR_ATTEMPT": str(attempt), "AXOR_TEMPLATE": str(body.get("template")),
                        **{v: str(labels[k]) for k, v in _LABEL_ENV.items() if labels.get(k)}}
                 egress = body.get("egress")
                 if isinstance(egress, list) and egress:
@@ -804,6 +804,22 @@ def variant_agent(runtimes: tuple[str, ...], workdir: Path) -> Callable[[dict], 
     return start
 
 
+def _tree_nodes(node: Any) -> list:  # noqa: ANN401
+    """The template ``tree``: one agent plans, builds, reads its own change with
+    fresh eyes, and mends what it found."""
+    from dataclasses import replace
+
+    return [replace(node, name="plan", access="read", out="plan"),
+            replace(node, name="build", after=["plan"]),
+            replace(node, name="review", access="read", after=["build"], prompt=(
+                "Review the uncommitted change in this worktree (git status, git diff) against the task. "
+                "Change nothing. Say each real fault with its file and line and what must change; "
+                "say so plainly when there is none.")),
+            replace(node, name="mend", after=["review"], prompt=(
+                "Mend the faults the review found in the uncommitted change in this worktree, then see "
+                "that the task's check passes. When it found none, change nothing."))]
+
+
 def _agent_main(workdir: str) -> int:
     """One slot's agent: its variant's CLI as a one-node tree, so the
     workspace sidecar and the hooks govern it as any tree node."""
@@ -821,13 +837,13 @@ def _agent_main(workdir: str) -> int:
     runtime = os.environ["AXOR_RUNTIME"]
     if runtime not in RUNTIMES:
         return 2
+    # a node's name is a plain identifier: build/c/0 is build_c_0
+    node = NodeSpec(name=re.sub(r"[^A-Za-z0-9_]", "_", os.environ.get("AXOR_SLOT", "agent")),
+                    agent=runtime, model=os.environ.get("AXOR_MODEL", ""),
+                    access="read" if review else "write", timeout=RUN_MAX_S)
     spec = TreeSpec(task=os.environ.get("AXOR_FOCUS") or "Work on the lane's focus.",
-                    # a node's name is a plain identifier: build/c/0 is build_c_0
-                    nodes=[NodeSpec(name=re.sub(r"[^A-Za-z0-9_]", "_", os.environ.get(
-                                        "AXOR_SLOT", "agent")), agent=runtime,
-                                    model=os.environ.get("AXOR_MODEL", ""),
-                                    access="read" if review else "write",
-                                    timeout=RUN_MAX_S)])
+                    nodes=_tree_nodes(node) if not review and
+                    os.environ.get("AXOR_TEMPLATE", "").startswith("tree@") else [node])
     reports: list[dict] = []
 
     def report(node_id: str) -> dict:
