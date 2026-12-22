@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import shutil
 import subprocess
+import sys
 from types import SimpleNamespace
 
 import pytest
@@ -357,6 +358,7 @@ def test_the_issue_is_data_between_markers_and_leaves_room_for_an_answer():
     assert factory.name("a-b/c", 7) != factory.name("a/b-c", 7)
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="a swarm refuses to run on Windows: no sandbox")
 def test_keys_turns_it_on_and_off_in_this_machine_s_words(home):
     repo = home / "app"
     subprocess.run(["git", "init", "-q", str(repo)], check=True)
@@ -379,6 +381,7 @@ def test_keys_turns_it_on_and_off_in_this_machine_s_words(home):
         kk._post_factory({**off, "repo": "acme/other"}, yes)
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="a swarm refuses to run on Windows: no sandbox")
 def test_what_an_issue_started_opens_a_pr_that_closes_it(home, monkeypatch):
     repo = home / "app"
     subprocess.run(["git", "init", "-q", str(repo)], check=True)
