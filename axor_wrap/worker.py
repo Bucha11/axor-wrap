@@ -763,11 +763,13 @@ class Worker:
         ``hooks_off``: its files that switch an agent's hooks off."""
         from axor_wrap.agents import factory
         from axor_wrap.agents.hooks_on import switched_off, warning
+        from axor_wrap.agents.repo_checks import checks
 
-        out, off = [], {}
-        for p in self._repos():
+        out, off, here = [], {}, [Path(p) for p in self._repos()]
+        for p in here:
             files = switched_off(p)
             out.append({"path": str(p), "label": self._label(p), "skills": skills_in(p),
+                        **({"checks": found} if (found := checks(p, here)) else {}),
                         **({"hooks_off": files} if files else {}),
                         **({"factory": set_up} if (set_up := factory.of(str(p))) else {})})
             if files:
