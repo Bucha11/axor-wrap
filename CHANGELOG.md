@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.5.92 — 2026-12-23
+
+### Added
+
+- **Settings of the factory, per repository**, changed with one signature: agents and models, token ceilings an issue and a day, issues at once, rounds, when it asks, checkpoints, branch and drafts, whose label counts, hours, house rules.
+- **The factory's board.** The daemon posts each minute where every issue is, what came back to its agent and why, checkpoints and tokens; it hears a pause, a stop and another try from the page. Needs the control plane 0.7.132.
+- **What misled agents is named.** When two agents answer a checkpoint's question wrong and alike, the files they all read and nobody who had it right did are traced (axor-sentinel's rule P5), and later agents are told to check them.
+
+### Changed
+
+- axor-sentinel 0.5 comes with axor-wrap: ordinary sessions keep its reputation book too. It never refuses; a flagged file makes a session cautious.
+
 ## 0.5.91 — 2026-12-23
 
 ### Fixed
