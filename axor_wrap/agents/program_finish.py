@@ -11,6 +11,7 @@
 """
 from __future__ import annotations
 
+import re
 import subprocess
 import time
 from collections.abc import Callable
@@ -131,8 +132,12 @@ def finish(keys: dict, program: Any, repo: Path, check: Check, *,  # noqa: ANN40
               "--title", f"{program.feature.strip().splitlines()[0][:180]} (program {program.id})",
               "--body", (f"Closes #{closes}" if closes else program.feature.strip()[:20_000])
                         + f"\n\nProgram {program.id}: every gate passed at {head}, "
-                        f"approved by its owner.\n\n{stat}"],
+                        + ("led here by the axor factory" if closes else "approved by its owner")
+                        + f".\n\n{stat}"],
              cwd=repo, capture_output=True, text=True)
+    there = re.search(r"already exists:\s*(https://\S+)", pr.stderr or "") if pr.returncode else None
+    if there:                                # an earlier round opened it: it has the new commits
+        return there.group(1)
     if pr.returncode != 0:
         raise SystemExit(f"the PR was not opened: {pr.stderr.strip()[:300]}")
     return pr.stdout.strip()

@@ -40,6 +40,36 @@ def keep(entry: dict) -> None:
     write_private(path(), [*[e for e in entries() if e["program"] != entry["program"]], entry])
 
 
+def drop(program: str) -> None:
+    """No longer run here: its process ends with the daemon's next pass."""
+    write_private(path(), [e for e in entries() if e["program"] != program])
+
+
+def done(entry: dict, got: dict, now: float) -> bool:
+    """All its work merged: every gate a workstream names is reached, in a
+    report that came after this version was signed."""
+    try:
+        signed, ago = entry.get("signed_at"), got.get("reported_ago")
+        if not isinstance(signed, (int, float)) or not isinstance(ago, (int, float)) \
+                or isinstance(ago, bool) or now - ago <= signed:
+            return False
+        streams = got.get("workstreams")
+        streams = list(streams.values()) if isinstance(streams, dict) else streams
+        gates = got.get("gates")
+        if isinstance(gates, list):              # the plane's own shape: [{"id", "reached"}]
+            gates = {g["id"]: g for g in gates if isinstance(g, dict) and "id" in g}
+        if not streams or not isinstance(gates, dict):
+            return False
+        for ws in streams:
+            for gate in (ws.get("gates") or []):
+                reached = gates.get(gate)
+                if not isinstance(reached, dict) or reached.get("reached") is None:
+                    return False
+        return True
+    except Exception:  # noqa: BLE001 - a report not understood is not a finished one
+        return False
+
+
 _CLI = [sys.executable, "-c", "from axor_wrap.cli import main; raise SystemExit(main())"]
 
 
@@ -48,7 +78,8 @@ def finish(entry: dict, head: str) -> None:
     than a phone waits for its answer."""
     argv = [*_CLI, "program", "finish", entry["program"], "--checkout", entry["checkout"],
             "--check", entry["check"], "--yes", "--head", head, "--report",
-            *(["--closes", str(entry["issue"])] if entry.get("issue") else [])]
+            *(["--closes", str(entry["issue"])] if entry.get("issue") else []),
+            *(["--base", entry["base"]] if entry.get("base") else [])]
     with open(Path.home() / ".axor" / f"program-{entry['program']}.log", "a", encoding="utf-8") as out:
         subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT,
                          cwd=entry["checkout"], start_new_session=True)
@@ -83,35 +114,11 @@ class Programs:
             got = self.call("GET", f"/v1/programs/{entry['program']}", None)
         except Exception:  # noqa: BLE001 - the plane away: keep what runs as it is
             return None
-        self.finished[entry["program"]] = self._done(entry, got)
+        self.finished[entry["program"]] = done(entry, got, self.clock())
         seq = (got.get("program") or {}).get("seq")
         if got.get("stopped_at") is not None and seq == entry.get("seq"):
             keep({**entry, "stopped": True})     # for good: only a new Start, signed, runs again
         return got.get("stopped_at") is None and seq == entry.get("seq")
-
-    def _done(self, entry: dict, got: dict) -> bool:
-        """All its work merged: every gate a workstream names is reached, in a
-        report that came after this version was signed."""
-        try:
-            signed, ago = entry.get("signed_at"), got.get("reported_ago")
-            if not isinstance(signed, (int, float)) or not isinstance(ago, (int, float)) \
-                    or isinstance(ago, bool) or self.clock() - ago <= signed:
-                return False
-            streams = got.get("workstreams")
-            streams = list(streams.values()) if isinstance(streams, dict) else streams
-            gates = got.get("gates")
-            if isinstance(gates, list):          # the plane's own shape: [{"id", "reached"}]
-                gates = {g["id"]: g for g in gates if isinstance(g, dict) and "id" in g}
-            if not streams or not isinstance(gates, dict):
-                return False
-            for ws in streams:
-                for gate in (ws.get("gates") or []):
-                    reached = gates.get(gate)
-                    if not isinstance(reached, dict) or reached.get("reached") is None:
-                        return False
-            return True
-        except Exception:  # noqa: BLE001 - a report not understood is not a finished one
-            return False
 
     def step(self) -> None:
         wanted = {e["program"]: e for e in entries()}

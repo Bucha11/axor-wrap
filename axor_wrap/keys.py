@@ -18,6 +18,7 @@ import os
 import re
 import shlex
 import sys
+import threading
 import time
 import uuid
 from collections.abc import Callable
@@ -34,6 +35,9 @@ COMMAND_TTL = 30 * DAY
 def path() -> Path:
     home = Path(os.environ.get("HOME") or Path.home())
     return home / ".axor" / "keys" / "operator.json"
+
+
+SIGNING = threading.Lock()              # the daemon signs for a phone and for the factory
 
 
 def load(*, pending: bool = False) -> dict:
@@ -643,8 +647,8 @@ def _post_launch(call: Any, keys: dict, swarm: str, r: dict,  # noqa: ANN401
 
 
 def _post_factory(r: dict, yes: bool | Ask) -> bool:
-    """Work on a repository's labelled issues here, or stop: each becomes a
-    Start of its own to sign (agents/factory)."""
+    """Lead a repository's labelled issues to pull requests here, or stop
+    (agents/factory). This is the one signature: under it the labels start work."""
     from axor_wrap.agents import factory, program_gate, programs_here
     from axor_wrap.agents.swarm_run import RUNTIMES
 
@@ -668,9 +672,12 @@ def _post_factory(r: dict, yes: bool | Ask) -> bool:
                      f"  {factory.READY}: {mode} ({factory.MODES[mode]})",
                      *(f"  axor:{m}: {words}" for m, words in factory.MODES.items()),
                      f"  agent: {' '.join(str(agent[k]) for k in ('runtime', 'model') if agent.get(k))}; "
-                     "looked for once a minute with this computer's gh",
+                     "looked for once a minute with this computer's gh, which also makes these labels",
+                     "  the label is the go: whoever may label an issue there starts agents on this computer",
+                     "  this computer then signs each issue's work, pushes its branch and opens its pull request by itself,",
+                     "  goes on when CI is red or a comment starts with @axor, and writes an agent's questions to the issue",
                      f"  each change is checked by `{run['check']}` (sandboxed)",
-                     "  nothing starts by itself: every issue asks you for a signature of its own",
+                     "  merging stays yours",
                      _mark(entry)], yes):
         return False
     factory.keep(entry)
@@ -781,7 +788,7 @@ def sign_request(call: Any, keys: dict, swarm: str, rid: str,  # noqa: ANN401
     except Unanswered:
         raise
     except BaseException:
-        if closes and not r.get("issue"):    # an issue's Start stays, to be signed once it can be
+        if closes:
             _close(call, swarm, rid, ok=False)
         raise
     if closes:

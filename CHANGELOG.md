@@ -4,7 +4,8 @@
 
 ### Added
 
-- **The factory: GitHub issues in, checked pull requests out.** Turn a repository on once, signed from the console or a phone. Every minute the daemon looks, with this machine's `gh`, for open issues labelled `axor:ready`, and asks for a signature of each. The repository's setting says how they are worked on: one agent, a tree (plan, build, review, mend) or a swarm; the label `axor:single`, `axor:tree` or `axor:swarm` says it for one issue. The pull request closes its issue. At most five at a time for a repository.
+- **The factory: label a GitHub issue, and it is led to a pull request ready to merge.** Turn a repository on once, signed from the console or a phone; from then on the label is the go. The daemon looks once a minute with this machine's `gh`, signs and runs each issue's work, checks it in the sandbox, runs every check again and opens the pull request, which closes the issue. A red CI, a review asking for changes, a line comment or a comment starting with `@axor` starts another round on the same branch. An agent's question goes to the issue, and an `@axor` comment there answers it. After four rounds by itself it waits for a person. Merging stays a person's.
+- An issue is worked on the way its label says: `axor:single` (one agent), `axor:tree` (plan, build, review, mend), `axor:swarm` (one writes, another reviews), or `axor:ready` for the repository's usual way. Two issues of a repository at once.
 
 ### Fixed
 
