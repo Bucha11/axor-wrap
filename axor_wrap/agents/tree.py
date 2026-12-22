@@ -1137,7 +1137,7 @@ class TreeRun:
 
 
 PAID_MIX = ("mixing agent families in one tree ({families}) is on the paid plan "
-            "(Coding, $25 / developer / month); on the free plan a tree uses one family, "
+            "(Team, $30 / developer / month); on the free plan a tree uses one family, "
             "e.g. Claude Code writing and Claude Code reviewing.")
 
 
