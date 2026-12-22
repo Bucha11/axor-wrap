@@ -82,6 +82,15 @@ class HostKey:
         return e2e.b64e(e2e.public_raw(self.private()))
 
 
+# A device numbers its commands by the clock, in microseconds. Two sent at
+# once (the chat's sync and its history) can reach the machine the other way
+# round: the later number first. The earlier one was dropped as a replay, and
+# the chat said "the machine sent no history". One up to a minute older than
+# the newest is taken, once.
+LATE_N = 60_000_000
+RECENT_N = 64
+
+
 @dataclass
 class Device:
     id: str
@@ -92,6 +101,11 @@ class Device:
     kind: str = "browser"
     created: float = field(default_factory=time.time)
     last_n: int = 0
+    # the counters taken lately, all of those above ``floor``: one a little
+    # older than the newest (two commands sent at once arrive the other way
+    # round) is taken once. -1: none kept yet, ``last_n`` is the floor
+    recent: list[int] = field(default_factory=list)
+    floor: int = -1
     # a team runner's: who it belongs to, as the plane says (axor_wrap.remote.team);
     # "" for a device a person paired here
     person: str = ""
@@ -258,8 +272,15 @@ class Devices:
         with self._locked():
             all_ = self.load()
             d = all_.get(device_id)
-            if d is None or n <= d.last_n:
+            if d is None:
                 return False
-            d.last_n = n
+            floor = d.last_n if d.floor < 0 else d.floor
+            if n <= floor or n in d.recent or n <= d.last_n - LATE_N:
+                return False
+            d.last_n = max(d.last_n, n)
+            d.recent = sorted([*d.recent, n])
+            while len(d.recent) > RECENT_N:
+                floor = d.recent.pop(0)
+            d.floor = floor
             self.save(all_)
             return True
