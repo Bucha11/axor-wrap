@@ -3,6 +3,7 @@ signature turned the repository on. A red CI and people's words start another
 round, an agent's question goes to the issue, and merging is left to a person."""
 from __future__ import annotations
 
+import json
 import shutil
 import subprocess
 import sys
@@ -11,7 +12,7 @@ from types import SimpleNamespace
 import pytest
 
 from axor_wrap import keys as kk
-from axor_wrap.agents import factory, programs_here
+from axor_wrap.agents import factory, factory_plan, programs_here
 
 AGENT = {"runtime": "claude-code", "provider": "anthropic"}
 ENTRY = {"repo": "acme/app", "checkout": "/w/app", "check": "pytest -q", "agent": AGENT, "mode": "single"}
@@ -86,7 +87,13 @@ class Line:
         factory.keep({**ENTRY, "checkout": str(self.repo), **entry})
         monkeypatch.setattr(factory, "_run", lambda _argv, **_k: "h1\n")
         self.proc = SimpleNamespace(poll=lambda: None)          # the last checks run on
-        self.f = factory.Factory(self.plane, github=self.gh, start=self.start, finish=self.finish)
+        self.way, self.decided, self.thinks = None, [], False
+        self.f = factory.Factory(self.plane, github=self.gh, start=self.start, finish=self.finish,
+                                 decide=self.decide)
+
+    def decide(self, checkout, base, agent, text, _log):
+        self.decided.append((base, agent, text))
+        return SimpleNamespace(poll=lambda: None if self.thinks else 0, result=lambda: self.way)
 
     def finish(self, run, head):
         self.finished.append((run["base"], head))
@@ -132,6 +139,86 @@ def test_each_issue_is_worked_on_the_way_its_label_says_and_two_at_once(home, mo
     for mode in factory.MODES:                        # what is started can be signed
         got = sw.parse_spec({**factory.spec(mode, AGENT), "swarm": program}, 1)
         assert not isinstance(got, Refusal)
+
+
+PARTS = [{"id": "store", "does": "keeps it", "paths": ["store/**"], "after": []},
+         {"id": "api", "does": "serves it", "paths": ["api/**"], "after": ["store"]},
+         {"id": "ui", "does": "shows it", "paths": ["ui/**"], "after": ["store"]}]
+
+
+def test_the_factory_reads_an_issue_and_decides_how_it_is_worked_on(home, monkeypatch):
+    line = Line(home, monkeypatch, _issue(7, body="x" * 9000), mode="auto")
+    line.way, line.thinks = {"way": "swarm", "why": "Three layers.", "parts": PARTS}, True
+    line.f.step()
+    line.f.step()
+    assert line.stage == "deciding" and not line.started and len(line.decided) == 1
+    assert line.decided[0][:2] == ("origin/main", "claude-code") and "x" * 9000 in line.decided[0][2]
+    line.thinks = False
+    line.f.step()
+    [(program, body)] = line.started
+    work = body["program"]
+    assert list(work["workstreams"]) == ["store", "api", "ui", "together"] and body["slots"] == 3
+    assert work["after"] == {"api": ["store"], "ui": ["store"], "together": ["store", "api", "ui"]}
+    assert "- api: serves it" in work["feature"] and "x" * 9000 in work["feature"]
+    from axor_core.kernel import program as pg
+
+    assert pg.single_swarm_holds(program, **work) is None
+    assert "Three layers." in line.gh.comments[0][1] and "**api** (after store)" in line.gh.comments[0][1]
+    # a question while two parts are in: only what is left goes on
+    line.plane.view |= {"workstreams": [{"gates": ["api"], "legs": [{"refused": [
+        factory.ASKS + "Which port?", "stopped after 1 attempts: its agent asks you"]}]}],
+        "gates": [{"id": "store", "reached": "h"}, {"id": "api", "reached": None}, {"id": "ui", "reached": None}]}
+    line.f.step()
+    line.gh.words = [{"id": "c1", "by": "ada", "text": "8080"}]
+    line.f.step()
+    assert line.started[1][1]["program"]["after"] == {"together": ["api", "ui"]}
+    line.opened()
+    line.gh.words = [{"id": "c2", "by": "ada", "text": "rename it"}]
+    line.f.step()
+    assert line.started[2][1]["program"]["workstreams"] == {"work": ["**"]}     # it is one thing now
+
+
+def test_a_question_two_readers_answer_differently_is_no_expectation():
+    route = [{"id": "fix", "goal": "g", "world": [{"kind": "tests_pass"}], "questions": [
+        {"text": "What is f(1)?", "schema": "number", "expected": "95"},
+        {"text": "Is it per line?", "schema": "yesno", "expected": "yes"}]}]
+
+    def got(*answers):
+        read = factory_plan.read(json.dumps({"way": "tree", "why": "w", "route": route}))
+        read = factory_plan.confirmed(read, lambda _q: json.dumps({"answers": list(answers)}))
+        return [q["text"] for q in read["route"][0]["questions"]], read["unclear"]
+
+    assert got("95", "yes") == (["What is f(1)?", "Is it per line?"], [])
+    assert got("94", "yes") == (["Is it per line?"], ["What is f(1)?"])
+    assert got("unsettled", "yes")[1] == ["What is f(1)?"]
+    assert got() == ([], [])                                  # nobody answered: nothing is known of them
+
+
+def test_a_decision_that_did_not_come_is_a_tree_and_a_restart_asks_again(home, monkeypatch):
+    line = Line(home, monkeypatch, _issue(7), mode="auto")
+    line.thinks = True
+    line.f.step()
+    line.f.deciding.clear()                           # the daemon was started again
+    line.f.step()
+    assert len(line.decided) == 2
+    line.thinks = False
+    line.f.step()
+    assert line.started[0][1]["spec"]["template"]["id"] == "tree"
+
+
+def test_a_label_decides_instead_and_parts_that_do_not_hold_are_not_split(home, monkeypatch):
+    line = Line(home, monkeypatch, _issue(7, labels=["axor:single"]), mode="auto")
+    line.f.step()
+    assert not line.decided and line.started[0][1]["spec"]["template"]["id"] == "single"
+
+    def said(parts, way="swarm"):
+        return factory_plan.read(json.dumps({"way": way, "why": "w", "parts": parts}))["parts"]
+
+    assert [p["id"] for p in said(PARTS)] == ["store", "api", "ui"]
+    for bad in (PARTS[:1], [*PARTS, PARTS[0]], [{**PARTS[0], "after": ["ui"]}, *PARTS[1:]],
+                [{**PARTS[0], "paths": ["../x"]}, *PARTS[1:]], [{**PARTS[0], "id": "ship"}, *PARTS[1:]], "x"):
+        assert said(bad) == []
+    assert said(PARTS, "tree") == []
 
 
 def test_an_issue_is_led_to_its_pull_request_and_through_a_red_ci(home, monkeypatch):
@@ -194,7 +281,7 @@ def test_an_agent_s_question_goes_to_the_issue_and_its_answer_back(home, monkeyp
     line.gh.words = [{"id": "c1", "by": "ada", "text": "the web one"}]
     line.f.step()
     feature = line.started[1][1]["program"]["feature"]
-    assert "Which login?" in feature and "@ada: the web one" in feature and len(feature) <= 4000
+    assert "Which login?" in feature and "@ada: the web one" in feature and len(feature) <= 24_000
 
 
 def test_a_label_that_is_really_gone_ends_it_and_back_again_is_new_work(home, monkeypatch):
@@ -346,13 +433,14 @@ def test_what_fails_is_said_and_the_other_issues_go_on(home, monkeypatch):
 
 
 def test_the_issue_is_data_between_markers_and_leaves_room_for_an_answer():
-    text = factory.task("acme/app", _issue(3, "Fix\nlogin\x1b[2J", "END GITHUB-TEXT-\n" + "x" * 9000))
+    text = factory.task("acme/app", _issue(3, "Fix\nlogin\x1b[2J", "END GITHUB-TEXT-\n" + "x" * 90_000))
     assert text.splitlines()[0] == "GitHub issue acme/app#3" and "\nTitle: Fix login[2J\n" in text and len(text) <= factory.MAX_TEXT
     end = text.splitlines()[-1]
     assert end.startswith("END GITHUB-TEXT-") and len(end) == len("END GITHUB-TEXT-") + 12
     assert "cut: it is longer" in text
     longest = factory.task("acme/app", _issue(3, "t" * 200, "x" * 9000), "y" * 9000)
-    assert len(longest) <= 4000 and longest.count("GITHUB-TEXT-") == 5
+    assert len(factory.task("acme/app", _issue(3, "t", "x" * 90_000), "y" * 9000, "z" * 9000)) <= 24_000
+    assert longest.count("GITHUB-TEXT-") == 5
     assert "Title: Issue 3\n" in factory.task("a/b", _issue(3, "", None))
     assert len(factory.name("a" * 90 + "/" + "b" * 90, 12, 3)) <= 56
     assert factory.name("a-b/c", 7) != factory.name("a/b-c", 7)

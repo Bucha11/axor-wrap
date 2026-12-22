@@ -28,6 +28,7 @@ Both run until interrupted. Where they keep state: ``~/.axor/swarm/<swarm>/``.
 """
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import logging
@@ -846,6 +847,10 @@ def _agent_main(workdir: str) -> int:
     spec = TreeSpec(task=os.environ.get("AXOR_FOCUS") or "Work on the lane's focus.",
                     nodes=_tree_nodes(node) if not review and
                     os.environ.get("AXOR_TEMPLATE", "").startswith("tree@") else [node])
+    watch = None if review or runtime != "claude-code" else _checkpoints(workdir, task)
+    if watch is not None:
+        os.environ.update(AXOR_GATE_DIR=watch.folder, MCP_TOOL_TIMEOUT="1900000")
+        watch.start()
     reports: list[dict] = []
 
     def report(node_id: str) -> dict:
@@ -869,10 +874,59 @@ def _agent_main(workdir: str) -> int:
             said["unavailable"] = True       # no work of its own to judge: later again
         if review:
             said["verdict"] = verdict_of(answer) if done else ""
-        elif done:
+        elif watch is not None:
+            watch.over.set()
+            said["checkpoints"] = watch.said
+            off = bool(watch.said) and watch.said[-1]["verdict"] == "off_course"
+            said["probe"] = {"workstream": "" if off else task.get("workstream"), "passes": not watch.lost}
+            if watch.lost:                   # it was told to stop: not work to judge
+                last = watch.said[-1]
+                said["why"], done = f"checkpoint {watch.lost}: {last['verdict']}: {last['saw']}", False
+        elif done and asks:                  # its owner's own questions, asked when it is done
             said["probe"] = _probe(workdir, asks)
         write_private(Path(result), said)
     return 0 if done else 1
+
+
+def _checkpoints(workdir: str, task: dict) -> Any:  # noqa: ANN401
+    """The route of this work, walked beside its agent; None: it has none."""
+    import shlex
+
+    from axor_wrap.agents import checkpoints, client
+    from axor_wrap.agents.runners import ask_again_argv, parse_output
+
+    route = checkpoints.of(str(task.get("program")), str(task.get("workstream") or ""))
+    if not route or not task.get("check"):
+        return None
+    root = client.workspace_root(workdir)
+
+    def newest() -> tuple[str, str]:
+        """(node, session) of the agent at work: the last one this run started."""
+        for node in reversed(list(client._TOKENS)):
+            got = client.node_report(root, node)
+            if got.get("known") and got.get("session"):
+                return node, got["session"]
+        return "", ""
+
+    def ask(session: str, text: str) -> str:
+        model = os.environ.get("AXOR_MODEL", "")
+        argv = ask_again_argv("claude-code", session, model, text)
+        if not session:                      # the shadow: the same model, knowing nothing of this
+            at = argv.index("--resume")
+            argv = argv[:at] + argv[at + 3:]
+        got = subprocess.run(argv, cwd=workdir, capture_output=True, text=True, timeout=180,
+                             stdin=subprocess.DEVNULL, check=False)
+        return parse_output("claude-code", got.stdout)[0] if got.returncode == 0 else ""
+
+    def expects(text: str) -> None:
+        for node, token in list(client._TOKENS.items()):
+            with contextlib.suppress(OSError, ValueError):
+                client._request(client.socket_path(root), {"op": "expects", "node_id": node, "token": token,
+                                                           "text": text}, 5.0)
+
+    return checkpoints.Checkpoints(route, workdir, shlex.split(str(task["check"])), task=str(task.get("feature")),
+                                   session=lambda: newest()[1], ask=ask, expects=expects,
+                                   since=f"refs/heads/program/{task['program']}")
 
 
 def _probe(workdir: str, asks: list[str]) -> dict:
