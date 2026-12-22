@@ -33,6 +33,8 @@ ENV_OFF = "AXOR_REMOTE"          # AXOR_REMOTE=0: record nothing
 # health check's run, a tree's node, a skill's dry run): the job's own work,
 # shown on its page — never one of the sessions, so none is recorded
 ENV_JOB = "AXOR_JOB"
+# ...and a swarm's host for its agents (swarm_run): a swarm has a list of its own
+ENV_SLOT = "AXOR_SLOT"
 
 # terminal anchors a hook reports: which pane / window this agent runs in
 TERMINAL_ENV = ("WEZTERM_PANE", "WEZTERM_UNIX_SOCKET", "TMUX", "TMUX_PANE",
@@ -106,8 +108,8 @@ def record(event: HookEvent, env: dict[str, str], *, message: str = "",
            now: float | None = None) -> Path | None:
     """Write (or update) this event's session record. Best effort: returns
     None and writes nothing when turned off, the session is unnamed or a
-    job's own run."""
-    if env.get(ENV_OFF, "") in ("0", "false", "off") or env.get(ENV_JOB):
+    job's or a swarm's own run."""
+    if env.get(ENV_OFF, "") in ("0", "false", "off") or env.get(ENV_JOB) or env.get(ENV_SLOT):
         return None
     if not event.session_id or event.session_id == "unknown" or event.subagent_id:
         # a subagent's events belong to its parent session's terminal
