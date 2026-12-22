@@ -1,6 +1,7 @@
 """The commands that can test a repository are found by the names of its files."""
 from __future__ import annotations
 
+import shlex
 from pathlib import Path
 
 import pytest
@@ -35,7 +36,8 @@ def test_its_own_python_first_then_one_that_has_all_it_needs(tmp_path):
     lacks = _repo(tmp_path, "lacks", "pytest")
     found = checks(bare, [bare, part, lacks, full])
     assert [x["note"] for x in found] == ["Python of full", "Python of part"]
-    assert found[0]["run"] == f"{full}/.venv/bin/python -m pytest -q -p no:cacheprovider"
+    exe, *rest = shlex.split(found[0]["run"])
+    assert Path(exe) == full / ".venv" / "bin" / "python" and rest == ["-m", "pytest", "-q", "-p", "no:cacheprovider"]
     assert checks(part, [full, part])[0]["note"] == "its own Python"
 
 
