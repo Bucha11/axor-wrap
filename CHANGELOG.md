@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.5.91 — 2026-12-23
+
+### Fixed
+
+- **A phone's command that arrives just after a later one is carried out.** The phone numbers its commands by the clock; two sent at once (a chat's sync and its history) can reach the machine the other way round, and the earlier was dropped as a replay — the chat said "not updated: the machine sent no history". One up to a minute older than the newest is taken, once; the same number again, or an older one, is still refused.
+
 ## 0.5.90 — 2026-12-22
 
 ### Changed
