@@ -898,7 +898,14 @@ def _checkpoints(workdir: str, task: dict) -> Any:  # noqa: ANN401
     route = checkpoints.of(str(task.get("program")), str(task.get("workstream") or ""))
     if not route or not task.get("check"):
         return None
-    root = client.workspace_root(workdir)
+    root, program, ws = client.workspace_root(workdir), str(task["program"]), str(task.get("workstream"))
+    from axor_wrap.agents import sources
+    from axor_wrap.agents.repo import repo_identity
+
+    def answered(answers: list) -> None:
+        node, _ = newest()
+        calls = client.node_report(root, node).get("calls") or []
+        sources.answered(repo_identity(workdir)[1], node, sources.reads(calls, workdir), answers)
 
     def newest() -> tuple[str, str]:
         """(node, session) of the agent at work: the last one this run started."""
@@ -926,7 +933,8 @@ def _checkpoints(workdir: str, task: dict) -> Any:  # noqa: ANN401
 
     return checkpoints.Checkpoints(route, workdir, shlex.split(str(task["check"])), task=str(task.get("feature")),
                                    session=lambda: newest()[1], ask=ask, expects=expects,
-                                   since=f"refs/heads/program/{task['program']}")
+                                   since=f"refs/heads/program/{program}", answered=answered,
+                                   noted=lambda said: checkpoints.walked(program, ws, said))
 
 
 def _probe(workdir: str, asks: list[str]) -> dict:

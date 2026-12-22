@@ -5,6 +5,7 @@ next agent that reads it."""
 from __future__ import annotations
 
 import subprocess
+import sys
 
 import pytest
 
@@ -14,6 +15,9 @@ from axor_wrap.agents import parse_event  # noqa: E402
 from axor_wrap.agents.sidecar import FLOOR_CAUTIOUS, Sidecar  # noqa: E402
 from axor_wrap.observe import file_accesses  # noqa: E402
 from tests.test_session_controls import _Recording  # noqa: E402
+
+# git names a checkout C:/x and the agent C:\\x: one file has an id per worktree there
+posix = pytest.mark.skipif(sys.platform == "win32", reason="worktrees share no ids on native Windows; swarms run in WSL")
 
 
 def test_s3_a_shell_line_is_the_files_it_reads_and_writes() -> None:
@@ -73,6 +77,7 @@ def _read_and_end(car, sid, cwd):
     car.handle(_ev("Stop", sid, cwd, last_message="done"))
 
 
+@posix
 def test_s6_three_refused_agents_flag_their_shared_source_and_the_fourth_is_tightened(repo):
     root, trees = repo
     car, _ = _car(root)
@@ -120,6 +125,7 @@ def test_s4_two_sessions_on_one_sidecar_are_both_in_the_snapshot(repo):
     assert sum(1 for r in levels if r.endswith(("docs/HOWTO.md", "/x.py"))) == 2, snap
 
 
+@posix
 def test_s6_a_refused_write_to_an_eval_path_is_flagged_without_taint(repo):
     """E2 refused it: tampering, whoever tries it — P1, in an untainted run."""
     root, trees = repo

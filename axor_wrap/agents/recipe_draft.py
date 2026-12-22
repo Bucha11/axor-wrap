@@ -110,7 +110,7 @@ def draft_recipe(text: str, *, agent: str = "claude-code") -> dict[str, Any]:
     return {**read_draft(answer), "agent": agent}
 
 
-def ask_once(agent: str, prompt: str, work: Path, *, role: str) -> str:
+def ask_once(agent: str, prompt: str, work: Path, *, role: str, model: str = "") -> str:
     """One read-only run of ``agent`` in ``work``, governed as any node: its answer."""
     from axor_wrap.agents import client
     from axor_wrap.agents.contract import refusal
@@ -136,7 +136,7 @@ def ask_once(agent: str, prompt: str, work: Path, *, role: str) -> str:
     settings = write_qwen_settings(env) if agent == "qwen-code" else ""
     if settings:
         env[QWEN_DEFAULTS_ENV] = settings
-    argv, env = governed(agent, default_argv(agent, "", prompt, read_only=True,
+    argv, env = governed(agent, default_argv(agent, model, prompt, read_only=True,
                                              last_message_file=last), env)
     argv = cli_argv(argv)
     try:

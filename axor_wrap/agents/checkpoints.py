@@ -92,6 +92,27 @@ def keep(program: str, routes: dict[str, list[dict]]) -> None:
     never in the task its agent gets."""
     path(program).parent.mkdir(mode=0o700, exist_ok=True)
     write_private(path(program), routes)
+    write_private(_walk(program), {})
+
+
+def _walk(program: str) -> Path:
+    return path(program).with_suffix(".walk")
+
+
+_walking = threading.Lock()
+
+
+def walked(program: str, workstream: str = "", said: dict | None = None) -> dict[str, list[dict]]:
+    """Workstream -> what its reports came to, in order; ``said`` is one more."""
+    with _walking:
+        try:
+            got = json.loads(_walk(program).read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            got = {}
+        if said is not None:
+            got[workstream] = [*got.get(workstream, []), said][-30:]
+            write_private(_walk(program), got)
+    return got if isinstance(got, dict) else {}
 
 
 def of(program: str, workstream: str) -> list[dict]:
@@ -123,10 +144,13 @@ class Checkpoints(threading.Thread):
 
     def __init__(self, route: list[dict], worktree: str, check: list[str], *, task: str,
                  session: Callable[[], str], ask: Callable[[str, str], str],
-                 expects: Callable[[str], None] = lambda _t: None, since: str = "HEAD") -> None:
+                 expects: Callable[[str], None] = lambda _t: None, since: str = "HEAD",
+                 noted: Callable[[dict], None] = lambda _s: None,
+                 answered: Callable[[list[tuple[str, Any, bool]]], None] = lambda _a: None) -> None:
         super().__init__(name="axor-checkpoints", daemon=True)
         self.route, self.tree, self.check, self.task = route, worktree, check, task
         self.session, self.ask, self.expects = session, ask, expects
+        self.noted, self.told = noted, answered
         self.folder = tempfile.mkdtemp(prefix="axor-gate-")
         # what the work began from: an earlier attempt is this work too
         self.base = self._git("merge-base", since, "HEAD").strip()
@@ -188,6 +212,7 @@ class Checkpoints(threading.Thread):
         verdict = _verdict(there, reading, any(w["fact"] for w in wrong))
         self.said.append({"gate": gate_id, "verdict": verdict, "at": round(time.time()), "saw": saw[:500],
                           "wrong": wrong})
+        self.noted(self.said[-1])
         log.info("checkpoint %s: %s (code %s, agent %s): %s", gate_id, verdict, "there" if there else "not there",
                  reading or "not asked", saw[:200])
         if there and verdict in ("reached", "context_lag"):
@@ -290,6 +315,11 @@ class Checkpoints(threading.Thread):
         if not answers:
             return "", []
         own = {q["id"] for q in gate["questions"]}
+        try:                                          # for whoever is misled by the same (agents/sources)
+            self.told([(q.text, answers[q.id], matches(answers[q.id], q)) for q in questions
+                       if q.id in own and answers.get(q.id) is not None])
+        except Exception:  # noqa: BLE001 - a book that cannot be written holds nobody
+            log.exception("the answers were not noted")
         off = [q for q in questions if answers.get(q.id) is not None and not matches(answers[q.id], q)]
         # the shadow tells a wrong answer of the agent's from one anybody would
         # guess; about the task itself a wrong answer from inside the work is wrong

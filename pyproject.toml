@@ -42,6 +42,8 @@ dependencies = [
     "axor-core>=0.13.14,<0.14",
     # the checkpoints of an agent's work ask a copy of it through its expectation probes
     "axor-probe>=0.3.0,<0.4",
+    # what misled agents is traced by its rule P5; path_roots and WRITE_LOCAL came in 0.5
+    "axor-sentinel>=0.5,<0.6",
     # `axor-wrap session` on Windows: the agent on a ConPTY pseudo console
     # (axor_wrap.remote.conpty). It brings its own ConPTY build, so the fixes
     # Windows Terminal ships do not wait on the user's Windows version.

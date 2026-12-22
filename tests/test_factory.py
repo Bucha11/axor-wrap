@@ -12,10 +12,14 @@ from types import SimpleNamespace
 import pytest
 
 from axor_wrap import keys as kk
-from axor_wrap.agents import factory, factory_plan, programs_here
+from axor_wrap.agents import factory, factory_plan, factory_settings, programs_here, sources
 
 AGENT = {"runtime": "claude-code", "provider": "anthropic"}
-ENTRY = {"repo": "acme/app", "checkout": "/w/app", "check": "pytest -q", "agent": AGENT, "mode": "single"}
+ENTRY = {"repo": "acme/app", "checkout": "/w/app", "check": "pytest -q"}
+
+
+def _settings(**more):
+    return factory_settings.read({"mode": "single", **more})
 
 
 @pytest.fixture(autouse=True)
@@ -36,32 +40,35 @@ class Plane:
     """What the plane says of the one program under test, and what it was told."""
 
     def __init__(self):
-        self.view, self.posted = {}, []
+        self.view, self.posted, self.asks = {}, [], {}
 
     def __call__(self, method, url, body):
         if method == "POST":
             self.posted.append((url, body))
+            if url.startswith("/v1/factory/"):
+                return self.asks
         return self.view
 
 
 class GH:
     def __init__(self, *issues):
         self.listed, self.comments, self.words, self.edited, self.labelled_still = list(issues), [], [], False, set()
+        self.by = "ada"
         self.pr = {"state": "OPEN", "headRefOid": "h1", "statusCheckRollup": []}
 
-    def issues(self, _repo):
+    def issues(self, _repo, _label):
         return list(self.listed)
 
-    def labels(self, repo):
-        self.labelled = [*getattr(self, "labelled", []), repo]
+    def labels(self, repo, _ready):
+        self.made = [*getattr(self, "made", []), repo]
 
-    def branch(self, _checkout, _branch):
-        return "origin/main"
+    def branch(self, _checkout, _branch, base=""):
+        return f"origin/{base or 'main'}"
 
-    def changed(self, _repo, _n):
-        return self.edited
+    def labelled(self, _repo, _n, _label):
+        return self.by, self.edited
 
-    def still(self, _repo, n):
+    def still(self, _repo, n, _settings):
         return n in self.labelled_still
 
     def pull(self, _url):
@@ -80,20 +87,20 @@ class GH:
 class Line:
     """A factory whose agents, checks and GitHub are played by the test."""
 
-    def __init__(self, home, monkeypatch, *issues, **entry):
+    def __init__(self, home, monkeypatch, *issues, **settings):
         self.repo = home / "app"
         subprocess.run(["git", "init", "-q", "-b", "main", str(self.repo)], check=True)
         self.gh, self.plane, self.started, self.finished = GH(*issues), Plane(), [], []
-        factory.keep({**ENTRY, "checkout": str(self.repo), **entry})
+        factory.keep({**ENTRY, "checkout": str(self.repo), "settings": _settings(**settings)})
         monkeypatch.setattr(factory, "_run", lambda _argv, **_k: "h1\n")
-        self.proc = SimpleNamespace(poll=lambda: None)          # the last checks run on
-        self.way, self.decided, self.thinks = None, [], False
+        self.proc = SimpleNamespace(kill=lambda: None, poll=lambda: None)          # the last checks run on
+        self.way, self.decided, self.thinks, self.tokens = None, [], False, 0
         self.f = factory.Factory(self.plane, github=self.gh, start=self.start, finish=self.finish,
-                                 decide=self.decide)
+                                 decide=self.decide, count=lambda _p: self.tokens)
 
-    def decide(self, checkout, base, agent, text, _log):
-        self.decided.append((base, agent, text))
-        return SimpleNamespace(poll=lambda: None if self.thinks else 0, result=lambda: self.way)
+    def decide(self, job, _log):
+        self.decided.append((job["base"], job["agent"], job["text"]))
+        return SimpleNamespace(kill=lambda: None, poll=lambda: None if self.thinks else 0, result=lambda: self.way)
 
     def finish(self, run, head):
         self.finished.append((run["base"], head))
@@ -118,8 +125,17 @@ class Line:
 
     @property
     def stage(self):
-        [one] = factory.of(str(self.repo))["open"]
+        [one] = self.open
         return one["stage"]
+
+    @property
+    def open(self):
+        [e] = factory.entries()
+        return [{"issue": int(n), **x} for n, x in (e.get("open") or {}).items() if x["stage"] != "done"]
+
+    @property
+    def board(self):
+        return [b for u, b in self.plane.posted if u.startswith("/v1/factory/")][-1]
 
 
 PR = "https://github.com/acme/app/pull/9"
@@ -137,7 +153,7 @@ def test_each_issue_is_worked_on_the_way_its_label_says_and_two_at_once(home, mo
     from axor_core.kernel.org import Refusal
 
     for mode in factory.MODES:                        # what is started can be signed
-        got = sw.parse_spec({**factory.spec(mode, AGENT), "swarm": program}, 1)
+        got = sw.parse_spec({**factory.spec(mode, _settings()), "swarm": program}, 1)
         assert not isinstance(got, Refusal)
 
 
@@ -226,7 +242,7 @@ def test_an_issue_is_led_to_its_pull_request_and_through_a_red_ci(home, monkeypa
     line.f.step()
     assert line.stage == "working"
     line.f.step()
-    assert line.gh.labelled == ["acme/app"]           # once
+    assert line.gh.made == ["acme/app"]           # once
     assert not line.finished                          # not in yet
     line.opened()
     assert line.finished == [("origin/main", "h1")] and line.stage == "pr"
@@ -244,8 +260,8 @@ def test_an_issue_is_led_to_its_pull_request_and_through_a_red_ci(home, monkeypa
     line.opened()
     line.gh.pr["state"] = "MERGED"
     line.f.step()
-    assert factory.of(str(line.repo))["open"] == []
-    assert line.plane.posted[-1][1]["state"] == "merged"
+    assert line.open == []
+    assert [b["state"] for u, b in line.plane.posted if u.endswith("/finish")][-1] == "merged"
     line.f.step()
     assert len(line.started) == 2                     # still listed as open: not taken again
 
@@ -254,10 +270,10 @@ def test_a_ci_that_stays_red_waits_for_a_person_whose_word_goes_on(home, monkeyp
     line = Line(home, monkeypatch, _issue(7))
     line.gh.pr["statusCheckRollup"] = [{"name": "test", "status": "COMPLETED", "conclusion": "FAILURE"}]
     line.f.step()
-    for _ in range(factory.ROUNDS):
+    for _ in range(factory_settings.DEFAULTS["rounds"]):
         line.opened()
         line.f.step()
-    assert len(line.started) == factory.ROUNDS and line.stage == "stuck"
+    assert len(line.started) == factory_settings.DEFAULTS["rounds"] and line.stage == "stuck"
     line.f.step()
     assert len(line.gh.comments) == 1                 # said once
     line.gh.words = [{"id": "c1", "by": "ada", "text": "skip that test on macOS"}]
@@ -293,7 +309,7 @@ def test_a_label_that_is_really_gone_ends_it_and_back_again_is_new_work(home, mo
     assert line.stage == "working"                    # the search left it out, the issue says otherwise
     line.gh.labelled_still = set()
     line.f.step()
-    assert factory.of(str(line.repo))["open"] == [] and programs_here.entries() == []
+    assert line.open == [] and programs_here.entries() == []
     line.gh.listed = issues
     line.f.step()
     assert line.started[1][0] == line.started[0][0] + "-2"
@@ -324,7 +340,7 @@ def test_a_pull_request_merged_while_another_round_runs_ends_the_issue(home, mon
     line.gh.pr["state"] = "MERGED"
     assert line.stage == "working"
     line.f.step()
-    assert factory.of(str(line.repo))["open"] == [] and programs_here.entries() == []
+    assert line.open == [] and programs_here.entries() == []
 
 
 def test_last_checks_whose_process_died_run_again_and_then_a_person_is_told(home, monkeypatch):
@@ -377,7 +393,7 @@ def test_an_outsider_s_issue_changed_after_its_label_waits_for_a_person(home, mo
 
 def test_an_issue_that_cannot_start_does_not_hold_the_others(home, monkeypatch):
     line = Line(home, monkeypatch, _issue(1), _issue(2))
-    line.gh.branch = lambda _c, branch: (_ for _ in ()).throw(RuntimeError("bad ref")) if "issue-1" in branch else "origin/main"
+    line.gh.branch = lambda _c, branch, _base="": (_ for _ in ()).throw(RuntimeError("bad ref")) if "issue-1" in branch else "origin/main"
     line.f.step()
     assert [b["issue"] for _, b in line.started] == [2]
     assert factory.of(str(line.repo))["error"] == "#1: bad ref"
@@ -413,7 +429,7 @@ def test_off_finishes_what_was_started_and_takes_nothing_new(home, monkeypatch):
     line.gh.labelled_still = {7}
     line.opened()
     assert len(line.started) == 1 and line.finished == [("origin/main", "h1")]
-    factory.keep({**ENTRY, "checkout": str(line.repo)})
+    factory.keep({**ENTRY, "checkout": str(line.repo), "settings": _settings()})
     line.f.step()
     assert len(line.started) == 2
 
@@ -429,7 +445,7 @@ def test_what_fails_is_said_and_the_other_issues_go_on(home, monkeypatch):
 
     line.f.call = away
     line.f.step()
-    assert len(seen) == 2 and factory.of(str(line.repo))["error"] == "#1: no route; #2: no route"
+    assert len([u for u in seen if "programs" in u]) == 2 and factory.of(str(line.repo))["error"] == "#1: no route; #2: no route"
 
 
 def test_the_issue_is_data_between_markers_and_leaves_room_for_an_answer():
@@ -451,7 +467,7 @@ def test_keys_turns_it_on_and_off_in_this_machine_s_words(home):
     repo = home / "app"
     subprocess.run(["git", "init", "-q", str(repo)], check=True)
     on = {"kind": "factory", "on": True, "repo": "acme/app", "checkout": str(repo), "check": "pytest -q",
-          "agent": AGENT, "mode": "tree"}
+          "settings": {"mode": "tree", "who": ["ada"], "tokens_issue": 500000}}
     shown = []
 
     def yes(lines):
@@ -459,10 +475,12 @@ def test_keys_turns_it_on_and_off_in_this_machine_s_words(home):
         return True
 
     assert kk._post_factory(on, lambda _lines: False) is False and factory.entries() == []
-    assert kk._post_factory(on, yes) and factory.of(str(repo))["mode"] == "tree"
-    assert "axor:ready: tree" in shown[1] and "the label is the go" in " ".join(shown)
-    with pytest.raises(SystemExit, match="the way to work"):
-        kk._post_factory({**on, "mode": "crowd"}, yes)
+    assert kk._post_factory(on, yes) and factory.of(str(repo))["settings"]["mode"] == "tree"
+    assert "put on by ada only, is the go" in shown[1] and "500,000 tokens an issue" in " ".join(shown)
+    with pytest.raises(SystemExit, match="mode is one of"):
+        kk._post_factory({**on, "settings": {"mode": "crowd"}}, yes)
+    with pytest.raises(SystemExit, match="does not know colour"):
+        kk._post_factory({**on, "settings": {"colour": "red"}}, yes)
     off = {"kind": "factory", "on": False, "repo": "acme/app"}
     assert kk._post_factory(off, yes) and factory.of(str(repo)) is None
     with pytest.raises(SystemExit, match="not taken"):
@@ -480,3 +498,265 @@ def test_what_an_issue_started_opens_a_pr_that_closes_it(home, monkeypatch):
     monkeypatch.setattr(programs_here.subprocess, "Popen", lambda argv, **_k: ran.append(argv))
     programs_here.finish({**entry, "base": "origin/main"}, "abc")
     assert ran[0][-4:] == ["--closes", "7", "--base", "origin/main"]
+
+
+# ── settings, the board, what the page asks ──────────────────────────────────
+
+
+def test_each_choice_of_the_owner_is_kept_to(home, monkeypatch):
+    line = Line(home, monkeypatch, _issue(1), _issue(2), who=["bob"], at_once=1)
+    line.f.step()
+    assert not line.started and "whose label does not count" in factory.entries()[0]["error"]
+    line.gh.by = "Bob"
+    line.f.step()
+    assert len(line.started) == 1                     # one at once
+    factory.path().unlink()
+    (home / "b").mkdir()
+    other = Line(home / "b", monkeypatch, _issue(1, labels=["axor:swarm"]), base="develop", draft=True,
+                 reviewer={"runtime": "codex", "model": "gpt-6"}, notes="Tests in tests/unit.")
+    other.f.step()
+    [(program, body)] = other.started
+    assert body["base"] == "origin/develop" and body["draft"] and "Tests in tests/unit." in body["program"]["feature"]
+    assert body["spec"]["variants"]["reviewer"] == {"runtime": "codex", "provider": "openai", "model": "gpt-6"}
+    assert set(body["spec"]["lanes"]) == {"build", "review"}
+    from axor_core.kernel import swarm as sw
+    from axor_core.kernel.org import Refusal
+
+    assert not isinstance(sw.parse_spec({**body["spec"], "swarm": program}, 1), Refusal)
+
+
+def test_a_ceiling_of_tokens_stops_an_issue_and_a_person_may_let_it_have_more(home, monkeypatch):
+    line = Line(home, monkeypatch, _issue(7), _issue(8), tokens_issue=1000, tokens_day=2500, at_once=1)
+    line.f.step()
+    line.tokens = 1200
+    line.f.step()
+    assert [x["stage"] for x in line.open if x["issue"] == 7] == ["stuck"]
+    assert "over the ceiling" in line.gh.comments[0][1] and line.board["today"] >= 1200
+    line.gh.words = [{"id": "c1", "by": "ada", "text": "go on"}]
+    line.f.step()
+    line.f.step()
+    assert [x["stage"] for x in line.open if x["issue"] == 7] == ["working"]
+
+
+def test_a_day_s_ceiling_and_its_hours_hold_new_work_only(home, monkeypatch):
+    line = Line(home, monkeypatch, _issue(7), tokens_day=1000)
+    line.f.step()
+    line.tokens = 1500
+    line.gh.listed.append(_issue(8))
+    line.f.step()
+    assert len(line.started) == 1 and "tokens spent today" in line.board["held"]
+    hours = {"from": 9, "to": 18, "days": [0, 1, 2, 3, 4]}
+    import time
+
+    def at(*a):
+        return time.mktime((*a, 0, 0, 0, 0, -1))
+
+    assert factory_settings.open_now(hours, at(2026, 12, 21, 10)) and not factory_settings.open_now(hours, at(2026, 12, 21, 18))
+    assert not factory_settings.open_now(hours, at(2026, 12, 20, 10))
+    night = {"from": 22, "to": 6, "days": [4]}
+    assert factory_settings.open_now(night, at(2026, 12, 26, 3)) and not factory_settings.open_now(night, at(2026, 12, 25, 3))
+
+
+def test_a_plan_may_wait_for_its_owner_s_word(home, monkeypatch):
+    line = Line(home, monkeypatch, _issue(7), mode="auto", approve="big")
+    line.way = {"way": "swarm", "why": "Three layers.", "parts": PARTS}
+    line.f.step()
+    line.f.step()
+    assert line.stage == "plan" and not line.started and "**api** (after store)" in line.gh.comments[0][1]
+    line.gh.words = [{"id": "c1", "by": "ada", "text": "go"}]
+    line.f.step()
+    assert len(line.started) == 1 and "ui" in line.started[0][1]["program"]["workstreams"]
+
+
+def test_the_page_pauses_stops_and_tries_again(home, monkeypatch):
+    line = Line(home, monkeypatch, _issue(7))
+    line.plane.asks = {"paused": True}
+    line.f.step()                                     # it hears of the pause with its first board
+    line.plane.asks = {"paused": True, "do": [{"issue": 7, "act": "stop", "id": "s1"}]}
+    line.gh.listed.append(_issue(8))
+    line.f.step()
+    assert len(line.started) == 1 and line.board["held"] == "paused"
+    line.plane.asks = {"do": [{"issue": 7, "act": "again", "id": "a1"}]}
+    line.f.step()
+    assert line.stage == "stuck" and line.open[0]["why"] == "stopped from the page"
+    line.plane.asks = {}
+    line.f.step()
+    assert [x["stage"] for x in line.open] == ["working", "working"]
+
+
+def test_the_board_says_what_came_back_and_why(home, monkeypatch):
+    line = Line(home, monkeypatch, _issue(7))
+    line.f.step()
+    line.reports("ada asked for changes in review: the limit is off by one")
+    line.f.step()
+    line.f.step()
+    line.opened()
+    line.gh.pr["statusCheckRollup"] = [{"name": "test", "status": "COMPLETED", "conclusion": "FAILURE"}]
+    line.f.step()
+    [issue] = line.board["issues"]
+    assert [x["what"] for x in issue["log"]] == ["taken", "round", "review", "pr", "ci", "round"]
+    assert issue["back"] == 2 and issue["round"] == 2 and "off by one" in issue["log"][2]["why"]
+    line.gh.pr = {"state": "MERGED"}
+    line.f.step()
+    assert line.board["issues"] == [] and line.board["past"][0]["result"] == "merged"
+
+
+def test_what_two_agents_were_both_misled_by_is_named_and_makes_a_review(home, monkeypatch):
+    def answers(who, reads, said, right, q="Per line?"):
+        return sources.answered("acme/app", who, reads, [(q, said, right)])
+
+    assert answers("planner", ["file:README.md", "file:price.py"], "yes", True) == []
+    assert answers("a1", ["file:README.md", "file:docs/old.md"], "no", False) == []
+    assert answers("a1", ["file:README.md", "file:docs/old.md"], "no", False) == []            # one agent, asked twice
+    assert answers("a2", ["file:docs/old.md", "file:price.py"], "No", False) == ["file:docs/old.md"]
+    assert [x["level"] for x in sources.levels("Acme/App")] == ["WATCH"]
+    line = Line(home, monkeypatch, _issue(7), mode="auto")
+    line.way = {"way": "single", "why": "Small.", "parts": []}
+    line.f.step()
+    line.f.step()
+    assert line.started[0][1]["spec"]["template"]["id"] == "single" and "docs/old.md" in line.started[0][1]["program"]["feature"]
+    for who in ("a3", "a4"):
+        answers(who, ["file:docs/old.md"], "7", False, q="How many?")
+    assert [x["level"] for x in sources.levels("acme/app")] == ["FLAGGED"]
+    line.gh.listed.append(_issue(8))
+    line.f.step()
+    line.f.step()
+    assert line.started[1][1]["spec"]["template"]["id"] == "swarm" and line.board["sources"][0]["id"] == "file:docs/old.md"
+
+
+def test_reads_are_files_of_the_repository_whatever_the_worktree(tmp_path):
+    (tmp_path / "docs").mkdir()
+    (tmp_path / "docs" / "a.md").write_text("x")
+    got = sources.reads([("read_file", {"path": str(tmp_path / "docs/a.md")}), ("bash", {"command": "cat docs/a.md; ls /etc/passwd"}),
+                         ("web_fetch", {"url": "https://x.example/p#top"}), ("bash", {"command": "echo 'unclosed"})], str(tmp_path))
+    assert got == ["file:docs/a.md", "url:https://x.example/p"]
+
+
+def test_what_an_issue_took_is_read_from_its_own_sessions(tmp_path, monkeypatch):
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path))
+    line = json.dumps({"message": {"id": "m1", "usage": {"input_tokens": 1, "cache_creation_input_tokens": 10,
+                                                         "output_tokens": 100, "cache_read_input_tokens": 9999}}})
+    for d in ("-x-worktrees-issue-7-a-local-w1", "-tmp-axor-decide-issue-7-a-abcd1234", "-x-worktrees-issue-7-a-2-local-w1"):
+        (tmp_path / "projects" / d).mkdir(parents=True)
+        own = line.replace("m1", d)              # and a copy of a session repeats what it began with
+        (tmp_path / "projects" / d / "s.jsonl").write_text(f"{line}\n{own}\n{own}\nnot json\n")
+    assert factory.spent("issue-7-a") == 333
+
+
+def test_over_its_ceiling_it_is_said_once_also_when_nothing_more_was_spent(home, monkeypatch):
+    line = Line(home, monkeypatch, _issue(7), tokens_issue=100)
+    line.f.step()
+    line.tokens = 50
+    line.f.step()
+    factory._note("acme/app", settings=_settings(tokens_issue=40))        # lowered below what it took
+    for _ in range(4):
+        line.f.step()
+    assert line.stage == "stuck" and len(line.gh.comments) == 1
+    line.gh.words = [{"id": "c1", "by": "ada", "text": "go on"}]
+    line.f.step()
+    line.f.step()
+    assert line.stage == "working" and len(line.gh.comments) == 1
+
+
+def test_a_pause_outlives_the_daemon_and_holds_a_decided_issue(home, monkeypatch):
+    line = Line(home, monkeypatch, _issue(7), mode="auto")
+    line.way, line.thinks = {"way": "single", "why": "Small.", "parts": []}, True
+    line.plane.asks = {"paused": True}
+    line.f.step()
+    line.thinks = False
+    line.gh.listed.append(_issue(8))
+    line.f.step()
+    again = factory.Factory(line.plane, github=line.gh, start=line.f.start, finish=line.f.finish,
+                            decide=line.decide, count=lambda _p: 0)
+    again.step()
+    again.step()
+    assert not line.started and len(line.open) == 1
+    line.plane.asks = {}
+    again.step()
+    again.step()
+    assert line.started
+
+
+def test_a_stop_is_done_though_github_was_away_and_only_once(home, monkeypatch):
+    line = Line(home, monkeypatch, _issue(7))
+    line.f.step()
+    line.plane.asks = {"do": [{"issue": 7, "act": "stop", "id": "s1"}]}
+    line.f.step()
+    listed = line.gh.issues
+
+    def away(*_a):
+        raise RuntimeError("gh: no network")
+
+    line.gh.issues = away
+    line.f.step()
+    assert line.stage == "working"
+    line.gh.issues = listed
+    line.f.step()
+    assert line.stage == "stuck" and line.board["acted"] == ["s1"]
+    line.gh.words = [{"id": "c1", "by": "ada", "text": "go on"}]
+    line.f.step()                                     # the plane had not heard: said again, not done again
+    line.f.step()
+    assert line.stage == "working"
+
+
+def test_a_stop_ends_who_decides_and_the_last_checks(home, monkeypatch):
+    ended = []
+    monkeypatch.setattr(programs_here, "end", lambda p: p is not None and ended.append(p))
+    line = Line(home, monkeypatch, _issue(7), mode="auto")
+    line.thinks = True
+    line.f.step()
+    line.f.checking["issue-7"] = None
+    [program] = line.f.deciding
+    line.f.checking[program] = "checks"
+    line.f.do["acme/app"] = [{"issue": 7, "act": "stop", "id": "s1"}]
+    line.f.step()
+    assert len(ended) == 2 and "checks" in ended and line.stage == "stuck"
+
+
+def test_trying_again_tells_the_agent_where_it_had_stopped(home, monkeypatch):
+    line = Line(home, monkeypatch, _issue(7), rounds=1)
+    line.f.step()
+    line.f.step()
+    line.opened()
+    line.gh.pr["statusCheckRollup"] = [{"name": "lint", "status": "COMPLETED", "conclusion": "FAILURE"}]
+    line.f.step()
+    assert line.stage == "stuck"
+    line.f.do["acme/app"] = [{"issue": 7, "act": "again", "id": "a1"}]
+    line.f.step()
+    text = line.started[-1][1]["program"]["feature"]
+    assert len(line.started) == 2 and "It had stopped here: after 1 rounds: CI is red" in text and "lint" in text
+
+
+def test_a_repository_turned_off_says_so_once_and_a_new_label_keeps_what_is_in_work(home, monkeypatch):
+    line = Line(home, monkeypatch)
+    line.f.step()
+    factory.drop("acme/app")
+    line.f.step()
+    assert line.board["off"] is True
+    posted = len(line.plane.posted)
+    line.f.step()
+    assert len(line.plane.posted) == posted
+    asked = []
+    line.gh.still = lambda _r, _n, s: asked.append(s["label"]) or True
+    line.gh.listed.append(_issue(7))
+    factory.keep({**ENTRY, "checkout": str(line.repo), "settings": _settings()})
+    line.f.step()
+    factory.keep({**ENTRY, "checkout": str(line.repo), "settings": _settings(label="go")})
+    line.gh.listed.clear()
+    line.f.step()
+    assert asked == ["axor:ready"] and line.stage == "working"
+
+
+def test_a_long_issue_with_rules_and_a_plan_still_fits_a_program(home, monkeypatch):
+    long = [{**p, "does": "x" * 2500} for p in PARTS]
+    line = Line(home, monkeypatch, {**_issue(7), "body": "y" * 20000}, mode="auto", notes="n" * 2000)
+    line.way = {"way": "swarm", "why": "Big.", "parts": long}
+    line.f.step()
+    line.f.step()
+    line.reports("its agent's run failed: asks you: Which?", "stopped after 1 attempts: asks")
+    line.f.step()
+    assert "returned" not in [x["what"] for x in line.open[0]["log"]]      # a question did not come back
+    line.gh.words = [{"id": "c1", "by": "ada", "text": "z" * 5000}]
+    line.f.step()
+    line.f.step()
+    assert len(line.started) == 2 and all(len(b["program"]["feature"]) <= 24000 for _, b in line.started)

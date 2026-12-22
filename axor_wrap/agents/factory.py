@@ -21,7 +21,13 @@ Once a minute, with the machine's own ``gh``, an issue moves on:
   starting with ``@axor`` starts another round on the same branch;
 - ``asks``: an agent asked something. The question is written to the issue, and
   the answer, a comment there starting with ``@axor``, starts the next round;
-- ``stuck``: out of rounds or attempts; an ``@axor`` comment goes on.
+- ``plan``: its owner asked to see the plan first (settings): ``@axor go``;
+- ``stuck``: out of rounds, attempts or tokens; an ``@axor`` comment goes on.
+
+What it does with each choice of its owner is agents/factory_settings. Every
+pass tells the plane where each issue is, what came back to its agent and why
+(``_board``), and takes from it only what narrows or repeats: a pause, a stop,
+another try.
 
 Merging is a person's. What is written on GitHub goes into the task quoted as
 data, and only an owner's, member's or collaborator's comment counts.
@@ -32,6 +38,7 @@ import copy
 import hashlib
 import json
 import logging
+import os
 import re
 import secrets
 import subprocess
@@ -41,11 +48,11 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from axor_wrap.agents import checkpoints, factory_plan, programs_here
+from axor_wrap.agents import checkpoints, factory_plan, programs_here, sources
+from axor_wrap.agents import factory_settings as fs
 from axor_wrap.windows import read_list, write_private
 
 log = logging.getLogger(__name__)
-READY = "axor:ready"
 AUTO = "auto"
 MODES = {"single": "one agent, no reviewer", "tree": "one agent plans, builds, reviews and mends",
          "swarm": "one agent writes, another reviews"}
@@ -54,13 +61,12 @@ PASS_S = 60.0
 DECIDING_S = 10.0                     # a way is chosen in half a minute
 QUIET = 60                            # passes without a word from its agents: a person looks
 TRIES = 3                             # of the last checks, when their process went away
-AT_ONCE = 2                           # agents work on so many of a repository's issues
-ROUNDS = 4                            # for one issue by itself; a person's word starts them over
 TRUSTED = ("OWNER", "MEMBER", "COLLABORATOR")
 BAD = ("FAILURE", "ERROR", "TIMED_OUT", "STARTUP_FAILURE")      # a cancelled one is a person's
 MAX_TEXT = 14_000                    # a program takes 24000: the rest is its plan and what came since
 MAX_PLAN = 6_000
 MAX_SINCE = 3_500
+MAX_ALL = 24_000
 _CONTROL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f]")
 
 
@@ -80,7 +86,7 @@ def keep(entry: dict) -> None:
     with _lock:
         was = next((e for e in entries() if _same(e, entry["repo"])), {})
         write_private(path(), [*[e for e in entries() if not _same(e, entry["repo"])],
-                               {**{k: was[k] for k in ("open", "times", "labels") if k in was}, **entry}])
+                               {**{k: was[k] for k in ("open", "times", "labels", "days", "past", "paused", "acted") if k in was}, **entry}])
 
 
 def _same(e: dict, repo: str) -> bool:
@@ -102,14 +108,10 @@ def _note(repo: str, **more: Any) -> None:  # noqa: ANN401
 
 
 def of(checkout: str) -> dict | None:
-    """What the heartbeat says of a repository's folder: how it works, and why not if it fails."""
+    """What the heartbeat says of a repository's folder; the rest is on the board."""
     e = next((e for e in entries() if e["checkout"] == checkout and not e.get("off")), None)
-    return None if e is None else {
-        "repo": e["repo"], "check": e["check"], "mode": e["mode"],
-        "open": [{"issue": int(n), "stage": str(x.get("stage")), "why": str(x.get("why") or "")[:300],
-                  "pr": str(x.get("pr") or ""), "program": str(x.get("program") or "")}
-                 for n, x in sorted((e.get("open") or {}).items(), key=lambda kv: int(kv[0]))
-                 if x.get("stage") != "done"], "error": str(e.get("error") or "")[:200]}
+    return None if e is None else {"repo": e["repo"], "check": e["check"], "error": str(e.get("error") or "")[:200],
+                                   "settings": e["settings"]}
 
 
 def name(repo: str, number: int, time: int = 1) -> str:
@@ -165,11 +167,17 @@ def title_of(issue: dict) -> str:
     return " ".join(_clean(issue.get("title")).split())[:150] or f"Issue {issue['number']}"
 
 
-def spec(mode: str, agent: dict, parts: int = 1) -> dict:
+def spec(mode: str, settings: dict, parts: int = 1) -> dict:
     """The swarm's spec one issue is worked on under; the template says the way
-    (swarm_run reads it, keys asks no reviewer of a ``single`` or a ``tree``)."""
-    return {"template": {"id": mode, "version": "1"}, "pools": ["laptop"], "variants": {"default": agent},
-            "lanes": {"answers": {"replicas": {"default": slots(mode, parts)}}}}
+    (swarm_run reads it, keys asks no reviewer of a ``single`` or a ``tree``).
+    A reviewer of another make gets a lane of its own."""
+    author, reviewer = fs.variant(settings["agent"]), fs.variant(settings["reviewer"])
+    base = {"template": {"id": mode, "version": "1"}, "pools": ["laptop"]}
+    if mode != "swarm" or author == reviewer:
+        return {**base, "variants": {"default": author},
+                "lanes": {"answers": {"replicas": {"default": slots(mode, parts)}}}}
+    return {**base, "variants": {"author": author, "reviewer": reviewer},
+            "lanes": {"build": {"replicas": {"author": slots(mode, parts) - 1}}, "review": {"replicas": {"reviewer": 1}}}}
 
 
 def slots(mode: str, parts: int = 1) -> int:
@@ -177,10 +185,33 @@ def slots(mode: str, parts: int = 1) -> int:
     return 1 if mode != "swarm" else 3 if parts > 1 else 2
 
 
-def mode_of(issue: dict, usual: str) -> str | None:
+def mode_of(issue: dict, settings: dict) -> str | None:
     """The way its labels say, or None when they say nothing."""
     names = {str(x.get("name", "")).lower() for x in issue.get("labels") or [] if isinstance(x, dict)}
-    return next((m for label, m in LABELS.items() if label in names), usual if READY in names else None)
+    return next((m for label, m in LABELS.items() if label in names),
+                settings["mode"] if settings["label"].lower() in names else None)
+
+
+def spent(program: str) -> int:
+    """Tokens without cache reads, over every session of an issue: who decided,
+    who works, reviews and is asked. Claude Code's own records; Codex keeps none
+    we can tell apart, so its work is not counted."""
+    home = Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude") / "projects"
+    slug = re.sub(r"[^A-Za-z0-9]", "-", program)
+    seen: dict[str, dict] = {}                    # over all files: a copy of a session repeats its messages
+    for f in {f for shape in (f"*-worktrees-{slug}-local-*", f"*axor-decide-{slug}-????????") for f in home.glob(f"{shape}/**/*.jsonl")}:
+        try:
+            with f.open(encoding="utf-8", errors="replace") as lines:
+                for line in lines:
+                    if '"usage"' not in line:
+                        continue
+                    m = json.loads(line).get("message")
+                    if isinstance(m, dict) and isinstance(m.get("usage"), dict) and m.get("id"):
+                        seen[m["id"]] = m["usage"]
+        except (OSError, ValueError):
+            continue
+    return sum(int(u.get(k) or 0) for u in seen.values()
+               for k in ("input_tokens", "cache_creation_input_tokens", "output_tokens"))
 
 
 def _run(argv: list[str], cwd: str | None = None) -> str:
@@ -194,45 +225,46 @@ def _run(argv: list[str], cwd: str | None = None) -> str:
 class GitHub:
     """What the factory asks of GitHub, with this machine's ``gh``."""
 
-    def issues(self, repo: str) -> list[dict]:
+    def issues(self, repo: str, label: str) -> list[dict]:
         got = json.loads(_run(["gh", "issue", "list", "--repo", repo, "--state", "open", "--limit", "50",
-                               "--search", "label:" + ",".join(f'"{x}"' for x in (READY, *LABELS)),
+                               "--search", "label:" + ",".join(f'"{x}"' for x in (label, *LABELS)),
                                "--json", "number,title,body,url,labels"]))
         return [i for i in got if isinstance(i, dict) and isinstance(i.get("number"), int)]
 
-    def labels(self, repo: str) -> None:
+    def labels(self, repo: str, ready: str) -> None:
         """The labels, in a repository that has not got them yet."""
         have = {x["name"].lower() for x in json.loads(_run(
             ["gh", "label", "list", "--repo", repo, "--limit", "500", "--json", "name"]))}
-        for label, words in ((READY, "axor: do it the usual way"),
+        for label, words in ((ready, "axor: lead this to a pull request"),
                              *((f"axor:{m}", f"axor: {w}") for m, w in MODES.items())):
-            if label not in have:
+            if label.lower() not in have:
                 _run(["gh", "label", "create", label, "--repo", repo, "--description", words])
 
     def pull(self, url: str) -> dict:
         return json.loads(_run(["gh", "pr", "view", url, "--json",
                                 "state,headRefOid,statusCheckRollup"]))
 
-    def still(self, repo: str, number: int) -> bool:
+    def still(self, repo: str, number: int, settings: dict) -> bool:
         """Open and labelled: the search may leave an issue out."""
         got = json.loads(_run(["gh", "issue", "view", str(number), "--repo", repo, "--json", "state,labels"]))
-        return got["state"] == "OPEN" and mode_of(got, "single") is not None
+        return got["state"] == "OPEN" and mode_of(got, settings) is not None
 
-    def changed(self, repo: str, number: int) -> bool:
-        """An outsider's issue whose text was changed after it was labelled: not
-        what the person who labelled it read."""
+    def labelled(self, repo: str, number: int, label: str) -> tuple[str, bool]:
+        """(who put the label on, whether an outsider's text was changed after
+        it: then it is not what the person who labelled it read)."""
         owner, _, short = repo.partition("/")
         got = json.loads(_run(["gh", "api", "graphql", "-f", f"o={owner}", "-f", f"r={short}", "-F", f"n={number}",
                                "-f", "query=query($o:String!,$r:String!,$n:Int!){repository(owner:$o,name:$r)"
                                "{issue(number:$n){authorAssociation lastEditedAt timelineItems(last:100,itemTypes:"
-                               "[LABELED_EVENT,RENAMED_TITLE_EVENT]){nodes{... on LabeledEvent{createdAt label{name}}"
-                               " ... on RenamedTitleEvent{renamed:createdAt}}}}}}"]))["data"]["repository"]["issue"]
-        if got["authorAssociation"] in TRUSTED:
-            return False
+                               "[LABELED_EVENT,RENAMED_TITLE_EVENT]){nodes{... on LabeledEvent{createdAt actor{login}"
+                               " label{name}} ... on RenamedTitleEvent{renamed:createdAt}}}}}}"]))[
+                                   "data"]["repository"]["issue"]
         nodes = got["timelineItems"]["nodes"]
-        labelled = max((x["createdAt"] for x in nodes if (x.get("label") or {}).get("name", "").lower()
-                        in (READY, *LABELS)), default="")
-        return max([got["lastEditedAt"] or "", *(x["renamed"] for x in nodes if x.get("renamed"))]) > labelled
+        ours = [x for x in nodes if (x.get("label") or {}).get("name", "").lower() in (label.lower(), *LABELS)]
+        last = max(ours, key=lambda x: x["createdAt"], default={})
+        edited = max([got["lastEditedAt"] or "", *(x["renamed"] for x in nodes if x.get("renamed"))])
+        return str((last.get("actor") or {}).get("login") or ""), \
+            got["authorAssociation"] not in TRUSTED and edited > last.get("createdAt", "")
 
     def said(self, repo: str, number: int, pull: str, since: str) -> list[dict]:
         """What people who may said since: [{id, by, text}], oldest first."""
@@ -267,7 +299,7 @@ class GitHub:
     def comment(self, repo: str, number: int, text: str) -> None:
         _run(["gh", "issue", "comment", str(number), "--repo", repo, "--body", text])
 
-    def branch(self, checkout: str, branch: str) -> str:
+    def branch(self, checkout: str, branch: str, base: str = "") -> str:
         """The work's branch, as GitHub has it now: a new one starts at the
         default branch there (never at a local one, whose commits may be
         nobody's yet), an old one takes what a person pushed to it.
@@ -276,11 +308,14 @@ class GitHub:
             return _run(["git", "-C", checkout, *args]).strip()
 
         git("fetch", "-q", "origin")
-        try:
-            base = git("rev-parse", "--abbrev-ref", "origin/HEAD")
-        except RuntimeError:
-            git("remote", "set-head", "origin", "--auto")
-            base = git("rev-parse", "--abbrev-ref", "origin/HEAD")
+        if base:
+            base = f"origin/{base}"
+        else:
+            try:
+                base = git("rev-parse", "--abbrev-ref", "origin/HEAD")
+            except RuntimeError:
+                git("remote", "set-head", "origin", "--auto")
+                base = git("rev-parse", "--abbrev-ref", "origin/HEAD")
 
         def at(ref: str) -> str:
             try:
@@ -322,15 +357,19 @@ class Factory:
     def __init__(self, call: Callable, *, github: Any = None,  # noqa: ANN401
                  start: Callable[[Callable, str, dict], None] = sign_and_run,
                  finish: Callable[[dict, str], Any] = programs_here.finish,
-                 decide: Callable[..., Any] = factory_plan.Deciding) -> None:
+                 decide: Callable[..., Any] = factory_plan.Deciding,
+                 count: Callable[[str], int] = spent) -> None:
         self.call, self.gh, self.start, self.finish = call, github or GitHub(), start, finish
-        self.decide = decide
+        self.decide, self.count = decide, count
         self.deciding: dict[str, Any] = {}           # program -> the agent that decides its way
         self.checking: dict[str, Any] = {}           # program -> the process of its last checks
+        self.do: dict[str, list[dict]] = {}          # repository -> what its page asked: [{issue, act, id}]
 
     def step(self) -> None:
         for e in entries():
             if e.get("off") and not e.get("open"):
+                if not e.get("closed") and self._board(e["repo"]):
+                    _note(e["repo"], closed=True)     # the page knows that it is off
                 continue
             try:
                 error = "; ".join(self._one(e))[:200]
@@ -340,108 +379,195 @@ class Factory:
                 log.warning("issues of %s: %s", e["repo"], error)
             if error != (e.get("error") or ""):
                 _note(e["repo"], error=error)
+            self._board(e["repo"])
 
     def _one(self, e: dict) -> list[str]:
-        """``open``: issue -> {mode, program, stage, round, since, seen, title, body, base, pr, why}.
+        """``open``: issue -> {mode, program, stage, round, since, seen, title, body, base, pr, why, log, tokens}.
         Each issue on its own: what failed for one is returned, and looked at
         again next time as if it had not been tried."""
-        repo, times, taken = e["repo"], dict(e.get("times") or {}), dict(e.get("open") or {})
+        repo, s = e["repo"], e["settings"]
+        times, taken = dict(e.get("times") or {}), dict(e.get("open") or {})
         failed: list[str] = []
-        if not e.get("labels"):
-            self.gh.labels(repo)
-            _note(repo, labels=True)
-        found = {str(i["number"]): (i, m) for i in ([] if e.get("off") else self.gh.issues(repo))
-                 if (m := mode_of(i, e["mode"]))}
+        if e.get("labels") != s["label"]:
+            self.gh.labels(repo, s["label"])
+            _note(repo, labels=s["label"])
+        found = {str(i["number"]): (i, m) for i in ([] if e.get("off") else self.gh.issues(repo, s["label"]))
+                 if (m := mode_of(i, s))}
+        acts = {str(d["issue"]): d for d in self.do.pop(repo, [])}
 
-        def tried(n: str, do: Callable[[dict], bool | None], it: dict) -> None:
+        def tried(n: str, do: Callable[[dict], bool | None], it: dict) -> bool:
             try:
                 over = do(it)
             except (Exception, SystemExit) as exc:  # noqa: BLE001 - the others go on
                 failed.append(f"#{n}: {str(exc) or type(exc).__name__}")
-                return
+                return False
             if over:
                 taken.pop(n)
             elif it != taken.get(n):
                 taken[n] = it
             else:
-                return
+                return True
             _note(repo, open=taken, times=times)
+            return True
 
         for n, was in list(taken.items()):
-            tried(n, lambda it, n=n: self._moved(e, int(n), it, listed=n in found), copy.deepcopy(was))
+            act = acts.get(n) or {}
+            if tried(n, lambda it, n=n, act=act: self._moved(e, int(n), it, listed=n in found, act=act.get("act", "")),
+                     copy.deepcopy(was)) and act:
+                e["acted"] = [*(e.get("acted") or []), act["id"]][-100:]
+                _note(repo, acted=e["acted"])         # the plane says it again until it hears this
+        self._count(e, taken)
+        for n, was in list(taken.items()):
+            tried(n, lambda it, n=n: self._over(e, int(n), it), copy.deepcopy(was))
+        held = self._held(e)
         for n, (issue, mode) in found.items():
-            if n in taken or sum(x["stage"] in ("deciding", "working") for x in taken.values()) >= AT_ONCE:
+            if held or n in taken or sum(x["stage"] in ("deciding", "working") for x in taken.values()) >= s["at_once"]:
                 continue
             time_ = int(times.get(n, 0)) + 1
             it = {"mode": mode, "program": name(repo, issue["number"], time_), "round": 0, "since": _now(),
-                  "seen": [], "parts": [], "title": title_of(issue), "body": _clean(issue.get("body"))[:MAX_TEXT]}
+                  "seen": [], "parts": [], "title": title_of(issue), "body": _clean(issue.get("body"))[:MAX_TEXT],
+                  "at": round(time.time()), "log": [], "tokens": 0, "label": s["label"]}
 
-            def take(it: dict, n: str = n, time_: int = time_, mode: str = mode) -> None:
-                if self.gh.changed(repo, int(n)):
+            def take(it: dict, n: str = n, time_: int = time_) -> bool | None:
+                who, changed = self.gh.labelled(repo, int(n), s["label"])
+                if s["who"] and who.lower() not in {w.lower() for w in s["who"]}:
+                    raise RuntimeError(f"its label was put on by {who or 'someone'}, whose label does not count")
+                _event(it, "taken", f"labelled by {who}" if who else "")
+                if changed:
                     self._wait(e, int(n), it, "stuck", "The text of this issue was changed after it was labelled. "
                                "Read it again: a comment `@axor go` starts it as it is now.")
-                elif mode == AUTO:
-                    self._decide(e, int(n), it)
                 else:
-                    self._start(e, int(n), it)
+                    self._begin(e, int(n), it)
                 times[n] = time_
+                return None
 
             tried(n, take, it)
         return failed
 
+    def _held(self, e: dict) -> str:
+        """Why no new work begins now ("": it may). What runs goes on."""
+        s = e["settings"]
+        if e.get("paused"):
+            return "paused"
+        if not fs.open_now(s["hours"]):
+            return "outside its hours"
+        today = (e.get("days") or {}).get(_day(), 0)
+        if s["tokens_day"] and today >= s["tokens_day"]:
+            return f"{today:,} tokens spent today, of {s['tokens_day']:,}"
+        return ""
+
+    def _count(self, e: dict, taken: dict) -> None:
+        """What each issue took, and the day."""
+        days, before = dict(e.get("days") or {}), sum((e.get("days") or {}).values())
+        for it in taken.values():
+            if it["stage"] == "done":
+                continue
+            now = self.count(it["program"])
+            if now > it.get("tokens", 0):
+                days[_day()] = days.get(_day(), 0) + now - it.get("tokens", 0)
+                it["tokens"] = now
+        if sum(days.values()) != before:
+            e["days"] = dict(sorted(days.items())[-31:])
+            _note(e["repo"], open=taken, days=e["days"])
+
+    def _over(self, e: dict, n: int, it: dict) -> None:
+        """Over its ceiling an issue waits; a person's word gives it as much again."""
+        most, took = e["settings"]["tokens_issue"], it.get("tokens", 0)
+        if most and took - it.get("free", 0) >= most and it["stage"] in ("deciding", "working"):
+            self._wait(e, n, it, "stuck", f"It took {took:,} tokens, over the ceiling of {most:,}.")
+
+    def _halt(self, it: dict) -> None:
+        """Nothing of an issue runs any more: its agents, who decides, the last checks."""
+        programs_here.drop(it["program"])
+        for of_ in (self.deciding, self.checking):
+            programs_here.end(of_.pop(it["program"], None))
+
+    def _begin(self, e: dict, n: int, it: dict) -> None:
+        """Decide how, or start when the way is said."""
+        if it["mode"] == AUTO:
+            self._decide(e, n, it)
+        elif e["settings"]["approve"] == "always":
+            self._wait(e, n, it, "plan", f"The plan: {MODES[it['mode']]}.")
+        else:
+            self._start(e, n, it)
+
     def _decide(self, e: dict, n: int, it: dict) -> None:
-        base = self.gh.branch(e["checkout"], f"program/{it['program']}")
+        s = e["settings"]
+        base = self.gh.branch(e["checkout"], f"program/{it['program']}", s["base"])
         self.deciding[it["program"]] = self.decide(
-            e["checkout"], base, e["agent"]["runtime"],
-            task(e["repo"], {"number": n, "title": it["title"], "body": it["body"]}),
+            {"checkout": e["checkout"], "base": base, "repo": e["repo"], "program": it["program"],
+             "agent": s["agent"]["runtime"], "model": s["planner"]["model"], "ways": s["ways"], "parts": s["parts"],
+             "text": task(e["repo"], {"number": n, "title": it["title"], "body": it["body"]})},
             programs_here.path().with_name(f"program-{it['program']}.log"))
         it["stage"] = "deciding"
 
     def _decided(self, e: dict, n: int, it: dict) -> None:
+        s = e["settings"]
         job = self.deciding.get(it["program"])
         if job is None:                               # the daemon was started again
             self._decide(e, n, it)
             return
-        if job.poll() is None:
+        if job.poll() is None or self._held(e):       # decided, and started when it may be
             return
-        got = job.result() or {"way": "tree", "why": "It could not be told how big this is.", "parts": []}
-        it.update(mode=got["way"], parts=got["parts"], route=got.get("route") or [],
-                  unclear=got.get("unclear") or [])
-        self._start(e, n, it)
-        self.deciding.pop(it["program"])
+        fallback = "tree" if "tree" in s["ways"] else s["ways"][-1]
+        got = job.result() or {"way": fallback, "why": "It could not be told how big this is.", "parts": []}
+        if got["way"] == "single" and "swarm" in s["ways"] and any(
+                x["level"] == "FLAGGED" for x in sources.levels(e["repo"])):
+            got = {**got, "way": "swarm", "why": got["why"] + " Reviewed all the same: a source here misled agents twice."}
         parts = "".join(f"\n- **{p['id']}**" + (f" (after {', '.join(p['after'])})" if p["after"] else "")
                         + f": {p['does']}" for p in got["parts"])
-        try:
-            self.gh.comment(e["repo"], n, f"axor works on this: {MODES[got['way']]}. {got['why']}"
-                            + (f"\n\nIn parts:{parts}" if parts else ""))
-        except (RuntimeError, OSError, subprocess.SubprocessError) as exc:
-            log.warning("issue %s#%s: the plan was not written there: %s", e["repo"], n, exc)
+        plan = f"{MODES[got['way']]}. {got['why']}" + (f"\n\nIn parts:{parts}" if parts else "")
+        it.update(mode=got["way"], parts=got["parts"], route=got.get("route") or [], unclear=got.get("unclear") or [])
+        _event(it, "decided", f"{got['way']}" + (f", {len(got['parts'])} parts" if parts else "") + f": {got['why']}")
+        if s["approve"] == "always" or (s["approve"] == "big" and parts):
+            self._wait(e, n, it, "plan", f"The plan: {plan}")
+        else:
+            self._start(e, n, it)
+            try:
+                self.gh.comment(e["repo"], n, f"axor works on this: {plan}")
+            except (RuntimeError, OSError, subprocess.SubprocessError) as exc:
+                log.warning("issue %s#%s: the plan was not written there: %s", e["repo"], n, exc)
+        self.deciding.pop(it["program"], None)
 
     def _start(self, e: dict, n: int, it: dict, since: str = "") -> None:
         """A round: signed here and run by the daemon."""
-        parts = it.get("parts") or []
-        mode = it["mode"]
+        s, parts, mode = e["settings"], it.get("parts") or [], it["mode"]
         it["round"] += 1
-        it["base"] = self.gh.branch(e["checkout"], f"program/{it['program']}")
+        it["base"] = self.gh.branch(e["checkout"], f"program/{it['program']}", s["base"])
         # the text as it was taken: what is edited later does not go into the work
         issue = {"number": n, "title": it["title"], "body": it["body"]}
         # a later round has its own reason (a red CI, a person's word): the check is its checkpoint
-        checkpoints.keep(it["program"], {p["id"]: p.get("route") or [] for p in parts} if parts else
-                         {"work": it.get("route") or []} if it["round"] == 1 else {})
+        routes = {p["id"]: p.get("route") or [] for p in parts} if parts else \
+            {"work": it.get("route") or []} if it["round"] == 1 and not it.get("pr") else {}
+        if s["checkpoints"] != "ask":
+            routes = {} if s["checkpoints"] == "off" else {
+                ws: [{**g, "ask": False} for g in gates] for ws, gates in routes.items()}
+        checkpoints.keep(it["program"], routes)
+        it["gates"] = {ws: [g["id"] for g in gates] for ws, gates in routes.items() if gates}
+        told = "\n\n".join(x for x in (
+            f"What the owner of this repository asks of every agent here:\n{s['notes']}" if s["notes"] else "",
+            sources.words(e["repo"])) if x)
+        feature = task(e["repo"], issue, since, factory_plan.words(parts) if parts else "",
+                       it.get("unclear") if it["round"] == 1 else None)
+        if (more := len(feature) + len(told) + 2 - MAX_ALL) > 0:
+            issue["body"] = _cut(it["body"], min(len(it["body"]), MAX_TEXT - 1000) - more)
+            feature = task(e["repo"], issue, since, factory_plan.words(parts) if parts else "",
+                           it.get("unclear") if it["round"] == 1 else None)
         self.start(self.call, it["program"], {
-            "kind": "launch", "spec": spec(mode, e["agent"], len(parts)), "checkout": e["checkout"],
+            "kind": "launch", "spec": spec(mode, s, len(parts)), "checkout": e["checkout"],
             "check": e["check"], "issue": n, "title": it["title"], "base": it["base"],
-            "slots": slots(mode, len(parts)),
-            "program": {"feature": task(e["repo"], issue, since, factory_plan.words(parts) if parts else "",
-                                        it.get("unclear") if it["round"] == 1 else None),
+            "draft": s["draft"], "slots": slots(mode, len(parts)),
+            "program": {"feature": feature + (f"\n\n{told}" if told else ""),
                         "repo": e["repo"], **(factory_plan.program(parts) if parts else
                                               {"workstreams": {"work": ["**"]}})}})
         log.info("issue %s#%s: round %s (%s)", e["repo"], n, it["round"], mode)
-        it.update(stage="working", why="", finishing="", tries=0, quiet=0)
+        it.update(stage="working", why="", finishing="", tries=0, quiet=0, back=[])
+        _event(it, "round", f"round {it['round']}")
 
-    def _again(self, e: dict, n: int, it: dict, since: str) -> None:
+    def _again(self, e: dict, n: int, it: dict, what: str, since: str) -> None:
         """Another round over ``since``; by itself only so many."""
-        if it["round"] >= ROUNDS:
+        _event(it, what, since)
+        if it["round"] >= e["settings"]["rounds"]:
             self._wait(e, n, it, "stuck", f"after {it['round']} rounds: {since}")
         else:
             self._start(e, n, it, since)
@@ -449,12 +575,15 @@ class Factory:
     def _wait(self, e: dict, n: int, it: dict, stage: str, why: str, *, told: bool = False) -> None:
         """A person is needed: said on the issue, once, and on their phone
         (``told``: the plane saw it in the report and said so already)."""
-        self.gh.comment(e["repo"], n, ("An agent asks:" if stage == "asks" else "This needs a person:")
-                        + f"\n\n{why[:1500]}\n\nAnswer in a comment that starts with `@axor`, and it goes on.")
+        head = {"asks": "An agent asks:", "plan": "axor would work on this so."}.get(stage, "This needs a person:")
+        self.gh.comment(e["repo"], n, f"{head}\n\n{why[:3000]}\n\n" + (
+            "Say `@axor go`, or what to do otherwise after `@axor`." if stage == "plan" else
+            "Answer in a comment that starts with `@axor`, and it goes on."))
         it.update(stage=stage, why=why[:1500])
+        _event(it, stage, why)
         if not told:
             self._tell(it, "waits", why=why[:1500])
-        programs_here.drop(it["program"])             # nothing runs while a person thinks
+        self._halt(it)                                # nothing runs while a person thinks
 
     def _tell(self, it: dict, state: str, **more: str) -> None:
         """The program's page and its owner's phone; a plane that is away misses it."""
@@ -465,17 +594,37 @@ class Factory:
         except Exception:  # noqa: BLE001 - it is on GitHub in any case
             log.warning("%s: the plane was not told (%s)", it["program"], state)
 
-    def _moved(self, e: dict, n: int, it: dict, *, listed: bool) -> bool:
+    def _moved(self, e: dict, n: int, it: dict, *, listed: bool, act: str = "") -> bool:
         """One look at an issue that is taken; True: nothing more to do with it."""
+        s = e["settings"]
         if it["stage"] != "done" and it.get("pr") and (state := self.gh.pull(it["pr"])["state"]) != "OPEN":
-            programs_here.drop(it["program"])         # merged or closed: a person's word
+            self._halt(it)                            # merged or closed: a person's word
             self._tell(it, state.lower(), url=it["pr"])
-            it.update(stage="done", why="")           # not taken again until its label was gone
-        if not listed and not self.gh.still(e["repo"], n):
-            programs_here.drop(it["program"])
-            self.deciding.pop(it["program"], None)
+            _event(it, state.lower(), "")
+            it.update(stage="done", why="", result=state.lower(), ended=round(time.time()))
+            _past(e["repo"], n, it)                   # not taken again until its label was gone
+        if not listed and not self.gh.still(
+                e["repo"], n, {**s, "label": it.get("label") or s["label"]}):   # the label it was taken by
+            if it["stage"] != "done":
+                _event(it, "dropped", "its label was taken off, or it was closed")
+                _past(e["repo"], n, {**it, "result": "dropped", "ended": round(time.time())})
+            self._halt(it)
             return True
         if it["stage"] == "done":
+            return False
+        if act == "stop" and it["stage"] in ("deciding", "working"):
+            self._halt(it)
+            it.update(stage="stuck", why="stopped from the page")
+            _event(it, "stopped", "from the page")
+            return False
+        if act == "again" and it["stage"] in ("stuck", "plan"):
+            why = f"It had stopped here: {it['why']}" if it["stage"] == "stuck" and it["round"] else ""
+            it.update(round=0, free=it.get("tokens", 0))
+            _event(it, "again", "from the page")
+            if it["mode"] == AUTO:
+                self._decide(e, n, it)
+            else:
+                self._start(e, n, it, why)
             return False
         if it["stage"] == "deciding":
             self._decided(e, n, it)
@@ -483,16 +632,24 @@ class Factory:
         if it["stage"] == "working":
             self._working(e, n, it)
             return False
-        said = [x for x in self.gh.said(e["repo"], n, it.get("pr", ""), it["since"]) if x["id"] not in it["seen"]]
+        said = [x for x in self.gh.said(e["repo"], n, it.get("pr", "") if s["comments"] else "", it["since"])
+                if x["id"] not in it["seen"]]
+        if self._held(e):
+            return False                              # heard when it may work again
         if said:
             it["seen"] = [*it["seen"], *(x["id"] for x in said)]
+            words = "\n\n".join(f"@{x['by']}: {x['text']}" for x in said)
+            _event(it, "word", words)
             if it["mode"] == AUTO:                    # its text had changed: a person read it again
                 self._decide(e, n, it)
                 return False
-            it["round"] = 0                           # a person's word: its rounds start over
-            asked = f"The agent had asked: {it['why']}\n\n" if it["stage"] == "asks" else ""
-            self._start(e, n, it, asked + "\n\n".join(f"@{x['by']}: {x['text']}" for x in said))
-        elif it["stage"] == "pr":
+            it.update(round=0, free=it.get("tokens", 0))      # a person's word: its rounds start over
+            if it["stage"] == "plan" and all(re.fullmatch(r"\s*(go|ok|yes|да|го)[.!]?\s*", x["text"], re.I) for x in said):
+                self._start(e, n, it)
+            else:
+                asked = f"The agent had asked: {it['why']}\n\n" if it["stage"] == "asks" else ""
+                self._start(e, n, it, asked + words)
+        elif it["stage"] == "pr" and s["ci"]:
             self._ci(e, n, it)
         return False
 
@@ -509,15 +666,28 @@ class Factory:
         it["quiet"] = 0
         if got.get("stopped_at") is not None:
             it.update(stage="stuck", why="stopped by its owner")
+            _event(it, "stopped", "by its owner")
             return
-        legs = [leg for ws in got.get("workstreams") or [] for leg in ws.get("legs") or []]
+        streams = got.get("workstreams") or []
+        legs = [leg for ws in streams for leg in ws.get("legs") or []]
         why = [str(x) for leg in legs for x in leg.get("refused") or []]
         it["why"] = "\n".join(why)[:1500]
+        for ws in streams:                            # each head that came back to its author, once
+            for leg in ws.get("legs") or []:
+                key = f"{ws.get('id')}/{leg.get('attempt')}/{hashlib.sha256(str(leg.get('refused')).encode()).hexdigest()[:8]}"
+                if leg.get("refused") and key not in it.setdefault("back", []):
+                    it["back"] = [*it["back"], key][-60:]
+                    if any(str(x).startswith(ASKS) for x in leg["refused"]):
+                        continue                      # a question, said below
+                    said = "\n".join(str(x) for x in leg["refused"])
+                    _event(it, "review" if "asked for changes in review" in said else "returned",
+                           (f"{ws['id']}: " if len(streams) > 1 else "") + said)
         if any(x.startswith("stopped after") for x in why):
             reached = {g["id"] for g in got.get("gates") or [] if g.get("reached")}
             it["parts"] = _left(it.get("parts") or [], reached)
             question = next((x[len(ASKS):] for x in why if x.startswith(ASKS)), "")
-            self._wait(e, n, it, "asks" if question else "stuck", question or "\n".join(x for x in why if not x.startswith("stopped after"))
+            self._wait(e, n, it, "asks" if question else "stuck",
+                       question or "\n".join(x for x in why if not x.startswith("stopped after"))
                        or it["why"], told=True)
             return
         if not it.get("finishing"):
@@ -528,12 +698,15 @@ class Factory:
         done = got.get("finish") or {}
         if done.get("head") == it["finishing"] and done.get("state") == "opened":
             it.update(stage="pr", pr=done["url"], head=it["finishing"], why="", parts=[])
+            _event(it, "pr", done["url"])
             programs_here.drop(it["program"])
         elif done.get("head") == it["finishing"] and done.get("state") == "refused":
             said = str(done.get("why"))
             if said.startswith("the integration head does not pass"):
+                if self._held(e):
+                    return                            # its next round begins when it may
                 it["parts"] = []
-                self._again(e, n, it, f"The checks before the pull request: {said}")
+                self._again(e, n, it, "checks", f"The checks before the pull request: {said}")
             else:                                     # a push refused, gh signed out: no agent mends that
                 self._wait(e, n, it, "stuck", f"The pull request could not be opened: {said}")
         elif (proc := self.checking.get(it["program"])) is None or proc.poll() is not None:
@@ -555,13 +728,81 @@ class Factory:
         if pull.get("headRefOid") != it["head"] or any(
                 c.get("status") not in (None, "COMPLETED") or c.get("state") in ("PENDING", "EXPECTED")
                 for c in checks):
+            it["ci"] = "running" if pull.get("headRefOid") == it["head"] else ""
             return                                    # someone's own commit, or not all are done
         bad = [c for c in checks if (c.get("conclusion") or c.get("state")) in BAD]
+        it["ci"] = "red" if bad else "green" if checks else ""
         if bad:
             first = bad[0]
-            self._again(e, n, it, "CI is red on the pull request: "
+            self._again(e, n, it, "ci", "CI is red on the pull request: "
                         + ", ".join(str(c.get("name") or c.get("context")) for c in bad) + "\n"
                         + self.gh.log(e["repo"], str(first.get("detailsUrl") or first.get("targetUrl") or "")))
+
+    # ── the page ─────────────────────────────────────────────────────────────
+
+    def _board(self, repo: str) -> bool:
+        """Where everything is, for the page. The answer is what it asks: a pause,
+        and to stop an issue or try again, said until it is ``acted``. None goes
+        past what was signed: a stop narrows, and trying again is what it does."""
+        e = next((x for x in entries() if x["repo"] == repo), None)
+        if e is None:
+            return False
+        issues = []
+        for n, it in (e.get("open") or {}).items():
+            if it["stage"] == "done":
+                continue
+            walk = checkpoints.walked(it["program"])
+            issues.append({**_line(n, it), "stage": it["stage"], "why": str(it.get("why") or "")[:600],
+                           "ci": it.get("ci") or "", "log": it.get("log", [])[-20:],
+                           "gates": [{"part": ws, "gates": gates, "said": [
+                               {k: str(w.get(k) or "")[:300] for k in ("gate", "verdict", "saw")} | {"at": w.get("at")}
+                               for w in walk.get(ws, [])][-12:]} for ws, gates in (it.get("gates") or {}).items()]})
+        try:
+            got = self.call("POST", f"/v1/factory/{board_id(repo)}/report", {
+                "repo": repo, "check": e["check"], "settings": e["settings"], "off": bool(e.get("off")),
+                "error": str(e.get("error") or ""), "held": self._held(e), "today": (e.get("days") or {}).get(_day(), 0),
+                "days": e.get("days") or {}, "issues": issues, "past": (e.get("past") or [])[-50:],
+                "sources": sources.levels(repo)[:20],
+                "acted": e.get("acted") or []})
+        except (Exception, SystemExit) as exc:  # noqa: BLE001 - an older or absent plane: the work goes on
+            log.warning("the board of %s was not taken: %s", repo, exc)
+            return False
+        got = got if isinstance(got, dict) else {}
+        self.do[repo] = [d for d in got.get("do") or [] if d.get("act") in ("stop", "again") and d.get("issue")
+                         and d.get("id") and d["id"] not in (e.get("acted") or [])]
+        if bool(got.get("paused")) != bool(e.get("paused")):
+            _note(repo, paused=bool(got.get("paused")))      # it holds over a restart of this daemon
+        return True
+
+
+def board_id(repo: str) -> str:
+    slug = re.sub(r"[^a-z0-9]+", "-", repo.lower()).strip("-")[:50]
+    return f"{slug}-{hashlib.sha256(repo.lower().encode()).hexdigest()[:4]}"
+
+
+def _line(n: Any, it: dict) -> dict:  # noqa: ANN401
+    return {"issue": int(n), "title": it["title"], "way": it["mode"], "round": it["round"], "program": it["program"],
+            "pr": it.get("pr") or "", "tokens": it.get("tokens", 0), "at": it.get("at", 0),
+            "back": sum(x["what"] in BACK for x in it.get("log", []))}
+
+
+BACK = ("review", "returned", "checks", "ci")          # work that came back to its agent
+
+
+def _event(it: dict, what: str, why: str) -> None:
+    it["log"] = [*it.get("log", []), {"at": round(time.time()), "what": what, "why": why[:600]}][-60:]
+
+
+def _past(repo: str, n: int, it: dict) -> None:
+    """Remember how it ended, for the page's numbers."""
+    line = {**_line(n, it), "result": it["result"], "ended": it["ended"]}
+    with _lock:
+        write_private(path(), [{**e, "past": [*(e.get("past") or []), line][-200:]} if e["repo"] == repo else e
+                               for e in entries()])
+
+
+def _day() -> str:
+    return time.strftime("%Y-%m-%d")
 
 
 ASKS = "its agent's run failed: asks you: "
