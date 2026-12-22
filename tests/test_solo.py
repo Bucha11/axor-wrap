@@ -176,6 +176,21 @@ def test_a_refused_head_goes_back_with_the_gate_s_facts_until_the_attempts_run_o
     assert again.service.tries == {"api": 5}         # a restart does not start the count again
 
 
+def test_an_agent_s_question_stops_its_part_at_once_and_is_kept_whole(solo):
+    make, _ = solo
+    s, sent = make(), []
+    s.service.pgw.assign = lambda ws, **kw: sent.append(ws)
+
+    class Leg:
+        workstream, member = "api", "ada"
+
+    asked = "its agent's run failed: asks you: " + "Is the hyphen a typo? " * 40
+    s.service._back(Leg, ["no change was made", asked])
+    assert not sent and s.service._spent("api")
+    assert s.service.refused["api"][1] == asked
+    assert s.service.refused["api"][-1].startswith("stopped after 1 attempts: its agent asks you")
+
+
 def test_a_start_with_another_feature_begins_anew_the_same_one_goes_on(solo):
     make, _ = solo
     s = make()

@@ -251,6 +251,7 @@ def _build_parser() -> argparse.ArgumentParser:
     pr_fin.add_argument("--base", default="main")
     pr_fin.add_argument("--yes", action="store_true", help="approve without asking")
     pr_fin.add_argument("--head", default="", help="approve only this commit")
+    pr_fin.add_argument("--closes", type=int, default=0, help="the GitHub issue its PR closes")
     pr_fin.add_argument("--report", action="store_true", help="say on the program's page how it goes")
     pr_gw = pr_sub.add_parser("gateway", help="the program's gateway: members join, legs go "
                                               "to them, the program gate trains their heads")
@@ -552,7 +553,7 @@ def _cmd_program(args: argparse.Namespace) -> int:
                                         command_check(shlex.split(args.check),
                                                       sandbox=program.ceiling.sandbox),
                                         approve=approve,
-                                        remote=args.remote, base=args.base)
+                                        remote=args.remote, base=args.base, closes=args.closes)
         except (SystemExit, Exception) as exc:
             say("refused", why=str(exc) or type(exc).__name__)
             raise

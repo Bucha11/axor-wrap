@@ -445,11 +445,13 @@ class ProgramService:
 
         return all(waits(g) for g in p.workstreams[ws].gates)
 
+    def _most(self, ws: str) -> int:
+        route = self.pgw.program.route
+        return max((route.gate(g).max_attempts for g in self.pgw.program.workstreams[ws].gates), default=1)
+
     def _spent(self, ws: str) -> bool:
         """As many heads refused as the route allows: it waits for its owner."""
-        route = self.pgw.program.route
-        return self.tries.get(ws, 0) >= max(
-            (route.gate(g).max_attempts for g in self.pgw.program.workstreams[ws].gates), default=1)
+        return self.tries.get(ws, 0) >= self._most(ws)
 
     def _back(self, leg: Any, why: list[str]) -> None:  # noqa: ANN401
         """A head that did not go in goes back to its member, as its next attempt."""
@@ -459,6 +461,13 @@ class ProgramService:
         with self._lock:
             self.tries[ws] = self.tries.get(ws, 0) + 1
             self.refused[ws] = why
+            if any(w.startswith("its agent's run failed: asks you:") for w in why):
+                # only the owner can answer: asked again, it would ask again
+                why.append(f"stopped after {self.tries[ws]} attempts: its agent asks you; answer "
+                           "in the task and start it again")
+                self.tries[ws] = max(self.tries[ws], self._most(ws))
+                log.warning("%s: %s", ws, "; ".join(why)[:500])
+                return
             if self._spent(ws):
                 why.append(f"stopped after {self.tries[ws]} attempts: press Start in the console and "
                            "sign it to go on")
@@ -513,7 +522,7 @@ class ProgramService:
         why = str(result.get("why") or "")
         failed = result.get("claim") != "pass"
         return [*(out.reasons or ["the gate refused it"]),
-                *([f"its agent's run failed: {why[:500]}"] if why and failed else []),
+                *([f"its agent's run failed: {why[:1300]}"] if why and failed else []),
                 # a run that changed nothing says why: a command refused, a question
                 *([f"its agent said: {why[:1500]}"] if why and not failed
                   and out.reasons == ["no change was made"] else []),

@@ -47,7 +47,8 @@ def finish(entry: dict, head: str) -> None:
     """The checks at ``head`` and the PR, in a process of its own: they take longer
     than a phone waits for its answer."""
     argv = [*_CLI, "program", "finish", entry["program"], "--checkout", entry["checkout"],
-            "--check", entry["check"], "--yes", "--head", head, "--report"]
+            "--check", entry["check"], "--yes", "--head", head, "--report",
+            *(["--closes", str(entry["issue"])] if entry.get("issue") else [])]
     with open(Path.home() / ".axor" / f"program-{entry['program']}.log", "a", encoding="utf-8") as out:
         subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT,
                          cwd=entry["checkout"], start_new_session=True)
@@ -215,5 +216,6 @@ def entry(swarm: str, request: dict, *, runtimes: list[str], now: float) -> dict
                          .replace("apt install bwrap", "apt install bubblewrap"))
     return {"program": swarm, "swarm": swarm, "checkout": str(checkout),
             "check": str(request["check"]), "slots": int(request.get("slots", 4)),
-            "runtimes": runtimes, "signed_at": now}
+            "runtimes": runtimes, "signed_at": now,
+            **({"issue": n} if isinstance(n := request.get("issue"), int) else {})}
 

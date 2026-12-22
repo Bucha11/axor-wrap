@@ -66,9 +66,9 @@ def final_check(program: Any, repo: Path, check: Check, base: str = "main") -> t
 def finish(keys: dict, program: Any, repo: Path, check: Check, *,  # noqa: ANN401
            approve: Callable[[str, str], bool], remote: str = "origin",
            base: str = "main", run: Callable[..., Any] = subprocess.run,
-           now: int | None = None) -> str:
+           now: int | None = None, closes: int = 0) -> str:
     """Check, sign, approve, end: the PR's URL, or SystemExit saying why not.
-    ``approve(head, summary)`` asks the owner."""
+    ``approve(head, summary)`` asks the owner; ``closes``: the issue it came from."""
     from axor_core.federation import org as fo
     from axor_core.kernel import org as ko
     from axor_core.kernel import program_gate as rules
@@ -129,7 +129,8 @@ def finish(keys: dict, program: Any, repo: Path, check: Check, *,  # noqa: ANN40
         raise SystemExit(f"push failed: {pushed.stderr.strip()[:300]}")
     pr = run(["gh", "pr", "create", "--repo", program.repo, "--base", base, "--head", branch,
               "--title", f"{program.feature.strip().splitlines()[0][:180]} (program {program.id})",
-              "--body", f"{program.feature.strip()[:20_000]}\n\nProgram {program.id}: every gate passed at {head}, "
+              "--body", (f"Closes #{closes}" if closes else program.feature.strip()[:20_000])
+                        + f"\n\nProgram {program.id}: every gate passed at {head}, "
                         f"approved by its owner.\n\n{stat}"],
              cwd=repo, capture_output=True, text=True)
     if pr.returncode != 0:

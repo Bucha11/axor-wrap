@@ -15,6 +15,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import shlex
 import sys
 import time
@@ -603,9 +604,15 @@ def _post_launch(call: Any, keys: dict, swarm: str, r: dict,  # noqa: ANN401
         "level": "L2", "public_key": fo.public_of(federation_key(f"program-{swarm}")),
         "receive_lanes": sorted(spec.get("lanes") or {})}}
     old, commands = _in_force(call, keys, swarm)
-    lines = [f"start: swarm {swarm} works on {task.get('repo')}: {task.get('feature') or ''}",
+    # the task line by line, each marked: none of its lines reads as this machine's own
+    title, *more = str(task.get("feature") or "").splitlines() or [""]
+    lines = [f"start: swarm {swarm} works on {task.get('repo')}: {title}",
+             *(f"  | {line}" for line in more if line.strip()),
+             *([f"  its pull request closes issue #{run['issue']}"] if run.get("issue") else []),
              *[line for ws, paths in work["workstreams"].items() for line in (
                  f"  workstream {ws}: {', '.join(paths)}"
+                 + "".join(f" ({p} is not in the repository yet)" for p in paths
+                           if not re.search(r"[*?\[]", p) and not (Path(run["checkout"]) / p).exists())
                  + (f" (after {', '.join(work['after'][ws])})" if work["after"].get(ws) else "")
                  + (" - already merged: nothing runs on it again" if ws in merged else ""),
                  *(f"    its gate also runs `{c}` (sandboxed)" for c in work["checks"].get(ws, [])),
@@ -625,6 +632,37 @@ def _post_launch(call: Any, keys: dict, swarm: str, r: dict,  # noqa: ANN401
     programs_here.keep(run)
     print(f"started: this machine's daemon runs program {swarm} "
           "(stop it from the console)")
+    return True
+
+
+def _post_issues(r: dict, yes: bool | Ask) -> bool:
+    """Take a repository's labelled issues here, or stop: each becomes a Start
+    of its own to sign (agents/issues_here)."""
+    from axor_wrap.agents import issues_here, program_gate, programs_here
+    from axor_wrap.agents.swarm_run import RUNTIMES
+
+    repo = str(r.get("repo") or "")
+    if not r.get("on"):
+        if not _confirm([f"stop taking the issues of {repo}: what was started goes on"], yes):
+            return False
+        issues_here.drop(repo)
+        return True
+    runtimes = sorted({str(v.get("runtime")) for v in ((r.get("spec") or {}).get("variants") or {}).values()
+                       if isinstance(v, dict)} & set(RUNTIMES))
+    if not runtimes:
+        raise SystemExit(f"refused: name the agent CLI that works on them ({', '.join(RUNTIMES)})")
+    run = programs_here.entry("issues", r, runtimes=runtimes, now=time.time())
+    why = program_gate.cannot_start(shlex.split(run["check"]), Path(run["checkout"]))
+    if why:
+        raise SystemExit(f"refused: {why}")
+    entry = {"repo": repo, "checkout": run["checkout"], "check": run["check"], "spec": r["spec"]}
+    if not _confirm([f"take the issues of {repo} labelled {issues_here.LABEL}, in {run['checkout']}",
+                     f"  looked for once a minute with this computer's gh; agents: {', '.join(runtimes)}",
+                     f"  each change is checked by `{run['check']}` (sandboxed)",
+                     "  nothing starts by itself: every issue asks you for a signature of its own",
+                     _mark(entry)], yes):
+        return False
+    issues_here.keep(entry)
     return True
 
 
@@ -723,6 +761,8 @@ def sign_request(call: Any, keys: dict, swarm: str, rid: str,  # noqa: ANN401
               if r["kind"] == "spec" else
               _post_launch(call, keys, swarm, r, yes)
               if r["kind"] == "launch" else
+              _post_issues(r, yes)
+              if r["kind"] == "issues" else
               _post_finish(keys, swarm, yes)
               if r["kind"] == "finish" else
               _post_command(call, keys, swarm, str(r.get("action")),

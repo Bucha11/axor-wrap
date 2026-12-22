@@ -232,6 +232,10 @@ def main() -> int:
     programs = threading.Thread(target=programs_here.run, name="axor-programs", daemon=True,
                                 args=(programs_here.Programs(http), stop))
     programs.start()
+    from axor_wrap.agents import issues_here
+
+    threading.Thread(target=issues_here.run, name="axor-issues", daemon=True,
+                     args=(issues_here.Issues(http), stop)).start()
     # the console's "Pair a phone", for the browser on this machine only
     from axor_wrap.remote import local
 

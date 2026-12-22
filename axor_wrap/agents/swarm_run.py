@@ -842,7 +842,7 @@ def _agent_main(workdir: str) -> int:
         answer = "\n".join(str(r.get("output") or "") for r in runs)
         # a review's words go to the author whole, as far as they fit
         why = (answer.strip()[:4000] if review else answer.strip()[-1500:]) if done else \
-            "; ".join(str(r["reason"]) for r in runs if r.get("reason"))[:500]
+            "; ".join(str(r["reason"]) for r in runs if r.get("reason"))[:1300]
         said: dict = {"why": why or "its run failed",
                       # its words may be a page's: nobody's own task carries them
                       "outside": not reports or any(
