@@ -226,6 +226,7 @@ class Deciding:
         self._proc.stdin.write(json.dumps(job).encode())
         self._proc.stdin.close()
         self.poll: Callable[[], int | None] = self._proc.poll
+        self.pid, self.kill = self._proc.pid, self._proc.kill
 
     def result(self) -> dict[str, Any] | None:
         """None: it could not decide (its log says why)."""

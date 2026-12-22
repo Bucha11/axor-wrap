@@ -93,14 +93,14 @@ class Line:
         self.gh, self.plane, self.started, self.finished = GH(*issues), Plane(), [], []
         factory.keep({**ENTRY, "checkout": str(self.repo), "settings": _settings(**settings)})
         monkeypatch.setattr(factory, "_run", lambda _argv, **_k: "h1\n")
-        self.proc = SimpleNamespace(poll=lambda: None)          # the last checks run on
+        self.proc = SimpleNamespace(kill=lambda: None, poll=lambda: None)          # the last checks run on
         self.way, self.decided, self.thinks, self.tokens = None, [], False, 0
         self.f = factory.Factory(self.plane, github=self.gh, start=self.start, finish=self.finish,
                                  decide=self.decide, count=lambda _p: self.tokens)
 
     def decide(self, job, _log):
         self.decided.append((job["base"], job["agent"], job["text"]))
-        return SimpleNamespace(poll=lambda: None if self.thinks else 0, result=lambda: self.way)
+        return SimpleNamespace(kill=lambda: None, poll=lambda: None if self.thinks else 0, result=lambda: self.way)
 
     def finish(self, run, head):
         self.finished.append((run["base"], head))
@@ -572,11 +572,11 @@ def test_the_page_pauses_stops_and_tries_again(home, monkeypatch):
     line = Line(home, monkeypatch, _issue(7))
     line.plane.asks = {"paused": True}
     line.f.step()                                     # it hears of the pause with its first board
-    line.plane.asks = {"paused": True, "do": [{"issue": 7, "act": "stop"}]}
+    line.plane.asks = {"paused": True, "do": [{"issue": 7, "act": "stop", "id": "s1"}]}
     line.gh.listed.append(_issue(8))
     line.f.step()
     assert len(line.started) == 1 and line.board["held"] == "paused"
-    line.plane.asks = {"do": [{"issue": 7, "act": "again"}]}
+    line.plane.asks = {"do": [{"issue": 7, "act": "again", "id": "a1"}]}
     line.f.step()
     assert line.stage == "stuck" and line.open[0]["why"] == "stopped from the page"
     line.plane.asks = {}
@@ -638,5 +638,125 @@ def test_what_an_issue_took_is_read_from_its_own_sessions(tmp_path, monkeypatch)
                                                          "output_tokens": 100, "cache_read_input_tokens": 9999}}})
     for d in ("-x-worktrees-issue-7-a-local-w1", "-tmp-axor-decide-issue-7-a-abcd1234", "-x-worktrees-issue-7-a-2-local-w1"):
         (tmp_path / "projects" / d).mkdir(parents=True)
-        (tmp_path / "projects" / d / "s.jsonl").write_text(f"{line}\n{line}\nnot json\n")
-    assert factory.spent("issue-7-a") == 222
+        own = line.replace("m1", d)              # and a copy of a session repeats what it began with
+        (tmp_path / "projects" / d / "s.jsonl").write_text(f"{line}\n{own}\n{own}\nnot json\n")
+    assert factory.spent("issue-7-a") == 333
+
+
+def test_over_its_ceiling_it_is_said_once_also_when_nothing_more_was_spent(home, monkeypatch):
+    line = Line(home, monkeypatch, _issue(7), tokens_issue=100)
+    line.f.step()
+    line.tokens = 50
+    line.f.step()
+    factory._note("acme/app", settings=_settings(tokens_issue=40))        # lowered below what it took
+    for _ in range(4):
+        line.f.step()
+    assert line.stage == "stuck" and len(line.gh.comments) == 1
+    line.gh.words = [{"id": "c1", "by": "ada", "text": "go on"}]
+    line.f.step()
+    line.f.step()
+    assert line.stage == "working" and len(line.gh.comments) == 1
+
+
+def test_a_pause_outlives_the_daemon_and_holds_a_decided_issue(home, monkeypatch):
+    line = Line(home, monkeypatch, _issue(7), mode="auto")
+    line.way, line.thinks = {"way": "single", "why": "Small.", "parts": []}, True
+    line.plane.asks = {"paused": True}
+    line.f.step()
+    line.thinks = False
+    line.gh.listed.append(_issue(8))
+    line.f.step()
+    again = factory.Factory(line.plane, github=line.gh, start=line.f.start, finish=line.f.finish,
+                            decide=line.decide, count=lambda _p: 0)
+    again.step()
+    again.step()
+    assert not line.started and len(line.open) == 1
+    line.plane.asks = {}
+    again.step()
+    again.step()
+    assert line.started
+
+
+def test_a_stop_is_done_though_github_was_away_and_only_once(home, monkeypatch):
+    line = Line(home, monkeypatch, _issue(7))
+    line.f.step()
+    line.plane.asks = {"do": [{"issue": 7, "act": "stop", "id": "s1"}]}
+    line.f.step()
+    listed = line.gh.issues
+
+    def away(*_a):
+        raise RuntimeError("gh: no network")
+
+    line.gh.issues = away
+    line.f.step()
+    assert line.stage == "working"
+    line.gh.issues = listed
+    line.f.step()
+    assert line.stage == "stuck" and line.board["acted"] == ["s1"]
+    line.gh.words = [{"id": "c1", "by": "ada", "text": "go on"}]
+    line.f.step()                                     # the plane had not heard: said again, not done again
+    line.f.step()
+    assert line.stage == "working"
+
+
+def test_a_stop_ends_who_decides_and_the_last_checks(home, monkeypatch):
+    ended = []
+    monkeypatch.setattr(programs_here, "end", lambda p: p is not None and ended.append(p))
+    line = Line(home, monkeypatch, _issue(7), mode="auto")
+    line.thinks = True
+    line.f.step()
+    line.f.checking["issue-7"] = None
+    [program] = line.f.deciding
+    line.f.checking[program] = "checks"
+    line.f.do["acme/app"] = [{"issue": 7, "act": "stop", "id": "s1"}]
+    line.f.step()
+    assert len(ended) == 2 and "checks" in ended and line.stage == "stuck"
+
+
+def test_trying_again_tells_the_agent_where_it_had_stopped(home, monkeypatch):
+    line = Line(home, monkeypatch, _issue(7), rounds=1)
+    line.f.step()
+    line.f.step()
+    line.opened()
+    line.gh.pr["statusCheckRollup"] = [{"name": "lint", "status": "COMPLETED", "conclusion": "FAILURE"}]
+    line.f.step()
+    assert line.stage == "stuck"
+    line.f.do["acme/app"] = [{"issue": 7, "act": "again", "id": "a1"}]
+    line.f.step()
+    text = line.started[-1][1]["program"]["feature"]
+    assert len(line.started) == 2 and "It had stopped here: after 1 rounds: CI is red" in text and "lint" in text
+
+
+def test_a_repository_turned_off_says_so_once_and_a_new_label_keeps_what_is_in_work(home, monkeypatch):
+    line = Line(home, monkeypatch)
+    line.f.step()
+    factory.drop("acme/app")
+    line.f.step()
+    assert line.board["off"] is True
+    posted = len(line.plane.posted)
+    line.f.step()
+    assert len(line.plane.posted) == posted
+    asked = []
+    line.gh.still = lambda _r, _n, s: asked.append(s["label"]) or True
+    line.gh.listed.append(_issue(7))
+    factory.keep({**ENTRY, "checkout": str(line.repo), "settings": _settings()})
+    line.f.step()
+    factory.keep({**ENTRY, "checkout": str(line.repo), "settings": _settings(label="go")})
+    line.gh.listed.clear()
+    line.f.step()
+    assert asked == ["axor:ready"] and line.stage == "working"
+
+
+def test_a_long_issue_with_rules_and_a_plan_still_fits_a_program(home, monkeypatch):
+    long = [{**p, "does": "x" * 2500} for p in PARTS]
+    line = Line(home, monkeypatch, {**_issue(7), "body": "y" * 20000}, mode="auto", notes="n" * 2000)
+    line.way = {"way": "swarm", "why": "Big.", "parts": long}
+    line.f.step()
+    line.f.step()
+    line.reports("its agent's run failed: asks you: Which?", "stopped after 1 attempts: asks")
+    line.f.step()
+    assert "returned" not in [x["what"] for x in line.open[0]["log"]]      # a question did not come back
+    line.gh.words = [{"id": "c1", "by": "ada", "text": "z" * 5000}]
+    line.f.step()
+    line.f.step()
+    assert len(line.started) == 2 and all(len(b["program"]["feature"]) <= 24000 for _, b in line.started)

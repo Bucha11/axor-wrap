@@ -11,7 +11,9 @@ takes a new signature (a new version, which the plane runs).
 from __future__ import annotations
 
 import logging
+import os
 import shutil
+import signal
 import subprocess
 import sys
 import threading
@@ -90,6 +92,17 @@ def finish(entry: dict, head: str) -> subprocess.Popen:
     with open(Path.home() / ".axor" / f"program-{entry['program']}.log", "a", encoding="utf-8") as out:
         return subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT,
                          cwd=entry["checkout"], start_new_session=True)
+
+
+def end(proc: Any) -> None:  # noqa: ANN401 - a process of its own session, and what it started
+    if proc is None or proc.poll() is not None:
+        return
+    try:
+        os.killpg(proc.pid, signal.SIGTERM)
+    except AttributeError:                       # Windows has no groups
+        proc.kill()
+    except OSError:
+        pass
 
 
 def command(entry: dict) -> list[str]:
