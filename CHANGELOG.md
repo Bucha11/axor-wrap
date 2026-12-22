@@ -1,16 +1,14 @@
 # Changelog
 
-## Unreleased
-
-### Changed
-
-- What the free plan does not have is on **Team**, $30 a month per developer: the notices name it instead of the former Coding plan.
-
 ## 0.5.93 — 2026-12-23
 
 ### Added
 
 - **The check of a repository is found, not typed.** The machine says which commands can test each of its repositories: what was used there before, then pytest under the repository's own Python or another repository's that has all it needs. The control plane 0.7.134 offers them in the factory's and a swarm's form.
+
+### Changed
+
+- What the free plan does not have is on **Team**, $30 a month per developer: the notices name it instead of the former Coding plan.
 
 ## 0.5.92 — 2026-12-23
 
