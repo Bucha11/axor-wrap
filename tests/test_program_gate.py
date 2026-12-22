@@ -133,6 +133,23 @@ def test_a_moved_file_shows_both_paths_and_a_flag_in_a_sha_is_refused(gate):
         assert "full commit id" in runner.one(bad).reasons[0]
 
 
+def test_a_check_that_could_never_start_is_said_before_any_agent_works(tmp_path):
+    from axor_wrap.agents.program_gate import cannot_start
+
+    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
+    script = tmp_path / "check.sh"
+    script.write_text("#!/bin/sh\n")
+    assert "not committed" in cannot_start(["./check.sh"], tmp_path)
+    subprocess.run(["git", "-C", str(tmp_path), "add", "check.sh"], check=True)
+    assert cannot_start(["./check.sh"], tmp_path) is None
+    assert cannot_start(["sh", "-c", "exit 1"], tmp_path) is None     # it runs; that it fails is the agents' work
+    if not (shutil.which("bwrap") or shutil.which("sandbox-exec")):
+        return
+    assert "not found" in cannot_start(["/no/such/python", "-m", "pytest"], tmp_path)
+    assert "no module nosuchmod" in cannot_start([sys.executable, "-m", "nosuchmod"], tmp_path)
+    assert cannot_start([sys.executable, "-m", "pytest", "-q"], tmp_path) is None
+
+
 @pytest.mark.skipif(not (shutil.which("bwrap") or shutil.which("sandbox-exec")),
                     reason="no sandbox on this machine")
 def test_pg4_a_member_s_check_never_sees_the_owner_s_keys(tmp_path, monkeypatch):

@@ -5,6 +5,7 @@
 ### Fixed
 
 - **An agent of a swarm or a tree run no longer hangs on its first question.** When the run's first agent asked what earlier ones had found, before anything was kept, the `axor_context` server answered with an error that named no request, and Claude Code waited for ever for one that did. An empty run now has nothing to say, and every error is answered under its request's own id.
+- **A check that cannot start is refused before the swarm does.** When the check's program is not visible in the sandbox it runs in, or its Python has no such module, signing the Start now says so. Before, every agent's work was sent back for it, until the attempts ran out.
 
 ## 0.5.87 — 2026-12-22
 

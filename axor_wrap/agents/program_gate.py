@@ -152,6 +152,36 @@ def sandboxed(command: list[str], tree: Path, *writes: Path) -> list[str] | None
     return None
 
 
+def cannot_start(command: list[str], checkout: Path) -> str | None:
+    """Why a program's check could never run here, or None. Said before the
+    program is signed: no agent can mend it, and each would be sent back for it.
+    Only what is missing is looked for; the check itself may fail for now."""
+    if not command:
+        return "the check is empty"
+    exe, module = command[0], ""
+    if "python" in Path(exe).name and command[1:2] == ["-m"] and len(command) > 2:
+        module = command[2]
+    if "/" in exe and not exe.startswith("/") and subprocess.run(
+            ["git", "ls-files", "--error-unmatch", "--", exe], cwd=checkout,
+            capture_output=True, check=False).returncode:
+        return f"the check runs {exe}, which is not committed in the repository: give its absolute path"
+    if not exe.startswith("/") and "/" in exe:
+        return None                              # in the tree each check gets
+    with tempfile.TemporaryDirectory() as empty:
+        def runs(argv: list[str]) -> bool:
+            confined = sandboxed(argv, Path(empty))
+            return confined is None or subprocess.run(
+                confined, stdin=subprocess.DEVNULL, capture_output=True, timeout=60,
+                env=_check_env(True), check=False).returncode == 0
+        if not runs(["sh", "-c", 'command -v -- "$1"', "sh", exe]):
+            return (f"the check's program {exe} is not found in the sandbox it runs in "
+                    "(files under /tmp and hidden folders of your home are not seen there)")
+        if module and not runs([exe, "-c", "import sys, importlib.util as u; "
+                                "sys.exit(u.find_spec(sys.argv[1].split('.')[0]) is None)", module]):
+            return f"{exe} has no module {module}: name the Python the project's tests run with"
+    return None
+
+
 def _check_env(sandbox: bool, tree: Path | None = None) -> dict[str, str]:
     env = {k: v for k, v in os.environ.items() if k in _KEEP_ENV} if sandbox else _env()
     if sandbox:                                  # the sandbox's own scratch
