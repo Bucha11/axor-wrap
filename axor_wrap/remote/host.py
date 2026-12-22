@@ -150,6 +150,7 @@ class Host:
         self._alive: dict[terminal.Pane, tuple[float, bool]] = {}
         self._topics: dict[str, tuple[float, str]] = {}     # session id -> (when, topic)
         self._models: dict[str, tuple[float, str]] = {}     # session id -> (when, model)
+        self._efforts: dict[str, tuple[float, str]] = {}    # session id -> (when, effort)
         self.spawner = spawner or spawn.Spawner(self.backends)
         # (pane, anchors) of the sessions here, most recently used first
         self.recent: list[tuple[terminal.Pane | None, dict[str, str]]] = []
@@ -332,6 +333,9 @@ class Host:
                     str(agent)), strict=True)) if agent in ("claude-code", "qwen-code") else {}),
                 "model": self._model(sid, rec.get("transcript_path", ""), ins, agent)
                 if prof is not None else "",
+                # Claude Code's effort, as the session took it or its settings say
+                "effort": self._effort(sid, rec.get("transcript_path", ""), ins)
+                if prof is not None and agent == "claude-code" else "",
                 "_notify": prof.get("notify") if prof else None,
                 "status": rec.get("status") or "unknown",
                 "last_tool": rec.get("last_tool", ""),
@@ -397,6 +401,20 @@ class Host:
         found = (transcript_mod.model(transcript) if transcript else "") or ins.get(
             "openai_model" if agent == "qwen-code" else "model", "")
         self._models[sid] = (now, found)
+        return found
+
+    def _effort(self, sid: str, transcript: str, ins: dict[str, str]) -> str:
+        """A Claude Code session's effort (transcript.effort): the phone's
+        picker showed none, so what was set could not be seen there."""
+        now = self._clock()
+        seen = self._efforts.get(sid)
+        if seen is not None and now - seen[0] <= TOPIC_TTL_S:
+            return seen[1]
+        home = ins.get("claude_config_dir") or os.environ.get("CLAUDE_CONFIG_DIR") \
+            or str(Path.home() / ".claude")
+        found = transcript_mod.effort(transcript, self._model(sid, transcript, ins),
+                                      str(Path(home) / "settings.json"))
+        self._efforts[sid] = (now, found)
         return found
 
     def _topic(self, sid: str, agent: str, pane: terminal.Pane | None, transcript: str) -> str:

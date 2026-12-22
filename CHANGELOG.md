@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.5.95 — 2026-12-23
+
+### Added
+
+- **A Claude Code session's effort is sent with it**: the last `/effort` it took, else Claude Code's setting for its model, else its default. The phone's picker showed none.
+
 ## 0.5.94 — 2026-12-23
 
 ### Added
