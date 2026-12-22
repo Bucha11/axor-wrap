@@ -13,7 +13,7 @@ from __future__ import annotations
 import json
 import re
 
-from axor_wrap.agents import try_out
+from axor_wrap.agents import checkpoints, try_out
 
 _VERDICT = re.compile(r"VERDICT:\s*(approve|changes)\.?", re.I)
 
@@ -105,6 +105,9 @@ def brief(task: dict, focus: str = "", runtime: str = "") -> str:
           "asserts less, and another agent approves it.",
         "Leave your changes in the working tree: they are committed for you when you finish. "
         "Do not push or switch branches."]
+    route = checkpoints.of(str(task["program"]), str(task.get("workstream") or ""))
+    if route:
+        parts.append(checkpoints.words(route))
     previous = task.get("previous")
     if isinstance(previous, dict):
         start = "This worktree starts without it."

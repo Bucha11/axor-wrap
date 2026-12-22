@@ -27,7 +27,11 @@ from __future__ import annotations
 
 import json
 import signal
+import os
+import time
+import uuid
 import sys
+from pathlib import Path
 from typing import Any
 
 from axor_wrap.agents import try_out
@@ -62,6 +66,16 @@ TRY_TOOL = {
                    "nothing here changes. Returns the exit code and the output.",
     "inputSchema": {"type": "object", "properties": {"script": {"type": "string"}},
                     "required": ["script"]}}
+GATE_TOOL = {
+    "name": "report_gate",
+    "description": "Say that you are at a checkpoint of your work, by its id, naming the outputs it asks "
+                   "for. Your worktree is checked as it is now and you are told whether the checkpoint is "
+                   "reached and what to do next. It can take a few minutes: wait for the answer.",
+    "inputSchema": {"type": "object", "properties": {
+        "gate": {"type": "string"},
+        "outputs": {"type": "object", "additionalProperties": {"type": "string"}}},
+        "required": ["gate"]}}
+GATE_WAIT_S = 1800.0
 ASKED = ("Your question is with the person. End your turn now, saying only that you wait "
          "for their answer: this step runs again with it.")
 MAX_QUESTION = 2000
@@ -100,6 +114,22 @@ def _get(store: ContextStore, ref: str) -> dict:
             "provenance": {"untrusted": item.untrusted, "sources": item.sources}}
 
 
+def _report_gate(folder: str, args: dict) -> dict:
+    """Hand the report to the agent's runner (agents/checkpoints) and wait."""
+    name = uuid.uuid4().hex
+    ask, answer = Path(folder, f"ask-{name}.json"), Path(folder, f"answer-{name}.json")
+    part = ask.with_suffix(".part")
+    part.write_text(json.dumps({"gate": args.get("gate"), "outputs": args.get("outputs")}), encoding="utf-8")
+    part.rename(ask)                             # seen whole or not at all
+    until = time.monotonic() + GATE_WAIT_S
+    while time.monotonic() < until:
+        try:
+            return json.loads(answer.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            time.sleep(0.5)
+    return {"verdict": "refused", "tell": "Nobody answered: go on without this checkpoint."}
+
+
 def handle(store_path: str, request: dict, ask_file: str = "") -> dict | None:
     method = request.get("method")
     rid = request.get("id")
@@ -109,6 +139,7 @@ def handle(store_path: str, request: dict, ask_file: str = "") -> dict | None:
                        "serverInfo": {"name": "axor_context", "version": "1"}}
     elif method == "tools/list":
         result = {"tools": [*TOOLS, *([ASK_TOOL] if ask_file else []),
+                            *([GATE_TOOL] if os.environ.get("AXOR_GATE_DIR") else []),
                             *([TRY_TOOL] if try_out.available() else [])]}
     elif method == "tools/call":
         params = request.get("params") or {}
@@ -124,6 +155,12 @@ def handle(store_path: str, request: dict, ask_file: str = "") -> dict | None:
             return {"jsonrpc": "2.0", "id": rid, "result": {
                 "content": [{"type": "text", "text": json.dumps(body)}],
                 "isError": "error" in body}}
+        if params.get("name") == "report_gate" and os.environ.get("AXOR_GATE_DIR"):
+            body = {**_report_gate(os.environ["AXOR_GATE_DIR"], args),
+                    "provenance": {"untrusted": False, "sources": []}}
+            return {"jsonrpc": "2.0", "id": rid, "result": {
+                "content": [{"type": "text", "text": json.dumps(body, ensure_ascii=False)}],
+                "isError": False}}
         if params.get("name") == "try_out":
             code, out = try_out.run_script(str(args.get("script") or ""))
             # the worktree's own code, offline: nothing outside in what it says

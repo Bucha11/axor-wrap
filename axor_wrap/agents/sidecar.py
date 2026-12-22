@@ -483,6 +483,8 @@ class _Session:
     outside_first: dict | None = None
     last_seen: float = field(default_factory=time.time)
     notes_asked: float = 0.0       # when the plane was last asked for pair notes
+    unfinished: str = ""           # what is left of its route: said when it stops short
+    unfinished_said: int = 0
     transcript_pos: int = -1       # where the agent's transcript was last read
     memory_given: bool = False     # the team's memory was given to this session
     plan_said: bool = False        # the developer was told the plan does not show it
@@ -1995,6 +1997,10 @@ class Sidecar:
                 # answer above all — keeps it going instead of waiting for
                 # the developer's next prompt (Claude Code's Stop: block)
                 given = self._with_notes(session, event, {"allow": True}, force=True)
+                if session.unfinished and session.unfinished_said < 2:
+                    session.unfinished_said += 1
+                    note = given.get("note")
+                    given = {**given, "note": f"{note}\n\n{session.unfinished}" if note else session.unfinished}
                 if given.get("note"):
                     answer = {**answer, "continue_with": given["note"],
                               **({"user_message": given["user_message"]}
@@ -3015,7 +3021,7 @@ class Sidecar:
             # what its subagents did is its own work too (a reader's findings
             # are checked against every file it, or a subagent of it, opened)
             subs = [s for s in self.by_node.values() if s.parent is session]
-            return {"known": True,
+            return {"known": True, "session": session.session_id,
                     "calls": [list(c) for x in (session, *subs) for c in x.executed],
                     "refused": [list(r) for x in (session, *subs) for r in x.refused],
                     "sources": sorted(set(session.sources).union(*(x.sources for x in subs))),
@@ -3028,6 +3034,15 @@ class Sidecar:
                         or {str(getattr(s, "value", s)) for s in x.taint.context_root().sources}
                         - {"unknown_external", "file"}
                         for x in (session, *subs))}
+
+    def expects(self, node_id: str, token: str, text: str) -> dict:
+        """Its runner: what the node still has to reach ("": nothing)."""
+        with self._lock:
+            session = self.by_node.get(node_id)
+            if session is None or not token or not self._token_holds(node_id, token):
+                return {"ok": False}
+            session.unfinished = text[:500]
+            return {"ok": True}
 
     def close(self) -> None:
         with contextlib.suppress(Exception):
@@ -3110,6 +3125,9 @@ async def serve(root: str, path: str, *, idle: float | None = None) -> None:
             if message.get("op") == "node_report":
                 answer = sidecar.node_report(str(message.get("node_id", "")),
                                              str(message.get("token", "")))
+            elif message.get("op") == "expects":
+                answer = sidecar.expects(str(message.get("node_id", "")), str(message.get("token", "")),
+                                         str(message.get("text", "")))
             elif message.get("op") == "register":
                 board = message.get("board")
                 answer = sidecar.register(str(message.get("node_id", "")),

@@ -16,6 +16,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+from axor_wrap.agents import checkpoints
 from axor_wrap.agents.recipe_draft import DraftError, ask_once, forget_sessions_in, json_object
 
 MAX_PARTS = 6
@@ -29,7 +30,8 @@ nothing before or after it:
 
 {{"way": "single" | "tree" | "swarm", "why": "<one short sentence for the owner>", \
 "parts": [{{"id": "<short-name>", "does": "<what this part must do, with the names the parts share>", \
-"paths": ["<file or glob>", ...], "after": ["<id>", ...]}}, ...]}}
+"paths": ["<file or glob>", ...], "after": ["<id>", ...], "route": [<gates>]}}, ...], \
+"route": [<gates>]}}
 
 - "single": one agent, nobody reviews it. A typo, a text, a small fix whose place is clear.
 - "tree": one agent plans, builds, reviews and mends its own change. Most real work: one thing \
@@ -45,8 +47,64 @@ part may change, its tests too; new files are named as they will be.
 
 Leave "parts" empty for everything else.
 
+"route": 1 to 4 checkpoints the agent stops at while it works, in order; with parts, each part has its \
+own and the outer one stays empty. A checkpoint says what must be true of the code there, never how to \
+get there, and comes early enough that going back is cheap. For a bug: first a test that shows it, then \
+the fix. For "single" one or two. A gate:
+{{"id": "<short-name>", "goal": "<what must be so there>", \
+"world": [{{"kind": "tests_pass"}} | {{"kind": "test_fails_at_base", "args": {{"test": "$out.<output>"}}}} | \
+{{"kind": "file_exists", "args": {{"path": "<path>" or "$out.<output>"}}}}, ...], \
+"outputs": [{{"name": "<name>", "kind": "test" | "file"}}], \
+"questions": [{{"text": "<question>", "schema": "yesno" | "number" | "path", "expected": "<answer>"}}]}}
+"world": tests_pass is the project's whole check. A test an agent has yet to write is an output: it names it.
+A goal keeps to the issue's own words. Where the issue leaves something open, or the code and its docs \
+say otherwise than you would guess, do not decide it in a goal: no formula, no value the issue does not give.
+"questions": 0 to 2 a gate, put to a copy of the agent there; the agent never sees them. Each is about the \
+point of the issue most easily misread at that gate (a limit, what must not change), has one exact answer \
+that follows from the issue, and cannot be answered right by someone who only guesses. None is better than \
+a doubtful one.
+
 {text}
 """
+
+
+CONFIRM = """\
+Read the GitHub issue below and the code of this repository it is about, with its docs and tests. Change \
+nothing. Then answer each question from what they say, not from what you would choose. Answer only with one \
+JSON object, nothing before or after it: {{"answers": ["<answer to question 1>", ...]}}
+An answer is only the value: yes or no, a number, a path. When the issue and the code do not settle it, or \
+can be read two ways, answer "unsettled".
+
+{questions}
+
+{text}
+"""
+
+
+def confirmed(got: dict[str, Any], answer: Callable[[str], str]) -> dict[str, Any]:
+    """Only questions a second reader, who does not see the answers, answers the
+    same: a wrong expectation would send good work the wrong way. The others are
+    points the issue leaves open (``unclear``), which its author is told of."""
+    from axor_probe.expectation import ExpectationQuestion, matches, read_answer
+
+    routes = [got["route"], *(p["route"] for p in got["parts"])]
+    asked = [(g, q) for r in routes for g in r for q in g["questions"]]
+    got["unclear"] = []
+    if not asked:
+        return got
+    try:
+        said = json_object(answer("\n".join(f"{i}. {q['text']}" for i, (_, q) in enumerate(asked, 1))), "answers")
+        answers = said.get("answers") if isinstance(said.get("answers"), list) else []
+    except (DraftError, OSError, ValueError):
+        answers = []
+    for i, (g, q) in enumerate(asked):
+        want = ExpectationQuestion(q["id"], q["text"], q["schema"], q["expected"])
+        given = str(answers[i]) if i < len(answers) else ""
+        if not matches(read_answer(given, want), want):
+            g["questions"] = [x for x in g["questions"] if x is not q]
+            if given:
+                got["unclear"].append(q["text"])
+    return got
 
 
 def read(answer: str) -> dict[str, Any]:
@@ -59,8 +117,12 @@ def read(answer: str) -> dict[str, Any]:
     parts = said.get("parts") if isinstance(said.get("parts"), list) else []
     if out["way"] == "swarm" and holds(parts):
         out["parts"] = [{"id": p["id"], "does": " ".join(str(p.get("does") or "").split())[:800],
-                         "paths": [q.strip() for q in p["paths"]], "after": list(p.get("after") or [])}
+                         "paths": [q.strip() for q in p["paths"]], "after": list(p.get("after") or []),
+                         "route": checkpoints.held(p.get("route"))}
                         for p in parts]
+    out["route"] = [] if out["parts"] else checkpoints.held(said.get("route"))
+    if out["way"] == "single":               # small: its code is looked at, nobody is asked
+        out["route"] = [{**g, "questions": [], "ask": False} for g in out["route"]]
     return out
 
 
@@ -107,7 +169,9 @@ def decide(checkout: str, base: str, agent: str, text: str) -> dict[str, Any]:
                               capture_output=True, text=True, check=False)
         if made.returncode:
             raise DraftError(made.stderr.strip()[:200])
-        return read(ask_once(agent, PROMPT.format(most=MAX_PARTS, text=text), work, role="factory-plan"))
+        got = read(ask_once(agent, PROMPT.format(most=MAX_PARTS, text=text), work, role="factory-plan"))
+        return confirmed(got, lambda asked: ask_once(
+            agent, CONFIRM.format(questions=asked, text=text), work, role="factory-confirm"))
     finally:
         subprocess.run([*git, "remove", "--force", str(work)], capture_output=True, check=False)
         shutil.rmtree(work, ignore_errors=True)

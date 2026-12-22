@@ -41,7 +41,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from axor_wrap.agents import factory_plan, programs_here
+from axor_wrap.agents import checkpoints, factory_plan, programs_here
 from axor_wrap.windows import read_list, write_private
 
 log = logging.getLogger(__name__)
@@ -131,7 +131,8 @@ def _cut(text: str, room: int) -> str:
     return text if len(text) <= room else text[:max(0, room - len(more))].rstrip() + more
 
 
-def task(repo: str, issue: dict, since: str = "", plan: str = "") -> str:
+def task(repo: str, issue: dict, since: str = "", plan: str = "",
+         unclear: list[str] | None = None) -> str:
     """The work's text. All of it that is from GitHub, its title too, is data
     between markers it cannot forge (a random nonce); swarm_run marks a task
     that begins so as one with outside text. ``since``: why another round;
@@ -148,6 +149,11 @@ def task(repo: str, issue: dict, since: str = "", plan: str = "") -> str:
     text = head + _cut(_clean(issue.get("body")), MAX_TEXT - len(head) - len(tail)) + tail
     if plan:
         text += (f"\n\nIt is split into parts:\nBEGIN GITHUB-TEXT-{nonce}\n" + _cut(_clean(plan), MAX_PLAN - 80) + tail)
+    if unclear:
+        text += ("\n\nTwo readers of this issue did not come to the same answer on these points. See what the "
+                 "code, its docs and its tests say of them before you decide, and keep what is there when the "
+                 f"issue does not change it:\nBEGIN GITHUB-TEXT-{nonce}\n"
+                 + "\n".join(f"- {_clean(u)[:300]}" for u in unclear[:6]) + tail)
     if since:
         text += ("\n\nAn earlier round did its part: it is in this branch already. What came since, "
                  f"to be dealt with now:\nBEGIN GITHUB-TEXT-{nonce}\n"
@@ -399,7 +405,8 @@ class Factory:
         if job.poll() is None:
             return
         got = job.result() or {"way": "tree", "why": "It could not be told how big this is.", "parts": []}
-        it.update(mode=got["way"], parts=got["parts"])
+        it.update(mode=got["way"], parts=got["parts"], route=got.get("route") or [],
+                  unclear=got.get("unclear") or [])
         self._start(e, n, it)
         self.deciding.pop(it["program"])
         parts = "".join(f"\n- **{p['id']}**" + (f" (after {', '.join(p['after'])})" if p["after"] else "")
@@ -418,11 +425,15 @@ class Factory:
         it["base"] = self.gh.branch(e["checkout"], f"program/{it['program']}")
         # the text as it was taken: what is edited later does not go into the work
         issue = {"number": n, "title": it["title"], "body": it["body"]}
+        # a later round has its own reason (a red CI, a person's word): the check is its checkpoint
+        checkpoints.keep(it["program"], {p["id"]: p.get("route") or [] for p in parts} if parts else
+                         {"work": it.get("route") or []} if it["round"] == 1 else {})
         self.start(self.call, it["program"], {
             "kind": "launch", "spec": spec(mode, e["agent"], len(parts)), "checkout": e["checkout"],
             "check": e["check"], "issue": n, "title": it["title"], "base": it["base"],
             "slots": slots(mode, len(parts)),
-            "program": {"feature": task(e["repo"], issue, since, factory_plan.words(parts) if parts else ""),
+            "program": {"feature": task(e["repo"], issue, since, factory_plan.words(parts) if parts else "",
+                                        it.get("unclear") if it["round"] == 1 else None),
                         "repo": e["repo"], **(factory_plan.program(parts) if parts else
                                               {"workstreams": {"work": ["**"]}})}})
         log.info("issue %s#%s: round %s (%s)", e["repo"], n, it["round"], mode)

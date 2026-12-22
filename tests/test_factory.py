@@ -178,6 +178,22 @@ def test_the_factory_reads_an_issue_and_decides_how_it_is_worked_on(home, monkey
     assert line.started[2][1]["program"]["workstreams"] == {"work": ["**"]}     # it is one thing now
 
 
+def test_a_question_two_readers_answer_differently_is_no_expectation():
+    route = [{"id": "fix", "goal": "g", "world": [{"kind": "tests_pass"}], "questions": [
+        {"text": "What is f(1)?", "schema": "number", "expected": "95"},
+        {"text": "Is it per line?", "schema": "yesno", "expected": "yes"}]}]
+
+    def got(*answers):
+        read = factory_plan.read(json.dumps({"way": "tree", "why": "w", "route": route}))
+        read = factory_plan.confirmed(read, lambda _q: json.dumps({"answers": list(answers)}))
+        return [q["text"] for q in read["route"][0]["questions"]], read["unclear"]
+
+    assert got("95", "yes") == (["What is f(1)?", "Is it per line?"], [])
+    assert got("94", "yes") == (["Is it per line?"], ["What is f(1)?"])
+    assert got("unsettled", "yes")[1] == ["What is f(1)?"]
+    assert got() == ([], [])                                  # nobody answered: nothing is known of them
+
+
 def test_a_decision_that_did_not_come_is_a_tree_and_a_restart_asks_again(home, monkeypatch):
     line = Line(home, monkeypatch, _issue(7), mode="auto")
     line.thinks = True

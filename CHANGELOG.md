@@ -5,6 +5,7 @@
 ### Changed
 
 - **The factory decides how an issue is worked on.** For `axor:ready` an agent first reads the issue and the code, read-only and in the sandbox, and chooses: one agent, a tree, or a swarm. An issue too big for one agent is split into parts with files of their own that wait for one another, and a last part sees that they fit. The choice and the parts are written to the issue; nothing waits for an answer. `axor:single`, `axor:tree` and `axor:swarm` still say it instead.
+- **Checkpoints along the way.** The agent that decides also writes the route: a few checkpoints, such as a test that shows the bug and then the fix. The working agent reports each with `report_gate` and waits. The code is checked in the sandbox on a commit of its worktree, and a copy of its session is asked the checkpoint's held-out questions, read by their schema and never graded by a model. It is told what follows: go on, what the check saw, or what it has wrong about the task. An expectation counts only when a second reader, who does not see it, gives the same answer. The question asked after the work is gone.
 - An agent gets the whole issue, up to 14,000 characters. Before, most of a long one was cut. Needs axor-core 0.13.14.
 
 ## 0.5.89 — 2026-12-22
