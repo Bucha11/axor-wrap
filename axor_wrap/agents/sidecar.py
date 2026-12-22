@@ -2026,7 +2026,7 @@ class Sidecar:
         # free plan, the plan is what to ask about
         ask = ("Your workspace's admin can raise the seat limit in Settings → Billing."
                if "seat_cap" in locked
-               else "Ask your workspace's admin about the Coding plan.")
+               else "Ask your workspace's admin about the Team plan.")
         return {**answer, "user_message": (
             f"Axor: this session is protected on this machine, but your team's Control Plane "
             f"does not show it — {why}. {ask}")}

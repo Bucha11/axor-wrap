@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- What the free plan does not have is on **Team**, $30 a month per developer: the notices name it instead of the former Coding plan.
+
 ## 0.5.93 — 2026-12-23
 
 ### Added
