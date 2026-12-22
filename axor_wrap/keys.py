@@ -15,6 +15,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import shlex
 import sys
 import time
 import uuid
@@ -575,8 +576,8 @@ def _post_launch(call: Any, keys: dict, swarm: str, r: dict,  # noqa: ANN401
     from axor_core.kernel import program as pg
     from axor_core.kernel import swarm as sw
 
+    from axor_wrap.agents import program_gate, programs_here
     from axor_wrap.agents import program_run as pr
-    from axor_wrap.agents import programs_here
     from axor_wrap.agents.swarm_run import RUNTIMES, federation_key
 
     task = r.get("program") or {}
@@ -594,6 +595,9 @@ def _post_launch(call: Any, keys: dict, swarm: str, r: dict,  # noqa: ANN401
         raise SystemExit(f"refused: no lane of {swarm} runs an agent CLI here "
                          f"({', '.join(RUNTIMES)}): give its variants a runtime")
     run = programs_here.entry(swarm, r, runtimes=runtimes, now=time.time())
+    why = program_gate.cannot_start(shlex.split(run["check"]), Path(run["checkout"]))
+    if why:
+        raise SystemExit(f"refused: {why}")
     # the console names no peer: the swarm's one peer is this program's gateway
     spec["peers"] = {f"program-{swarm}": {
         "level": "L2", "public_key": fo.public_of(federation_key(f"program-{swarm}")),

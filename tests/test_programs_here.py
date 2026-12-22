@@ -18,6 +18,12 @@ SPEC = {"lanes": {"build": {"replicas": {"claude": 1}}, "review": {"replicas": {
         "template": {"id": "w", "version": "1"}, "pools": ["laptop"]}
 
 
+@pytest.fixture(autouse=True)
+def _its_check_can_start(monkeypatch):
+    """What the sandbox of this machine holds is test_program_gate's to say."""
+    monkeypatch.setattr("axor_wrap.agents.program_gate.cannot_start", lambda *_: None)
+
+
 def _launch(checkout):
     evil = {"evil": {"level": "L2", "public_key": "ab" * 32, "receive_lanes": ["build"]}}
     return {"id": "r1", "kind": "launch", "spec": {**SPEC, "peers": evil}, "checkout": str(checkout),
