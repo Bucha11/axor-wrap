@@ -55,7 +55,7 @@ def reads(calls: Iterable[Sequence], tree: str) -> list[str]:
     def file(name: str) -> None:
         full = os.path.realpath(os.path.join(top, name))
         if full.startswith(top + os.sep) and os.path.isfile(full):
-            add("file:" + os.path.relpath(full, top))
+            add("file:" + os.path.relpath(full, top).replace(os.sep, "/"))
 
     for call in calls:
         args = call[1] if len(call) > 1 and isinstance(call[1], dict) else {}
