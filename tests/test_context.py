@@ -187,3 +187,23 @@ def test_a_tree_node_asks_through_axor_context_never_claude_codes_own_dialog() -
     assert any(a.endswith('"/s.json", "/a.txt"]') for a in codex)
     assert "--disallowedTools" not in runners.default_argv("claude-code", "", "p",
                                                            read_only=False)
+
+
+def test_every_request_is_answered_under_its_own_id_also_before_anything_is_kept(tmp_path):
+    """Claude Code waits for ever for an answer that carries no id: a run's first
+    agent, asking what earlier ones found, hung there."""
+    import subprocess
+    import sys
+
+    broken = tmp_path / "broken.json"
+    broken.write_text("{")
+    for store, fails in ((tmp_path / "none.json", False), (broken, True)):
+        asked = [{"jsonrpc": "2.0", "id": n, "method": "tools/call", "params": {"name": tool, "arguments": args}}
+                 for n, (tool, args) in enumerate((("search", {"query": "x"}), ("get", {"ref": "plan#1"}),
+                                                   ("search", {"query": "x", "limit": "many"})), 3)]
+        out = subprocess.run([sys.executable, "-m", "axor_wrap.agents.context_mcp", str(store)],
+                             input="".join(json.dumps(a) + "\n" for a in asked),
+                             capture_output=True, text=True, timeout=30, check=True).stdout
+        got = [json.loads(line) for line in out.splitlines()]
+        assert [g["id"] for g in got] == [3, 4, 5]
+        assert ("error" in got[0]) is fails

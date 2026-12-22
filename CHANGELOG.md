@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.5.88 — 2026-12-22
+
+### Fixed
+
+- **An agent of a swarm or a tree run no longer hangs on its first question.** When the run's first agent asked what earlier ones had found, before anything was kept, the `axor_context` server answered with an error that named no request, and Claude Code waited for ever for one that did. An empty run now has nothing to say, and every error is answered under its request's own id.
+
 ## 0.5.87 — 2026-12-22
 
 ### Added

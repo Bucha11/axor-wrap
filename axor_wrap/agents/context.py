@@ -221,7 +221,10 @@ class ContextStore:
     @classmethod
     def load(cls, path: str) -> ContextStore:
         store = cls(None)
-        data = json.loads(Path(path).read_text(encoding="utf-8"))
+        try:
+            data = json.loads(Path(path).read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return store                     # nobody of the run left anything yet
         for raw in data.get("items", []):
             item = Item(**raw)
             store.items[item.ref] = item

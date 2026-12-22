@@ -160,10 +160,14 @@ def main(argv: list[str] | None = None) -> int:
         line = line.strip()
         if not line:
             continue
+        rid = None
         try:
-            reply = handle(argv[0], json.loads(line), argv[1] if len(argv) > 1 else "")
+            request = json.loads(line)
+            rid = request.get("id") if isinstance(request, dict) else None
+            reply = handle(argv[0], request, argv[1] if len(argv) > 1 else "")
         except Exception as exc:  # noqa: BLE001 - answer, never die mid-session
-            reply = {"jsonrpc": "2.0", "id": None,
+            # under the request's own id: an agent waits for ever for the answer to it
+            reply = {"jsonrpc": "2.0", "id": rid,
                      "error": {"code": -32603, "message": str(exc)}}
         if reply is not None:
             sys.stdout.write(json.dumps(reply) + "\n")
