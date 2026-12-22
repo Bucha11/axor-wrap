@@ -648,37 +648,31 @@ def _post_launch(call: Any, keys: dict, swarm: str, r: dict,  # noqa: ANN401
 
 def _post_factory(r: dict, yes: bool | Ask) -> bool:
     """Lead a repository's labelled issues to pull requests here, or stop
-    (agents/factory). This is the one signature: under it the labels start work."""
-    from axor_wrap.agents import factory, program_gate, programs_here
-    from axor_wrap.agents.swarm_run import RUNTIMES
+    (agents/factory). This is the one signature: under it the label starts work."""
+    from axor_wrap.agents import factory, factory_settings, program_gate, programs_here
 
-    repo, agent, mode = str(r.get("repo") or ""), r.get("agent") or {}, r.get("mode")
+    repo = str(r.get("repo") or "")
     if not r.get("on"):
         if not _confirm([f"stop taking the issues of {repo}: what was started goes on"], yes):
             return False
         if not factory.drop(repo):
             raise SystemExit(f"refused: the issues of {repo} are not taken on this computer")
         return True
-    if agent.get("runtime") not in RUNTIMES:
-        raise SystemExit(f"refused: name the agent CLI that works on them ({', '.join(RUNTIMES)})")
-    if mode != factory.AUTO and mode not in factory.MODES:
-        raise SystemExit(f"refused: the way to work is one of {', '.join((factory.AUTO, *factory.MODES))}")
-    run = programs_here.entry("factory", r, runtimes=[agent["runtime"]], now=time.time())
+    try:
+        settings = factory_settings.read(r.get("settings"))
+    except ValueError as exc:
+        raise SystemExit(f"refused: {exc}") from None
+    used = sorted({settings["agent"]["runtime"], settings["reviewer"]["runtime"]})
+    run = programs_here.entry("factory", r, runtimes=used, now=time.time())
     why = program_gate.cannot_start(shlex.split(run["check"]), Path(run["checkout"]))
     if why:
         raise SystemExit(f"refused: {why}")
-    entry = {"repo": repo, "checkout": run["checkout"], "check": run["check"], "agent": agent, "mode": mode}
-    if not _confirm([f"work on the labelled issues of {repo}, in {run['checkout']}",
-                     f"  {factory.READY}: " + ("an agent reads the issue and the code and decides which of these" if mode == factory.AUTO
-                                              else f"{mode} ({factory.MODES[mode]})"),
-                     *(f"  axor:{m}: {words}" for m, words in factory.MODES.items()),
-                     f"  agent: {' '.join(str(agent[k]) for k in ('runtime', 'model') if agent.get(k))}; "
-                     "looked for once a minute with this computer's gh, which also makes these labels",
-                     "  the label is the go: whoever may label an issue there starts agents on this computer",
-                     "  this computer then signs each issue's work, pushes its branch and opens its pull request by itself,",
-                     "  goes on when CI is red or a comment starts with @axor, and writes an agent's questions to the issue",
+    entry = {"repo": repo, "checkout": run["checkout"], "check": run["check"], "settings": settings}
+    if not _confirm([f"lead the labelled issues of {repo} to pull requests, in {run['checkout']}",
+                     *(f"  {line}" for line in factory_settings.words(settings)),
                      f"  each change is checked by `{run['check']}` (sandboxed)",
-                     "  merging stays yours",
+                     "  this computer looks once a minute with its gh, signs each issue's work, pushes its branch,",
+                     "  opens its pull request and writes to the issue by itself; merging stays yours",
                      _mark(entry)], yes):
         return False
     factory.keep(entry)

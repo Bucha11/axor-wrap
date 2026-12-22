@@ -12,7 +12,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
-from collections.abc import Callable
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -20,6 +20,7 @@ from axor_wrap.agents import checkpoints
 from axor_wrap.agents.recipe_draft import DraftError, ask_once, forget_sessions_in, json_object
 
 MAX_PARTS = 6
+WAYS = ("single", "tree", "swarm")
 _ID = re.compile(r"[a-z][a-z0-9-]{0,30}")
 TOGETHER = "together"
 
@@ -28,11 +29,12 @@ A GitHub issue is to be worked on in this repository. Read it and the code it is
 then decide how. Change nothing and do not do the work. Answer only with one JSON object, \
 nothing before or after it:
 
-{{"way": "single" | "tree" | "swarm", "why": "<one short sentence for the owner>", \
+{{"way": {ways}, "why": "<one short sentence for the owner>", \
 "parts": [{{"id": "<short-name>", "does": "<what this part must do, with the names the parts share>", \
 "paths": ["<file or glob>", ...], "after": ["<id>", ...], "route": [<gates>]}}, ...], \
-"route": [<gates>]}}
+"route": [<gates>], "shared": [<questions>]}}
 
+Only the ways named above may be chosen.
 - "single": one agent, nobody reviews it. A typo, a text, a small fix whose place is clear.
 - "tree": one agent plans, builds, reviews and mends its own change. Most real work: one thing \
 that touches several places, or needs thought first.
@@ -63,6 +65,7 @@ say otherwise than you would guess, do not decide it in a goal: no formula, no v
 point of the issue most easily misread at that gate (a limit, what must not change), has one exact answer \
 that follows from the issue, and cannot be answered right by someone who only guesses. None is better than \
 a doubtful one.
+"shared": only with parts: 0 to 2 such questions about what the whole issue asks, put to every part's agent.
 
 {text}
 """
@@ -81,55 +84,70 @@ can be read two ways, answer "unsettled".
 """
 
 
-def confirmed(got: dict[str, Any], answer: Callable[[str], str]) -> dict[str, Any]:
+def confirmed(got: dict[str, Any], answer: Callable[[str], str],
+              noted: Callable[[list[tuple[str, Any, bool]]], None] = lambda _a: None) -> dict[str, Any]:
     """Only questions a second reader, who does not see the answers, answers the
     same: a wrong expectation would send good work the wrong way. The others are
-    points the issue leaves open (``unclear``), which its author is told of."""
+    points the issue leaves open (``unclear``), which its author is told of.
+    ``noted``: what both readers had right (agents/sources)."""
     from axor_probe.expectation import ExpectationQuestion, matches, read_answer
 
-    routes = [got["route"], *(p["route"] for p in got["parts"])]
-    asked = [(g, q) for r in routes for g in r for q in g["questions"]]
+    gates = [g for r in (got["route"], *(p["route"] for p in got["parts"])) for g in r]
+    asked: dict[str, dict] = {q["text"]: q for g in gates for q in g["questions"]}
     got["unclear"] = []
     if not asked:
         return got
     try:
-        said = json_object(answer("\n".join(f"{i}. {q['text']}" for i, (_, q) in enumerate(asked, 1))), "answers")
-        answers = said.get("answers") if isinstance(said.get("answers"), list) else []
+        said = json_object(answer("\n".join(f"{i}. {t}" for i, t in enumerate(asked, 1))), "answers").get("answers")
+        answers = said if isinstance(said, list) else []
     except (DraftError, OSError, ValueError):
         answers = []
-    for i, (g, q) in enumerate(asked):
-        want = ExpectationQuestion(q["id"], q["text"], q["schema"], q["expected"])
+    good = {}
+    for i, (text, q) in enumerate(asked.items()):
+        want = ExpectationQuestion(q["id"], text, q["schema"], q["expected"])
         given = str(answers[i]) if i < len(answers) else ""
-        if not matches(read_answer(given, want), want):
-            g["questions"] = [x for x in g["questions"] if x is not q]
-            if given:
-                got["unclear"].append(q["text"])
+        if matches(read_answer(given, want), want):
+            good[text] = q["expected"]
+        elif given:
+            got["unclear"].append(text)
+    for g in gates:
+        g["questions"] = [q for q in g["questions"] if q["text"] in good]
+    noted([(text, a, True) for text, a in good.items()])
     return got
 
 
-def read(answer: str) -> dict[str, Any]:
-    """{way, why, parts: [{id, does, paths, after}]} from the agent's answer;
-    parts that do not hold together are left out: it goes unsplit."""
+def read(answer: str, ways: Sequence[str] = WAYS, most: int = MAX_PARTS) -> dict[str, Any]:
+    """{way, why, parts: [{id, does, paths, after, route}], route} from the
+    agent's answer; parts that do not hold together are left out: it goes unsplit."""
     said = json_object(answer, "decision")
-    if said.get("way") not in ("single", "tree", "swarm"):
-        raise DraftError("the agent named no way to work")
+    if said.get("way") not in ways:
+        raise DraftError("the agent named no way to work that is allowed here")
     out = {"way": said["way"], "why": " ".join(str(said.get("why") or "").split())[:300], "parts": []}
     parts = said.get("parts") if isinstance(said.get("parts"), list) else []
-    if out["way"] == "swarm" and holds(parts):
+    if out["way"] == "swarm" and holds(parts, most):
+        shared = said.get("shared") if isinstance(said.get("shared"), list) else []
         out["parts"] = [{"id": p["id"], "does": " ".join(str(p.get("does") or "").split())[:800],
                          "paths": [q.strip() for q in p["paths"]], "after": list(p.get("after") or []),
-                         "route": checkpoints.held(p.get("route"))}
-                        for p in parts]
+                         "route": _with(checkpoints.held(p.get("route")), shared)} for p in parts]
     out["route"] = [] if out["parts"] else checkpoints.held(said.get("route"))
     if out["way"] == "single":               # small: its code is looked at, nobody is asked
         out["route"] = [{**g, "questions": [], "ask": False} for g in out["route"]]
     return out
 
 
-def holds(parts: list) -> bool:
+def _with(route: list[dict], shared: list) -> list[dict]:
+    """The questions about the whole issue, at a part's first gate: agents of
+    several parts answer the same one, so what misled them can be told."""
+    if not route or not shared:
+        return route
+    first = {**route[0], "questions": [*shared[:2], *route[0]["questions"]]}
+    return checkpoints.held([first, *route[1:]]) or route
+
+
+def holds(parts: list, most: int = MAX_PARTS) -> bool:
     from graphlib import CycleError, TopologicalSorter
 
-    if not 2 <= len(parts) <= MAX_PARTS or not all(
+    if not 2 <= len(parts) <= most or not all(
             isinstance(p, dict) and _ID.fullmatch(str(p.get("id"))) and p["id"] not in ("ship", TOGETHER)
             and isinstance(p.get("paths"), list) and p["paths"] and isinstance(p.get("after") or [], list)
             and all(isinstance(q, str) and q.strip() and not q.startswith("/") and ".." not in q.split("/")
@@ -160,18 +178,35 @@ def words(parts: list[dict]) -> str:
                       "asks; mend what does not, and add a test that uses them together"])
 
 
-def decide(checkout: str, base: str, agent: str, text: str) -> dict[str, Any]:
-    """Read in a worktree of ``base``, taken away after."""
-    work = Path(tempfile.mkdtemp(prefix="axor-decide-"))
+def decide(job: Mapping[str, Any]) -> dict[str, Any]:
+    """``job``: checkout, base, repo, program, agent, model, text, ways, parts.
+    Read in a worktree of ``base``, taken away after."""
+    from axor_wrap.agents import client, sources
+
+    checkout, repo = str(job["checkout"]), str(job["repo"])
+    # named by the program: what was spent on it is counted by it (factory.spent)
+    work = Path(tempfile.mkdtemp(prefix=f"axor-decide-{job['program']}-"))
     git = ["git", "-c", "core.hooksPath=/dev/null", "-C", checkout, "worktree"]
+
+    def ask(prompt: str, role: str) -> str:
+        return ask_once(str(job["agent"]), prompt, work, role=role, model=str(job.get("model") or ""))
+
+    def noted(answers: list[tuple[str, Any, bool]]) -> None:
+        root = client.workspace_root(str(work))
+        for node in list(client._TOKENS):
+            calls = client.node_report(root, node).get("calls") or []
+            sources.answered(repo, node, sources.reads(calls, str(work)), answers)
+
     try:
-        made = subprocess.run([*git, "add", "--quiet", "--detach", str(work), base],
+        made = subprocess.run([*git, "add", "--quiet", "--detach", str(work), str(job["base"])],
                               capture_output=True, text=True, check=False)
         if made.returncode:
             raise DraftError(made.stderr.strip()[:200])
-        got = read(ask_once(agent, PROMPT.format(most=MAX_PARTS, text=text), work, role="factory-plan"))
-        return confirmed(got, lambda asked: ask_once(
-            agent, CONFIRM.format(questions=asked, text=text), work, role="factory-confirm"))
+        ways = [w for w in WAYS if w in job["ways"]]
+        text = "\n\n".join(x for x in (str(job["text"]), sources.words(repo)) if x)
+        got = read(ask(PROMPT.format(most=job["parts"], text=text, ways=" | ".join(f'"{w}"' for w in ways)),
+                       "factory-plan"), ways, int(job["parts"]))
+        return confirmed(got, lambda asked: ask(CONFIRM.format(questions=asked, text=text), "factory-confirm"), noted)
     finally:
         subprocess.run([*git, "remove", "--force", str(work)], capture_output=True, check=False)
         shutil.rmtree(work, ignore_errors=True)
@@ -181,14 +216,14 @@ def decide(checkout: str, base: str, agent: str, text: str) -> dict[str, Any]:
 class Deciding:
     """The decision in a process of its own: ``poll`` and then ``result``."""
 
-    def __init__(self, checkout: str, base: str, agent: str, text: str, log: Path) -> None:
+    def __init__(self, job: Mapping[str, Any], log: Path) -> None:
         self._out = tempfile.TemporaryFile()
         with open(log, "ab") as err:
             self._proc = subprocess.Popen(
-                [sys.executable, "-P", "-m", "axor_wrap.agents.factory_plan", checkout, base, agent],
+                [sys.executable, "-P", "-m", "axor_wrap.agents.factory_plan"],
                 stdin=subprocess.PIPE, stdout=self._out, stderr=err,
                 env={**os.environ, "AXOR_SANDBOX": "1"}, start_new_session=True)
-        self._proc.stdin.write(text.encode())
+        self._proc.stdin.write(json.dumps(job).encode())
         self._proc.stdin.close()
         self.poll: Callable[[], int | None] = self._proc.poll
 
@@ -202,4 +237,4 @@ class Deciding:
 
 
 if __name__ == "__main__":
-    print(json.dumps(decide(*sys.argv[1:4], sys.stdin.read())))
+    print(json.dumps(decide(json.loads(sys.stdin.read()))))

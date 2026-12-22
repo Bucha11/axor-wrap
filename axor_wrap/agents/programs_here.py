@@ -85,7 +85,8 @@ def finish(entry: dict, head: str) -> subprocess.Popen:
             "--check", entry["check"], "--yes", "--head", head, "--report",
             *(["--closes", str(entry["issue"])] if entry.get("issue") else []),
             *(["--base", entry["base"]] if entry.get("base") else []),
-            *(["--title", entry["title"]] if entry.get("title") else [])]
+            *(["--title", entry["title"]] if entry.get("title") else []),
+            *(["--draft"] if entry.get("draft") else [])]
     with open(Path.home() / ".axor" / f"program-{entry['program']}.log", "a", encoding="utf-8") as out:
         return subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT,
                          cwd=entry["checkout"], start_new_session=True)
@@ -233,5 +234,6 @@ def entry(swarm: str, request: dict, *, runtimes: list[str], now: float) -> dict
             "runtimes": runtimes, "signed_at": now,
             **({"issue": n} if isinstance(n := request.get("issue"), int) else {}),
             # the factory's own launch says these; the console's never does
-            **{k: str(request[k]) for k in ("base", "title") if request.get(k)}}
+            **{k: str(request[k]) for k in ("base", "title") if request.get(k)},
+            **({"draft": True} if request.get("draft") is True and request.get("issue") else {})}
 
