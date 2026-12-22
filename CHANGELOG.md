@@ -12,6 +12,10 @@
 
 - axor-sentinel 0.5 comes with axor-wrap: ordinary sessions keep its reputation book too. It never refuses; a flagged file makes a session cautious.
 
+### Fixed
+
+- **A swarm's agents are no longer listed among your sessions.** A swarm has its own list; its agents stood beside your sessions as "working", also long after they were stopped.
+
 ## 0.5.91 — 2026-12-23
 
 ### Fixed

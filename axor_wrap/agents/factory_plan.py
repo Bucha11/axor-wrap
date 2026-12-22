@@ -222,7 +222,7 @@ class Deciding:
             self._proc = subprocess.Popen(
                 [sys.executable, "-P", "-m", "axor_wrap.agents.factory_plan"],
                 stdin=subprocess.PIPE, stdout=self._out, stderr=err,
-                env={**os.environ, "AXOR_SANDBOX": "1"}, start_new_session=True)
+                env={**os.environ, "AXOR_SANDBOX": "1", "AXOR_SLOT": "factory"}, start_new_session=True)
         self._proc.stdin.write(json.dumps(job).encode())
         self._proc.stdin.close()
         self.poll: Callable[[], int | None] = self._proc.poll

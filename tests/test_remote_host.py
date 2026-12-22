@@ -412,6 +412,8 @@ def test_a_jobs_own_runs_are_never_sessions(tmp_path: Path) -> None:
     for n in range(3):
         assert registry.record(_event(session=f"trial-{n}"),
                                {**ENV, "AXOR_JOB": "job-h"}) is None
+    # nor a swarm's agents: a swarm has a list of its own
+    assert registry.record(_event(session="build"), {**ENV, "AXOR_SLOT": "answers/default/0"}) is None
     registry.record(_event(session="mine"), ENV)
     plane = _Plane()
     _host(plane, _Runner()).tick()

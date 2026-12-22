@@ -632,8 +632,9 @@ class ReputationBook:
         body = self._body()
         self._seq = body["seq"] = getattr(self, "_seq", 0) + 1
         lock = self.__dict__.setdefault("_write_lock", threading.Lock())
-        self._writer = threading.Thread(target=self._write, args=(body, lock), daemon=True)
-        self._writer.start()
+        writer = threading.Thread(target=self._write, args=(body, lock), daemon=True)
+        writer.start()
+        self._writer = writer                    # once started: another thread may join it
 
     def _timed(self) -> None:
         with self._mutex:
