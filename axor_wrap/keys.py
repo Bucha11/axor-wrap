@@ -664,13 +664,15 @@ def _post_factory(r: dict, yes: bool | Ask) -> bool:
         raise SystemExit(f"refused: {exc}") from None
     used = sorted({settings["agent"]["runtime"], settings["reviewer"]["runtime"]})
     run = programs_here.entry("factory", r, runtimes=used, now=time.time())
-    why = program_gate.cannot_start(shlex.split(run["check"]), Path(run["checkout"]))
+    why = run["check"] and program_gate.cannot_start(shlex.split(run["check"]), Path(run["checkout"]))
     if why:
         raise SystemExit(f"refused: {why}")
     entry = {"repo": repo, "checkout": run["checkout"], "check": run["check"], "settings": settings}
+    checked = f"`{run['check']}`" if run["check"] else \
+        "a command this computer finds itself: the usual ones, else an agent's that it saw pass"
     if not _confirm([f"lead the labelled issues of {repo} to pull requests, in {run['checkout']}",
                      *(f"  {line}" for line in factory_settings.words(settings)),
-                     f"  each change is checked by `{run['check']}` (sandboxed)",
+                     f"  each change is checked by {checked} (sandboxed; only what stands before :: has a network)",
                      "  this computer looks once a minute with its gh, signs each issue's work, pushes its branch,",
                      "  opens its pull request and writes to the issue by itself; merging stays yours",
                      _mark(entry)], yes):

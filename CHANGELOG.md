@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.5.94 — 2026-12-23
+
+### Added
+
+- **The factory works on a repository in any language, and finds its check itself.** Before the first issue it tries the usual command of the build tool (npm, pnpm, yarn, bun, Maven, Gradle, dotnet, Cargo, Go, Composer), then asks an agent that reads the docs and the CI, and takes only a command it saw pass on a clean checkout. When none passes, the factory's page says what was tried. Needs the control plane 0.7.135.
+- **A check may get its dependencies first**: `npm ci :: npm test`. What stands before `::` runs with the network, sees nothing of your home but toolchains, and is kept until a file that names dependencies changes; the check itself still has no network. Agents get the dependencies in their worktrees too.
+- A bug's test in any language is checked to fail on the code as it was.
+
+### Changed
+
+- A failed check names its first errors, not only the last lines of its output.
+
+### Fixed
+
+- `dotnet` runs in the sandbox.
+
 ## 0.5.93 — 2026-12-23
 
 ### Added

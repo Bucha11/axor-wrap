@@ -13,7 +13,7 @@ from __future__ import annotations
 import json
 import re
 
-from axor_wrap.agents import checkpoints, try_out
+from axor_wrap.agents import checkpoints, deps, try_out
 
 _VERDICT = re.compile(r"VERDICT:\s*(approve|changes)\.?", re.I)
 
@@ -79,7 +79,7 @@ def brief(task: dict, focus: str = "", runtime: str = "") -> str:
             *(["Before your verdict, run what the change does at least once, on the cases you doubt, and "
                "say what you saw: the axor_context tool try_out(script) runs a shell script on a copy "
                "of this worktree, offline and without git, and changes nothing here."
-               + (f" Run the code with what the gate's check runs it with: `{task['check']}`"
+               + (f" Run the code with what the gate's check runs it with: `{deps.check_of(str(task['check']))}`"
                   " (its interpreter has the project's packages; a bare python3 may not)."
                   if task.get("check") else "")]
               if try_out.available() and runtime != "codex" else []),
@@ -93,7 +93,8 @@ def brief(task: dict, focus: str = "", runtime: str = "") -> str:
             "Otherwise say what must change, concretely: the author sees your words.\n"
             "End with exactly one line: VERDICT: approve   or   VERDICT: changes"]
         return "\n\n".join(parts)
-    check = str(task.get("check") or "")
+    said = str(task.get("check") or "")
+    check = deps.check_of(said)
     parts += [
         f"You work on one part of a feature, in a git worktree of your own.\n\n"
         f"The feature:\n{feature}",
@@ -105,6 +106,9 @@ def brief(task: dict, focus: str = "", runtime: str = "") -> str:
           "asserts less, and another agent approves it.",
         "Leave your changes in the working tree: they are committed for you when you finish. "
         "Do not push or switch branches."]
+    if said != check:
+        parts.append("If you change what the project depends on, change its manifest and its lock file: "
+                     "the gate installs from them.")
     route = checkpoints.of(str(task["program"]), str(task.get("workstream") or ""))
     if route:
         parts.append(checkpoints.words(route))

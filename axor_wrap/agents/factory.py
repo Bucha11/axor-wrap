@@ -316,6 +316,8 @@ class GitHub:
             except RuntimeError:
                 git("remote", "set-head", "origin", "--auto")
                 base = git("rev-parse", "--abbrev-ref", "origin/HEAD")
+        if not branch:
+            return base
 
         def at(ref: str) -> str:
             try:
@@ -362,6 +364,8 @@ class Factory:
         self.call, self.gh, self.start, self.finish = call, github or GitHub(), start, finish
         self.decide, self.count = decide, count
         self.deciding: dict[str, Any] = {}           # program -> the agent that decides its way
+        self.finding: dict[str, Any] = {}            # repository -> the search for its check
+        self.later: dict[str, tuple[float, str]] = {}    # repository -> when it is searched again, and why
         self.checking: dict[str, Any] = {}           # program -> the process of its last checks
         self.do: dict[str, list[dict]] = {}          # repository -> what its page asked: [{issue, act, id}]
 
@@ -391,6 +395,10 @@ class Factory:
         if e.get("labels") != s["label"]:
             self.gh.labels(repo, s["label"])
             _note(repo, labels=s["label"])
+        if not e["check"] and not e.get("off"):
+            return self._find(e)
+        if (job := self.finding.pop(repo, None)) is not None:                    # given meanwhile, or off
+            job.kill()
         found = {str(i["number"]): (i, m) for i in ([] if e.get("off") else self.gh.issues(repo, s["label"]))
                  if (m := mode_of(i, s))}
         acts = {str(d["issue"]): d for d in self.do.pop(repo, [])}
@@ -444,9 +452,36 @@ class Factory:
             tried(n, take, it)
         return failed
 
+    def _find(self, e: dict) -> list[str]:
+        """How the repository is checked was left to this computer: found once,
+        before its first issue; what does not work is said on the page."""
+        if e.get("unfound"):
+            return [f"no way to check it was found: {e['unfound']}. Give one in Settings"]
+        job = self.finding.get(e["repo"])
+        when, why = self.later.get(e["repo"], (0, ""))
+        if job is None and time.time() < when:
+            return [f"the search for its check broke off: {why}. It is tried again within half an hour"]
+        if job is None:
+            s = e["settings"]
+            self.finding[e["repo"]] = self.decide(
+                {"checkout": e["checkout"], "base": self.gh.branch(e["checkout"], "", s["base"]),
+                 "agent": s["agent"]["runtime"], "model": s["planner"]["model"]},
+                path().with_name(f"check-{board_id(e['repo'])}.log"), "repo_checks")
+        elif job.poll() is not None:
+            got = self.finding.pop(e["repo"]).result() or {}
+            if got.get("run"):
+                _note(e["repo"], check=got["run"])
+            elif got.get("why") and not got.get("broke"):
+                _note(e["repo"], unfound=got["why"])
+            else:                                    # its agent or the network was away
+                self.later[e["repo"]] = (time.time() + 1800, got.get("why") or "see its log in ~/.axor")
+        return []
+
     def _held(self, e: dict) -> str:
         """Why no new work begins now ("": it may). What runs goes on."""
         s = e["settings"]
+        if not e["check"]:
+            return "" if e.get("unfound") else "finding out how this repository is checked"
         if e.get("paused"):
             return "paused"
         if not fs.open_now(s["hours"]):
@@ -814,4 +849,4 @@ def run(factory: Factory, stop: threading.Event) -> None:
             factory.step()
         except Exception:  # noqa: BLE001 - one bad pass does not end them
             log.exception("a factory pass failed")
-        stop.wait(DECIDING_S if factory.deciding else PASS_S)
+        stop.wait(DECIDING_S if factory.deciding or factory.finding else PASS_S)

@@ -131,7 +131,7 @@ def words(route: list[dict]) -> str:
     lines = []
     for i, g in enumerate(route, 1):
         named = "".join(f" Name its {o['kind']} as output \"{o['name']}\""
-                        + (" (path::test)." if o["kind"] == "test" else " (its path).") for o in g["outputs"])
+                        + (" (its file, and ::test where the runner names tests so)." if o["kind"] == "test" else " (its path).") for o in g["outputs"])
         lines.append(f"{i}. {g['id']}: {g['goal']} Checked: {'; '.join(_SAYS[w['kind']] for w in g['world'])}.{named}")
     return ("Your work has checkpoints, in this order:\n" + "\n".join(lines)
             + "\n\nWhen you are at one, call the axor_context tool report_gate(gate, outputs) and wait for its "
@@ -279,23 +279,49 @@ class Checkpoints(threading.Thread):
 
         from axor_eval.world import predicates as wp
 
+        from axor_wrap.agents import deps
         from axor_wrap.agents.program_gate import _checkout, _eval_sandbox, command_check
 
         saw = []
+        try:
+            ready = deps.prepared(deps.split(self.check)[0], Path(self.tree), commit)
+        except deps.NotReady as exc:
+            return False, f"the dependencies could not be got ready: {exc}"
         for w in gate["world"]:
             args = {k: known.get(v[5:], "") if v.startswith("$out.") else v for k, v in w["args"].items()}
             if w["kind"] == "tests_pass":
                 with _checkout(Path(self.tree), commit) as tree:
                     ok, why = command_check(self.check)(tree, gate["id"])
+            elif w["kind"] == "test_fails_at_base" and "pytest" not in shlex.join(self.check):
+                ok, why = self._fails_at_base(args.get("test", ""), commit)
             else:
                 got = asyncio.run(wp.evaluate(w["kind"], wp.World(Path(self.tree), commit, self.base,
-                                                                  sandbox=_eval_sandbox()),
-                                              {**args, "command": shlex.join(self.check)}))
+                                                                  sandbox=_eval_sandbox(ready)),
+                                              {**args, "command": shlex.join(deps.split(self.check)[1])}))
                 ok, why = got.holds, got.reason
             saw.append(why)
             if not ok:
                 return False, why
         return True, "; ".join(saw)
+
+    def _fails_at_base(self, test: str, commit: str) -> tuple[bool, str]:
+        """In any language: the whole check passes on the code as it was, and
+        fails there once the file of the test is put in."""
+        from axor_wrap.agents.program_gate import _checkout, command_check
+
+        name = test.split("::")[0].strip()
+        if not name or name.startswith(("/", "-")) or ".." in name.split("/") or name not in self._changed(commit):
+            return False, f"{name or 'the test'}: name the file of the test you added or changed, from the repository's root"
+        for put in (True, False):
+            with _checkout(Path(self.tree), self.base) as tree:
+                if put:
+                    self._git("--work-tree", str(tree), "--literal-pathspecs", "checkout", commit, "--", name,
+                              GIT_INDEX_FILE=str(Path(self.folder, "put")))
+                ok, why = command_check(self.check)(tree, name)
+            if ok is put:
+                return False, (f"{name} passes on the code as it was: it shows no bug" if put else
+                               f"the check fails on the code as it was without {name} too, so it shows nothing: {why}")
+        return True, f"{name} fails on the code as it was before"
 
     # ── the context ──
 

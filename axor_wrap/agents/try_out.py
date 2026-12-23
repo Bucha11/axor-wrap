@@ -17,8 +17,10 @@ from typing import BinaryIO
 
 TIMEOUT_S = 90.0
 MAX_OUTPUT = 20_000
-# no file it writes, its output too, grows past about a gigabyte
-_LIMITED = ["sh", "-c", 'ulimit -f 2097152; exec "$@"', "sh"]
+# no file it writes, its output too, grows past about a gigabyte. .NET needs two
+# things for that and for a read-only /run: no W^X (it maps a file of two
+# gigabytes in memory) and a folder of its own for its locks
+_LIMITED = ["sh", "-c", 'ulimit -f 2097152; export DOTNET_EnableWriteXorExecute=0 XDG_RUNTIME_DIR="$(mktemp -d)"; exec "$@"', "sh"]
 
 
 def available() -> bool:
