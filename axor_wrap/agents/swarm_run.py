@@ -828,7 +828,7 @@ def _agent_main(workdir: str) -> int:
     workspace sidecar and the hooks govern it as any tree node."""
     import asyncio
 
-    from axor_wrap.agents import client
+    from axor_wrap.agents import client, deps
     from axor_wrap.agents.brief import task_of, verdict_of
     from axor_wrap.agents.runners import UNAVAILABLE_WORDS
     from axor_wrap.agents.tree import NodeSpec, TreeSpec, run_tree
@@ -840,6 +840,10 @@ def _agent_main(workdir: str) -> int:
     runtime = os.environ["AXOR_RUNTIME"]
     if runtime not in RUNTIMES:
         return 2
+    if task.get("check"):
+        why = deps.lay(str(task["check"]), Path(workdir))
+        if why:                              # it can still write the code; the gate says what fails
+            log.warning("the dependencies are not in the worktree: %s", why)
     # a node's name is a plain identifier: build/c/0 is build_c_0
     node = NodeSpec(name=re.sub(r"[^A-Za-z0-9_]", "_", os.environ.get("AXOR_SLOT", "agent")),
                     agent=runtime, model=os.environ.get("AXOR_MODEL", ""),

@@ -216,11 +216,11 @@ def decide(job: Mapping[str, Any]) -> dict[str, Any]:
 class Deciding:
     """The decision in a process of its own: ``poll`` and then ``result``."""
 
-    def __init__(self, job: Mapping[str, Any], log: Path) -> None:
+    def __init__(self, job: Mapping[str, Any], log: Path, module: str = "factory_plan") -> None:
         self._out = tempfile.TemporaryFile()
         with open(log, "ab") as err:
             self._proc = subprocess.Popen(
-                [sys.executable, "-P", "-m", "axor_wrap.agents.factory_plan"],
+                [sys.executable, "-P", "-m", f"axor_wrap.agents.{module}"],
                 stdin=subprocess.PIPE, stdout=self._out, stderr=err,
                 env={**os.environ, "AXOR_SANDBOX": "1", "AXOR_SLOT": "factory"}, start_new_session=True)
         self._proc.stdin.write(json.dumps(job).encode())

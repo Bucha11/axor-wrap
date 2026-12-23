@@ -36,6 +36,8 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from axor_wrap.agents import deps
+
 log = logging.getLogger(__name__)
 _SHA = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
 
@@ -100,7 +102,8 @@ def _names(out: str) -> list[str]:
 # what of the owner's home a member's code sees: its toolchains, no other dotfile
 # (keys, sign-ins, credentials, history); and under those, no keyring
 _TOOLCHAINS = (".local", ".cache", ".cargo", ".rustup", ".nvm", ".pyenv", ".rbenv", ".volta",
-               ".bun", ".deno", ".asdf", ".sdkman", ".m2", ".gradle", "go")
+               ".bun", ".deno", ".asdf", ".sdkman", ".m2", ".gradle", ".dotnet", ".ghcup", ".juliaup", ".goenv",
+               ".nodenv", ".jenv", "go")
 _KEYRINGS = (".local/share/keyrings", ".cargo/credentials", ".cargo/credentials.toml",
              ".gradle/gradle.properties", ".m2/settings.xml", ".local/share/fish/fish_history")
 # the environment a check runs with: nothing else (no tokens, no AXOR_*, no GIT_*)
@@ -112,11 +115,12 @@ def _shown(home: Path) -> list[Path]:
             and (not e.name.startswith(".") or e.name in _TOOLCHAINS)]
 
 
-def sandboxed(command: list[str], tree: Path, *writes: Path) -> list[str] | None:
+def sandboxed(command: list[str], tree: Path, *writes: Path, at: str = "") -> list[str] | None:
     """``command`` confined for running a member's code (PG4): the file
     system read-only but for ``tree``, ``writes`` and a scratch /tmp and home, the
     owner's dotfiles, sockets and mounted drives hidden, no network. A check
-    runs offline: its toolchain is ready on this machine. None when this
+    runs offline: its toolchain is ready on this machine. ``at``: the folder of
+    ``tree`` it runs in under one path for all (deps.AT). None when this
     machine has no sandbox to do it."""
     home = Path(os.environ.get("HOME") or Path.home())
     if shutil.which("bwrap"):
@@ -138,7 +142,10 @@ def sandboxed(command: list[str], tree: Path, *writes: Path) -> list[str] | None
                 argv += ["--ro-bind", "/dev/null", str(home / k)]
         for w in writes:
             argv += ["--bind", str(w), str(w)]
-        return [*argv, "--bind", str(tree), str(tree), "--chdir", str(tree), "--", *command]
+        argv += ["--bind", str(tree), str(tree)]
+        if at:
+            argv += ["--bind", f"{tree}{at}", deps.AT]
+        return [*argv, "--chdir", deps.AT if at else str(tree), "--", *command]
     if shutil.which("sandbox-exec"):
         real, tmp = tree.resolve(), Path(tempfile.gettempdir()).resolve()
         hidden = [e for e in home.iterdir() if e not in _shown(home)] if home.is_dir() else []
@@ -156,6 +163,13 @@ def cannot_start(command: list[str], checkout: Path) -> str | None:
     """Why a program's check could never run here, or None. Said before the
     program is signed: no agent can mend it, and each would be sent back for it.
     Only what is missing is looked for; the check itself may fail for now."""
+    from itertools import groupby
+
+    if deps.BETWEEN in command or "&&" in command:
+        parts = [list(g) for end, g in groupby(command, lambda t: t in (deps.BETWEEN, "&&", "||", ";")) if not end]
+        return next((why for p in parts if (deps.programs(p) or ["cd"])[0] != "cd"
+                     and (why := cannot_start(p[p.index(deps.programs(p)[0]):], checkout))), None) \
+            if parts else "the check is empty"
     if not command:
         return "the check is empty"
     exe, module = command[0], ""
@@ -182,10 +196,12 @@ def cannot_start(command: list[str], checkout: Path) -> str | None:
     return None
 
 
-def _check_env(sandbox: bool, tree: Path | None = None) -> dict[str, str]:
+def _check_env(sandbox: bool, tree: Path | None = None, *, ready: Path | None = None) -> dict[str, str]:
     env = {k: v for k, v in os.environ.items() if k in _KEEP_ENV} if sandbox else _env()
     if sandbox:                                  # the sandbox's own scratch
         env["TMPDIR"] = "/tmp" if shutil.which("bwrap") else tempfile.gettempdir()
+    if ready is not None:
+        env.update({k: v for k, v in deps.env(deps.HOME).items() if k != "HOME"})
     if tree is not None:
         # a project installed editable names the owner's checkout: the tree's comes first
         env["PYTHONPATH"] = os.pathsep.join(
@@ -245,16 +261,24 @@ def _reports(io: Path) -> tuple[dict, int]:
     return cases, len(list(io.glob("*.started"))) - len(list(io.glob("*.done")))
 
 
-def _eval_sandbox() -> list[str] | None:
+def _eval_sandbox(ready: Path | None = None) -> list[str] | None:
     """:func:`sandboxed` as axor-eval's runner takes it: an argv put before
     each command, ``{dir}`` the run's own directory (the command runs in its
     ``co``), the environment emptied of everything a check does not need."""
-    argv = sandboxed([], Path("{dir}"))
+    argv = sandboxed(deps.laid([], ready), Path("{dir}"), at="/co" if ready else "")
     if argv is None:
         return None
-    if argv[0] == "bwrap":
+    if argv[0] == "bwrap" and not ready:
         argv[argv.index("--chdir") + 1] = "{dir}/co"
-    return ["env", "-i", *(f"{k}={v}" for k, v in _check_env(True).items()), *argv]
+    return ["env", "-i", *(f"{k}={v}" for k, v in _check_env(True, ready=ready).items()), *argv]
+
+
+def _telling(said: str) -> str:
+    """The first lines that name a failure, and the last ones: some tools end
+    with their summary, others with a link to their manual."""
+    lines = [x.strip()[:200] for x in re.sub(r"\x1b\[[0-9;]*m", "", said).splitlines() if x.strip()]
+    named = [x for x in lines[:-3] if re.search(r"\b(error|failed|failures?|exception|expected)\b", x, re.IGNORECASE)]
+    return " | ".join([*named[:3], *lines[-3:]])
 
 
 def command_check(command: list[str], *, sandbox: bool = True) -> Check:
@@ -264,12 +288,17 @@ def command_check(command: list[str], *, sandbox: bool = True) -> Check:
         """``report``: a folder where pytest, if the command runs it, says what ran."""
         from axor_wrap.agents.try_out import _LIMITED, _ends
 
-        limited = [*_LIMITED, *command]
-        argv = sandboxed(limited, tree, *([report] if report else [])) if sandbox else limited
+        first, own = deps.split(command)
+        try:
+            ready = deps.prepared(first, tree)
+        except (deps.NotReady, OSError, subprocess.SubprocessError) as exc:
+            return False, f"{gate}: the dependencies could not be got ready: {exc}"
+        limited = [*_LIMITED, *deps.laid(own, ready)]
+        argv = sandboxed(limited, tree, *([report] if report else []), at="/." if ready else "") if sandbox else limited
         if argv is None:
             return False, (f"{gate}: no sandbox here (bwrap or sandbox-exec) to run a "
                            "member's code in; the program's ceiling asks for one")
-        env = _check_env(sandbox, tree)
+        env = _check_env(sandbox, tree, ready=ready)
         if report is not None:
             (report / f"{_PLUGIN}.py").write_text(_REPORTER, encoding="utf-8")
             env["PYTEST_ADDOPTS"] = f"-p {_PLUGIN}"
@@ -279,12 +308,11 @@ def command_check(command: list[str], *, sandbox: bool = True) -> Check:
                 done = subprocess.run(argv, cwd=tree, stdin=subprocess.DEVNULL, stdout=out,
                                       stderr=subprocess.STDOUT, timeout=3600, env=env, check=False)
                 said = _ends(out).strip()
-                tail = said.splitlines()[-3:]
         except (OSError, subprocess.SubprocessError) as exc:
             return False, f"{gate}: the check did not run ({exc})"
         if report is not None and done.returncode and f'"{_PLUGIN}"' in said:
             return check(tree, gate)             # a Python of its own that takes no plugin
-        return done.returncode == 0, f"{gate}: exit {done.returncode}: " + " | ".join(tail)
+        return done.returncode == 0, f"{gate}: exit {done.returncode}: {_telling(said)}"
     check.reports = True                         # it takes ``report``
     return check
 

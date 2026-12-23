@@ -760,3 +760,47 @@ def test_a_long_issue_with_rules_and_a_plan_still_fits_a_program(home, monkeypat
     line.f.step()
     line.f.step()
     assert len(line.started) == 2 and all(len(b["program"]["feature"]) <= 24000 for _, b in line.started)
+
+
+def _unchecked(home, monkeypatch, got):
+    """A repository turned on without a check, and the search's answer for it."""
+    line = Line(home, monkeypatch, _issue(7, labels=("axor:ready", "axor:single")))
+    [e] = factory.entries()
+    kk.write_private(factory.path(), [{**e, "check": ""}])
+    searched, done = [], []
+
+    def decide(job, log, module="factory_plan"):
+        if module != "repo_checks":
+            return line.decide(job, log)
+        searched.append(job)
+        return SimpleNamespace(kill=lambda: None, poll=lambda: 0 if done else None, result=lambda: got)
+
+    line.f.decide = decide
+    return line, searched, done
+
+
+def test_a_repository_without_a_check_has_one_found_before_its_first_issue(home, monkeypatch):
+    line, searched, done = _unchecked(home, monkeypatch, {"run": "npm ci :: npm run test"})
+    line.f.step()
+    line.f.step()
+    assert len(searched) == 1 and searched[0]["base"] == "origin/main" and searched[0]["checkout"] == str(line.repo)
+    assert not line.started and line.board["held"] == "finding out how this repository is checked"
+    done.append(1)
+    line.f.step()
+    line.f.step()
+    assert factory.entries()[0]["check"] == "npm ci :: npm run test" and len(line.started) == 1
+    # settings saved again without one keep what was found
+    factory.keep({**ENTRY, "check": "", "checkout": str(line.repo), "settings": _settings()})
+    assert factory.entries()[0]["check"] == "npm ci :: npm run test"
+
+
+def test_a_check_that_was_not_found_is_said_and_looked_for_again_when_saved(home, monkeypatch):
+    line, searched, done = _unchecked(home, monkeypatch, {"run": "", "why": "tried 3, the last: `make`: no rule"})
+    done.append(1)
+    for _ in range(4):
+        line.f.step()
+    assert len(searched) == 1 and not line.started
+    assert "no rule" in json.dumps(line.board) and "Settings" in json.dumps(line.board)
+    factory.keep({**ENTRY, "check": "", "checkout": str(line.repo), "settings": _settings()})
+    line.f.step()
+    assert len(searched) == 2
