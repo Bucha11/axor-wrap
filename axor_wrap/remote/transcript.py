@@ -24,6 +24,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+from pathlib import Path
 import re
 import threading
 from dataclasses import dataclass
@@ -408,6 +409,38 @@ def model(path: str) -> str:
                 and got != "<synthetic>":
             return got[:128]
     return ""
+
+
+_EFFORT_SET = re.compile(rb"Set effort level to (low|medium|high|xhigh|max)\b")
+EFFORTS = ("low", "medium", "high", "xhigh", "max")
+
+
+def effort(path: str, model_id: str = "", settings: str = "") -> str:
+    """A Claude Code session's effort: the last ``/effort`` it took (its
+    transcript keeps what Claude Code said back, "Set effort level to high"),
+    else Claude Code's own setting for that model, else its default one.
+    "" when none says it."""
+    try:
+        with open(path, "rb") as f:
+            size = os.fstat(f.fileno()).st_size
+            f.seek(max(0, size - TOPIC_READ))
+            tail = f.read(TOPIC_READ)
+    except OSError:
+        tail = b""
+    said = _EFFORT_SET.findall(tail)
+    if said:
+        return said[-1].decode()
+    try:
+        held = json.loads(Path(settings).read_text(encoding="utf-8")) if settings else {}
+    except (OSError, ValueError):
+        held = {}
+    if not isinstance(held, dict):
+        return ""
+    per = held.get("modelSettings")
+    per = per.get(model_id) if isinstance(per, dict) and model_id else None
+    got = per.get("effortLevel") if isinstance(per, dict) else None
+    got = got or held.get("effortLevel")
+    return got if got in EFFORTS else ""
 
 
 def cursor_at(path: str, offset: int) -> str:
