@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- **A swarm is many equal agents.** On a big issue up to five agents (the new setting `agents`, 2 to 20) work side by side instead of an author and a reviewer: each takes another's finished piece to review first, else the next free piece. The issue is cut into as many pieces as it holds (up to 30, was 6).
+
+### Added
+
+- **A board its agents share** (`board_read`, `board_post` among their tools): names and interfaces they decided, traps they found, and work the whole needs that is in nobody's part. That work goes to free agents as another wave before the pull request, within the issue's rounds.
+
 ## 0.5.95 — 2026-12-23
 
 ### Added

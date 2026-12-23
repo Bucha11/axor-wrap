@@ -1,7 +1,7 @@
 """A swarm on this machine running a program of its own, in one process.
 
 A single swarm is a program of one member (the operator): the program's
-gateway hands its workstreams to the swarm as tasks, another lane reviews
+gateway hands its workstreams to the swarm as tasks, another agent reviews
 each head, the program gate trains them into ``program/<id>``, and
 ``program finish`` opens the PR. Here all of it runs together — the swarm's
 signer, its gateway, the program's gateway and the host — talking over

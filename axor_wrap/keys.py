@@ -629,7 +629,7 @@ def _post_launch(call: Any, keys: dict, swarm: str, r: dict,  # noqa: ANN401
                  *(f"    its author is asked: {q['q']} Expected: {q['a']}"
                    for q in work["asks"].get(ws, [])))],
              f"  in {run['checkout']}, each head checked by `{run['check']}` (sandboxed), "
-             + ("NOT reviewed by another agent, " if alone else "reviewed by another lane, ")
+             + ("NOT reviewed by another agent, " if alone else "reviewed by another agent, ")
              + f"merged into program/{swarm}; main only by your PR",
              f"  agents: {', '.join(runtimes)} (these CLIs, signed in on this machine), "
              f"{run['slots']} at once",
