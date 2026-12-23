@@ -107,8 +107,8 @@ def brief(task: dict, focus: str = "", runtime: str = "") -> str:
         "Leave your changes in the working tree: they are committed for you when you finish. "
         "Do not push or switch branches."]
     if said != check:
-        parts.append("What the project depends on is in your worktree already; you have no network to install more. "
-                     "If you change what it depends on, change its manifest and its lock file: the gate installs from them.")
+        parts.append("If you change what the project depends on, change its manifest and its lock file: "
+                     "the gate installs from them.")
     route = checkpoints.of(str(task["program"]), str(task.get("workstream") or ""))
     if route:
         parts.append(checkpoints.words(route))

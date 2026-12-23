@@ -120,6 +120,18 @@ def usual(repo: Path) -> list[str]:
     return out
 
 
+_KINDS = {"node": ("package.json",), "java": ("pom.xml", "build.gradle", "build.gradle.kts"), "dotnet": (".csproj", ".fsproj", ".vbproj"),
+          "rust": ("Cargo.toml",), "go": ("go.mod",), "php": ("composer.json",), "ruby": ("Gemfile",),
+          "python": ("pyproject.toml", "setup.py", "requirements.txt")}
+
+
+def _kinds(repo: Path) -> set[str]:
+    """The build tools of all its folders."""
+    names = subprocess.run(["git", "-C", str(repo), "ls-files", "-z"], capture_output=True, text=True, errors="replace",
+                           check=True).stdout.split("\0")
+    return {k for k, ends in _KINDS.items() for n in names if n.rsplit("/", 1)[-1].endswith(ends)}
+
+
 PROMPT = """\
 Say how the code of this repository is checked, whatever language it is in. Read its README, its CI \
 configuration, its build files and its tests. Change nothing and install nothing. Answer only with one JSON \
@@ -131,7 +143,8 @@ It runs on a clean checkout on this computer, from the repository's root.
 "ready" gets what the project depends on, with the network, before anything is checked; "" when nothing is \
 to be got. It runs in an empty home folder, so it is told no password. What it leaves is kept until a file \
 that names dependencies changes, so it must not build or check the project's own code.
-"check" runs after it WITHOUT a network and exits with an error when the code is wrong: the whole test suite. When \
+"check" runs after it WITHOUT a network and exits with an error when the code is wrong: the whole test suite, of every \
+part when the repository has several. When \
 there are no tests, or they need a service that is not here (a database, a key), the most that works without: \
 the tests that need none, else a type check or a build. Never one that cannot fail.
 Commands may be joined with &&; no pipes, no redirections, no variables. A program that is not on PATH is \
@@ -171,20 +184,32 @@ def find(checkout: Path, base: str, ask: Callable[[str, Path], str], others: Ite
         return False
 
     with _checkout(checkout, base) as tree:
-        for run in [*(c["run"] for c in checks(checkout, others)[:2]), *usual(tree)]:
+        known = checks(checkout, others)[:2]
+        used = [c["run"] for c in known if c["note"] == "used here before"]
+        plain = [*(c["run"] for c in known if c["run"] not in used), *usual(tree)]
+        # the usual command would leave a part unchecked, or run no test: an agent is asked first
+        part = len(_kinds(tree)) > 1 or bool(plain) and plain[0].endswith((" run typecheck", " run build"))
+        for run in [*used, *([] if part else plain)]:
             if passes(run):
                 return {"run": run}
+        broke = ""
         for _ in range(ASKED):
             failed = "".join(f"\nTried, and it did not pass: `{run}`: {why}" for run, why in tried.items())
             try:
                 said = json_object(ask(PROMPT.format(
                     tools=", ".join(t for t in _LOOKED if shutil.which(t)), tried=failed), tree), "check")
-            except DraftError as exc:
-                return {"run": "", "why": str(exc)[:300]}
+            except (DraftError, ValueError, OSError) as exc:
+                broke = str(exc)[:300]
+                break
             ready, check = (" ".join(str(said.get(k) or "").split()) for k in ("ready", "check"))
             run = f"{ready} {BETWEEN} {check}" if ready else check
             if check and passes(run):
                 return {"run": run}
+        for run in plain if part else []:
+            if passes(run):
+                return {"run": run}
+    if broke:
+        return {"run": "", "why": broke, "broke": True}
     last = list(tried.items())[-1:] or [("nothing", "no agent named a command")]
     return {"run": "", "why": f"tried {len(tried)}, the last: `{last[0][0]}`: {last[0][1]}"[:600]}
 

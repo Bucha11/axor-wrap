@@ -167,8 +167,9 @@ def cannot_start(command: list[str], checkout: Path) -> str | None:
 
     if deps.BETWEEN in command or "&&" in command:
         parts = [list(g) for end, g in groupby(command, lambda t: t in (deps.BETWEEN, "&&", "||", ";")) if not end]
-        return next((why for p in parts if (deps.programs(p) or ["cd"])[0] != "cd"
-                     and (why := cannot_start(p[p.index(deps.programs(p)[0]):], checkout))), None) \
+        # one named by a path may be READY's to bring, or under a folder it went to
+        return next((why for p in parts if (exe := (deps.programs(p) or ["cd"])[0]) != "cd"
+                     and ("/" not in exe or exe.startswith("/")) and (why := cannot_start(p[p.index(deps.programs(p)[0]):], checkout))), None) \
             if parts else "the check is empty"
     if not command:
         return "the check is empty"

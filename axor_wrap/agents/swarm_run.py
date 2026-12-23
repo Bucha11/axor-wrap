@@ -840,15 +840,14 @@ def _agent_main(workdir: str) -> int:
     runtime = os.environ["AXOR_RUNTIME"]
     if runtime not in RUNTIMES:
         return 2
-    if task.get("check"):
-        why = deps.lay(str(task["check"]), Path(workdir))
-        if why:                              # it can still write the code; the gate says what fails
-            log.warning("the dependencies are not in the worktree: %s", why)
+    laid = deps.lay(str(task["check"]), Path(workdir)) if task.get("check") else ""
+    if laid:
+        log.info("%s", laid)
     # a node's name is a plain identifier: build/c/0 is build_c_0
     node = NodeSpec(name=re.sub(r"[^A-Za-z0-9_]", "_", os.environ.get("AXOR_SLOT", "agent")),
                     agent=runtime, model=os.environ.get("AXOR_MODEL", ""),
                     access="read" if review else "write", timeout=RUN_MAX_S)
-    spec = TreeSpec(task=os.environ.get("AXOR_FOCUS") or "Work on the lane's focus.",
+    spec = TreeSpec(task="\n\n".join(filter(None, [os.environ.get("AXOR_FOCUS") or "Work on the lane's focus.", laid])),
                     nodes=_tree_nodes(node) if not review and
                     os.environ.get("AXOR_TEMPLATE", "").startswith("tree@") else [node])
     watch = None if review or runtime != "claude-code" else _checkpoints(workdir, task)

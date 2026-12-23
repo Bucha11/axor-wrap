@@ -85,7 +85,6 @@ def keep(entry: dict) -> None:
     """Work ``entry``'s repository here, in place of what was set for it."""
     with _lock:
         was = next((e for e in entries() if _same(e, entry["repo"])), {})
-        entry = {**entry, "check": entry["check"] or was.get("check", "")}      # found before
         write_private(path(), [*[e for e in entries() if not _same(e, entry["repo"])],
                                {**{k: was[k] for k in ("open", "times", "labels", "days", "past", "paused", "acted") if k in was}, **entry}])
 
@@ -366,6 +365,7 @@ class Factory:
         self.decide, self.count = decide, count
         self.deciding: dict[str, Any] = {}           # program -> the agent that decides its way
         self.finding: dict[str, Any] = {}            # repository -> the search for its check
+        self.later: dict[str, tuple[float, str]] = {}    # repository -> when it is searched again, and why
         self.checking: dict[str, Any] = {}           # program -> the process of its last checks
         self.do: dict[str, list[dict]] = {}          # repository -> what its page asked: [{issue, act, id}]
 
@@ -397,6 +397,8 @@ class Factory:
             _note(repo, labels=s["label"])
         if not e["check"] and not e.get("off"):
             return self._find(e)
+        if (job := self.finding.pop(repo, None)) is not None:                    # given meanwhile, or off
+            job.kill()
         found = {str(i["number"]): (i, m) for i in ([] if e.get("off") else self.gh.issues(repo, s["label"]))
                  if (m := mode_of(i, s))}
         acts = {str(d["issue"]): d for d in self.do.pop(repo, [])}
@@ -456,6 +458,9 @@ class Factory:
         if e.get("unfound"):
             return [f"no way to check it was found: {e['unfound']}. Give one in Settings"]
         job = self.finding.get(e["repo"])
+        when, why = self.later.get(e["repo"], (0, ""))
+        if job is None and time.time() < when:
+            return [f"the search for its check broke off: {why}. It is tried again within half an hour"]
         if job is None:
             s = e["settings"]
             self.finding[e["repo"]] = self.decide(
@@ -466,8 +471,10 @@ class Factory:
             got = self.finding.pop(e["repo"]).result() or {}
             if got.get("run"):
                 _note(e["repo"], check=got["run"])
-            else:
-                _note(e["repo"], unfound=got.get("why") or "the search failed, see its log in ~/.axor")
+            elif got.get("why") and not got.get("broke"):
+                _note(e["repo"], unfound=got["why"])
+            else:                                    # its agent or the network was away
+                self.later[e["repo"]] = (time.time() + 1800, got.get("why") or "see its log in ~/.axor")
         return []
 
     def _held(self, e: dict) -> str:

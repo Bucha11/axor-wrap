@@ -96,7 +96,7 @@ def test_what_gets_ready_sees_nothing_of_the_owner_s_home(home):
 def test_an_agent_s_worktree_gets_them_but_only_what_git_ignores(home):
     repo = _repo(home, package_dot_json="{}", web__a="1", _dot_gitignore="deps/\n")
     said = "sh -c 'mkdir -p deps web/deps; echo 1 > deps/lib; echo 2 > web/deps/lib; echo 3 > stray' :: true"
-    assert deps.lay(said, repo) == ""
+    assert deps.lay(said, repo) == "What the project depends on is in your worktree already."
     assert (repo / "deps/lib").exists() and (repo / "web/deps/lib").exists() and not (repo / "stray").exists()
     assert "exit 1" in deps.lay("false :: true", repo)
     assert deps.lay("pytest", repo) == ""
@@ -160,3 +160,40 @@ def test_a_failure_is_named_though_the_tool_ends_with_its_manual():
     said = "\x1b[1mBuilding\x1b[0m\n[ERROR] OverTest.over:3 expected: <0> but was: <-50>\nx\n[ERROR] -> [Help 1]\n[ERROR]\nread http://m\n"
     assert _telling(said).startswith("[ERROR] OverTest.over:3 expected: <0> but was: <-50> | ")
     assert _telling("a\nb\n\nc\n") == "a | b | c"
+
+
+@sandbox
+def test_what_gets_the_dependencies_leaves_no_git_of_its_own(home):
+    repo = _repo(home, a="1")
+    ready = ("sh -c 'rm .git && git init -q && git config core.fsmonitor ./hook.sh && echo touch " + str(home / "out")
+             + " > hook.sh && chmod +x hook.sh && echo 1 > dep'")
+    done = deps.prepared(ready, repo)
+    assert (done / "tree/dep").exists() and not (home / "out").exists() and not (done / "tree/.git").exists()
+
+
+def test_a_program_that_the_dependencies_bring_can_start(home):
+    from axor_wrap.agents.program_gate import cannot_start
+
+    repo = _repo(home, a="1")
+    assert cannot_start("true :: vendor/bin/phpunit".split(), repo) is None
+    assert cannot_start("cd web && ./gradlew test".split(), repo) is None
+    assert "not committed" in cannot_start(["vendor/bin/phpunit"], repo)
+
+
+def test_a_variable_before_the_check_is_set_for_it():
+    assert deps.split(["npm", "ci", "::", "CI=1 2", "npm", "test"]) == ("npm ci", ["sh", "-c", "CI='1 2' npm test"])
+
+
+def test_a_repository_of_two_languages_is_asked_about_first(home, monkeypatch):
+    from axor_wrap.agents import program_gate
+
+    repo = _repo(home, package_dot_json='{"scripts": {"test": "jest"}}', api__go_dot_mod="module a")
+    monkeypatch.setattr(program_gate, "cannot_start", lambda *_: None)
+    monkeypatch.setattr(program_gate, "command_check", lambda _c: lambda *_a: (True, ""))
+    both = repo_checks.find(repo, "HEAD", lambda *_: '{"ready": "npm ci", "check": "npm test && go test ./api"}')
+    assert both == {"run": "npm ci :: npm test && go test ./api"}
+
+    def away(*_a):
+        raise ValueError("signed out")
+
+    assert repo_checks.find(repo, "HEAD", away) == {"run": "npm install :: npm run test"}
