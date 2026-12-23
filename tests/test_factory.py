@@ -12,7 +12,7 @@ from types import SimpleNamespace
 import pytest
 
 from axor_wrap import keys as kk
-from axor_wrap.agents import factory, factory_plan, factory_settings, notes, programs_here, sources
+from axor_wrap.agents import checkpoints, factory, factory_plan, factory_settings, programs_here, sources
 
 AGENT = {"runtime": "claude-code", "provider": "anthropic"}
 ENTRY = {"repo": "acme/app", "checkout": "/w/app", "check": "pytest -q"}
@@ -207,71 +207,19 @@ def test_a_swarm_is_as_many_equal_agents_as_there_are_pieces_up_to_its_setting()
     assert (factory.slots("tree", 1, 5), factory.slots("swarm", 1, 5)) == (1, 2)
 
 
-def test_work_the_agents_found_is_another_wave_before_the_pull_request(home, monkeypatch):
-    line = Line(home, monkeypatch, _issue(7), mode="auto", rounds=2)
-    line.way = {"way": "swarm", "why": "Three layers.", "parts": PARTS}
-    line.f.step()
-    line.f.step()
-    board = notes.path(line.started[0][0])
-    assert notes.post(board, "api", "note", "ids are strings") == ""
-    assert notes.post(board, "api", "work", "Migrate the old rows", ["db/migrate.py"]) == ""
-    assert notes.post(board, "ui", "work", "Document the port", ["docs/**"]) == ""
-    line.reports(reached="h1")
-    line.f.step()
-    assert not line.finished and len(line.started) == 2
-    work = line.started[1][1]["program"]
-    assert work["workstreams"] == {"w2-migrate-the-old-rows": ["db/migrate.py"], "w3-document-the-port": ["docs/**"],
-                                   "together": ["**"]}
-    assert "Migrate the old rows" in work["feature"]
-    [issue] = line.board["issues"]
-    assert [p["text"] for p in issue["notes"]][0] == "ids are strings" and issue["log"][-2]["what"] == "wave"
-    notes.post(board, "together", "work", "One more", ["x.py"])       # its rounds are over: said, not done
-    line.reports(reached="h1")
-    line.f.step()
-    assert line.finished and "One more" in line.open[0]["log"][-1]["why"]
-
-
-def test_found_work_is_not_lost_when_its_wave_stops_and_every_piece_is_told_what_to_do(home, monkeypatch):
-    line = Line(home, monkeypatch, _issue(7), mode="auto")
-    line.way = {"way": "swarm", "why": "Three layers.", "parts": PARTS}
-    line.f.step()
-    line.f.step()
-    board = notes.path(line.started[0][0])
-    assert "docs/**" in notes.post(board, "api", "work", "Tell of it", ["docs/"])       # what no program is signed with
-    assert notes.post(board, "api", "work", "Migrate the old rows", ["db/migrate.py"]) == ""
-    line.reports(reached="h1")
-    line.f.step()
-    line.reports("exit 1", "stopped after 4 attempts")
-    line.f.step()
-    assert line.stage == "stuck"
-    line.gh.words = [{"id": "c1", "by": "ada", "text": "go"}]
-    line.f.step()
-    assert len(line.started) == 3 and "Migrate the old rows" in line.started[2][1]["program"]["feature"]
+def test_every_piece_of_a_long_plan_is_told_what_to_do():
     many = [{"id": f"p{i}", "does": "x" * 1200} for i in range(30)]
     told = factory.task("acme/app", _issue(7), plan=factory_plan.words(many))
     assert all(f"- p{i}: " in told for i in range(30)) and "- together: " in told
 
 
-def test_the_board_takes_what_others_need_and_nothing_else(tmp_path):
-    b = tmp_path / "b.jsonl"
-    assert notes.post(b, "a", "note", "x") == "" and "already" in notes.post(b, "b", "note", "x")
-    assert "files" in notes.post(b, "a", "work", "y") and "files" in notes.post(b, "a", "work", "y", ["../z"])
-    assert notes.post(b, "a", "work", "y", ["src/a.py"]) == "" and notes.post(b, "b", "work", "z", ["src/**"]) == ""
-    assert [p["n"] for p in notes.read(b, 1)] == [2, 3]
-    one, two = notes.parts(notes.read(b), 5)
-    assert not one["after"] and two["after"] == [one["id"]]            # they share a file: one after the other
-
-    from axor_wrap.agents import context_mcp
-
-    def call(name, args, *board):
-        got = context_mcp.handle("none", {"id": 1, "method": "tools/call", "params": {
-            "name": name, "arguments": args}}, "", *board)
-        return json.loads(got["result"]["content"][0]["text"])
-
-    assert call("board_post", {"kind": "note", "text": "mine"}, str(b), "c") == {
-        "posted": True, "provenance": {"untrusted": False, "sources": []}}
-    got = call("board_read", {"after": 3}, str(b), "c")
-    assert [(p["by"], p["text"]) for p in got["posts"]] == [("c", "mine")] and got["provenance"]["untrusted"]
+def test_the_one_that_puts_the_parts_together_has_a_checkpoint_too(home, monkeypatch):
+    line = Line(home, monkeypatch, _issue(7), mode="auto")
+    line.way = {"way": "swarm", "why": "Three layers.", "parts": PARTS}
+    line.f.step()
+    line.f.step()
+    [route] = [checkpoints.of(line.started[0][0], ws) for ws in ("together",)]
+    assert route == factory_plan.WHOLE and line.open[0]["gates"] == {"together": ["whole"]}
 
 
 def test_a_question_two_readers_answer_differently_is_no_expectation():

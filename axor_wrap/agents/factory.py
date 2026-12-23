@@ -48,7 +48,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from axor_wrap.agents import checkpoints, factory_plan, notes, programs_here, sources
+from axor_wrap.agents import checkpoints, factory_plan, programs_here, sources
 from axor_wrap.agents import factory_settings as fs
 from axor_wrap.windows import read_list, write_private
 
@@ -575,13 +575,13 @@ class Factory:
     def _start(self, e: dict, n: int, it: dict, since: str = "") -> None:
         """A round: signed here and run by the daemon."""
         s, parts, mode = e["settings"], it.get("parts") or [], it["mode"]
-        since = "\n\n".join(x for x in (it.get("wave"), since) if x)
         it["round"] += 1
         it["base"] = self.gh.branch(e["checkout"], f"program/{it['program']}", s["base"])
         # the text as it was taken: what is edited later does not go into the work
         issue = {"number": n, "title": it["title"], "body": it["body"]}
         # a later round has its own reason (a red CI, a person's word): the check is its checkpoint
-        routes = {p["id"]: p.get("route") or [] for p in parts} if parts else \
+        routes = {**{p["id"]: p.get("route") or [] for p in parts},
+                  factory_plan.TOGETHER: factory_plan.WHOLE} if parts else \
             {"work": it.get("route") or []} if it["round"] == 1 and not it.get("pr") else {}
         if s["checkpoints"] != "ask":
             routes = {} if s["checkpoints"] == "off" else {
@@ -738,14 +738,12 @@ class Factory:
             return
         if not it.get("finishing"):
             if programs_here.done(run, got, time.time()):
-                if self._more(e, n, it):
-                    return
                 self._finish(e, run, it, _run(["git", "-C", e["checkout"], "rev-parse",
                                                f"refs/heads/program/{it['program']}"]).strip())
             return
         done = got.get("finish") or {}
         if done.get("head") == it["finishing"] and done.get("state") == "opened":
-            it.update(stage="pr", pr=done["url"], head=it["finishing"], why="", parts=[], wave="")
+            it.update(stage="pr", pr=done["url"], head=it["finishing"], why="", parts=[])
             _event(it, "pr", done["url"])
             programs_here.drop(it["program"])
         elif done.get("head") == it["finishing"] and done.get("state") == "refused":
@@ -765,27 +763,6 @@ class Factory:
                 self._wait(e, n, it, "stuck", "The last checks before the pull request never ended.")
             else:
                 self._finish(e, run, it, it["finishing"])
-
-    def _more(self, e: dict, n: int, it: dict) -> bool:
-        """What its agents found that the whole still needs: another wave of
-        them takes it, before the pull request. Within the rounds it has."""
-        posts = [p for p in notes.read(notes.path(it["program"]), int(it.get("read", 0))) if p.get("kind") == "work"]
-        if not posts or it["mode"] != "swarm":
-            return False
-        if it["round"] >= e["settings"]["rounds"]:
-            _event(it, "left", "no rounds left for: " + "; ".join(p["text"] for p in posts))
-            return False
-        if self._held(e):
-            return True                               # begins when it may
-        parts = notes.parts(posts, e["settings"]["parts"])
-        _event(it, "wave", "\n".join(f"{p['id']}: {p['does']}" for p in parts))
-        # kept until the pull request: a round of it that stops is not the end of it
-        it["wave"] = "Its agents found that the whole still needs this:\n" + "\n".join(
-            f"- {p['does'][:3000 // len(parts)]}" for p in parts)
-        it["parts"] = parts if factory_plan.holds(parts, len(parts)) else []
-        it["read"] = parts_read(posts, len(parts))
-        self._start(e, n, it)
-        return True
 
     def _finish(self, e: dict, run: dict, it: dict, head: str) -> None:
         self.checking[it["program"]] = self.finish(run, head)
@@ -823,7 +800,6 @@ class Factory:
             walk = checkpoints.walked(it["program"])
             issues.append({**_line(n, it), "stage": it["stage"], "why": str(it.get("why") or "")[:600],
                            "ci": it.get("ci") or "", "agents": it.get("agents", 0) if it["stage"] == "working" else 0,
-                           "notes": [{**p, "text": p["text"][:400]} for p in notes.read(notes.path(it["program"]))[-30:]],
                            "log": it.get("log", [])[-20:],
                            "gates": [{"part": ws, "gates": gates, "said": [
                                {k: str(w.get(k) or "")[:300] for k in ("gate", "verdict", "saw")} | {"at": w.get("at")}
@@ -858,11 +834,6 @@ def _line(n: Any, it: dict) -> dict:  # noqa: ANN401
 
 
 BACK = ("review", "returned", "checks", "ci")          # work that came back to its agent
-
-
-def parts_read(posts: list[dict], taken: int) -> int:
-    """The last post handed out: those over what one wave takes are for the next."""
-    return posts[:taken][-1]["n"]
 
 
 def _event(it: dict, what: str, why: str) -> None:
