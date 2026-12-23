@@ -106,6 +106,11 @@ def brief(task: dict, focus: str = "", runtime: str = "") -> str:
           "asserts less, and another agent approves it.",
         "Leave your changes in the working tree: they are committed for you when you finish. "
         "Do not push or switch branches."]
+    if try_out.available() and runtime != "codex":
+        parts.append("To try code out, give the script to the axor_context tool try_out(script): it runs on a copy of "
+                     "this worktree. A script of your own in a temporary folder, or one piped into an interpreter, "
+                     "may be refused here. A refused call is no question for the person: do it with try_out and the "
+                     "editing tools. Ask them only what the task itself leaves open.")
     if said != check:
         parts.append("If you change what the project depends on, change its manifest and its lock file: "
                      "the gate installs from them.")

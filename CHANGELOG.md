@@ -10,6 +10,8 @@
 
 ### Fixed
 
+- One part's question, or one that gave up, no longer stops the parts that can go on: the person is asked when they are done.
+- Agents are told to try code out with `try_out`, not with scripts the gate refuses, and not to ask a person about a refusal.
 - Codex may call the tools it is given (it refused every call), and is no longer told of checkpoints, which only Claude Code has.
 
 ## 0.5.95 — 2026-12-23

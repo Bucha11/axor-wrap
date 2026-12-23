@@ -328,6 +328,22 @@ def test_an_agent_s_question_goes_to_the_issue_and_its_answer_back(home, monkeyp
     assert "Which login?" in feature and "@ada: the web one" in feature and len(feature) <= 24_000
 
 
+def test_one_part_s_question_waits_until_the_others_are_done(home, monkeypatch):
+    line = Line(home, monkeypatch, _issue(7), mode="auto")
+    line.way = {"way": "swarm", "why": "Three layers.", "parts": PARTS}
+    line.f.step()
+    line.f.step()
+    asked = {"id": "api", "gates": ["api"], "legs": [{"status": "done", "refused": [
+        factory.ASKS + "Which port?", "stopped after 1 attempts: its agent asks you"]}]}
+    for other in ({"status": "live"}, {"status": "done", "refused": []}):         # at work; waits for its review
+        line.plane.view |= {"workstreams": [asked, {"id": "ui", "gates": ["ui"], "legs": [other]}], "gates": []}
+        line.f.step()
+        assert line.stage == "working"
+    line.plane.view |= {"gates": [{"id": "ui", "reached": "h"}]}
+    line.f.step()
+    assert line.stage == "asks" and [p["id"] for p in line.open[0]["parts"]] == ["store", "api"]
+
+
 def test_a_label_that_is_really_gone_ends_it_and_back_again_is_new_work(home, monkeypatch):
     line = Line(home, monkeypatch, _issue(7))
     line.f.step()

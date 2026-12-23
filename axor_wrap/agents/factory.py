@@ -728,8 +728,11 @@ class Factory:
                     said = "\n".join(str(x) for x in leg["refused"])
                     _event(it, "review" if "asked for changes in review" in said else "returned",
                            (f"{ws['id']}: " if len(streams) > 1 else "") + said)
-        if any(x.startswith("stopped after") for x in why):
-            reached = {g["id"] for g in got.get("gates") or [] if g.get("reached")}
+        reached = {g["id"] for g in got.get("gates") or [] if g.get("reached")}
+        # one part that stopped does not end the others: what can go on does first
+        going = any(leg.get("status") == "live" or leg.get("status") == "done" and not leg.get("refused")
+                    and not set(ws.get("gates") or []) <= reached for ws in streams for leg in ws.get("legs") or [])
+        if not going and any(x.startswith("stopped after") for x in why):
             it["parts"] = _left(it.get("parts") or [], reached)
             question = next((x[len(ASKS):] for x in why if x.startswith(ASKS)), "")
             self._wait(e, n, it, "asks" if question else "stuck",
