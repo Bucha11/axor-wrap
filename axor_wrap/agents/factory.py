@@ -48,14 +48,14 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from axor_wrap.agents import checkpoints, factory_plan, programs_here, sources
+from axor_wrap.agents import checkpoints, factory_plan, notes, programs_here, sources
 from axor_wrap.agents import factory_settings as fs
 from axor_wrap.windows import read_list, write_private
 
 log = logging.getLogger(__name__)
 AUTO = "auto"
 MODES = {"single": "one agent, no reviewer", "tree": "one agent plans, builds, reviews and mends",
-         "swarm": "one agent writes, another reviews"}
+         "swarm": "equal agents take pieces side by side and review each other"}
 LABELS = {f"axor:{m}": m for m in reversed(MODES)}      # of several, the most careful
 PASS_S = 60.0
 DECIDING_S = 10.0                     # a way is chosen in half a minute
@@ -64,7 +64,7 @@ TRIES = 3                             # of the last checks, when their process w
 TRUSTED = ("OWNER", "MEMBER", "COLLABORATOR")
 BAD = ("FAILURE", "ERROR", "TIMED_OUT", "STARTUP_FAILURE")      # a cancelled one is a person's
 MAX_TEXT = 14_000                    # a program takes 24000: the rest is its plan and what came since
-MAX_PLAN = 6_000
+MAX_PLAN = 14_000
 MAX_SINCE = 3_500
 MAX_ALL = 24_000
 _CONTROL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f]")
@@ -133,6 +133,11 @@ def _cut(text: str, room: int) -> str:
     return text if len(text) <= room else text[:max(0, room - len(more))].rstrip() + more
 
 
+def _room(plan: str) -> int:
+    """For the issue's own text: a long plan says much of it already."""
+    return MAX_TEXT - max(0, min(len(plan), MAX_PLAN) - 6_000)
+
+
 def task(repo: str, issue: dict, since: str = "", plan: str = "",
          unclear: list[str] | None = None) -> str:
     """The work's text. All of it that is from GitHub, its title too, is data
@@ -148,9 +153,10 @@ def task(repo: str, issue: dict, since: str = "", plan: str = "",
             "describes, and add tests for it.\n\n"
             f"BEGIN GITHUB-TEXT-{nonce}\nTitle: {title_of(issue)}\n")
     tail = f"\nEND GITHUB-TEXT-{nonce}"
-    text = head + _cut(_clean(issue.get("body")), MAX_TEXT - len(head) - len(tail)) + tail
+    plan = _cut(_clean(plan), MAX_PLAN - 80) if plan else ""
+    text = head + _cut(_clean(issue.get("body")), _room(plan) - len(head) - len(tail)) + tail
     if plan:
-        text += (f"\n\nIt is split into parts:\nBEGIN GITHUB-TEXT-{nonce}\n" + _cut(_clean(plan), MAX_PLAN - 80) + tail)
+        text += (f"\n\nIt is split into parts:\nBEGIN GITHUB-TEXT-{nonce}\n" + plan + tail)
     if unclear:
         text += ("\n\nTwo readers of this issue did not come to the same answer on these points. See what the "
                  "code, its docs and its tests say of them before you decide, and keep what is there when the "
@@ -170,19 +176,21 @@ def title_of(issue: dict) -> str:
 def spec(mode: str, settings: dict, parts: int = 1) -> dict:
     """The swarm's spec one issue is worked on under; the template says the way
     (swarm_run reads it, keys asks no reviewer of a ``single`` or a ``tree``).
-    A reviewer of another make gets a lane of its own."""
+    Its agents are peers: each takes the next piece, or another's to review.
+    Reviewers of another make get a lane of their own."""
     author, reviewer = fs.variant(settings["agent"]), fs.variant(settings["reviewer"])
     base = {"template": {"id": mode, "version": "1"}, "pools": ["laptop"]}
+    n = slots(mode, parts, settings["agents"])
     if mode != "swarm" or author == reviewer:
-        return {**base, "variants": {"default": author},
-                "lanes": {"answers": {"replicas": {"default": slots(mode, parts)}}}}
+        return {**base, "variants": {"default": author}, "lanes": {"answers": {"replicas": {"default": n}}}}
+    review = max(1, n // 3)
     return {**base, "variants": {"author": author, "reviewer": reviewer},
-            "lanes": {"build": {"replicas": {"author": slots(mode, parts) - 1}}, "review": {"replicas": {"reviewer": 1}}}}
+            "lanes": {"build": {"replicas": {"author": n - review}}, "review": {"replicas": {"reviewer": review}}}}
 
 
-def slots(mode: str, parts: int = 1) -> int:
-    """Agents at once: an author and a reviewer, one more when there are parts."""
-    return 1 if mode != "swarm" else 3 if parts > 1 else 2
+def slots(mode: str, parts: int, most: int) -> int:
+    """Agents at once: an author and a reviewer; with parts one for each and one more, up to ``most``."""
+    return 1 if mode != "swarm" else min(most, parts + 1) if parts > 1 else 2
 
 
 def mode_of(issue: dict, settings: dict) -> str | None:
@@ -531,7 +539,7 @@ class Factory:
         base = self.gh.branch(e["checkout"], f"program/{it['program']}", s["base"])
         self.deciding[it["program"]] = self.decide(
             {"checkout": e["checkout"], "base": base, "repo": e["repo"], "program": it["program"],
-             "agent": s["agent"]["runtime"], "model": s["planner"]["model"], "ways": s["ways"], "parts": s["parts"],
+             "agent": s["agent"]["runtime"], "model": s["planner"]["model"], "ways": s["ways"], "parts": s["parts"], "agents": s["agents"],
              "text": task(e["repo"], {"number": n, "title": it["title"], "body": it["body"]})},
             programs_here.path().with_name(f"program-{it['program']}.log"))
         it["stage"] = "deciding"
@@ -567,6 +575,7 @@ class Factory:
     def _start(self, e: dict, n: int, it: dict, since: str = "") -> None:
         """A round: signed here and run by the daemon."""
         s, parts, mode = e["settings"], it.get("parts") or [], it["mode"]
+        since = "\n\n".join(x for x in (it.get("wave"), since) if x)
         it["round"] += 1
         it["base"] = self.gh.branch(e["checkout"], f"program/{it['program']}", s["base"])
         # the text as it was taken: what is edited later does not go into the work
@@ -582,16 +591,17 @@ class Factory:
         told = "\n\n".join(x for x in (
             f"What the owner of this repository asks of every agent here:\n{s['notes']}" if s["notes"] else "",
             sources.words(e["repo"])) if x)
-        feature = task(e["repo"], issue, since, factory_plan.words(parts) if parts else "",
+        plan = factory_plan.words(parts) if parts else ""
+        feature = task(e["repo"], issue, since, plan,
                        it.get("unclear") if it["round"] == 1 else None)
         if (more := len(feature) + len(told) + 2 - MAX_ALL) > 0:
-            issue["body"] = _cut(it["body"], min(len(it["body"]), MAX_TEXT - 1000) - more)
-            feature = task(e["repo"], issue, since, factory_plan.words(parts) if parts else "",
+            issue["body"] = _cut(it["body"], min(len(it["body"]), _room(plan) - 1000) - more)
+            feature = task(e["repo"], issue, since, plan,
                            it.get("unclear") if it["round"] == 1 else None)
         self.start(self.call, it["program"], {
             "kind": "launch", "spec": spec(mode, s, len(parts)), "checkout": e["checkout"],
             "check": e["check"], "issue": n, "title": it["title"], "base": it["base"],
-            "draft": s["draft"], "slots": slots(mode, len(parts)),
+            "draft": s["draft"], "slots": slots(mode, len(parts), s["agents"]),
             "program": {"feature": feature + (f"\n\n{told}" if told else ""),
                         "repo": e["repo"], **(factory_plan.program(parts) if parts else
                                               {"workstreams": {"work": ["**"]}})}})
@@ -707,6 +717,7 @@ class Factory:
         legs = [leg for ws in streams for leg in ws.get("legs") or []]
         why = [str(x) for leg in legs for x in leg.get("refused") or []]
         it["why"] = "\n".join(why)[:1500]
+        it["agents"] = sum(leg.get("status") == "live" for leg in legs)
         for ws in streams:                            # each head that came back to its author, once
             for leg in ws.get("legs") or []:
                 key = f"{ws.get('id')}/{leg.get('attempt')}/{hashlib.sha256(str(leg.get('refused')).encode()).hexdigest()[:8]}"
@@ -727,12 +738,14 @@ class Factory:
             return
         if not it.get("finishing"):
             if programs_here.done(run, got, time.time()):
+                if self._more(e, n, it):
+                    return
                 self._finish(e, run, it, _run(["git", "-C", e["checkout"], "rev-parse",
                                                f"refs/heads/program/{it['program']}"]).strip())
             return
         done = got.get("finish") or {}
         if done.get("head") == it["finishing"] and done.get("state") == "opened":
-            it.update(stage="pr", pr=done["url"], head=it["finishing"], why="", parts=[])
+            it.update(stage="pr", pr=done["url"], head=it["finishing"], why="", parts=[], wave="")
             _event(it, "pr", done["url"])
             programs_here.drop(it["program"])
         elif done.get("head") == it["finishing"] and done.get("state") == "refused":
@@ -752,6 +765,27 @@ class Factory:
                 self._wait(e, n, it, "stuck", "The last checks before the pull request never ended.")
             else:
                 self._finish(e, run, it, it["finishing"])
+
+    def _more(self, e: dict, n: int, it: dict) -> bool:
+        """What its agents found that the whole still needs: another wave of
+        them takes it, before the pull request. Within the rounds it has."""
+        posts = [p for p in notes.read(notes.path(it["program"]), int(it.get("read", 0))) if p.get("kind") == "work"]
+        if not posts or it["mode"] != "swarm":
+            return False
+        if it["round"] >= e["settings"]["rounds"]:
+            _event(it, "left", "no rounds left for: " + "; ".join(p["text"] for p in posts))
+            return False
+        if self._held(e):
+            return True                               # begins when it may
+        parts = notes.parts(posts, e["settings"]["parts"])
+        _event(it, "wave", "\n".join(f"{p['id']}: {p['does']}" for p in parts))
+        # kept until the pull request: a round of it that stops is not the end of it
+        it["wave"] = "Its agents found that the whole still needs this:\n" + "\n".join(
+            f"- {p['does'][:3000 // len(parts)]}" for p in parts)
+        it["parts"] = parts if factory_plan.holds(parts, len(parts)) else []
+        it["read"] = parts_read(posts, len(parts))
+        self._start(e, n, it)
+        return True
 
     def _finish(self, e: dict, run: dict, it: dict, head: str) -> None:
         self.checking[it["program"]] = self.finish(run, head)
@@ -788,7 +822,9 @@ class Factory:
                 continue
             walk = checkpoints.walked(it["program"])
             issues.append({**_line(n, it), "stage": it["stage"], "why": str(it.get("why") or "")[:600],
-                           "ci": it.get("ci") or "", "log": it.get("log", [])[-20:],
+                           "ci": it.get("ci") or "", "agents": it.get("agents", 0) if it["stage"] == "working" else 0,
+                           "notes": [{**p, "text": p["text"][:400]} for p in notes.read(notes.path(it["program"]))[-30:]],
+                           "log": it.get("log", [])[-20:],
                            "gates": [{"part": ws, "gates": gates, "said": [
                                {k: str(w.get(k) or "")[:300] for k in ("gate", "verdict", "saw")} | {"at": w.get("at")}
                                for w in walk.get(ws, [])][-12:]} for ws, gates in (it.get("gates") or {}).items()]})
@@ -822,6 +858,11 @@ def _line(n: Any, it: dict) -> dict:  # noqa: ANN401
 
 
 BACK = ("review", "returned", "checks", "ci")          # work that came back to its agent
+
+
+def parts_read(posts: list[dict], taken: int) -> int:
+    """The last post handed out: those over what one wave takes are for the next."""
+    return posts[:taken][-1]["n"]
 
 
 def _event(it: dict, what: str, why: str) -> None:

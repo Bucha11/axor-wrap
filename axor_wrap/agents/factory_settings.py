@@ -15,7 +15,8 @@ DEFAULTS: dict[str, Any] = {
     "who": [],                 # GitHub logins whose label counts; none: anyone who may label
     "mode": "auto",            # auto: an agent decides; or always one of WAYS
     "ways": list(WAYS),        # what auto may choose
-    "parts": 6,                # a big issue in at most so many; 1: never split
+    "parts": 12,               # a big issue in at most so many; 1: never split
+    "agents": 5,               # of a swarm on one issue, at once
     "agent": {"runtime": "claude-code", "model": ""},        # writes
     "reviewer": {"runtime": "claude-code", "model": ""},     # reviews in a swarm
     "planner": {"model": ""},  # reads the issue and decides
@@ -33,7 +34,7 @@ DEFAULTS: dict[str, Any] = {
     "notes": "",               # what every agent of this repository is told
 }
 _CHOICES = {"mode": ("auto", *WAYS), "approve": ("never", "big", "always"), "checkpoints": ("ask", "look", "off")}
-_RANGE = {"parts": (1, 6), "at_once": (1, 5), "rounds": (1, 10), "tokens_issue": (0, 10**9), "tokens_day": (0, 10**10)}
+_RANGE = {"parts": (1, 30), "agents": (2, 20), "at_once": (1, 5), "rounds": (1, 10), "tokens_issue": (0, 10**9), "tokens_day": (0, 10**10)}
 _LABEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9 :._/-]{0,48}")
 _LOGIN = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})")
 _MODEL = re.compile(r"[A-Za-z0-9._:/\[\]-]{0,80}")
@@ -113,7 +114,7 @@ def words(s: Mapping) -> list[str]:
     other = " ".join(x for x in (s["reviewer"]["runtime"], s["reviewer"]["model"]) if x)
     ways = f"an agent reads the issue and the code and chooses: {', '.join(s['ways'])}" if s["mode"] == "auto" \
         else f"always {s['mode']}"
-    limits = [f"{s['at_once']} at once", f"{s['rounds']} rounds each", f"split in {s['parts']} at most"
+    limits = [f"{s['at_once']} issues at once", f"up to {s['agents']} agents on each", f"{s['rounds']} rounds each", f"split in {s['parts']} at most"
               if s["parts"] > 1 else "never split"]
     if s["tokens_issue"]:
         limits.append(f"{s['tokens_issue']:,} tokens an issue")

@@ -169,8 +169,9 @@ def _context_server(store: str, ask_file: str = "") -> tuple[str, list[str]]:
     ``ask``, which writes the node's question to the person there."""
     import sys
 
+    board = [os.environ["AXOR_BOARD"], os.environ.get("AXOR_BOARD_AS", "")] if os.environ.get("AXOR_BOARD") else []
     return sys.executable, ["-P", "-m", "axor_wrap.agents.context_mcp", store,
-                            *([ask_file] if ask_file else [])]
+                            *([ask_file] if ask_file or board else []), *board]
 
 
 def default_argv(agent: str, model: str, prompt: str, *, read_only: bool,
@@ -204,7 +205,9 @@ def default_argv(agent: str, model: str, prompt: str, *, read_only: bool,
         if context_store:
             command, args = _context_server(context_store, ask_file)
             argv += ["-c", f"mcp_servers.axor_context.command={json.dumps(command)}",
-                     "-c", f"mcp_servers.axor_context.args={json.dumps(args)}"]
+                     "-c", f"mcp_servers.axor_context.args={json.dumps(args)}",
+                     # exec has nobody to ask: without it every call is refused
+                     "-c", 'mcp_servers.axor_context.default_tools_approval_mode="approve"']
         return argv + [prompt]
     if agent == "qwen-code":
         # yolo: Qwen Code's own prompts are off (PreToolUse hooks still deny

@@ -34,7 +34,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
-from axor_wrap.agents import try_out
+from axor_wrap.agents import notes, try_out
 from axor_wrap.agents.context import ContextStore
 
 PROTOCOL = "2025-06-18"
@@ -75,6 +75,20 @@ GATE_TOOL = {
         "gate": {"type": "string"},
         "outputs": {"type": "object", "additionalProperties": {"type": "string"}}},
         "required": ["gate"]}}
+BOARD_TOOLS = [
+    {"name": "board_read",
+     "description": "What the agents working beside you on other parts told each other: names and interfaces "
+                    "they decided, traps, work nobody has. after: only posts past that number.",
+     "inputSchema": {"type": "object", "properties": {"after": {"type": "integer", "default": 0}}}},
+    {"name": "board_post",
+     "description": "Tell the agents working beside you something they need. kind note: a decision others build "
+                    "on, a trap. kind work: a piece the whole needs that is in nobody's part, with the files "
+                    "(paths: src/a.py, a folder is docs/**) it changes; a free agent gets it.",
+     "inputSchema": {"type": "object", "properties": {
+         "kind": {"type": "string", "enum": list(notes.KINDS)}, "text": {"type": "string"},
+         "paths": {"type": "array", "items": {"type": "string"}}},
+         "required": ["kind", "text"]}},
+]
 GATE_WAIT_S = 1800.0
 ASKED = ("Your question is with the person. End your turn now, saying only that you wait "
          "for their answer: this step runs again with it.")
@@ -130,7 +144,7 @@ def _report_gate(folder: str, args: dict) -> dict:
     return {"verdict": "refused", "tell": "Nobody answered: go on without this checkpoint."}
 
 
-def handle(store_path: str, request: dict, ask_file: str = "") -> dict | None:
+def handle(store_path: str, request: dict, ask_file: str = "", board: str = "", by: str = "") -> dict | None:
     method = request.get("method")
     rid = request.get("id")
     if method == "initialize":
@@ -140,6 +154,7 @@ def handle(store_path: str, request: dict, ask_file: str = "") -> dict | None:
     elif method == "tools/list":
         result = {"tools": [*TOOLS, *([ASK_TOOL] if ask_file else []),
                             *([GATE_TOOL] if os.environ.get("AXOR_GATE_DIR") else []),
+                            *(BOARD_TOOLS if board else []),
                             *([TRY_TOOL] if try_out.available() else [])]}
     elif method == "tools/call":
         params = request.get("params") or {}
@@ -161,6 +176,17 @@ def handle(store_path: str, request: dict, ask_file: str = "") -> dict | None:
             return {"jsonrpc": "2.0", "id": rid, "result": {
                 "content": [{"type": "text", "text": json.dumps(body, ensure_ascii=False)}],
                 "isError": False}}
+        if board and params.get("name") in ("board_read", "board_post"):
+            if params["name"] == "board_read":       # other agents' words, some after reading outside text
+                after = args.get("after")
+                posts = notes.read(Path(board), after if isinstance(after, int) else 0)[-100:]
+                body = {"posts": posts, "provenance": {"untrusted": bool(posts), "sources": ["board"] if posts else []}}
+            else:
+                why = notes.post(Path(board), by, str(args.get("kind")), str(args.get("text") or ""), args.get("paths"))
+                body = {**({"error": why} if why else {"posted": True}), "provenance": {"untrusted": False, "sources": []}}
+            return {"jsonrpc": "2.0", "id": rid, "result": {
+                "content": [{"type": "text", "text": json.dumps(body, ensure_ascii=False)}],
+                "isError": "error" in body}}
         if params.get("name") == "try_out":
             code, out = try_out.run_script(str(args.get("script") or ""))
             # the worktree's own code, offline: nothing outside in what it says
@@ -201,7 +227,7 @@ def main(argv: list[str] | None = None) -> int:
         try:
             request = json.loads(line)
             rid = request.get("id") if isinstance(request, dict) else None
-            reply = handle(argv[0], request, argv[1] if len(argv) > 1 else "")
+            reply = handle(argv[0], request, *argv[1:4])
         except Exception as exc:  # noqa: BLE001 - answer, never die mid-session
             # under the request's own id: an agent waits for ever for the answer to it
             reply = {"jsonrpc": "2.0", "id": rid,

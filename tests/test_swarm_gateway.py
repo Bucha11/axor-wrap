@@ -251,3 +251,10 @@ def test_f2_an_agent_that_exited_as_its_lease_lapsed_is_finished_not_rerun(world
     clock.t += 10_000
     host.step()
     assert [k for k, _ in host.inbox.done()] == ["theirs/t1/1"]
+
+
+def test_another_s_work_to_review_is_taken_before_a_new_piece(tmp_path):
+    inbox = sg.Inbox(tmp_path / "inbox.json")
+    inbox.add("p/1", "p", "answers", json.dumps({"workstream": "a"}))
+    inbox.add("p/2", "p", "answers", json.dumps({"review": {"workstream": "b"}}))
+    assert [inbox.take("answers", f"s{i}")[0] for i in range(2)] == ["p/2", "p/1"]

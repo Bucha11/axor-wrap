@@ -11,6 +11,7 @@
 """
 from __future__ import annotations
 
+import functools
 import json
 import logging
 import shlex
@@ -443,6 +444,7 @@ class ProgramService:
         a gate of a workstream still to merge."""
         p = self.pgw.program
 
+        @functools.cache                     # thirty parts that wait for each other
         def waits(gate: str) -> bool:
             return any(any(a in w.gates and w.id != ws and w.id not in self.merged
                            for w in p.workstreams.values()) or waits(a)

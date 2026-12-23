@@ -83,7 +83,8 @@ class Inbox:
     def take(self, lane: str, slot: str, skip: frozenset[str] = frozenset()
              ) -> tuple[str, dict] | None:
         with self._held() as items:
-            for key, item in items.items():
+            # another's work that waits for a review goes before a new piece
+            for key, item in sorted(items.items(), key=lambda kv: not _is_review(kv[1])):
                 if item["lane"] == lane and item["status"] == "pending" and key not in skip:
                     item["status"], item["slot"] = "taken", slot
                     return key, dict(item)
@@ -133,6 +134,13 @@ class Inbox:
         with self._held() as items:
             if key in items:
                 items[key]["status"] = "reported"
+
+
+def _is_review(item: dict) -> bool:
+    try:
+        return isinstance(json.loads(item["text"]).get("review"), dict)
+    except (KeyError, TypeError, ValueError, AttributeError):
+        return False
 
 
 def inbox_for(swarm: str) -> Inbox:

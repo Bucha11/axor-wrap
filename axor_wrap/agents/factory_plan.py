@@ -19,7 +19,7 @@ from typing import Any
 from axor_wrap.agents import checkpoints
 from axor_wrap.agents.recipe_draft import DraftError, ask_once, forget_sessions_in, json_object
 
-MAX_PARTS = 6
+MAX_PARTS = 30
 WAYS = ("single", "tree", "swarm")
 _ID = re.compile(r"[a-z][a-z0-9-]{0,30}")
 TOGETHER = "together"
@@ -40,11 +40,14 @@ Only the ways named above may be chosen.
 that touches several places, or needs thought first.
 - "swarm" without parts: one agent writes, another reviews. Work where a mistake is dear: \
 security, money, data that can be lost, a public interface.
-- "swarm" with 2 to {most} parts: only when the work is too big for one agent to hold at once AND \
-falls into parts with files of their own. Each part goes to its own agent, which sees no other's \
-work until it is merged. Splitting costs several times more, and parts that share decisions fit \
-badly, so when in doubt do not split. Put what others build on into a first part they all wait \
-for. Parts that do not wait for each other must not share a file. "paths" are all the files the \
+- "swarm" with 2 to {most} parts: the work holds several pieces that can be done at the same time. Up to \
+{agents} agents take them side by side, each the next free one, tell each other what they decide on a \
+board, and review each other. Cut it into as many pieces as there really are, each one thing that an \
+agent does and tests in one sitting; three pieces that wait in a row are not a swarm. Few "after": put what \
+others build on (types, an interface, a schema) into one small first part, so that the rest goes at once. \
+Do not split what one agent does whole in one sitting, nor one decision into two parts: pieces that \
+must agree on every detail come out worse than from one agent. Parts that do not wait for each other must \
+not share a file. "paths" are all the files the \
 part may change, its tests too; new files are named as they will be.
 
 Leave "parts" empty for everything else.
@@ -171,9 +174,10 @@ def program(parts: list[dict]) -> dict[str, Any]:
                       TOGETHER: [p["id"] for p in parts]}}
 
 
-def words(parts: list[dict]) -> str:
-    """The plan as every agent of it reads it."""
-    return "\n".join([*(f"- {p['id']}: {p['does']}" for p in parts),
+def words(parts: list[dict], room: int = 13_500) -> str:
+    """The plan as every agent of it reads it: no part is left out of it."""
+    each = room // (len(parts) + 1) - 40
+    return "\n".join([*(f"- {p['id']}: {p['does'][:each]}" for p in parts),
                       f"- {TOGETHER}: when all the others are in, see that they fit and do all the issue "
                       "asks; mend what does not, and add a test that uses them together"])
 
@@ -204,7 +208,7 @@ def decide(job: Mapping[str, Any]) -> dict[str, Any]:
             raise DraftError(made.stderr.strip()[:200])
         ways = [w for w in WAYS if w in job["ways"]]
         text = "\n\n".join(x for x in (str(job["text"]), sources.words(repo)) if x)
-        got = read(ask(PROMPT.format(most=job["parts"], text=text, ways=" | ".join(f'"{w}"' for w in ways)),
+        got = read(ask(PROMPT.format(most=job["parts"], agents=job.get("agents", 5), text=text, ways=" | ".join(f'"{w}"' for w in ways)),
                        "factory-plan"), ways, int(job["parts"]))
         return confirmed(got, lambda asked: ask(CONFIRM.format(questions=asked, text=text), "factory-confirm"), noted)
     finally:
