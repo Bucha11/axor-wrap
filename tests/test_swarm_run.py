@@ -298,6 +298,8 @@ def test_pg2_the_signed_spec_s_egress_opens_the_sandbox_to_those_hosts_only(monk
     monkeypatch.setenv("AXOR_EGRESS", "pypi.org,*.npmjs.org,evil.com\"],,")
     allowed = json.loads(_claude_hooks())["sandbox"]["network"]["allowedDomains"]
     assert allowed == ["github.com", "api.github.com", "*.npmjs.org", "pypi.org"]
+    # and no other: without it Claude Code asks, and a node's asks are all answered yes
+    assert json.loads(_claude_hooks())["sandbox"]["network"]["strictAllowlist"] is True
     monkeypatch.delenv("AXOR_EGRESS")
     assert json.loads(_claude_hooks())["sandbox"]["network"]["allowedDomains"] == \
         ["github.com", "api.github.com"]

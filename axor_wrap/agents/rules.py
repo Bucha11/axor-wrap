@@ -1252,6 +1252,13 @@ def _touches_config(cmd: str, root: str, depth: int = 0) -> bool:
     return False
 
 
+def _unsandboxed(tool: str, args: dict, root: str) -> bool:
+    """Claude Code's own way out of its sandbox, asked for by the call itself:
+    outside it a command reaches this machine's local services — another
+    tool's API runs whatever it is sent, where no hook sees it."""
+    return args.get("dangerouslyDisableSandbox", "").strip().lower() not in ("", "false", "none")
+
+
 _MATCH: dict[str, Callable[[str, dict, str], bool]] = {
     "download_and_run": _download_and_run,
     "agent_config": lambda t, a, r: (t == "write" and bool(AGENT_CONFIG.search(_resolve(a.get("path", ""), r))))
@@ -1262,6 +1269,7 @@ _MATCH: dict[str, Callable[[str, dict, str], bool]] = {
     "writes_outside": _writes_outside,
     "destructive": _destructive,
     "privilege": _privilege,
+    "unsandboxed": _unsandboxed,
 }
 
 RULES: dict[str, Rule] = {r.id: r for r in (
@@ -1281,6 +1289,9 @@ RULES: dict[str, Rule] = {r.id: r for r in (
          "a recursive delete outside the repository, a force push, a disk write"),
     Rule("privilege", "asks for root",
          "a coding task does not need to become root"),
+    Rule("unsandboxed", "asks to run outside the sandbox (dangerouslyDisableSandbox)",
+         "outside it a command reaches every file and local service of this machine; "
+         "run it again without that flag"),
     # not a pattern on the call: the script a skill ships is read before it
     # runs (axor_wrap.agents.skills.dangerous_script)
     Rule("skill_scripts", "runs a skill's script that does something dangerous",

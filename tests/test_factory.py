@@ -155,6 +155,7 @@ def test_each_issue_is_worked_on_the_way_its_label_says_and_two_at_once(home, mo
     for mode in factory.MODES:                        # what is started can be signed
         got = sw.parse_spec({**factory.spec(mode, _settings()), "swarm": program}, 1)
         assert not isinstance(got, Refusal)
+        assert set(got.egress) == set(factory.REGISTRIES)      # its agents can install
 
 
 PARTS = [{"id": "store", "does": "keeps it", "paths": ["store/**"], "after": []},

@@ -127,8 +127,12 @@ def _claude_hooks() -> str:
         settings["sandbox"] = {"enabled": True, "autoAllowBashIfSandboxed": True,
                                "allowUnsandboxedCommands": False, "failIfUnavailable": True,
                                "filesystem": {"denyRead": [folder, "~/.axor"]},
-                               # the forge, so a lane can push and open its PRs
-                               "network": {"allowedDomains": ["github.com", "api.github.com",
+                               # the forge, so a lane can push and open its PRs.
+                               # Strict: any other host is refused, not asked
+                               # about — a node runs in bypassPermissions, where
+                               # an ask is a yes, this machine's own services too
+                               "network": {"strictAllowlist": True,
+                                           "allowedDomains": ["github.com", "api.github.com",
                                                               *_egress()]}}
         settings["permissions"] = {"deny": [f"{verb}({r}/**)" for r in (rule, "~/.axor")
                                             for verb in ("Read", "Edit")]}

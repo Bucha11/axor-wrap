@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- **A command that asks to leave Claude Code's sandbox is refused** (`dangerouslyDisableSandbox`, rule `unsandboxed`): outside it a command reaches this machine's local services, an orchestrator's API among them, which runs whatever it is sent. A repository or a team allows it as any other rule.
+
+### Fixed
+
+- **A swarm's and the factory's Claude Code agents reach only the hosts they were given.** Their sandbox asked about any other host, and a node's asks are all answered yes, so every host and this machine's own services were open. Anything else is refused now (`network.strictAllowlist`): the factory's agents still reach the public package registries; a swarm's lane that installs packages needs its registry in the signed spec's `egress`.
+
 ## 0.5.95 — 2026-12-23
 
 ### Added

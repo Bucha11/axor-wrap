@@ -167,12 +167,24 @@ def title_of(issue: dict) -> str:
     return " ".join(_clean(issue.get("title")).split())[:150] or f"Issue {issue['number']}"
 
 
+# where a repository's dependencies come from: its agents' sandbox refuses every
+# host but these and the forge, and the factory has no list of its own to sign
+REGISTRIES = ("registry.npmjs.org", "registry.yarnpkg.com",
+              "pypi.org", "files.pythonhosted.org",
+              "index.crates.io", "static.crates.io",
+              "proxy.golang.org", "sum.golang.org",
+              "rubygems.org", "index.rubygems.org",
+              "repo.maven.apache.org", "repo1.maven.org", "plugins.gradle.org",
+              "repo.packagist.org", "api.nuget.org")
+
+
 def spec(mode: str, settings: dict, parts: int = 1) -> dict:
     """The swarm's spec one issue is worked on under; the template says the way
     (swarm_run reads it, keys asks no reviewer of a ``single`` or a ``tree``).
     A reviewer of another make gets a lane of its own."""
     author, reviewer = fs.variant(settings["agent"]), fs.variant(settings["reviewer"])
-    base = {"template": {"id": mode, "version": "1"}, "pools": ["laptop"]}
+    base = {"template": {"id": mode, "version": "1"}, "pools": ["laptop"],
+            "egress": list(REGISTRIES)}
     if mode != "swarm" or author == reviewer:
         return {**base, "variants": {"default": author},
                 "lanes": {"answers": {"replicas": {"default": slots(mode, parts)}}}}

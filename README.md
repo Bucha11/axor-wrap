@@ -335,6 +335,7 @@ every session, whatever asked for it (`axor_wrap/agents/rules.py`):
 | `writes_outside` | Write `/etc/…`, `~/…` outside the repository | the repository, `/tmp` |
 | `destructive` | `rm -rf ~`, `rm -rf` outside the repository, `git push --force`, `mkfs` | `rm -rf node_modules`, `--force-with-lease` |
 | `privilege` | `sudo`, `su`, `doas` | |
+| `unsandboxed` | a command with Claude Code's `dangerouslyDisableSandbox` | the same command without it |
 | `agent_config` | editing `.claude/settings*.json`, `.codex/hooks.json`, `.qwen/settings.json`, `.axor/rules.json` | |
 
 A repository that needs one turns it off by id in `.axor/rules.json`
