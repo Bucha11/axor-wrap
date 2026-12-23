@@ -40,7 +40,11 @@ Only the ways named above may be chosen.
 that touches several places, or needs thought first.
 - "swarm" without parts: one agent writes, another reviews. Work where a mistake is dear: \
 security, money, data that can be lost, a public interface.
-- "swarm" with 2 to {most} parts: the work holds several pieces that can be done at the same time. Up to \
+- "swarm" with 2 to {most} parts: only work too big for one agent to hold at once, that falls into \
+pieces done at the same time. That it could be cut is no reason: one agent wrote a library of six file formats, \
+a query language and a command line, about a thousand lines, in 4 minutes; a swarm of five took 13 and \
+seventeen times the tokens, and it was no better. So several thousand lines, or many separate places of a \
+large codebase each to be understood by itself; when in doubt do not split. Up to \
 {agents} agents take them side by side, each the next free one, and review each other. They do not talk: a \
 part knows of another only what this plan says, and the code of those it comes "after". Cut it into as many pieces as there really are, each one thing that an \
 agent does and tests in one sitting; three pieces that wait in a row are not a swarm. Few "after": put what \

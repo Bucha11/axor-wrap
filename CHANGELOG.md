@@ -4,7 +4,7 @@
 
 ### Changed
 
-- **A swarm is many equal agents.** On a big issue up to five agents (the new setting `agents`, 2 to 20) work side by side instead of an author and a reviewer: each takes another's finished piece to review first, else the next free piece. The issue is cut into as many pieces as it holds (up to 30, was 6).
+- **A swarm is many equal agents.** On a big issue up to five agents (the new setting `agents`, 2 to 20) work side by side instead of an author and a reviewer: each takes another's finished piece to review first, else the next free piece. Up to 30 pieces, was 6; and only an issue too big for one agent is cut: on one of about a thousand lines one agent was three times faster than five, at a seventeenth of the tokens, and no worse.
 
 - The agent that puts the parts together has a checkpoint of its own.
 
