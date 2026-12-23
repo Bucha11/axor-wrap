@@ -179,3 +179,11 @@ def test_small_work_is_looked_at_and_nobody_is_asked(agent):
     agent.points.route = checkpoints.held([{**ROUTE[1], "ask": False}])
     agent.mended()
     assert agent.points.report("fixed", {})["verdict"] == "reached" and not agent.asked
+
+
+def test_codex_is_not_told_of_checkpoints_nobody_checks_there(agent, monkeypatch):
+    monkeypatch.setattr(checkpoints, "of", lambda *_: agent.points.route)
+    from axor_wrap.agents.brief import brief
+
+    task = {"program": "p", "workstream": "w", "feature": "f", "paths": ["**"]}
+    assert "report_gate" in brief(task, runtime="claude-code") and "report_gate" not in brief(task, runtime="codex")

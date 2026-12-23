@@ -13,7 +13,7 @@ from __future__ import annotations
 import json
 import re
 
-from axor_wrap.agents import checkpoints, deps, notes, try_out
+from axor_wrap.agents import checkpoints, deps, try_out
 
 _VERDICT = re.compile(r"VERDICT:\s*(approve|changes)\.?", re.I)
 
@@ -89,9 +89,6 @@ def brief(task: dict, focus: str = "", runtime: str = "") -> str:
             *(["What the program's owner expects, and what the author, asked after its work, "
                "answered differently. Check that the code does what the owner expects:\n"
                + "\n".join(f"- {e}" for e in review["expects"])] if review.get("expects") else []),
-            *(["What its author and the others told each other is on the board: the axor_context tool board_read. "
-               "If the whole needs something that is in nobody's part, post it there as work instead of asking "
-               "this author for it."] if task.get("beside") else []),
             "Approve it when it does its part of the feature, is correct, and weakens no test. "
             "Otherwise say what must change, concretely: the author sees your words.\n"
             "End with exactly one line: VERDICT: approve   or   VERDICT: changes"]
@@ -112,10 +109,8 @@ def brief(task: dict, focus: str = "", runtime: str = "") -> str:
     if said != check:
         parts.append("If you change what the project depends on, change its manifest and its lock file: "
                      "the gate installs from them.")
-    if task.get("beside"):
-        parts.append(notes.WORDS)
     route = checkpoints.of(str(task["program"]), str(task.get("workstream") or ""))
-    if route:
+    if route and runtime != "codex":                 # nobody checks them there (swarm_run)
         parts.append(checkpoints.words(route))
     previous = task.get("previous")
     if isinstance(previous, dict):

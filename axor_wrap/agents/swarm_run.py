@@ -681,9 +681,6 @@ class SwarmHost:
                 # but for the owner's own program (events.OWN_PROGRAM), unless it
                 # carries words of a run that read outside text
                 a.task = task_of(peer[1]["text"])
-                piece = (a.task.get("review") or a.task).get("workstream") if a.task else None
-                if piece not in (None, "work") and str(a.task.get("feature", "")).startswith(OUTSIDE):
-                    a.task["beside"] = True          # an issue in pieces: its agents share a board
                 own = peer[1]["peer"] == self.own_peer and a.task \
                     and not str(a.task.get("feature", "")).startswith(OUTSIDE) and not any(
                     isinstance(a.task.get(k), dict) and a.task[k].get("outside")
@@ -843,11 +840,6 @@ def _agent_main(workdir: str) -> int:
     runtime = os.environ["AXOR_RUNTIME"]
     if runtime not in RUNTIMES:
         return 2
-    if task.get("beside"):
-        from axor_wrap.agents import notes
-
-        os.environ.update(AXOR_BOARD=str(notes.path(str(task["program"]))), AXOR_BOARD_AS=str(
-            f"review of {task['review'].get('workstream')}" if review else task.get("workstream")))
     laid = deps.lay(str(task["check"]), Path(workdir)) if task.get("check") else ""
     if laid:
         log.info("%s", laid)
