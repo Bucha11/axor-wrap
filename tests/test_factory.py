@@ -189,8 +189,8 @@ def _pieces(line, **refused):
 
 def test_a_swarm_goes_from_one_shared_checkpoint_to_the_next_and_is_reviewed_whole(home, monkeypatch):
     line = _swarm(home, monkeypatch, {"at": 0, "parts": PIECES, "outputs": {}},
-                  {"at": 1, "seen": _seen(), "parts": PIECES[:1], "outputs": {}},
-                  {"at": 2, "seen": _seen(), "review": {"verdict": "changes", "why": "it hangs on []"}, "head": "h1"},
+                  {"at": 1, "seen": [_seen()], "parts": PIECES[:1], "outputs": {}},
+                  {"at": 2, "seen": [_seen()], "review": {"verdict": "changes", "why": "it hangs on []"}, "head": "h1"},
                   {"at": 2, "review": {"verdict": "approve", "why": ""}, "head": "h1"}, agents=4)
     for _ in range(3):
         line.f.step()
@@ -226,7 +226,7 @@ def test_a_swarm_goes_from_one_shared_checkpoint_to_the_next_and_is_reviewed_who
 
 def test_a_piece_that_did_not_go_in_is_a_fact_for_the_next_go_and_three_are_enough(home, monkeypatch):
     line = _swarm(home, monkeypatch, {"at": 0, "parts": PIECES, "outputs": {}},
-                  *[{"at": 0, "seen": _seen(False), "parts": PIECES, "outputs": {}}] * 3)
+                  *[{"at": 0, "seen": [_seen(False)], "parts": PIECES, "outputs": {}}] * 3)
     for _ in range(3):
         line.f.step()
     line.plane.view["workstreams"] = [{"id": "store", "gates": ["store"], "legs": [
@@ -243,13 +243,109 @@ def test_a_piece_that_did_not_go_in_is_a_fact_for_the_next_go_and_three_are_enou
     assert line.stage == "stuck" and "not reached in 3 goes" in line.open[0]["why"]
 
 
-APPROVED = {"at": 2, "seen": _seen(), "review": {"verdict": "approve", "why": ""}, "head": "h1"}
+def test_a_later_checkpoint_that_holds_already_is_not_worked_towards_again(home, monkeypatch):
+    line = _swarm(home, monkeypatch, {"at": 0, "parts": PIECES, "outputs": {}},
+                  {"at": 2, "seen": [_seen(), _seen()], "review": {"verdict": "approve", "why": ""}, "head": "h1"})
+    for _ in range(3):
+        line.f.step()
+    _pieces(line)
+    line.f.step()
+    line.f.step()
+    assert line.finished == [("origin/main", "h1")] and len(line.started) == 1 and line.open[0]["at_gate"] == 2
+    line.f.step()
+    assert [(g["gate"], g["verdict"]) for g in line.board["issues"][0]["gates"][0]["said"]] == [
+        ("base", "reached"), ("all", "reached")]
+
+
+def test_what_the_review_asked_for_is_told_on_a_go_and_to_the_next_reviewer(home, monkeypatch):
+    asks = {"at": 2, "review": {"verdict": "changes", "why": "it hangs on []"}, "head": "h1"}
+    two = [{"id": f"mend-{i}", "paths": [f"{i}.py"]} for i in (1, 2)]
+    line = _at_the_end(home, monkeypatch, {**asks, "seen": [_seen()], "review": {**asks["review"], "parts": two}}, asks, asks,
+                       rounds=3)
+    for _ in range(3):
+        _pieces(line)
+        line.f.step()
+        line.f.step()
+    assert line.stage == "stuck" and [leg["reviewed"] for leg in line.legs[2:]] == ["", "h1", "h1"]
+    assert line.legs[3]["mend"] == "it hangs on []"
+    assert [list(b["program"]["workstreams"]) for _, b in line.started[2:]] == [["mend-1", "mend-2"], ["work"]]
+    line.gh.words = [{"id": "c1", "by": "ada", "text": "go"}]
+    line.f.step()
+    assert "A review had asked for: it hangs on []" in line.started[-1][1]["program"]["feature"]
+
+
+def test_a_large_change_is_reviewed_side_by_side_and_then_only_what_was_mended(home, monkeypatch, tmp_path):
+    from axor_wrap.agents import factory_leg
+
+    def git(*a):
+        return subprocess.run(["git", "-C", str(tmp_path), "-c", "user.name=a", "-c", "user.email=a@b.invalid", *a],
+                              check=True, capture_output=True, text=True).stdout.strip()
+
+    def commit(**files):
+        for name, lines in files.items():
+            (tmp_path / f"{name}.py").write_text("x\n" * lines)
+        git("add", "-A")
+        git("commit", "-qm", "w")
+        return git("rev-parse", "HEAD")
+
+    git("init", "-q", "-b", "main")
+    base = commit(a=1)
+    git("checkout", "-qb", "work")
+    first = commit(a=3000, test_a=200, b=2400, c=1200, d=700)
+    said, answers = [], {"b.py": "it hangs"}
+
+    def one(_job, _work, since, _number, files):
+        said.append((since, files))
+        why = next((answers[f] for f in files if f in answers), "")
+        return {"verdict": "changes" if why else "approve", "why": why}
+
+    monkeypatch.setattr(factory_leg, "_review", one)
+    job = {"checkout": str(tmp_path), "branch": "work", "base": base, "program": "p", "most": 8}
+    assert factory_leg.review(job, tmp_path) == {
+        "verdict": "changes", "why": "it hangs", "cut": False, "parts": factory_leg.ALONE}
+    assert sorted(f for _, f in said) == [["a.py", "test_a.py"], ["b.py"], ["c.py", "d.py"]]
+    assert {s for s, _ in said} == {base}
+    said.clear()
+    commit(b=2401)
+    assert factory_leg.review({**job, "reviewed": first}, tmp_path)["verdict"] == "approve"
+    assert said == [(first, [])]                                      # one, told of no share
+    answers = {"a.py": "x" * 6000, "b.py": "y" * 6000}
+    got = factory_leg.review(job, tmp_path)
+    assert got["cut"]                                                 # not all of it told: read whole again
+    assert got["parts"] == [{"id": "mend-1", "paths": ["a.py", "test_a.py"]}, {"id": "mend-2", "paths": ["b.py"]}]
+    assert "mend-1: xxx" in got["why"] and "mend-2: yyy" in got["why"]
+
+
+def test_a_checkpoint_after_the_next_is_looked_at_only_past_one_that_holds(tmp_path):
+    from axor_wrap.agents import factory_leg
+
+    def git(*a):
+        subprocess.run(["git", "-C", str(tmp_path), "-c", "user.name=a", "-c", "user.email=a@b.invalid", *a], check=True)
+
+    git("init", "-q", "-b", "main")
+    (tmp_path / "a.txt").write_text("a")
+    git("add", "-A")
+    git("commit", "-qm", "base")
+    gates = [{"id": n, "goal": n, "world": [{"kind": "file_exists", "args": {"path": f"{n}.txt"}}], "outputs": [], "questions": []}
+             for n in "abc"]
+    job = {"route": gates, "at": 0, "check": "true", "base": "main"}
+    assert [s["there"] for s in factory_leg.seen(job, tmp_path)] == [True]
+    assert [s["there"] for s in factory_leg.seen({**job, "at": 1}, tmp_path)] == [False]
+    (tmp_path / "b.txt").write_text("b")
+    git("add", "-A")
+    git("commit", "-qm", "b")
+    assert [s["there"] for s in factory_leg.seen(job, tmp_path)] == [True, True]
+    for held in ({"misled": True}, {"left": "the docs"}):
+        assert [s["there"] for s in factory_leg.seen({**job, **held}, tmp_path)] == [True]
+
+
+APPROVED = {"at": 2, "seen": [_seen()], "review": {"verdict": "approve", "why": ""}, "head": "h1"}
 
 
 def _at_the_end(home, monkeypatch, *led, **more):
     """A swarm on its last stretch."""
     line = _swarm(home, monkeypatch, {"at": 0, "parts": PIECES, "outputs": {}},
-                  {"at": 1, "seen": _seen(), "parts": PIECES, "outputs": {}}, *led, **more)
+                  {"at": 1, "seen": [_seen()], "parts": PIECES, "outputs": {}}, *led, **more)
     for _ in range(3):
         line.f.step()
     _pieces(line)
@@ -306,7 +402,7 @@ def test_what_all_who_were_asked_had_wrong_is_mended_before_going_on(home, monke
     from axor_wrap.agents import program_run
 
     line = _swarm(home, monkeypatch, {"at": 0, "parts": PIECES, "outputs": {}},
-                  {"at": 0, "seen": _seen(), "parts": PIECES, "outputs": {}})
+                  {"at": 0, "seen": [_seen()], "parts": PIECES, "outputs": {}})
     for _ in range(3):
         line.f.step()
     wrong = "Is a gap an error? Answered: no. Expected: yes"
@@ -392,7 +488,7 @@ def test_a_shared_checkpoint_is_looked_at_on_what_was_merged(tmp_path):
     gate = {"id": "g", "goal": "g", "world": [{"kind": "file_exists", "args": {"path": "$out.f"}}],
             "outputs": [{"name": "f", "kind": "file"}], "questions": []}
     for name, there in (("b.txt", True), ("c.txt", False)):
-        got = factory_leg.seen({"gate": gate, "check": "true", "base": "main", "outputs": {"f": name}}, tmp_path)
+        [got] = factory_leg.seen({"route": [gate], "at": 0, "check": "true", "base": "main", "outputs": {"f": name}}, tmp_path)
         assert got["there"] is there and got["changed"] == ["b.txt"]
 
 
@@ -414,7 +510,7 @@ def test_a_test_among_many_changed_files_is_still_one_of_them(tmp_path):
     git("commit", "-qm", "work")
     (tmp_path / "z_test.sh").write_text("")
     gate = {"id": "g", "goal": "g", "world": [{"kind": "test_fails_at_base", "args": {"test": "z_test.sh"}}], "outputs": [], "questions": []}
-    got = factory_leg.seen({"gate": gate, "check": "sh -c 'test ! -e z_test.sh || sh z_test.sh'", "base": "main"}, tmp_path)
+    [got] = factory_leg.seen({"route": [gate], "at": 0, "check": "sh -c 'test ! -e z_test.sh || sh z_test.sh'", "base": "main"}, tmp_path)
     assert got["there"], got["saw"]
     assert len(got["changed"]) == 41
 

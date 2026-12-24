@@ -66,6 +66,7 @@ BAD = ("FAILURE", "ERROR", "TIMED_OUT", "STARTUP_FAILURE")      # a cancelled on
 MAX_TEXT = 14_000                    # a program takes 24000: the rest is its plan and what came since
 MAX_STRETCH = 13_000
 MAX_SINCE = 3_500
+MAX_MEND = 9_000                      # where no stretch is told: what the reviewers of the whole ask for
 MAX_ALL = 24_000
 _CONTROL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f]")
 
@@ -163,7 +164,8 @@ def task(repo: str, issue: dict, since: str = "", unclear: list[str] | None = No
     if since:
         text += ("\n\nAn earlier round did its part: it is in this branch already. What came since, "
                  f"to be dealt with now:\nBEGIN GITHUB-TEXT-{nonce}\n"
-                 + _cut(_clean(since), MAX_SINCE - 160) + tail)
+                 + _cut(_clean(since), (MAX_SINCE if stretch else MAX_MEND) - 160) + tail
+                 + ("\nWhere it names several workstreams, do what stands under yours." if "mend-2: " in since else ""))
     return text
 
 
@@ -182,7 +184,7 @@ def spec(mode: str, settings: dict, agents: int = 1) -> dict:
 
 def stretch(gate: dict, parts: list[dict], facts: list[str], outputs: dict[str, str]) -> str:
     """The way to the next checkpoint, as each agent on it reads it."""
-    lines = [f"The work goes from checkpoint to checkpoint. Work up to this one and no further: {gate['goal']}"]
+    lines = [f"The work goes from checkpoint to checkpoint. This is the next: {gate['goal']}"]
     named = [f"the {o['kind']} \"{o['name']}\" is {outputs[o['name']]}" for o in gate["outputs"] if outputs.get(o["name"])]
     if named:
         lines.append(f"What is looked for there, by these very names: {'; '.join(named)}.")
@@ -192,7 +194,9 @@ def stretch(gate: dict, parts: list[dict], facts: list[str], outputs: dict[str, 
         each = 10_000 // len(parts)
         spare = sum(max(0, each - len(p["does"])) for p in parts)      # what short ones leave, a long one takes
         lines += ["Several agents do it side by side, each its own piece (its workstream); they are put together "
-                  "after. Do yours, and rely on the others' only as far as it is said here:",
+                  "after. Do yours, and rely on the others' only as far as it is said here. They wait until the last piece is "
+                  "in: when yours does its part and is tested, finish. No long searches for rare cases or for a branch no "
+                  "test reaches: reviewers do that after you:",
                   *(f"- {p['id']}: {p['does'][:each + spare // len(parts)]}" for p in parts)]
     if facts:
         lines += ["Checked facts so far:", *(f"- {f[:1200]}" for f in facts)]
@@ -575,15 +579,15 @@ class Factory:
         if self.deciding.get(it["program"]) is job:   # a swarm's start asks for its first stretch
             self.deciding.pop(it["program"])
 
-    def _start(self, e: dict, n: int, it: dict, since: str = "") -> None:
+    def _start(self, e: dict, n: int, it: dict, since: str = "", parts: list[dict] = factory_leg.ALONE) -> None:
         """A round. A swarm's goes on to its next checkpoint; past the last
-        one what came since is one agent's to mend, and reviewed again."""
+        one what came since is mended (``parts``: by whom), and reviewed again."""
         it["round"] += 1
         _event(it, "round", f"round {it['round']}")
         if it["mode"] == "swarm" and (it.get("owed") or it.get("at_gate", 0) < len(_route(e, it))):
             self._lead(e, n, it, since, ended=bool(it.get("owed")))
         else:
-            self._launch(e, n, it, factory_leg.ALONE, since)
+            self._launch(e, n, it, parts, since)
 
     def _launch(self, e: dict, n: int, it: dict, parts: list[dict], since: str = "") -> None:
         """Signed here and run by the daemon."""
@@ -601,7 +605,7 @@ class Factory:
         told = "\n\n".join(x for x in (
             f"What the owner of this repository asks of every agent here:\n{s['notes']}" if s["notes"] else "",
             sources.words(e["repo"])) if x)
-        now = stretch(gate, parts, it.get("facts") or [], it.get("outputs") or {}) if gate else ""
+        now = stretch({**gate, "outputs": [o for g in _route(e, it)[it["at_gate"]:] for o in g["outputs"]]}, parts, it.get("facts") or [], it.get("outputs") or {}) if gate else ""
 
         def words() -> str:
             return task(e["repo"], issue, since, it.get("unclear") if first else None, now)
@@ -641,7 +645,8 @@ class Factory:
             {"checkout": e["checkout"], "branch": f"program/{it['program']}", "base": it["base"], "repo": e["repo"],
              "program": it["program"], "check": e["check"], "agent": s["agent"]["runtime"],
              "model": s["planner"]["model"], "reviewer": s["reviewer"], "most": s["agents"] or limits.agents_fit(),
-             "route": route, "at": it["at_gate"], "ended": ended, "misled": misled, "facts": facts,
+             "route": route, "at": it["at_gate"], "reviewed": it.get("reviewed") or "",
+             "mend": it.get("mend") or "", "left": it.get("left") or "", "ended": ended, "misled": misled, "facts": facts,
              "outputs": it.get("outputs") or {},
              "text": task(e["repo"], {"number": n, "title": it["title"], "body": it["body"]}, unclear=it.get("unclear"))},
             programs_here.path().with_name(f"program-{it['program']}.log"), "factory_leg")
@@ -675,14 +680,19 @@ class Factory:
                            f"~/.axor/program-{it['program']}.log on that computer.")
             return
         it.update(led=0, not_before=0)
-        if (seen := got.get("seen")) is not None:
-            self._gate(e, it, got["at"], seen)
+        for seen in got.get("seen") or []:
+            self._gate(e, it, it["at_gate"] < got["at"], seen)
+        if "review" in got:
+            it["mend"] = got["review"]["why"] if got["review"]["verdict"] != "approve" else ""
+            if not got["review"].get("cut"):          # all of it is told: after it only what is mended is read
+                it["reviewed"] = got["head"]
         run = next((p for p in programs_here.entries() if p["program"] == it["program"]), None)
         if it.get("stretches", 0) >= STRETCHES:
             it["stretches"] = 0
             self._wait(e, n, it, "stuck", f"The checkpoint was not reached in {STRETCHES} goes: {it['facts'][-1]}")
         elif "review" not in got:
-            it["outputs"] = {**(it.get("outputs") or {}), **got["outputs"]}
+            it["outputs"] = {**(it.get("outputs") or {}), **{k: v for k, v in got["outputs"].items() if v}}
+            it["left"] = got.get("left") or ""
             _event(it, "cut", f"{len(got['parts'])} side by side: {', '.join(p['id'] for p in got['parts'])}"
                    + (f" ({got['why']})" if got.get("why") else ""))
             self._launch(e, n, it, got["parts"], lead["since"])
@@ -696,10 +706,11 @@ class Factory:
             self._finish(e, run, it, got["head"])     # what was reviewed, and nothing put there since
         else:
             it["lead"] = None
-            self._again(e, n, it, "review", got["review"]["why"] or "The review asks for changes.")
+            self._again(e, n, it, "review", got["review"]["why"] or "The review asks for changes.",
+                        got["review"].get("parts") or factory_leg.ALONE)
         self.deciding.pop(it["program"], None)
 
-    def _gate(self, e: dict, it: dict, at: int, seen: dict) -> None:
+    def _gate(self, e: dict, it: dict, reached: bool, seen: dict) -> None:
         """What the shared checkpoint came to, as every agent after it is told."""
         gate, wrong, lost = _route(e, it)[it["at_gate"]], it["lead"]["wrong"], it.get("lost") or []
         verdict = ("misread" if it["lead"]["misled"] else "context_lag" if wrong else "reached") if seen["there"] \
@@ -707,20 +718,20 @@ class Factory:
         checkpoints.walked(it["program"], "swarm", {"gate": gate["id"], "verdict": verdict, "at": round(time.time()),
                                                     "saw": seen["saw"][:500], "wrong": []})
         _event(it, "gate", f"{gate['id']}: {verdict}: {seen['saw']}")
-        reached = at > it["at_gate"]
         it["facts"] = [*(it.get("facts") or []), *(f"an agent had this wrong: {w}" for w in wrong), *lost,
                        f"checkpoint {gate['id']} is {'reached' if reached else 'not reached'}: {seen['saw'][:600]}; changed "
                        f"since the work began: {checkpoints._some(seen['changed'])}"][-FACTS:]
-        it.update(at_gate=at, lost=[], stretches=0 if reached else it.get("stretches", 0) + 1)
+        it["lead"] = {**it["lead"], "wrong": []}      # said once, not at a later one it reached too
+        it.update(at_gate=it["at_gate"] + reached, lost=[], stretches=0 if reached else it.get("stretches", 0) + 1)
 
-    def _again(self, e: dict, n: int, it: dict, what: str, since: str) -> None:
+    def _again(self, e: dict, n: int, it: dict, what: str, since: str, parts: list[dict] = factory_leg.ALONE) -> None:
         """Another round over ``since``; by itself only so many."""
         _event(it, what, since)
         it["owed"] = False                            # looked at: this is to be mended
         if it["round"] >= e["settings"]["rounds"]:
             self._wait(e, n, it, "stuck", f"after {it['round']} rounds: {since}")
         else:
-            self._start(e, n, it, since)
+            self._start(e, n, it, since, parts)
 
     def _wait(self, e: dict, n: int, it: dict, stage: str, why: str, *, told: bool = False) -> None:
         """A person is needed: said on the issue, once, and on their phone
@@ -797,7 +808,8 @@ class Factory:
             if it["stage"] == "plan" and all(re.fullmatch(r"\s*(go|ok|yes|да|го)[.!]?\s*", x["text"], re.I) for x in said):
                 self._start(e, n, it)
             else:
-                asked = f"The agent had asked: {it['why']}\n\n" if it["stage"] == "asks" else ""
+                asked = f"The agent had asked: {it['why']}\n\n" if it["stage"] == "asks" else \
+                    f"A review had asked for: {it['mend']}\n\n" if it["stage"] == "stuck" and it.get("mend") else ""
                 self._start(e, n, it, asked + words)
         elif it["stage"] == "pr" and s["ci"]:
             self._ci(e, n, it)

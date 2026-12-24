@@ -11,7 +11,9 @@
 
 ### Changed
 
-- **A swarm goes from checkpoint to checkpoint, all its agents together.** The two or three checkpoints are fixed before the work. The way to the next one is cut into independent pieces only when the last is reached, from the code as it is and from checked facts; agents do them side by side; code puts them together and checks. A piece that did not go in, or an idea of the task that every agent asked had wrong, is mended before the way goes on. Another agent reviews the whole once, at the end, not each piece.
+- **A swarm goes from checkpoint to checkpoint, all its agents together.** The two or three checkpoints are fixed before the work. The way to the next one is cut into independent pieces only when the last is reached, from the code as it is and from checked facts; agents do them side by side; code puts them together and checks. A piece that did not go in, or an idea of the task that every agent asked had wrong, is mended before the way goes on. Another agent reviews the whole at the end, not each piece.
+- Work that does not need the next checkpoint does not wait for it: it is done side by side with what the checkpoint is about. A later checkpoint that holds already is passed.
+- A large change is reviewed by several agents side by side, each its own files; what they ask for is mended side by side too, and then only what was mended is read again.
 - A swarm has as many agents as there are pieces and as fit the machine; the new setting `agents` caps it.
 - One agent working alone has its copy asked only at its first checkpoint. Asking at every one took over 40% of a swarm's tokens and caught nothing.
 
@@ -21,6 +23,8 @@
 - A process of an agent or a check that takes over a quarter of the machine's memory is stopped; at most three checks run at once; a check that does not end in half an hour fails.
 - A checkpoint takes the file of a test where it asked for its name.
 - Agents are told to try code out with `try_out`, not with scripts the gate refuses, and not to ask a person about a refusal.
+- Pieces that wait to be merged are checked ahead, three at a time; each is still judged in its turn.
+- What a checkpoint looks for is checked at the same time, not one after the other.
 - Codex may call the tools it is given (it refused every call), and is no longer told of checkpoints, which only Claude Code has.
 
 ## 0.5.95 — 2026-12-23
