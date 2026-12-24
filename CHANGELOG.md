@@ -11,13 +11,15 @@
 
 ### Changed
 
-- **A swarm is many equal agents.** On a big issue up to five agents (the new setting `agents`, 2 to 20) work side by side instead of an author and a reviewer: each takes another's finished piece to review first, else the next free piece. Up to 30 pieces, was 6; and only an issue too big for one agent is cut: on one of about a thousand lines one agent was three times faster than five, at a seventeenth of the tokens, and no worse.
-
-- The agent that puts the parts together has a checkpoint of its own.
+- **A swarm goes from checkpoint to checkpoint, all its agents together.** The two or three checkpoints are fixed before the work. The way to the next one is cut into independent pieces only when the last is reached, from the code as it is and from checked facts; agents do them side by side; code puts them together and checks. A piece that did not go in, or an idea of the task that every agent asked had wrong, is mended before the way goes on. Another agent reviews the whole once, at the end, not each piece.
+- A swarm has as many agents as there are pieces and as fit the machine; the new setting `agents` caps it.
+- One agent working alone has its copy asked only at its first checkpoint. Asking at every one took over 40% of a swarm's tokens and caught nothing.
 
 ### Fixed
 
-- One part's question, or one that gave up, no longer stops the parts that can go on: the person is asked when they are done.
+- A session whose connection broke off goes on when the network is back. Before, what it had done so far passed for finished work.
+- A process of an agent or a check that takes over a quarter of the machine's memory is stopped; at most three checks run at once; a check that does not end in half an hour fails.
+- A checkpoint takes the file of a test where it asked for its name.
 - Agents are told to try code out with `try_out`, not with scripts the gate refuses, and not to ask a person about a refusal.
 - Codex may call the tools it is given (it refused every call), and is no longer told of checkpoints, which only Claude Code has.
 

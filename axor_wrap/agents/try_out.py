@@ -15,6 +15,8 @@ import tempfile
 from pathlib import Path
 from typing import BinaryIO
 
+from axor_wrap.agents import limits
+
 TIMEOUT_S = 90.0
 MAX_OUTPUT = 20_000
 # no file it writes, its output too, grows past about a gigabyte. .NET needs two
@@ -43,8 +45,9 @@ def run_in_copy(command: list[str], tree: Path, *, timeout: float = TIMEOUT_S) -
         if argv is None:
             return None, "there is no sandbox on this machine (bwrap or sandbox-exec)"
         with open(scratch / "out", "w+b") as out:
-            done = subprocess.run(argv, cwd=copy, env=_check_env(True, copy), stdin=subprocess.DEVNULL,
-                                  stdout=out, stderr=subprocess.STDOUT, timeout=timeout, check=False)
+            with limits.check_slot():
+                done = subprocess.run(argv, cwd=copy, env=_check_env(True, copy), stdin=subprocess.DEVNULL,
+                                      stdout=out, stderr=subprocess.STDOUT, timeout=timeout, check=False)
             return done.returncode, _ends(out)
     except subprocess.TimeoutExpired:
         return None, f"it did not finish in {timeout:.0f} s"

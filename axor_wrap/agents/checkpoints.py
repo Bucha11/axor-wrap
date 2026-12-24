@@ -160,6 +160,7 @@ class Checkpoints(threading.Thread):
         self.said: list[dict] = []                    # every verdict, in order
         self.lost = ""                                # the gate it was twice off course at
         self.over = threading.Event()
+        self.whole_at_base = False                    # the check passes on the code the work began from
 
     # ── the agent's calls: files, its tool server is another process ──
 
@@ -223,7 +224,7 @@ class Checkpoints(threading.Thread):
     def _tell(self, gate: dict, verdict: str, saw: str, wrong: list[dict], commit: str) -> str:
         nxt = next((g for g in self.route if g["id"] not in self.reached), None)
         onward = f"Next: {nxt['id']}: {nxt['goal']}" if nxt else "That was the last checkpoint: finish."
-        facts = f"Checked facts at {gate['id']}: {saw}. Changed so far: {', '.join(self._changed(commit)) or 'nothing'}."
+        facts = f"Checked facts at {gate['id']}: {saw}. Changed so far: {_some(self._changed(commit)) or 'nothing'}."
         if verdict == "reached":
             return f"Reached. {onward}"
         if verdict == "context_lag":
@@ -272,7 +273,7 @@ class Checkpoints(threading.Thread):
         return self._git("commit-tree", tree, "-p", "HEAD", "-m", "checkpoint").strip()
 
     def _changed(self, commit: str) -> list[str]:
-        return [n for n in self._git("diff", "--name-only", "-z", self.base, commit).split("\0") if n][:30]
+        return [n for n in self._git("diff", "--name-only", "-z", self.base, commit).split("\0") if n]
 
     def _world(self, gate: dict, commit: str, known: dict[str, str]) -> tuple[bool, str]:
         import shlex
@@ -292,7 +293,8 @@ class Checkpoints(threading.Thread):
             if w["kind"] == "tests_pass":
                 with _checkout(Path(self.tree), commit) as tree:
                     ok, why = command_check(self.check)(tree, gate["id"])
-            elif w["kind"] == "test_fails_at_base" and "pytest" not in shlex.join(self.check):
+            elif w["kind"] == "test_fails_at_base" and (
+                    "pytest" not in shlex.join(self.check) or "::" not in args.get("test", "")):      # a whole file
                 ok, why = self._fails_at_base(args.get("test", ""), commit)
             else:
                 got = asyncio.run(wp.evaluate(w["kind"], wp.World(Path(self.tree), commit, self.base,
@@ -313,6 +315,8 @@ class Checkpoints(threading.Thread):
         if not name or name.startswith(("/", "-")) or ".." in name.split("/") or name not in self._changed(commit):
             return False, f"{name or 'the test'}: name the file of the test you added or changed, from the repository's root"
         for put in (True, False):
+            if not put and self.whole_at_base:        # seen already, for another test
+                break
             with _checkout(Path(self.tree), self.base) as tree:
                 if put:
                     self._git("--work-tree", str(tree), "--literal-pathspecs", "checkout", commit, "--", name,
@@ -321,6 +325,7 @@ class Checkpoints(threading.Thread):
             if ok is put:
                 return False, (f"{name} passes on the code as it was: it shows no bug" if put else
                                f"the check fails on the code as it was without {name} too, so it shows nothing: {why}")
+        self.whole_at_base = True
         return True, f"{name} fails on the code as it was before"
 
     # ── the context ──
@@ -374,6 +379,10 @@ class Checkpoints(threading.Thread):
             return {}
         said = said if isinstance(said, list) else []
         return {q.id: read_answer({"text": str(a)}, q) for q, a in zip(questions, said, strict=False)}
+
+
+def _some(names: list[str]) -> str:
+    return ", ".join(names[:30]) + (f" and {len(names) - 30} more" if len(names) > 30 else "")
 
 
 def _from(answers: dict[str, str | None]) -> Callable[[list[dict]], Any]:

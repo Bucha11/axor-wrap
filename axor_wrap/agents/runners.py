@@ -288,6 +288,19 @@ def ask_again_argv(agent: str, session: str, model: str, question: str) -> list[
             *(["-m", model] if model else []), "resume", session, question]
 
 
+GO_ON = "The connection broke off. Go on where you stopped, and finish the task."
+
+
+def _go_on(agent: str, argv: list[str], prompt: str, session: str) -> list[str]:
+    """The same command line, going on with ``session`` itself."""
+    at = argv.index(prompt)
+    if agent == "codex":
+        said = argv[:at] if argv[at - 2:at - 1] == ["resume"] else [*argv[:at], "resume", session]
+        return [*said, GO_ON, *argv[at + 1:]]
+    rest = argv[at + 1:]
+    return [*argv[:at], GO_ON, *rest, *([] if "--resume" in rest else ["--resume", session])]
+
+
 def _qwen_result(stdout: str) -> dict | None:
     """The ``result`` message of ``qwen -p --output-format json``, if any."""
     try:
@@ -324,7 +337,11 @@ _UNAVAILABLE = (
         r"\b401\b|unauthorized|codex login|oauth token (?:has )?expired|"
         r"could not be refreshed|log ?in again|not authenticated", re.I)),
 )
-UNAVAILABLE_WORDS = {"quota": "was out of quota", "rate": "was rate-limited",
+# the provider could not be reached, or answered with a fault of its own
+_BROKE = re.compile(r"EAI_AGAIN|ENOTFOUND|ECONNRE(?:SET|FUSED)|ETIMEDOUT|EPIPE|can't reach the API|connection error|"
+                    r"fetch failed|stream disconnected|overloaded|API Error: 5\d\d", re.I)
+AGAIN_S = (15.0, 60.0, 180.0, 600.0)     # waited before the session goes on
+UNAVAILABLE_WORDS = {"network": "lost its connection", "quota": "was out of quota", "rate": "was rate-limited",
                      "login": "was not logged in", "missing": "is not installed on this laptop"}
 
 
@@ -508,27 +525,38 @@ class CliAgent(Invokable):
         argv, env = await asyncio.to_thread(governed, who, argv, env)
         why: str | None = None
         asked = ""
+        own = bool(self.command and not agent)       # a command node: not a session to go on with
         try:
-            proc = await asyncio.create_subprocess_exec(
-                *cli_argv(argv),
-                cwd=cwd or self.workspace,
-                env=env, stdin=asyncio.subprocess.DEVNULL,
-                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
-            try:
-                out, err = await asyncio.wait_for(proc.communicate(), self.timeout)
-            except TimeoutError:
-                proc.kill()
-                await proc.wait()
-                text, usage = f"[{label} timed out after {self.timeout:.0f}s]", {}
-            else:
+            for wait in (*(() if own else AGAIN_S), None):
+                proc = await asyncio.create_subprocess_exec(
+                    *cli_argv(argv),
+                    cwd=cwd or self.workspace,
+                    env=env, stdin=asyncio.subprocess.DEVNULL,
+                    stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+                try:
+                    out, err = await asyncio.wait_for(proc.communicate(), self.timeout)
+                except TimeoutError:
+                    proc.kill()
+                    await proc.wait()
+                    text, usage = f"[{label} timed out after {self.timeout:.0f}s]", {}
+                    break
                 with open(last_file, encoding="utf-8", errors="replace") as fh:
                     last = fh.read()
                 stdout, stderr = out.decode(errors="replace"), err.decode(errors="replace")
                 text, usage = parse_output(who, stdout, last)
-                CliAgent.last_session = (who, session_of(who, stdout))
+                session = session_of(who, stdout)
+                CliAgent.last_session = (who, session)
                 why = unavailable(who, proc.returncode or 0, stdout, stderr)
                 if proc.returncode != 0 and not text.strip():
                     text = f"{EXITED} — {label} exited {proc.returncode}: {last_lines(stderr)}]"
+                if own or why or not _BROKE.search(_error_text(who, proc.returncode or 0, stdout, stderr)):
+                    break
+                why = "network"                      # what it did so far is not its work done
+                if wait is None or not session or who == "qwen-code":
+                    break
+                await asyncio.sleep(wait)
+                why, argv = None, _go_on(who, argv, prompt, session)
+                prompt = GO_ON
         except FileNotFoundError:
             text, usage, why = f"[{label}: the {who} CLI is not installed here]", {}, "missing"
         finally:
