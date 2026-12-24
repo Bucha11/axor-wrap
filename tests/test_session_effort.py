@@ -6,7 +6,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from axor_wrap.remote.transcript import effort
+from axor_wrap.remote.transcript import effort, model
 
 
 def _lines(path: Path, *texts: str) -> str:
@@ -33,3 +33,36 @@ def test_else_the_setting_for_its_model_else_the_default(tmp_path: Path) -> None
     assert effort(t, "claude-opus-5-6", str(tmp_path / "none.json")) == ""
     settings.write_text(json.dumps({"effortLevel": "turbo"}))      # no level Claude Code has
     assert effort(t, "claude-opus-5-6", str(settings)) == ""
+
+
+def _said(text: str) -> dict:
+    return {"type": "user", "message": {"role": "user",
+                                        "content": f"<local-command-stdout>{text}</local-command-stdout>"}}
+
+
+def _answer(name: str, level: str) -> dict:
+    return {"type": "assistant", "effort": level, "message": {"role": "assistant", "model": name, "content": []}}
+
+
+def _write(path: Path, *lines: dict) -> str:
+    path.write_text("".join(json.dumps(x) + "\n" for x in lines), encoding="utf-8")
+    return str(path)
+
+
+def test_a_model_just_picked_shows_before_its_first_answer(tmp_path: Path) -> None:
+    t = tmp_path / "s.jsonl"
+    old, new = _answer("claude-opus-5-5", "high"), _answer("claude-opus-5-6", "high")
+    picked = _said("Set model to `Sonnet 5.6` and saved as your default for new sessions")
+    assert model(_write(t, old, picked)) == "claude-sonnet-5-6"
+    assert model(_write(t, old, picked, new)) == "claude-opus-5-6"             # what answers, wins
+    assert model(_write(t, old, _said("Kept model as `Opus 5.5`"))) == "claude-opus-5-5"
+    assert model(_write(t, old, _said("Set model to `kimi-k3` for this session only"))) == "kimi-k3"
+
+
+def test_the_effort_is_the_answers_and_not_a_quote_of_the_words(tmp_path: Path) -> None:
+    t = tmp_path / "s.jsonl"
+    quote = {"type": "user", "message": {"role": "user", "content": [
+        {"type": "tool_result", "content": "<local-command-stdout>Set effort level to max</local-command-stdout>"}]}}
+    assert effort(_write(t, _answer("claude-opus-5-6", "medium"), quote)) == "medium"
+    assert effort(_write(t, _answer("claude-opus-5-6", "medium"),
+                         _said("Set effort level to low (this session only)"), quote)) == "low"

@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.5.97 — 2026-12-24
+
+### Fixed
+
+- **A model just picked shows at once.** The model was the last answer's, so after `/model` the phone kept the old one until the agent answered again.
+- **The effort is the session's own.** It was looked for anywhere in the transcript, quotes included, and when the command was far back the machine's default was shown instead; now it is the last answer's, or an `/effort` since.
+- After a slash command from the phone both are read each round, not every ten seconds.
+
 ## 0.5.96 — 2026-12-24
 
 ### Fixed
