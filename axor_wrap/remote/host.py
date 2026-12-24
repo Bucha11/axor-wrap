@@ -56,6 +56,9 @@ HEARTBEAT_RETRY_S = 5.0     # after a heartbeat the plane did not take
 ALIVE_TTL_S = 10.0     # how long "this pane still answers" is trusted
 ACCOUNTS_S = 30.0      # how long the accounts found on disk are trusted
 NAME_MAX = 80          # a session's name, as its owner gives it
+# how long after a slash command its session's screen is read for a dialog: no
+# hook says "/model" asks "Switch model?", and a slow round takes half a minute
+COMMAND_LOOK_S = 120.0
 TOPIC_TTL_S = 10.0     # how long a session's topic (its pane's title, its transcript) is trusted
 TICK_S = 1.0
 INBOX_WAIT_S = 20
@@ -212,6 +215,9 @@ class Host:
         # the phone's own id of each message typed: a retry of one that went
         # through (its answer lost while the plane restarted) is not typed twice
         self._typed_ids: dict[str, None] = {}
+        # session id -> when a slash command was last typed into it, or the
+        # dialog it opened last seen (_look_for_prompts)
+        self._commanded: dict[str, float] = {}
         self._sleep: Callable[[float], None] = time.sleep
         self._local_minutes: Callable[[], int] = lambda: (
             time.localtime().tm_hour * 60 + time.localtime().tm_min)
@@ -562,14 +568,24 @@ class Host:
             sid, pane = s["id"], panes.get(s["id"])
             may_ask = s["status"] in ("asks", "permission") or (
                 s["agent"] == "codex" and s["status"] == "working")
+            # a slash command typed from the phone may open a dialog of its own
+            # ("/model" in a cached conversation), its session still "done"
+            commanded = self._clock() - self._commanded.get(sid, float("-inf")) <= COMMAND_LOOK_S
             found = None
-            if pane is not None and s["profile"] is not None and (may_ask or sid in self.prompts):
+            if pane is not None and s["profile"] is not None \
+                    and (may_ask or commanded or sid in self.prompts):
                 try:
                     seen[sid] = self._backend(pane).screen(pane)
                 except terminal.TerminalError:
                     s["prompt"] = self.prompts.get(sid, {}).get("id", "")
                     continue                    # not read: what was asked stays
-                found = prompts.build(sid, s["agent"], seen[sid], s["_calls"], s["_asked"])
+                if may_ask or not commanded:
+                    found = prompts.build(sid, s["agent"], seen[sid], s["_calls"], s["_asked"])
+                elif not prompts.takes_message(seen[sid], s["agent"]):
+                    # the command's own dialog: about none of the session's calls
+                    found = prompts.build(sid, s["agent"], seen[sid])
+                    if found is not None:
+                        self._commanded[sid] = self._clock()     # read until it is answered
             old = self.prompts.get(sid)
             if found != old:
                 if found is None:
@@ -580,6 +596,8 @@ class Host:
                     frames.append({"type": "prompt", "session": sid, **found})
             s["prompt"] = found["id"] if found else ""
         live = {s["id"] for s in sessions}
+        for sid in [k for k in list(self._commanded) if k not in live]:
+            self._commanded.pop(sid, None)
         for sid in [k for k in self.prompts if k not in live]:
             frames.append({"type": "prompt_gone", "session": sid, "id": self.prompts.pop(sid)["id"]})
         return frames, seen
@@ -923,6 +941,8 @@ class Host:
                     # its box until the next one went with it
                     self._sleep(FILES_SETTLE_S)
                 backend.send_keys(pane, ["enter"])
+                if text.startswith("/"):
+                    self._commanded[sid] = self._clock()
             if mid:
                 self._typed_ids[mid] = None
                 while len(self._typed_ids) > TYPED_IDS_KEPT:

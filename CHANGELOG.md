@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.5.96 — 2026-12-24
+
+### Fixed
+
+- **The question a slash command opens goes to the phone.** `/model` in a cached conversation asks "Switch model?" in the terminal while its session is "done" and no hook says so: the phone saw nothing and its message was never seen in the chat. The screen is read for two minutes after a slash command from the phone, and until its dialog is answered; the dialog comes as buttons.
+- A slash command turned down in its dialog ("Kept model as Opus 5.5") shows in the chat: Claude Code keeps it as a system line, which was left out.
+
 ## Unreleased
 
 ### Changed

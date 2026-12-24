@@ -169,6 +169,12 @@ def claude_events(line: dict[str, Any]) -> list[dict[str, Any]]:
         if note is None:
             return [_event(uid, "user", text, ts)]
         return [_event(uid, "tool", note, ts, "notification")] if note else []
+    if kind == "system" and line.get("subtype") == "local_command" \
+            and isinstance(line.get("content"), str):
+        # a slash command its person turned down in its dialog ("Kept model as
+        # Opus 5.5"): kept as a system line, not as the person's
+        return _slash(str(line.get("uuid") or ""), line["content"].strip(),
+                      str(line.get("timestamp") or ""))
     if kind not in ("user", "assistant") or line.get("isSidechain") or line.get("isMeta"):
         return []
     msg = line.get("message")
