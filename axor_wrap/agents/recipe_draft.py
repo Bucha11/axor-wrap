@@ -110,7 +110,8 @@ def draft_recipe(text: str, *, agent: str = "claude-code") -> dict[str, Any]:
     return {**read_draft(answer), "agent": agent}
 
 
-def ask_once(agent: str, prompt: str, work: Path, *, role: str, model: str = "") -> str:
+def ask_once(agent: str, prompt: str, work: Path, *, role: str, model: str = "",
+             within: float = TIMEOUT_S) -> str:
     """One read-only run of ``agent`` in ``work``, governed as any node: its answer."""
     from axor_wrap.agents import client
     from axor_wrap.agents.contract import refusal
@@ -137,17 +138,17 @@ def ask_once(agent: str, prompt: str, work: Path, *, role: str, model: str = "")
     if settings:
         env[QWEN_DEFAULTS_ENV] = settings
     argv, env = governed(agent, default_argv(agent, model, prompt, read_only=True,
-                                             last_message_file=last), env)
+                                             last_message_file=last, services=False), env)
     argv = cli_argv(argv)
     try:
         proc = subprocess.run(argv, cwd=work, env=env, stdin=subprocess.DEVNULL,
-                              capture_output=True, text=True, timeout=TIMEOUT_S, check=False)
+                              capture_output=True, text=True, timeout=within, check=False)
         answer, _ = parse_output(agent, proc.stdout, Path(last).read_text(errors="replace"))
         if proc.returncode != 0:
             said = answer or proc.stderr.strip()[-400:]
             raise DraftError(f"The agent exited {proc.returncode}: {said}")
     except subprocess.TimeoutExpired:
-        raise DraftError(f"The agent did not answer within {TIMEOUT_S:.0f}s — try again") from None
+        raise DraftError(f"The agent did not answer within {within:.0f}s — try again") from None
     finally:
         os.unlink(last)
         if settings:

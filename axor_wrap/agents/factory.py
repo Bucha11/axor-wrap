@@ -48,7 +48,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from axor_wrap.agents import checkpoints, factory_leg, factory_plan, limits, programs_here, sources
+from axor_wrap.agents import checkpoints, factory_leg, factory_plan, limits, program_context, programs_here, sources
 from axor_wrap.agents import factory_settings as fs
 from axor_wrap.windows import read_list, write_private
 
@@ -191,13 +191,15 @@ def stretch(gate: dict, parts: list[dict], facts: list[str], outputs: dict[str, 
     if len(parts) == 1 and parts != factory_leg.ALONE:
         lines.append(f"What to do for it: {parts[0]['does']}")
     if len(parts) > 1:
-        each = 10_000 // len(parts)
-        spare = sum(max(0, each - len(p["does"])) for p in parts)      # what short ones leave, a long one takes
+        room, does = 10_000, {}
+        for i, p in enumerate(sorted(parts, key=lambda p: len(p["does"]))):      # what short ones leave, long ones take
+            does[p["id"]] = _cut(p["does"], room // (len(parts) - i))
+            room -= len(does[p["id"]])
         lines += ["Several agents do it side by side, each its own piece (its workstream); they are put together "
                   "after. Do yours, and rely on the others' only as far as it is said here. They wait until the last piece is "
                   "in: when yours does its part and is tested, finish. No long searches for rare cases or for a branch no "
                   "test reaches: reviewers do that after you:",
-                  *(f"- {p['id']}: {p['does'][:each + spare // len(parts)]}" for p in parts)]
+                  *(f"- {p['id']}: {does[p['id']]}" for p in parts)]
     if facts:
         lines += ["Checked facts so far:", *(f"- {f[:1200]}" for f in facts)]
     return "\n".join(lines)
@@ -614,16 +616,20 @@ class Factory:
         if (more := len(feature) + len(told) + 2 - MAX_ALL) > 0:
             issue["body"] = _cut(it["body"], min(len(it["body"]), _room(now) - 1000) - more)
             feature = words()
-        # copies of two agents are asked: enough to see a wrong idea they share
-        asked = [{"q": q["text"], "a": q["expected"]} for q in gate["questions"]] \
-            if gate and s["checkpoints"] == "ask" else []
+        asked: dict[str, list[dict]] = {}
+        it["asked"] = {}
+        for q in gate["questions"] if gate and s["checkpoints"] == "ask" else []:
+            whose = _whose(e["checkout"], [f"program/{it['program']}", it["base"]], parts, q["text"])
+            it["asked"][q["text"]] = len(whose)
+            for w in whose:
+                asked.setdefault(w, []).append({"q": q["text"], "a": q["expected"]})
         self.start(self.call, it["program"], {
             "kind": "launch", "spec": spec(mode, s, len(parts)), "checkout": e["checkout"],
             "check": e["check"], "issue": n, "title": it["title"], "base": it["base"],
             "draft": s["draft"], "slots": len(parts),
             "program": {"feature": feature + (f"\n\n{told}" if told else ""), "repo": e["repo"],
                         "workstreams": {p["id"]: p["paths"] for p in parts},
-                        **({"asks": {p["id"]: asked for p in parts[:ASKED]}} if asked else {})}})
+                        **({"asks": asked} if asked else {})}})
         log.info("issue %s#%s: round %s (%s), %d agents", e["repo"], n, it["round"], mode, len(parts))
         it.update(stage="working", why="", finishing="", tries=0, quiet=0, back=[], lead=None, pieces=len(parts),
                   owed=False)
@@ -638,13 +644,13 @@ class Factory:
             checkpoints.keep(it["program"], {})
         it["gates"] = {"swarm": [g["id"] for g in route]}
         it["base"] = self.gh.branch(e["checkout"], f"program/{it['program']}", s["base"])
-        wrong, misled = _misread(it["program"], min(ASKED, it.get("pieces", 1))) if ended else ([], False)
+        wrong, misled = _misread(it["program"], it.get("asked") or {}) if ended else ([], False)
         facts = [*(it.get("facts") or []), *(f"an agent had this wrong: {w}" for w in wrong),
                  *(it.get("lost") or []), *([since] if since else [])]
         self.deciding[it["program"]] = self.decide(
             {"checkout": e["checkout"], "branch": f"program/{it['program']}", "base": it["base"], "repo": e["repo"],
              "program": it["program"], "check": e["check"], "agent": s["agent"]["runtime"],
-             "model": s["planner"]["model"], "reviewer": s["reviewer"], "most": s["agents"] or limits.agents_fit(),
+             "model": s["planner"]["model"] or s["agent"].get("model") or "", "reviewer": s["reviewer"], "most": s["agents"] or limits.agents_fit(),
              "route": route, "at": it["at_gate"], "reviewed": it.get("reviewed") or "",
              "mend": it.get("mend") or "", "left": it.get("left") or "", "ended": ended, "misled": misled, "facts": facts,
              "outputs": it.get("outputs") or {},
@@ -973,7 +979,7 @@ def _line(n: Any, it: dict) -> dict:  # noqa: ANN401
 
 WHOLE = {"id": "whole", "goal": "Everything the issue asks is there, and a test shows it.",
          "world": [{"kind": "tests_pass", "args": {}}], "outputs": [], "questions": []}
-ASKED = 2                                              # agents whose copies a checkpoint asks
+ASKED = 2                                              # agents with the same wrong idea: the task is misread
 STRETCHES = 3                                          # goes at one checkpoint
 FACTS = 12
 RETRY_S = 900
@@ -985,17 +991,31 @@ def _route(e: dict, it: dict) -> list[dict]:
     return (it.get("route") if e["settings"]["checkpoints"] != "off" else None) or [WHOLE]
 
 
-def _misread(program: str, asked: int) -> tuple[list[str], bool]:
+def _whose(checkout: str, refs: list[str], parts: list[dict], question: str) -> list[str]:
+    """Whose agents are asked: those whose files declare what the question names,
+    all when it names nothing that is there yet."""
+    for ref in refs:
+        try:
+            got = program_context.owners(Path(checkout), ref, {p["id"]: p["paths"] for p in parts}, question)
+        except (OSError, ValueError):
+            continue                                  # no such branch yet
+        return sorted(got) or [p["id"] for p in parts]
+    return [p["id"] for p in parts]
+
+
+def _misread(program: str, asked: dict[str, int]) -> tuple[list[str], bool]:
     """What agents had wrong about the task in the stretch that ended, as the
-    program's gate kept it, and whether all who were asked had it the same."""
+    program's gate kept it, and whether several of them, or all that were asked, had it the same."""
     from axor_wrap.agents import program_run
 
     try:
         kept = json.loads(program_run.commands_path(program).with_name("state.json").read_text(encoding="utf-8"))
-        said = [w for gates in (kept.get("facts") or {}).values() for f in gates.values() for w in f.get("misread") or []]
+        said = [w for gates in (kept.get("facts") or {}).values() for f in gates.values() for w in f.get("misread") or []
+                if "Answered: does not know." not in w]      # another's piece: no wrong idea of the task
     except (OSError, ValueError, AttributeError):
         return [], False
-    return list(dict.fromkeys(said)), any(said.count(w) >= asked for w in said)
+    return list(dict.fromkeys(said)), any(
+        said.count(w) >= min(ASKED, asked.get(w.split(" Answered: ")[0], ASKED)) for w in said)
 
 
 def _event(it: dict, what: str, why: str) -> None:

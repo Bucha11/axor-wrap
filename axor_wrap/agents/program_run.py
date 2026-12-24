@@ -15,6 +15,7 @@ import functools
 import json
 import logging
 import shlex
+import subprocess
 import threading
 import time
 from collections.abc import Callable
@@ -180,6 +181,20 @@ class ProgramService:
         from axor_core.federation.program_gateway import PROGRAM_LANE
         from axor_core.taint.causal_root import CausalRoot
 
+        from axor_wrap.agents import program_context
+        from axor_wrap.agents.factory import OUTSIDE
+
+        task = json.loads(text)
+        # the factory's: of a task its owner wrote, the code's words would make one from outside
+        if "review" not in task and self.gate is not None and str(task.get("feature")).startswith(OUTSIDE):
+            try:
+                known = program_context.handed(self.gate.repo, self.gate.head(), {
+                    w: list(x.paths) for w, x in self.pgw.program.workstreams.items()}, task["workstream"])
+            except (OSError, ValueError, subprocess.SubprocessError) as exc:
+                known = []                   # it reads the others' files itself
+                log.warning("%s: its neighbours' contracts could not be read: %s", task["workstream"], exc)
+            if known:
+                text = json.dumps({**task, "context": known}, sort_keys=True)
         return self._client(swarm).submit(PROGRAM_LANE, lane, text, CausalRoot.constant())
 
     def step(self) -> None:

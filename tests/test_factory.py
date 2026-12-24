@@ -3,6 +3,7 @@ signature turned the repository on. A red CI and people's words start another
 round, an agent's question goes to the issue, and merging is left to a person."""
 from __future__ import annotations
 
+import functools
 import json
 import re
 import shutil
@@ -13,7 +14,7 @@ from types import SimpleNamespace
 import pytest
 
 from axor_wrap import keys as kk
-from axor_wrap.agents import factory, factory_plan, factory_settings, programs_here, sources
+from axor_wrap.agents import factory, factory_plan, program_context, factory_settings, programs_here, sources
 
 AGENT = {"runtime": "claude-code", "provider": "anthropic"}
 ENTRY = {"repo": "acme/app", "checkout": "/w/app", "check": "pytest -q"}
@@ -177,6 +178,20 @@ def _swarm(home, monkeypatch, *led, **more):
     line = Line(home, monkeypatch, _issue(7, body="x" * 9000), mode="auto", **more)
     line.way, line.led = {"way": "swarm", "why": "Many modules.", "route": GATES}, list(led)
     return line
+
+
+def test_an_agent_that_does_not_know_of_anothers_piece_has_no_wrong_idea(home):
+    from axor_wrap.agents import program_run
+
+    kept = program_run.commands_path("p").with_name("state.json")
+    kept.parent.mkdir(parents=True, exist_ok=True)
+    kept.write_text(json.dumps({"facts": {w: {w: {"misread": ["Triangles? Answered: does not know. Expected: 3"]}}
+                                          for w in ("store", "ui")}}))
+    assert factory._misread("p", {}) == ([], False)
+    wrong = "Triangles? Answered: 4. Expected: 3"
+    kept.write_text(json.dumps({"facts": {"store": {"store": {"misread": [wrong]}}}}))
+    assert factory._misread("p", {"Triangles?": 1}) == ([wrong], True)       # its author, the only one asked
+    assert factory._misread("p", {"Triangles?": 2}) == ([wrong], False)
 
 
 def _pieces(line, **refused):
@@ -398,6 +413,15 @@ def test_what_a_checkpoint_looks_for_and_what_is_to_do_are_told():
     assert "tests/test_gap.py" in said and "keeps it" in said and "Is a gap" not in said
 
 
+def test_no_piece_is_cut_while_all_of_them_fit():
+    parts = [{"id": f"p{i}", "does": "x" * n + "END", "paths": [f"{i}/**"]} for i, n in enumerate([600] * 5 + [1100] * 5 + [1200])]
+    assert factory.stretch(GATES[0], parts, [], {}).count("END") == 11
+    parts[0]["does"] = "y" * 2600 + "END"
+    said = factory.stretch(GATES[0], parts, [], {})
+    assert said.count("END") == 4 and said.count("(cut: it is longer)") == 7      # the short ones are whole
+    assert 9_900 < len(said) < 10_600
+
+
 def test_what_all_who_were_asked_had_wrong_is_mended_before_going_on(home, monkeypatch):
     from axor_wrap.agents import program_run
 
@@ -447,6 +471,52 @@ def test_the_lead_s_pieces_hold_or_it_is_told_why():
     assert [p["id"] for p in odd] == ["branchings-flow-tsp-augmentati", "p-ship"] and odd[1]["paths"] == ["src/**"]
     assert len({p["id"] for p in said([PIECES[0], {**PIECES[1], "id": "store"}])["parts"]}) == 2
     assert said(PIECES, [{"name": "test", "kind": "test"}])["outputs"] == {"test": "tests/test_a.py"}
+
+
+def test_an_agent_is_told_how_its_neighbours_declare_what_its_files_use(home, tmp_path):
+    from types import SimpleNamespace as Ns
+
+    from axor_wrap.agents import program_run
+    from axor_wrap.agents.brief import brief
+
+    repo = tmp_path / "r"
+    for name, text in {
+            "store/tree.py": "def span_tree(\n    G,\n    weight=None,\n):\n    \"\"\"Spans.\n\n    Returns\n    -------\n"
+                             "    Graph\n        a tree\n\n    Notes\n    \"\"\"\n\ndef update(x): pass\ndef lonely_one(x): pass\n",
+            "ui/draw.py": "from store.tree import span_tree\n# update it\ndef draw_all(G): return span_tree(G)\ndef update(y): pass\n",
+            "ui/view.ts": "export async function openView(id: string): Promise<View> {\n  return x\n}\n",
+            "web/page.ts": "import { openView } from '../ui/view'\n",
+            "store/tests/test_tree.py": "def span_tree_case(): draw_all(1)\n"}.items():
+        (repo / name).parent.mkdir(parents=True, exist_ok=True)
+        (repo / name).write_text(text)
+    for args in (["init", "-q"], ["add", "-A"], ["-c", "user.name=a", "-c", "user.email=a@b.invalid", "commit", "-qm", "x"]):
+        subprocess.run(["git", "-C", str(repo), *args], check=True)
+    pieces = {"store": ["store/**"], "ui": ["ui/**"], "web": ["web/**"], "new": ["not/there.py"]}
+    known = program_context.handed(repo, "HEAD", pieces, "ui")
+    assert "store/tree.py (piece store): def span_tree( G, weight=None, ): Returns Graph a tree" in known
+    assert any(k.startswith("openView of your ui/view.ts is used in web/page.ts") for k in known)
+    assert not any("update" in k or "lonely" in k for k in known) and len(known) == 2      # declared twice; unused
+    assert program_context.handed(repo, "HEAD", pieces, "web") == [
+        "ui/view.ts (piece ui): export async function openView(id: string): Promise<View> {"]
+    assert program_context.handed(repo, "HEAD", pieces, "new") == []
+    assert program_context.handed(repo, "HEAD", {"ui": ["ui/**"]}, "ui") == []
+    assert program_context.owners(repo, "HEAD", {"top": ["*.py"], "in": ["store/**"]}, "span_tree()") == {"in"}
+    parts = [{"id": w, "paths": p} for w, p in pieces.items()]
+    whose = functools.partial(factory._whose, str(repo), ["program/none", "HEAD"], parts)
+    assert whose("What does st.span_tree(G) return for an empty G?") == ["store"]
+    assert whose("Is a gap an error?") == [*pieces] == whose("What does not_there_yet() return?")
+    said = brief({"program": "p", "workstream": "ui", "paths": ["ui/**"], "context": known})
+    assert "def span_tree(" in said and "BEGIN FACTS-" in said
+
+    # it goes out in the signed task of the factory's program, and of no other
+    sent = []
+    service = Ns(gate=Ns(repo=repo, head=lambda: "HEAD"),
+                 pgw=Ns(program=Ns(id="p", workstreams={w: Ns(paths=p) for w, p in pieces.items()})),
+                 _client=lambda _s: Ns(submit=lambda _p, _l, text, _r: sent.append(json.loads(text))))
+    for feature in ("GitHub issue a/b#1", "Mine"):
+        program_run.ProgramService._submit(service, "s", "work", json.dumps(
+            {"workstream": "ui", "paths": ["ui/**"], "feature": feature}))
+    assert sent[0]["context"] == known and "root" not in sent[0] and "context" not in sent[1]
 
 
 def test_a_lead_whose_pieces_do_not_hold_is_asked_once_more_with_the_reason(home, monkeypatch, tmp_path):

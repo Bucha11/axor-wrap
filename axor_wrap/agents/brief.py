@@ -99,6 +99,8 @@ def brief(task: dict, focus: str = "", runtime: str = "") -> str:
                "answered differently. Check that the code does what the owner expects:\n"
                + "\n".join(f"- {e}" for e in review["expects"])] if review.get("expects") else []),
             "Approve it when it does its part of the feature, is correct, and weakens no test. "
+            "Never ask for a test to be removed or renamed: the gate takes no such change, whoever added the test. "
+            "One that is wrong or in the wrong place is mended where it is, or left. "
             "Otherwise say what must change, concretely: the author sees your words.\n"
             "End with exactly one line: VERDICT: approve   or   VERDICT: changes"]
         return "\n\n".join(parts)
@@ -126,6 +128,11 @@ def brief(task: dict, focus: str = "", runtime: str = "") -> str:
     route = checkpoints.of(str(task["program"]), str(task.get("workstream") or ""))
     if route and runtime != "codex":                 # nobody checks them there (swarm_run)
         parts.append(checkpoints.words(route))
+    if isinstance(task.get("context"), list) and task["context"]:
+        from axor_wrap.agents.factory_leg import marked
+
+        parts.append("How your part meets the others', read from the code by a program. Hold to it. "
+                     + marked([str(c) for c in task["context"]]))
     previous = task.get("previous")
     if isinstance(previous, dict):
         start = "This worktree starts without it."

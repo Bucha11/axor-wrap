@@ -94,9 +94,10 @@ def test_pg11_a_colleague_joins_takes_a_workstream_and_its_head_trains_in(tmp_pa
         inbox = sg.inbox_for("bob-swarm")
         taken = inbox.take("work", "work/default/0")
         assert taken is not None and '"workstream": "ui"' in taken[1]["text"]
+        assert "context" not in json.loads(taken[1]["text"])      # its owner's own words, and nothing else's
 
         sha = _commit(repo, "bob-ui", {"web/b.ts": "x"})   # bob's agent's work
-        inbox.finish(taken[0], {"digest": f"git:{sha}", "claim": "pass", "exit": 0})
+        inbox.finish(taken[0], {"digest": f"git:{sha}", "claim": "pass", "exit": 0, "why": "server/a needs b.ts"})
         bob_gw.step()
         service.step()
         assert pgw.legs["ui"].status == "done"

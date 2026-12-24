@@ -682,7 +682,8 @@ class SwarmHost:
                 # carries words of a run that read outside text
                 a.task = task_of(peer[1]["text"])
                 own = peer[1]["peer"] == self.own_peer and a.task \
-                    and not str(a.task.get("feature", "")).startswith(OUTSIDE) and not any(
+                    and not str(a.task.get("feature", "")).startswith(OUTSIDE) \
+                    and not a.task.get("context") and not any(
                     isinstance(a.task.get(k), dict) and a.task[k].get("outside")
                     for k in ("previous", "review"))
                 env.update({"AXOR_FOCUS": peer[1]["text"],
@@ -843,6 +844,8 @@ def _agent_main(workdir: str) -> int:
     laid = deps.lay(str(task["check"]), Path(workdir)) if task.get("check") else ""
     if laid:
         log.info("%s", laid)
+    # it works without a break and once: an hour of cache costs more than it saves
+    os.environ.setdefault("FORCE_PROMPT_CACHING_5M", "1")
     # a node's name is a plain identifier: build/c/0 is build_c_0
     node = NodeSpec(name=re.sub(r"[^A-Za-z0-9_]", "_", os.environ.get("AXOR_SLOT", "agent")),
                     agent=runtime, model=os.environ.get("AXOR_MODEL", ""),
@@ -860,7 +863,7 @@ def _agent_main(workdir: str) -> int:
         reports.append(client.node_report(client.workspace_root(workdir), node_id))
         return reports[-1]
 
-    run = asyncio.run(run_tree(spec, workdir, report=report))
+    run = asyncio.run(run_tree(spec, workdir, report=report, services=False))
     print(json.dumps(run.report, ensure_ascii=False))
     runs = [r for node in run.report["nodes"].values() for r in node]
     done = bool(runs) and all(r.get("status") == "ok" for r in runs)
@@ -886,7 +889,7 @@ def _agent_main(workdir: str) -> int:
                 last = watch.said[-1]
                 said["why"], done = f"checkpoint {watch.lost}: {last['verdict']}: {last['saw']}", False
         elif done and asks:                  # its owner's own questions, asked when it is done
-            said["probe"] = _probe(workdir, asks)
+            said["probe"] = _probe(asks)
         write_private(Path(result), said)
     return 0 if done else 1
 
@@ -896,7 +899,7 @@ def _checkpoints(workdir: str, task: dict) -> Any:  # noqa: ANN401
     import shlex
 
     from axor_wrap.agents import checkpoints, client
-    from axor_wrap.agents.runners import ask_again_argv, parse_output
+    from axor_wrap.agents.runners import ASKED_NODE, ask_again
 
     route = checkpoints.of(str(task.get("program")), str(task.get("workstream") or ""))
     if not route or not task.get("check"):
@@ -912,21 +915,14 @@ def _checkpoints(workdir: str, task: dict) -> Any:  # noqa: ANN401
 
     def newest() -> tuple[str, str]:
         """(node, session) of the agent at work: the last one this run started."""
-        for node in reversed(list(client._TOKENS)):
+        for node in reversed([n for n in client._TOKENS if not n.startswith(ASKED_NODE)]):
             got = client.node_report(root, node)
             if got.get("known") and got.get("session"):
                 return node, got["session"]
         return "", ""
 
     def ask(session: str, text: str) -> str:
-        model = os.environ.get("AXOR_MODEL", "")
-        argv = ask_again_argv("claude-code", session, model, text)
-        if not session:                      # the shadow: the same model, knowing nothing of this
-            at = argv.index("--resume")
-            argv = argv[:at] + argv[at + 3:]
-        got = subprocess.run(argv, cwd=workdir, capture_output=True, text=True, timeout=180,
-                             stdin=subprocess.DEVNULL, check=False)
-        return parse_output("claude-code", got.stdout)[0] if got.returncode == 0 else ""
+        return ask_again(text, session, 180)
 
     def expects(text: str) -> None:
         for node, token in list(client._TOKENS.items()):
@@ -940,24 +936,13 @@ def _checkpoints(workdir: str, task: dict) -> Any:  # noqa: ANN401
                                    noted=lambda said: checkpoints.walked(program, ws, said))
 
 
-def _probe(workdir: str, asks: list[str]) -> dict:
+def _probe(asks: list[str]) -> dict:
     """The expectation probe (plan C3): {} when its session could not be asked."""
     from axor_wrap.agents.brief import probe, probe_answer
-    from axor_wrap.agents.runners import CliAgent, ask_again_argv, parse_output
-    from axor_wrap.windows import cli_argv
+    from axor_wrap.agents.runners import CliAgent, ask_again
 
-    agent, session = CliAgent.last_session
-    if not session:
-        return {}
-    try:
-        got = subprocess.run(cli_argv(ask_again_argv(agent, session,
-                                                     os.environ.get("AXOR_MODEL", ""),
-                                                     probe(asks))),
-                             cwd=workdir, capture_output=True, text=True, timeout=300,
-                             stdin=subprocess.DEVNULL, check=False)
-    except (OSError, subprocess.SubprocessError):
-        return {}
-    return probe_answer(parse_output(agent, got.stdout)[0], asks) if got.returncode == 0 else {}
+    _, session = CliAgent.last_session
+    return probe_answer(ask_again(probe(asks), session, 300), asks) if session else {}
 
 
 def run_host(host: SwarmHost) -> None:

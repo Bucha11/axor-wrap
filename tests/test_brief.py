@@ -44,9 +44,15 @@ def test_answers_are_read_structurally():
     assert probe_answer('{"workstream": "api", "passes": "yes"}') == {} == probe_answer("yes")
     assert session_of("codex", '{"type":"thread.started","thread_id":"t-1"}\n{}') == "t-1"
     assert session_of("claude-code", '{"session_id": "--evil"}') == ""
-    argv = ask_again_argv("claude-code", "s-1", "", "?")
-    assert argv[argv.index("--tools") + 1] == "" and "--fork-session" in argv
-    assert "read-only" in ask_again_argv("codex", "t-1", "", "?")
+    run = ["claude", "-p", "do it", "--settings", "{}", "--strict-mcp-config"]      # as it ran, or the cache is lost
+    assert ask_again_argv("claude-code", run, "do it", "s-1", "?") == [
+        "claude", "-p", "?", "--settings", "{}", "--strict-mcp-config", "--resume", "s-1", "--fork-session"]
+    assert "--resume" not in ask_again_argv("claude-code", run, "do it", "", "?")
+    run = ["codex", "exec", "--json", "--sandbox", "workspace-write", "--output-last-message", "/gone",
+           "--disable", "apps", "-c", "features.hooks=true", "do it"]
+    assert ask_again_argv("codex", run, "do it", "t-1", "?") == [        # what the run was kept from, its copy is too
+        "codex", "exec", "--json", "--sandbox", "read-only", "--disable", "apps", "-c", "features.hooks=true",
+        "resume", "t-1", "?"]
 
 
 FAKE = """#!{python}
@@ -254,6 +260,7 @@ def test_the_reviewer_is_told_of_changes_around_the_tests(tmp_path):
 def test_a_reviewer_is_told_that_it_only_reads_and_the_gate_runs_the_tests():
     said = brief({"program": "auth", "feature": "f", "review": {"workstream": "api"}})
     assert "You can only read" in said and "Do not run the tests" in said
+    assert "Never ask for a test to be removed" in said          # the gate would send it back, round after round
     assert ("try_out(script)" in said) is try_out.available()
     assert "try_out" not in brief(
         {"program": "auth", "feature": "f", "review": {"workstream": "api"}}, runtime="codex")

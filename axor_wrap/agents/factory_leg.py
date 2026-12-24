@@ -27,6 +27,7 @@ from typing import Any
 from axor_wrap.agents import checkpoints
 from axor_wrap.agents.recipe_draft import DraftError, ask_once, json_object
 
+LEAD_S = 900.0                # it reads what is there before it cuts
 DOES = 2_600                  # characters of what one piece is to do
 REVIEW_S = 3 * 3600
 WHY = 8_000                   # characters of what the reviewers ask for, all together
@@ -245,13 +246,18 @@ def leg(job: Mapping[str, Any]) -> dict[str, Any]:
             facts=marked(facts) if facts else "Nothing is done yet.")
         asked = prompt
         for _ in range(2):
-            answer = ask_once(str(job["agent"]), asked, work, role="factory-lead", model=str(job.get("model") or ""))
+            answer = ""
             try:
-                return {**out, "at": at, **cut(answer, int(job["most"]), outputs)}
+                answer = ask_once(str(job["agent"]), asked, work, role="factory-lead", model=str(job.get("model") or ""),
+                                  within=LEAD_S)
+                got = cut(answer, int(job["most"]), outputs)
+                return {**out, "at": at, **got}
             except DraftError as exc:
                 print(f"the lead's pieces do not hold: {exc}", file=sys.stderr)
-                asked = (f"{prompt}\n\nYou answered this:\n{answer[:20_000]}\n\nIt does not hold: {exc}. Answer again, "
+                asked = prompt if not answer else (f"{prompt}\n\nYou answered this:\n{answer[:20_000]}\n\nIt does not hold: {exc}. Answer again, "
                          "with that mended and the rest as it was.")
+        if not answer:                                # away, or out of quota: later again, not all to one
+            raise DraftError("the lead gave no answer")
         return {**out, "at": at, "parts": ALONE, "outputs": {}, "why": "the lead's pieces did not hold together"}
 
 
