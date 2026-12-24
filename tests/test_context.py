@@ -201,6 +201,21 @@ def test_a_copy_that_is_only_asked_can_call_nothing_and_each_try_is_recorded() -
         assert len(car.node_report("ask.1")["refused"]) == 5
 
 
+def test_what_cannot_be_judged_is_refused_where_it_must_be(monkeypatch, capsys) -> None:
+    import io
+
+    from axor_wrap.agents import client
+
+    event = parse_event("claude-code", {"session_id": "c", "hook_event_name": "PreToolUse", "tool_name": "Read",
+                                        "tool_input": {"file_path": "/repo/a"}}, env={})
+    monkeypatch.setattr(client, "_ask", lambda *_a: {"allow": True, "error": "OSError: disk full"})
+    for flag, allow, code in (("", True, 0), ("1", False, 2)):
+        monkeypatch.setenv(client.ENV_FAIL_CLOSED, flag)
+        assert client.decide(event)["allow"] is allow
+        monkeypatch.setattr("sys.stdin", io.StringIO('{"tool_name": "Ba'))
+        assert client.hook_main("claude-code") == code
+
+
 def test_a_swarms_agent_gets_none_of_the_persons_own_services(tmp_path, monkeypatch) -> None:
     from axor_wrap.agents import runners
 
@@ -211,7 +226,7 @@ def test_a_swarms_agent_gets_none_of_the_persons_own_services(tmp_path, monkeypa
         without = runners.default_argv(agent, "", "p", read_only=False, context_store="/s.json", services=False)
         added = [a for a in without if a not in own]
         assert added == (["--strict-mcp-config"] if agent == "claude-code" else [
-            "--disable", "apps", "mcp_servers.mail.enabled=false", 'mcp_servers."a b".enabled=false'])
+            "--disable", "apps", "--disable", "plugins", 'mcp_servers={"mail"={enabled=false},"a b"={enabled=false}}'])
         assert any("axor_context" in a for a in without)
 
 

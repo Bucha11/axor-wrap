@@ -187,7 +187,11 @@ def test_an_agent_that_does_not_know_of_anothers_piece_has_no_wrong_idea(home):
     kept.parent.mkdir(parents=True, exist_ok=True)
     kept.write_text(json.dumps({"facts": {w: {w: {"misread": ["Triangles? Answered: does not know. Expected: 3"]}}
                                           for w in ("store", "ui")}}))
-    assert factory._misread("p", 2) == ([], False)
+    assert factory._misread("p", {}) == ([], False)
+    wrong = "Triangles? Answered: 4. Expected: 3"
+    kept.write_text(json.dumps({"facts": {"store": {"store": {"misread": [wrong]}}}}))
+    assert factory._misread("p", {"Triangles?": 1}) == ([wrong], True)       # its author, the only one asked
+    assert factory._misread("p", {"Triangles?": 2}) == ([wrong], False)
 
 
 def _pieces(line, **refused):
@@ -496,6 +500,7 @@ def test_an_agent_is_told_how_its_neighbours_declare_what_its_files_use(home, tm
         "ui/view.ts (piece ui): export async function openView(id: string): Promise<View> {"]
     assert program_context.handed(repo, "HEAD", pieces, "new") == []
     assert program_context.handed(repo, "HEAD", {"ui": ["ui/**"]}, "ui") == []
+    assert program_context.owners(repo, "HEAD", {"top": ["*.py"], "in": ["store/**"]}, "span_tree()") == {"in"}
     parts = [{"id": w, "paths": p} for w, p in pieces.items()]
     whose = functools.partial(factory._whose, str(repo), ["program/none", "HEAD"], parts)
     assert whose("What does st.span_tree(G) return for an empty G?") == ["store"]

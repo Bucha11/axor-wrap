@@ -189,7 +189,19 @@ def device(cwd: str, message: dict) -> dict:
     raise FileNotFoundError(paths[0])
 
 
+def _fail_closed() -> bool:
+    return os.environ.get(ENV_FAIL_CLOSED, "") not in ("", "0", "false")
+
+
 def decide(event: HookEvent, *, autostart: bool = True, timeout: float = 30.0) -> dict:
+    if not _fail_closed():
+        return _decide(event, autostart=autostart, timeout=timeout)
+    # an answer before the CLI gives its hook up (30 s) and goes on without one
+    got = _decide(event, autostart=autostart, timeout=min(timeout, 10.0))
+    return {"allow": False, "reason": f"axor: governance unavailable ({got['error']})"} if got.get("error") else got
+
+
+def _decide(event: HookEvent, *, autostart: bool, timeout: float) -> dict:
     root = workspace_root(event.cwd)
     path = socket_path(root)
     try:
@@ -209,9 +221,7 @@ def decide(event: HookEvent, *, autostart: bool = True, timeout: float = 30.0) -
         # judged alone: no shared ledger, no plane — but judged
         return Sidecar(root, plane_url="").handle(event)
     except Exception as exc:  # noqa: BLE001
-        if os.environ.get(ENV_FAIL_CLOSED, "") not in ("", "0", "false"):
-            return {"allow": False, "reason": f"axor: governance unavailable ({exc})"}
-        return {"allow": True}
+        return {"allow": True, "error": str(exc) or type(exc).__name__} if _fail_closed() else {"allow": True}
 
 
 def _remember(event: HookEvent, raw: str) -> None:
@@ -274,7 +284,7 @@ def hook_main(agent: str) -> int:
         event = parse_event(agent, raw, dict(os.environ))
     except (ValueError, TypeError) as exc:
         print(f"axor: unreadable hook event: {exc}", file=sys.stderr)
-        return 0
+        return 2 if _fail_closed() else 0            # 2: the call is refused
     if not _first_run(event, raw):
         return 0        # the same event, already in another axor hook's hands
     _remember(event, raw)

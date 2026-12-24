@@ -177,14 +177,16 @@ def _context_server(store: str, ask_file: str = "") -> tuple[str, list[str]]:
                             *([ask_file] if ask_file else [])]
 
 
-def _codex_servers() -> list[str]:
-    """The MCP servers of the person's own Codex settings."""
+def _no_codex_servers() -> list[str]:
+    """The MCP servers of the person's own Codex settings, off. One table: a
+    name with a space or a dot in it is no path of its own to ``-c``."""
     home = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
     try:
         got = tomllib.loads((home / "config.toml").read_text(encoding="utf-8")).get("mcp_servers")
     except (OSError, ValueError):
         return []
-    return [json.dumps(name) if not re.fullmatch(r"[\w-]+", name) else name for name in got or {}]
+    off = ",".join(f"{json.dumps(name, ensure_ascii=False)}={{enabled=false}}" for name in got or {})
+    return ["-c", f"mcp_servers={{{off}}}"] if off else []
 
 
 def default_argv(agent: str, model: str, prompt: str, *, read_only: bool,
@@ -220,15 +222,14 @@ def default_argv(agent: str, model: str, prompt: str, *, read_only: bool,
             argv += ["-m", model]
         if last_message_file:
             argv += ["--output-last-message", last_message_file]
+        if not services:                             # first: the table is set whole, then ours goes into it
+            argv += ["--disable", "apps", "--disable", "plugins", *_no_codex_servers()]
         if context_store:
             command, args = _context_server(context_store, ask_file)
             argv += ["-c", f"mcp_servers.axor_context.command={json.dumps(command)}",
                      "-c", f"mcp_servers.axor_context.args={json.dumps(args)}",
                      # exec has nobody to ask: without it every call is refused
                      "-c", 'mcp_servers.axor_context.default_tools_approval_mode="approve"']
-        if not services:
-            argv += ["--disable", "apps", *(x for name in _codex_servers()
-                                            for x in ("-c", f"mcp_servers.{name}.enabled=false"))]
         return argv + [prompt]
     if agent == "qwen-code":
         # yolo: Qwen Code's own prompts are off (PreToolUse hooks still deny
@@ -297,18 +298,22 @@ def session_of(agent: str, stdout: str) -> str:
     return ""
 
 
-def ask_again_argv(agent: str, argv: list[str], prompt: str, session: str, model: str,
-                   question: str) -> list[str]:
-    """One question to a session, in a copy of it where the CLI makes one.
-    Claude Code is started as the run itself was (``argv``, on ``prompt``): with
-    other tools none of what the session holds would come from the cache. That
-    it calls none of them is the sidecar's to see to (``AXOR_ACCESS=none``).
-    Codex is in its read-only sandbox."""
+def ask_again_argv(agent: str, argv: list[str], prompt: str, session: str, question: str) -> list[str]:
+    """One question to a session, in a copy of it where the CLI makes one,
+    started as the run itself was (``argv``, on ``prompt``): with other tools
+    none of what the session holds would come from the cache, and what the run
+    was kept from its copy is too. That it calls none of them is the sidecar's
+    to see to (``AXOR_ACCESS=none``); Codex is in its read-only sandbox as well."""
+    at = argv.index(prompt)
     if agent == "claude-code":
-        at = argv.index(prompt)
         return [*argv[:at], question, *argv[at + 1:], *(["--resume", session, "--fork-session"] if session else [])]
-    return ["codex", "exec", "--json", "--skip-git-repo-check", "--sandbox", "read-only",
-            *(["-m", model] if model else []), "resume", session, question]
+    said = ["read-only" if a == "workspace-write" else a for a in argv[:at]]
+    if "--output-last-message" in said:              # the run's own file, gone by now
+        i = said.index("--output-last-message")
+        said = [*said[:i], *said[i + 2:]]
+    if said[-2:-1] == ["resume"]:                    # the run had gone on after a break
+        said = said[:-2]
+    return [*said, *(["resume", session] if session else []), question]
 
 
 def ask_again(question: str, session: str, within: float) -> str:
@@ -319,13 +324,13 @@ def ask_again(question: str, session: str, within: float) -> str:
 
     if CliAgent.last_run is None:
         return ""
-    agent, argv, prompt, model, env, cwd = CliAgent.last_run
+    agent, argv, prompt, env, cwd = CliAgent.last_run
     env = {**env, "AXOR_NODE_ID": f"{ASKED_NODE}{uuid.uuid4().hex[:12]}", "AXOR_ACCESS": "none",
            client.ENV_FAIL_CLOSED: "1",             # a hook that cannot judge refuses
            "AXOR_PARENT_NODE": env.get("AXOR_NODE_ID", "")}
     try:
         client.issue_node(client.workspace_root(cwd), env["AXOR_NODE_ID"], env)
-        got = subprocess.run(cli_argv(ask_again_argv(agent, argv, prompt, session, model, question)), cwd=cwd, env=env,
+        got = subprocess.run(cli_argv(ask_again_argv(agent, argv, prompt, session, question)), cwd=cwd, env=env,
                              capture_output=True, text=True, timeout=within, stdin=subprocess.DEVNULL, check=False)
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
         return ""
@@ -576,7 +581,7 @@ class CliAgent(Invokable):
         why: str | None = None
         asked = ""
         if prompt in argv:
-            CliAgent.last_run = (who, argv, prompt, self.model if model is None else model, env, cwd or self.workspace)
+            CliAgent.last_run = (who, argv, prompt, env, cwd or self.workspace)
         own = bool(self.command and not agent)       # a command node: not a session to go on with
         try:
             for wait in (*(() if own else AGAIN_S), None):

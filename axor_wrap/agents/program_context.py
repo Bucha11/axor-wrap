@@ -14,7 +14,6 @@ It all came of a task from outside: it is handed as marked data.
 """
 from __future__ import annotations
 
-import fnmatch
 import re
 import subprocess
 from collections import Counter
@@ -22,6 +21,7 @@ from itertools import takewhile
 from pathlib import Path
 
 TOKENS = 3_000                # of context with one task
+LARGEST = 500_000             # bytes of a file: what is larger was made by a program
 DECLARED = re.compile(
     r"^(?:(?:export|default|public|pub(?:\([a-z]+\))?|internal|abstract|final|sealed|data|open|async|static|unsafe)\s+)*"
     r"(?:def|class|function|func|fn|type|interface|struct|enum|trait|object|record|module)\s+(?:\([^)]*\)\s*)?([A-Za-z_]\w{3,})")
@@ -39,10 +39,16 @@ def _git(repo: Path, *args: str, said: str | None = None, ok: tuple[int, ...] = 
 
 def _files(repo: Path, ref: str, pieces: dict[str, list[str]]) -> dict[str, dict[str, str]]:
     """{piece: {file: text}} of what is there now, without the tests."""
-    there = [f for f in _git(repo, "ls-tree", "-r", "-z", "--name-only", ref).decode(errors="replace").split("\0")
-             if f and "\n" not in f and not TEST.search(f)]
-    of = {f: w for w, paths in pieces.items() for f in there if any(fnmatch.fnmatch(f, p) for p in paths)}
-    raw, at = _git(repo, "cat-file", "--batch", said="".join(f"{ref}:{f}\n" for f in of)), 0
+    from axor_core.kernel.program_gate import matches
+
+    there = {}
+    for line in _git(repo, "ls-tree", "-r", "-l", "-z", ref).decode(errors="replace").split("\0"):
+        said, _, name = line.partition("\t")
+        _, kind, sha, size = (said.split() + [""] * 4)[:4]
+        if kind == "blob" and int(size) <= LARGEST and not TEST.search(name):
+            there[name] = sha
+    of = {f: w for w, paths in pieces.items() for f in there if matches(f, paths)}
+    raw, at = _git(repo, "cat-file", "--batch", said="".join(f"{there[f]}\n" for f in of)), 0
     out: dict[str, dict[str, str]] = {w: {} for w in pieces}
     for f, w in of.items():
         end = raw.index(b"\n", at)
@@ -74,18 +80,17 @@ def _declared(text: str) -> dict[str, str]:
     return out
 
 
-def _names(text: str, name: str) -> bool:
-    """Whether ``text`` uses ``name``; a plain word only where it is called or taken from somewhere."""
-    word = re.escape(name)
-    if "_" in name.strip("_") or re.search(r"[a-z][A-Z]", name):
-        return re.search(rf"\b{word}\b", text) is not None
-    return re.search(rf"\.{word}\b|\b{word}\s*\(|\bimport\b.*\b{word}\b", text) is not None
+def _used(text: str) -> set[str]:
+    """The names ``text`` uses; a plain word only where it is called or taken from somewhere."""
+    return {w for w in re.findall(r"\w+", text) if "_" in w.strip("_") or re.search(r"[a-z][A-Z]", w)} \
+        | set(re.findall(r"\.(\w+)", text)) | set(re.findall(r"\b(\w+)[ \t]*\(", text)) \
+        | {w for line in text.splitlines() if "import" in line for w in re.findall(r"\w+", line)}
 
 
 def owners(repo: Path, ref: str, pieces: dict[str, list[str]], text: str) -> set[str]:
     """The pieces whose files declare what ``text`` names: what others say of it is a guess."""
-    return {w for w, files in _files(repo, ref, pieces).items()
-            if any(_names(text, name) for body in files.values() for name in _declared(body))}
+    named = _used(text)
+    return {w for w, files in _files(repo, ref, pieces).items() if any(named & _declared(t).keys() for t in files.values())}
 
 
 def handed(repo: Path, ref: str, pieces: dict[str, list[str]], piece: str) -> list[str]:
@@ -103,12 +108,13 @@ def handed(repo: Path, ref: str, pieces: dict[str, list[str]], piece: str) -> li
     lines = _git(repo, "grep", "-hIE", r"^[a-z() ]*(def|class|function|func|fn|type|interface|struct|enum|trait|object|record|module) ",
                  ref, ok=(0, 1)).decode(errors="replace").splitlines()
     several = Counter(got[1] for x in lines if (got := DECLARED.match(x)))
-    mine = "\n".join(texts[piece].values())
+    used = {f: _used(text) for files in texts.values() for f, text in files.items()}
+    mine = set().union(*(used[f] for f in texts[piece]))
     said = [(w, f"{f} (piece {w}): {how}") for w, f, name, how in known
-            if w != piece and several[name] < 2 and _names(mine, name)]
+            if w != piece and several[name] < 2 and name in mine]
     for w, f, name, _ in known:
         if w == piece and several[name] < 2:
-            users = [g for other, files in texts.items() if other != piece for g, text in files.items() if _names(text, name)]
+            users = [g for other, files in texts.items() if other != piece for g in files if name in used[g]]
             if users:
                 said.append((piece, f"{name} of your {f} is used in {', '.join(users[:4])}: keep how it is called and what it returns"))
     fragments = [ContextFragment(kind="fact", content=text, token_estimate=len(text) // 4 + 1, source=w) for w, text in said]

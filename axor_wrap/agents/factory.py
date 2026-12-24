@@ -617,8 +617,11 @@ class Factory:
             issue["body"] = _cut(it["body"], min(len(it["body"]), _room(now) - 1000) - more)
             feature = words()
         asked: dict[str, list[dict]] = {}
+        it["asked"] = {}
         for q in gate["questions"] if gate and s["checkpoints"] == "ask" else []:
-            for w in _whose(e["checkout"], [f"program/{it['program']}", it["base"]], parts, q["text"]):
+            whose = _whose(e["checkout"], [f"program/{it['program']}", it["base"]], parts, q["text"])
+            it["asked"][q["text"]] = len(whose)
+            for w in whose:
                 asked.setdefault(w, []).append({"q": q["text"], "a": q["expected"]})
         self.start(self.call, it["program"], {
             "kind": "launch", "spec": spec(mode, s, len(parts)), "checkout": e["checkout"],
@@ -641,7 +644,7 @@ class Factory:
             checkpoints.keep(it["program"], {})
         it["gates"] = {"swarm": [g["id"] for g in route]}
         it["base"] = self.gh.branch(e["checkout"], f"program/{it['program']}", s["base"])
-        wrong, misled = _misread(it["program"], min(ASKED, it.get("pieces", 1))) if ended else ([], False)
+        wrong, misled = _misread(it["program"], it.get("asked") or {}) if ended else ([], False)
         facts = [*(it.get("facts") or []), *(f"an agent had this wrong: {w}" for w in wrong),
                  *(it.get("lost") or []), *([since] if since else [])]
         self.deciding[it["program"]] = self.decide(
@@ -1000,9 +1003,9 @@ def _whose(checkout: str, refs: list[str], parts: list[dict], question: str) -> 
     return [p["id"] for p in parts]
 
 
-def _misread(program: str, asked: int) -> tuple[list[str], bool]:
+def _misread(program: str, asked: dict[str, int]) -> tuple[list[str], bool]:
     """What agents had wrong about the task in the stretch that ended, as the
-    program's gate kept it, and whether several of them had it the same."""
+    program's gate kept it, and whether several of them, or all that were asked, had it the same."""
     from axor_wrap.agents import program_run
 
     try:
@@ -1011,7 +1014,8 @@ def _misread(program: str, asked: int) -> tuple[list[str], bool]:
                 if "Answered: does not know." not in w]      # another's piece: no wrong idea of the task
     except (OSError, ValueError, AttributeError):
         return [], False
-    return list(dict.fromkeys(said)), any(said.count(w) >= asked for w in said)
+    return list(dict.fromkeys(said)), any(
+        said.count(w) >= min(ASKED, asked.get(w.split(" Answered: ")[0], ASKED)) for w in said)
 
 
 def _event(it: dict, what: str, why: str) -> None:

@@ -45,10 +45,14 @@ def test_answers_are_read_structurally():
     assert session_of("codex", '{"type":"thread.started","thread_id":"t-1"}\n{}') == "t-1"
     assert session_of("claude-code", '{"session_id": "--evil"}') == ""
     run = ["claude", "-p", "do it", "--settings", "{}", "--strict-mcp-config"]      # as it ran, or the cache is lost
-    assert ask_again_argv("claude-code", run, "do it", "s-1", "", "?") == [
+    assert ask_again_argv("claude-code", run, "do it", "s-1", "?") == [
         "claude", "-p", "?", "--settings", "{}", "--strict-mcp-config", "--resume", "s-1", "--fork-session"]
-    assert "--resume" not in ask_again_argv("claude-code", run, "do it", "", "", "?")
-    assert "read-only" in ask_again_argv("codex", [], "", "t-1", "", "?")
+    assert "--resume" not in ask_again_argv("claude-code", run, "do it", "", "?")
+    run = ["codex", "exec", "--json", "--sandbox", "workspace-write", "--output-last-message", "/gone",
+           "--disable", "apps", "-c", "features.hooks=true", "do it"]
+    assert ask_again_argv("codex", run, "do it", "t-1", "?") == [        # what the run was kept from, its copy is too
+        "codex", "exec", "--json", "--sandbox", "read-only", "--disable", "apps", "-c", "features.hooks=true",
+        "resume", "t-1", "?"]
 
 
 FAKE = """#!{python}
