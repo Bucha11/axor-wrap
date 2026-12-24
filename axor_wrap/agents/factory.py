@@ -48,7 +48,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from axor_wrap.agents import checkpoints, factory_leg, factory_plan, limits, program_context, programs_here, sources
+from axor_wrap.agents import checkpoints, factory_leg, factory_plan, limits, programs_here, sources
 from axor_wrap.agents import factory_settings as fs
 from axor_wrap.windows import read_list, write_private
 
@@ -584,8 +584,6 @@ class Factory:
     def _start(self, e: dict, n: int, it: dict, since: str = "", parts: list[dict] = factory_leg.ALONE) -> None:
         """A round. A swarm's goes on to its next checkpoint; past the last
         one what came since is mended (``parts``: by whom), and reviewed again."""
-        if not it.get("pieces"):
-            program_context.forget(it["program"])     # an earlier try at this issue
         it["round"] += 1
         _event(it, "round", f"round {it['round']}")
         if it["mode"] == "swarm" and (it.get("owed") or it.get("at_gate", 0) < len(_route(e, it))):

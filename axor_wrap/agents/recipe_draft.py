@@ -15,7 +15,6 @@ import shutil
 import subprocess
 import tempfile
 import uuid
-from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -112,9 +111,8 @@ def draft_recipe(text: str, *, agent: str = "claude-code") -> dict[str, Any]:
 
 
 def ask_once(agent: str, prompt: str, work: Path, *, role: str, model: str = "",
-             within: float = TIMEOUT_S, root: str = "", session: Callable[[str], None] | None = None) -> str:
-    """One read-only run of ``agent`` in ``work``, governed as any node: its answer.
-    ``root``: the session it goes on from; ``session`` is told its own."""
+             within: float = TIMEOUT_S) -> str:
+    """One read-only run of ``agent`` in ``work``, governed as any node: its answer."""
     from axor_wrap.agents import client
     from axor_wrap.agents.contract import refusal
 
@@ -122,11 +120,9 @@ def ask_once(agent: str, prompt: str, work: Path, *, role: str, model: str = "",
         raise ValueError(why)
     from axor_wrap.agents.runners import (
         QWEN_DEFAULTS_ENV,
-        copy_of,
         default_argv,
         governed,
         parse_output,
-        session_of,
         write_qwen_settings,
     )
     from axor_wrap.windows import cli_argv
@@ -143,7 +139,7 @@ def ask_once(agent: str, prompt: str, work: Path, *, role: str, model: str = "",
         env[QWEN_DEFAULTS_ENV] = settings
     argv, env = governed(agent, default_argv(agent, model, prompt, read_only=True,
                                              last_message_file=last, services=False), env)
-    argv = cli_argv(copy_of(root, argv) if root and agent == "claude-code" else argv)
+    argv = cli_argv(argv)
     try:
         proc = subprocess.run(argv, cwd=work, env=env, stdin=subprocess.DEVNULL,
                               capture_output=True, text=True, timeout=within, check=False)
@@ -151,8 +147,6 @@ def ask_once(agent: str, prompt: str, work: Path, *, role: str, model: str = "",
         if proc.returncode != 0:
             said = answer or proc.stderr.strip()[-400:]
             raise DraftError(f"The agent exited {proc.returncode}: {said}")
-        if session is not None:
-            session(session_of(agent, proc.stdout))
     except subprocess.TimeoutExpired:
         raise DraftError(f"The agent did not answer within {within:.0f}s — try again") from None
     finally:

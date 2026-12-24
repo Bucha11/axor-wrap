@@ -15,21 +15,12 @@ It all came of a task from outside: it is handed as marked data.
 from __future__ import annotations
 
 import fnmatch
-import json
-import os
 import re
 import subprocess
 from collections import Counter
 from itertools import takewhile
 from pathlib import Path
 
-from axor_wrap.windows import write_private
-
-COPY = """\
-From here on you are a copy of the agent that read this repository and cut the work: what it knows, you know. You no \
-longer lead. You do one of the pieces, and other copies do the others at the same time. You may change files now. You \
-work in {at}: the folder you read in is gone, so use this one's paths; the code here is the same as you read, \
-but for what was merged since. Do not read again what you have read, but for the lines you change."""
 TOKENS = 3_000                # of context with one task
 DECLARED = re.compile(
     r"^(?:(?:export|default|public|pub(?:\([a-z]+\))?|internal|abstract|final|sealed|data|open|async|static|unsafe)\s+)*"
@@ -118,40 +109,3 @@ def handed(repo: Path, ref: str, pieces: dict[str, list[str]], piece: str) -> li
     total = sum(f.token_estimate for f in fragments)
     return [f.content for f in ContextSelector(SymbolTable()).select_child_slice(
         fragments, " ".join([piece, *pieces[piece]]), min(1.0, TOKENS / total))] if total else []
-
-
-def forget(program: str) -> None:
-    _root(program).unlink(missing_ok=True)
-
-
-# ── the root's own session: its agents start as copies of it ──
-
-def _root(program: str) -> Path:
-    return Path.home() / ".axor" / "routes" / f"{program}.root.json"
-
-
-def keep_root(program: str, session: str, model: str) -> None:
-    if session:
-        _root(program).parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        write_private(_root(program), {"session": session, "model": model})
-
-
-def root_of(program: str) -> dict:
-    """{session, model} of the agent that leads, {} when there is none."""
-    try:
-        got = json.loads(_root(program).read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return {}
-    return got if isinstance(got, dict) else {}
-
-
-def copy_from(program: str, said: object, model: str) -> str:
-    """The session a task says to start from, when it is here and is that
-    program's root on the same model; "" otherwise (another machine's, or a
-    session of this person's that is nobody else's to name)."""
-    if not isinstance(said, dict) or said.get("model") != model or \
-            not re.fullmatch(r"[0-9a-f-]{36}", str(said.get("session"))):
-        return ""
-    home = Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude") / "projects"
-    slug = re.sub(r"[^A-Za-z0-9]", "-", program)
-    return str(said["session"]) if any(home.glob(f"*axor-decide-{slug}-????????/{said['session']}.jsonl")) else ""

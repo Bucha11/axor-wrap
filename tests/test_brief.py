@@ -14,7 +14,7 @@ from axor_core.kernel import program as pg
 from axor_wrap.agents import swarm_run, try_out
 from axor_wrap.agents.brief import brief, probe, probe_answer, same_answer, task_of, verdict_of
 from axor_wrap.agents.program_gate import Candidate, ProgramGateRunner, command_check
-from axor_wrap.agents.runners import GO_ON, _go_on, ask_again_argv, copy_of, session_of
+from axor_wrap.agents.runners import ask_again_argv, session_of
 from tests.test_program_gate import _commit, _git
 
 TASK = {"program": "auth", "member": "ada", "workstream": "api", "feature": "Add SSO login",
@@ -48,11 +48,6 @@ def test_answers_are_read_structurally():
     assert ask_again_argv("claude-code", run, "do it", "s-1", "", "?") == [
         "claude", "-p", "?", "--settings", "{}", "--strict-mcp-config", "--resume", "s-1", "--fork-session"]
     assert "--resume" not in ask_again_argv("claude-code", run, "do it", "", "", "?")
-    child = copy_of("root", run)                     # of the swarm's root: a copy of it is of its own session
-    assert child[-3:] == ["--resume", "root", "--fork-session"]
-    assert copy_of("s-1", child) == [*run, "--resume", "s-1", "--fork-session"] and copy_of("", child) == run
-    assert _go_on("claude-code", child, "do it", "s-2") == [
-        "claude", "-p", GO_ON, "--settings", "{}", "--strict-mcp-config", "--resume", "s-2"]
     assert "read-only" in ask_again_argv("codex", [], "", "t-1", "", "?")
 
 
@@ -261,6 +256,7 @@ def test_the_reviewer_is_told_of_changes_around_the_tests(tmp_path):
 def test_a_reviewer_is_told_that_it_only_reads_and_the_gate_runs_the_tests():
     said = brief({"program": "auth", "feature": "f", "review": {"workstream": "api"}})
     assert "You can only read" in said and "Do not run the tests" in said
+    assert "Never ask for a test to be removed" in said          # the gate would send it back, round after round
     assert ("try_out(script)" in said) is try_out.available()
     assert "try_out" not in brief(
         {"program": "auth", "feature": "f", "review": {"workstream": "api"}}, runtime="codex")

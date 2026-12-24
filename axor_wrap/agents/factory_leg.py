@@ -24,7 +24,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
-from axor_wrap.agents import checkpoints, program_context
+from axor_wrap.agents import checkpoints
 from axor_wrap.agents.recipe_draft import DraftError, ask_once, json_object
 
 LEAD_S = 900.0                # it reads what is there before it cuts
@@ -244,17 +244,13 @@ def leg(job: Mapping[str, Any]) -> dict[str, Any]:
                                else " (its path).\n") for o in outputs),
             later="The later ones: " + " Then: ".join(g["goal"] for g in later) if later else "It is the last one.",
             facts=marked(facts) if facts else "Nothing is done yet.")
-        # one root for the whole way: it goes on from what it knew at the last checkpoint
-        model, mine = str(job.get("model") or ""), []
-        root = program_context.copy_from(str(job["program"]), program_context.root_of(str(job["program"])), model)
         asked = prompt
         for _ in range(2):
             answer = ""
             try:
-                answer = ask_once(str(job["agent"]), asked, work, role="factory-lead", model=model,
-                                  within=LEAD_S, root=root, session=mine.append)
+                answer = ask_once(str(job["agent"]), asked, work, role="factory-lead", model=str(job.get("model") or ""),
+                                  within=LEAD_S)
                 got = cut(answer, int(job["most"]), outputs)
-                program_context.keep_root(str(job["program"]), mine[-1], model)
                 return {**out, "at": at, **got}
             except DraftError as exc:
                 print(f"the lead's pieces do not hold: {exc}", file=sys.stderr)

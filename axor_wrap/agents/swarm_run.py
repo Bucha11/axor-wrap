@@ -683,7 +683,7 @@ class SwarmHost:
                 a.task = task_of(peer[1]["text"])
                 own = peer[1]["peer"] == self.own_peer and a.task \
                     and not str(a.task.get("feature", "")).startswith(OUTSIDE) \
-                    and not a.task.get("context") and not a.task.get("root") and not any(
+                    and not a.task.get("context") and not any(
                     isinstance(a.task.get(k), dict) and a.task[k].get("outside")
                     for k in ("previous", "review"))
                 env.update({"AXOR_FOCUS": peer[1]["text"],
@@ -829,7 +829,7 @@ def _agent_main(workdir: str) -> int:
     workspace sidecar and the hooks govern it as any tree node."""
     import asyncio
 
-    from axor_wrap.agents import client, deps, program_context
+    from axor_wrap.agents import client, deps
     from axor_wrap.agents.brief import task_of, verdict_of
     from axor_wrap.agents.runners import UNAVAILABLE_WORDS
     from axor_wrap.agents.tree import NodeSpec, TreeSpec, run_tree
@@ -844,16 +844,13 @@ def _agent_main(workdir: str) -> int:
     laid = deps.lay(str(task["check"]), Path(workdir)) if task.get("check") else ""
     if laid:
         log.info("%s", laid)
-    root = "" if review or runtime != "claude-code" else \
-        program_context.copy_from(str(task.get("program") or ""), task.get("root"), os.environ.get("AXOR_MODEL", ""))
     # it works without a break and once: an hour of cache costs more than it saves
     os.environ.setdefault("FORCE_PROMPT_CACHING_5M", "1")
     # a node's name is a plain identifier: build/c/0 is build_c_0
     node = NodeSpec(name=re.sub(r"[^A-Za-z0-9_]", "_", os.environ.get("AXOR_SLOT", "agent")),
                     agent=runtime, model=os.environ.get("AXOR_MODEL", ""),
                     access="read" if review else "write", timeout=RUN_MAX_S)
-    spec = TreeSpec(task="\n\n".join(filter(None, [program_context.COPY.format(at=workdir) if root else "",
-                                                      os.environ.get("AXOR_FOCUS") or "Work on the lane's focus.", laid])),
+    spec = TreeSpec(task="\n\n".join(filter(None, [os.environ.get("AXOR_FOCUS") or "Work on the lane's focus.", laid])),
                     nodes=_tree_nodes(node) if not review and
                     os.environ.get("AXOR_TEMPLATE", "").startswith("tree@") else [node])
     watch = None if review or runtime != "claude-code" else _checkpoints(workdir, task)
@@ -866,7 +863,7 @@ def _agent_main(workdir: str) -> int:
         reports.append(client.node_report(client.workspace_root(workdir), node_id))
         return reports[-1]
 
-    run = asyncio.run(run_tree(spec, workdir, report=report, services=False, root=root))
+    run = asyncio.run(run_tree(spec, workdir, report=report, services=False))
     print(json.dumps(run.report, ensure_ascii=False))
     runs = [r for node in run.report["nodes"].values() for r in node]
     done = bool(runs) and all(r.get("status") == "ok" for r in runs)
