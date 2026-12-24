@@ -36,7 +36,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from axor_wrap.agents import deps
+from axor_wrap.agents import deps, limits
 
 log = logging.getLogger(__name__)
 _SHA = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
@@ -282,6 +282,9 @@ def _telling(said: str) -> str:
     return " | ".join([*named[:3], *lines[-3:]])
 
 
+CHECK_S = 1800                # a check still running then hangs
+
+
 def command_check(command: list[str], *, sandbox: bool = True) -> Check:
     """A gate is the program's own command, run in the merged tree (its tests):
     a member's code, so in a sandbox unless the program says otherwise."""
@@ -305,12 +308,16 @@ def command_check(command: list[str], *, sandbox: bool = True) -> Check:
             env["PYTEST_ADDOPTS"] = f"-p {_PLUGIN}"
             env["PYTHONPATH"] += os.pathsep + str(report)
         try:
-            with tempfile.TemporaryFile() as out:
+            with limits.check_slot(), tempfile.TemporaryFile() as out:
                 done = subprocess.run(argv, cwd=tree, stdin=subprocess.DEVNULL, stdout=out,
-                                      stderr=subprocess.STDOUT, timeout=3600, env=env, check=False)
+                                      stderr=subprocess.STDOUT, timeout=CHECK_S, env=env, check=False)
                 said = _ends(out).strip()
+        except subprocess.TimeoutExpired:
+            return False, f"{gate}: the check did not end in {CHECK_S // 60} minutes: something in it hangs"
         except (OSError, subprocess.SubprocessError) as exc:
             return False, f"{gate}: the check did not run ({exc})"
+        if done.returncode in (137, -9):
+            said += "\nerror: it was killed, most likely because it took too much memory"
         if report is not None and done.returncode and f'"{_PLUGIN}"' in said:
             return check(tree, gate)             # a Python of its own that takes no plugin
         return done.returncode == 0, f"{gate}: exit {done.returncode}: {_telling(said)}"

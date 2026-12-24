@@ -678,6 +678,9 @@ def gateway_service(keys: dict, program: str, checkout: Path, check: list[str], 
 
 def run_program(service: ProgramService, *, post: Callable[[dict], None],
                 poll_s: float = 30.0) -> None:
+    from axor_wrap.agents import limits
+
+    limits.guard()                           # its agents and their checks run under it
     service.start()
     log.info("program gateway at %s", service.url)
     while True:

@@ -593,8 +593,8 @@ def _post_launch(call: Any, keys: dict, swarm: str, r: dict,  # noqa: ANN401
     if why:
         raise SystemExit(f"refused: {why}")
     body = pg.single_swarm(keys["operator"], swarm, **work, egress=spec.get("egress") or ())
-    alone = (spec.get("template") or {}).get("id") in ("single", "tree")
-    if alone:                                # nobody of the swarm is there to review it
+    alone = (spec.get("template") or {}).get("id") in ("single", "tree", "legs")
+    if alone:                                # nobody of it reviews: the factory has a swarm's whole change reviewed
         body["ceiling"] = {**body["ceiling"], "cross_member_review": False}
     merged = pr.merged_here(swarm, work["feature"])
     runtimes = sorted({str(v.get("runtime")) for v in (spec.get("variants") or {}).values()

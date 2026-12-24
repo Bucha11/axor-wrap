@@ -72,7 +72,7 @@ def brief(task: dict, focus: str = "", runtime: str = "") -> str:
         parts += [
             f"Review another agent's change: workstream {review.get('workstream')!r} of the "
             f"feature below. It is checked out here; see it with "
-            f"`git diff program/{task['program']}...HEAD`. Change nothing.",
+            f"`git diff {review.get('since') or 'program/' + task['program']}...HEAD`. Change nothing.",
             "You can only read: open files with your file tools, one plain command at a time in "
             "the shell. Do not run the tests: the gate runs them after you, and not having run "
             "them is no reason to ask for changes.",
