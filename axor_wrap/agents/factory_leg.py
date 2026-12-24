@@ -42,15 +42,13 @@ into pieces done at the same time. Change nothing and do not do the work. Answer
 only with one JSON object, nothing before or after it:
 
 {{"parts": [{{"id": "<short-name>", "does": "<what this piece must do>", "paths": ["<file or glob>", ...]}}, ...], \
-"outputs": {{"<name>": "<value>"}}, "left": "<what of the issue is still to do after this stretch; empty when nothing is>", \
-"notes": [{{"file": "<file>", "line": <number>, "claim": "<what is so there>"}}, ...]}}
+"outputs": {{"<name>": "<value>"}}, "left": "<what of the issue is still to do after this stretch; empty when nothing is>"}}
 
 - This stretch is all that is needed for the checkpoint, and also everything of the later ones that can be done \
 now: that does not call, import or copy what is only being made for this checkpoint. Work that could go on and is \
 left for later keeps agents idle. Left for later is only what really needs the checkpoint first.
-- The agents are copies of you: each goes on from here, knowing all you have read. So read now what the work \
-leans on and more than one piece needs, and leave to each what only it needs.
-- As many pieces as are really independent, {most} at most; one, when it does not fall apart.
+- As many pieces as are really independent, {most} at most; one, when it does not fall apart. Each starts an \
+agent that has to read the code first, so a piece is several related files.
 - The stretch lasts as long as its longest piece. Weigh each by how much has to be written and how hard it is, \
 not by its number of files: the pieces take about the same time, and one hard large file is a piece alone.
 - The pieces do not wait for one another and do not talk. A piece knows of the others only what you write here: \
@@ -60,9 +58,6 @@ is a piece of its own and this stretch has only what does not need it.
 - No two pieces change the same file. "paths" are all the files a piece may change, its tests too; new files \
 are named as they will be.
 - Each piece is merged on its own and the project's check must pass with it.
-- "notes": up to 15 short ones, what you saw of the code while you cut that whoever does a piece would have to \
-find out again: what calls what, which helper is there to be used, what is easily got wrong. Look up nothing for \
-them, and leave out what the issue, "does" or a glance at the file says. Each agent gets those on its files.
 - What the facts say is broken, missing or misunderstood is mended in this stretch, first of all.
 {outputs}
 The checkpoint now: {goal}
@@ -220,15 +215,6 @@ def _review(job: Mapping[str, Any], work: Path, since: str, number: int, files: 
     return {"verdict": said.get("verdict") or "", "why": str(said.get("why") or "")[:4000]}
 
 
-def _read(work: Path) -> set[str]:
-    """The files the lead opened, as its hooks saw it."""
-    from axor_wrap.agents import client, sources
-
-    root = client.workspace_root(str(work))
-    return {r.removeprefix("file:") for node in list(client._TOKENS)
-            for r in sources.reads(client.node_report(root, node).get("calls") or [], str(work)) if r.startswith("file:")}
-
-
 def leg(job: Mapping[str, Any]) -> dict[str, Any]:
     """``job``: checkout, branch, base, program, check, text, agent, model,
     reviewer, most, route, at (the checkpoint worked towards), facts, outputs;
@@ -268,7 +254,6 @@ def leg(job: Mapping[str, Any]) -> dict[str, Any]:
                 answer = ask_once(str(job["agent"]), asked, work, role="factory-lead", model=model,
                                   within=LEAD_S, root=root, session=mine.append)
                 got = cut(answer, int(job["most"]), outputs)
-                program_context.notes(str(job["program"]), json_object(answer, "notes").get("notes"), _read(work))
                 program_context.keep_root(str(job["program"]), mine[-1], model)
                 return {**out, "at": at, **got}
             except DraftError as exc:

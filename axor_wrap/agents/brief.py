@@ -129,7 +129,7 @@ def brief(task: dict, focus: str = "", runtime: str = "") -> str:
     if isinstance(task.get("context"), list) and task["context"]:
         from axor_wrap.agents.factory_leg import marked
 
-        parts.append("From the agents before you, what bears on your part. "
+        parts.append("How your part meets the others', read from the code by a program. Hold to it. "
                      + marked([str(c) for c in task["context"]]))
     previous = task.get("previous")
     if isinstance(previous, dict):
