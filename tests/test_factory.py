@@ -396,6 +396,7 @@ def test_a_shared_checkpoint_is_looked_at_on_what_was_merged(tmp_path):
         assert got["there"] is there and got["changed"] == ["b.txt"]
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="its check is a shell command")
 def test_a_test_among_many_changed_files_is_still_one_of_them(tmp_path):
     from axor_wrap.agents import factory_leg
 
