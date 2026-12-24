@@ -34,7 +34,9 @@ import subprocess
 import tempfile
 import threading
 import time
+import uuid
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
@@ -161,6 +163,8 @@ class Checkpoints(threading.Thread):
         self.lost = ""                                # the gate it was twice off course at
         self.over = threading.Event()
         self.whole_at_base = False                    # the check passes on the code the work began from
+        self.at_base = threading.Lock()
+        self.passed: dict[str, tuple[bool, str]] = {}      # commit -> what the whole check said
 
     # ── the agent's calls: files, its tool server is another process ──
 
@@ -280,31 +284,32 @@ class Checkpoints(threading.Thread):
 
         from axor_eval.world import predicates as wp
 
-        from axor_wrap.agents import deps
+        from axor_wrap.agents import deps, limits
         from axor_wrap.agents.program_gate import _checkout, _eval_sandbox, command_check
 
-        saw = []
         try:
             ready = deps.prepared(deps.split(self.check)[0], Path(self.tree), commit)
         except deps.NotReady as exc:
             return False, f"the dependencies could not be got ready: {exc}"
-        for w in gate["world"]:
+
+        def look(w: dict) -> tuple[bool, str]:
             args = {k: known.get(v[5:], "") if v.startswith("$out.") else v for k, v in w["args"].items()}
             if w["kind"] == "tests_pass":
-                with _checkout(Path(self.tree), commit) as tree:
-                    ok, why = command_check(self.check)(tree, gate["id"])
-            elif w["kind"] == "test_fails_at_base" and (
+                if commit not in self.passed:
+                    with _checkout(Path(self.tree), commit) as tree:
+                        self.passed[commit] = command_check(self.check)(tree, gate["id"])
+                return self.passed[commit]
+            if w["kind"] == "test_fails_at_base" and (
                     "pytest" not in shlex.join(self.check) or "::" not in args.get("test", "")):      # a whole file
-                ok, why = self._fails_at_base(args.get("test", ""), commit)
-            else:
-                got = asyncio.run(wp.evaluate(w["kind"], wp.World(Path(self.tree), commit, self.base,
-                                                                  sandbox=_eval_sandbox(ready)),
-                                              {**args, "command": shlex.join(deps.split(self.check)[1])}))
-                ok, why = got.holds, got.reason
-            saw.append(why)
-            if not ok:
-                return False, why
-        return True, "; ".join(saw)
+                return self._fails_at_base(args.get("test", ""), commit)
+            got = asyncio.run(wp.evaluate(w["kind"], wp.World(Path(self.tree), commit, self.base,
+                                                              sandbox=_eval_sandbox(ready)),
+                                          {**args, "command": shlex.join(deps.split(self.check)[1])}))
+            return got.holds, got.reason
+
+        with ThreadPoolExecutor(limits.CHECKS) as at_once:
+            saw = list(at_once.map(look, gate["world"]))
+        return next((x for x in saw if not x[0]), (True, "; ".join(why for _, why in saw)))
 
     def _fails_at_base(self, test: str, commit: str) -> tuple[bool, str]:
         """In any language: the whole check passes on the code as it was, and
@@ -314,18 +319,17 @@ class Checkpoints(threading.Thread):
         name = test.split("::")[0].strip()
         if not name or name.startswith(("/", "-")) or ".." in name.split("/") or name not in self._changed(commit):
             return False, f"{name or 'the test'}: name the file of the test you added or changed, from the repository's root"
-        for put in (True, False):
-            if not put and self.whole_at_base:        # seen already, for another test
-                break
-            with _checkout(Path(self.tree), self.base) as tree:
-                if put:
-                    self._git("--work-tree", str(tree), "--literal-pathspecs", "checkout", commit, "--", name,
-                              GIT_INDEX_FILE=str(Path(self.folder, "put")))
-                ok, why = command_check(self.check)(tree, name)
-            if ok is put:
-                return False, (f"{name} passes on the code as it was: it shows no bug" if put else
-                               f"the check fails on the code as it was without {name} too, so it shows nothing: {why}")
-        self.whole_at_base = True
+        with _checkout(Path(self.tree), self.base) as tree:
+            self._git("--work-tree", str(tree), "--literal-pathspecs", "checkout", commit, "--", name,
+                      GIT_INDEX_FILE=str(Path(self.folder, f"put-{uuid.uuid4().hex}")))
+            if command_check(self.check)(tree, name)[0]:
+                return False, f"{name} passes on the code as it was: it shows no bug"
+        with self.at_base:                            # once, for all the tests
+            if not self.whole_at_base:
+                with _checkout(Path(self.tree), self.base) as tree:
+                    self.whole_at_base, why = command_check(self.check)(tree, name)
+                if not self.whole_at_base:
+                    return False, f"the check fails on the code as it was without {name} too, so it shows nothing: {why}"
         return True, f"{name} fails on the code as it was before"
 
     # ── the context ──

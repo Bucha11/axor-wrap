@@ -31,8 +31,10 @@ import shlex
 import shutil
 import subprocess
 import tempfile
+import threading
 from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -75,12 +77,15 @@ def _env() -> dict[str, str]:
     return {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
 
 
-def _git(repo: Path, *args: str, check: bool = True) -> subprocess.CompletedProcess:
+def _git(repo: Path, *args: str, check: bool = True, **env: str) -> subprocess.CompletedProcess:
     # no hook fires: with a relative core.hooksPath it would be a member's own code
     return subprocess.run(["git", "-C", str(repo), "-c", "core.hooksPath=/dev/null",
                            "-c", "commit.gpgsign=false", *args], capture_output=True,
                           encoding="utf-8", errors="surrogateescape",
-                          check=check, timeout=600, env=_env())
+                          check=check, timeout=600, env={**_env(), **env})
+
+
+_adding = threading.Lock()
 
 
 @contextmanager
@@ -88,7 +93,8 @@ def _checkout(repo: Path, rev: str) -> Iterator[Path]:
     """A worktree of ``rev`` of its own, gone afterwards."""
     tree = Path(tempfile.mkdtemp(prefix="program-gate-"))
     try:
-        _git(repo, "worktree", "add", "--quiet", "--detach", str(tree), rev)
+        with _adding:                                 # git reads the others' while it makes one
+            _git(repo, "worktree", "add", "--quiet", "--detach", str(tree), rev)
         yield tree
     finally:
         _git(repo, "worktree", "remove", "--force", str(tree), check=False)
@@ -356,6 +362,8 @@ class ProgramGateRunner:
         self.reached: Callable[[], Iterable[str]] = tuple
         # commit -> what pytest reported of the check there, how many runs of it were cut short
         self._seen: dict[str, tuple[dict, int]] = {}
+        # (commit, gate) -> what the check said there and pytest's report, run ahead of its turn
+        self._ahead: dict[tuple[str, str], tuple[tuple[bool, str], tuple[dict, int] | None]] = {}
         self.branch = program.integration_branch
 
     def head(self) -> str:
@@ -406,6 +414,36 @@ class ProgramGateRunner:
                 out.append(Outcome(c, False, self.head(), [f"the gate failed: {exc}"]))
         return out
 
+    def ahead(self, candidates: Iterable[Candidate]) -> None:
+        """The program's check on the heads the next few candidates would
+        make, at the same time. Each still takes its turn in ``one``, which
+        judges it as ever and only finds the answer there; when one before it
+        is refused, its head is another commit and is checked then."""
+        self._ahead, heads = {}, []
+        if not self.program.ceiling.sandbox:
+            return
+        with _checkout(self.repo, self.head()) as tree:
+            for c in candidates:
+                ws = self.program.workstreams.get(c.workstream)
+                if ws is None or not _SHA.fullmatch(c.sha) or c.fetch.startswith("-"):
+                    continue
+                if c.fetch:
+                    _git(self.repo, "fetch", "--quiet", "--", c.fetch, c.sha, check=False)
+                if self._merge(tree, c).returncode:
+                    _git(tree, "merge", "--abort", check=False)
+                    continue
+                heads.append((_git(tree, "rev-parse", "HEAD").stdout.strip(), ws.gates[0]))
+        with ThreadPoolExecutor(limits.CHECKS) as at_once:
+            for at, got in zip(heads, list(at_once.map(lambda h: self._own(h[1], h[0]), heads)), strict=True):
+                self._ahead[at] = got, self._seen.pop(at[0], None)
+
+    def _merge(self, tree: Path, c: Candidate) -> subprocess.CompletedProcess:
+        """Dated by its head: the same merge is the same commit whenever it is made."""
+        when = _git(self.repo, "show", "-s", "--format=%cI", c.sha, check=False).stdout.strip()
+        return _git(tree, "-c", "user.name=program gate", "-c", "user.email=gate@axor.invalid",
+                    "merge", "--no-ff", "--no-edit", "-m", f"{c.member}: {c.workstream} ({c.sha[:12]})", c.sha,
+                    check=False, GIT_AUTHOR_DATE=when, GIT_COMMITTER_DATE=when)
+
     def _held_out(self, p, gate_id: str, head: str) -> tuple[bool, str]:  # noqa: ANN001
         """The owner's own check, held out from the author, on ``head``."""
         said = str(p.args["check"])
@@ -417,6 +455,11 @@ class ProgramGateRunner:
     def _own(self, gate_id: str, head: str) -> tuple[bool, str]:
         """The program's check on ``head``, in a checkout no other check wrote
         to; pytest's own report of it is kept."""
+        if (head, gate_id) in self._ahead:
+            got, report = self._ahead.pop((head, gate_id))
+            if report is not None:
+                self._seen[head] = report
+            return got
         with _checkout(self.repo, head) as tree:
             if not getattr(self.check, "reports", False):
                 return self.check(tree, gate_id)
@@ -543,9 +586,7 @@ class ProgramGateRunner:
         if out.reasons:
             return out
         with _checkout(self.repo, head) as tree:
-            merged = _git(tree, "-c", "user.name=program gate", "-c", "user.email=gate@axor.invalid",
-                          "merge", "--no-ff", "--no-edit",
-                          "-m", f"{c.member}: {c.workstream} ({c.sha[:12]})", c.sha, check=False)
+            merged = self._merge(tree, c)
             if merged.returncode != 0:
                 out.conflicts = _names(_git(tree, "diff", "--name-only", "-z",
                                             "--diff-filter=U", check=False).stdout)

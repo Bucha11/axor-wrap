@@ -84,6 +84,15 @@ def brief(task: dict, focus: str = "", runtime: str = "") -> str:
                   if task.get("check") else "")]
               if try_out.available() and runtime != "codex" else []),
             f"The feature:\n{feature}",
+            *(["The change is large, and several reviewers read it side by side, each its own files. Yours:\n"
+               + "\n".join(f"- {f}" for f in review["files"])
+               + "\nRead all of these, and of the rest only what they need. For each, see that it keeps what its "
+                 "docs and its callers promise: the types it returns, the errors it raises, the edge cases, that it "
+                 "ends. Your verdict is about these files."
+               + (" You, the first of them, also see whether anything the feature asks for is missing altogether."
+                  if review.get("first") else "")] if review.get("files") else []),
+            *(["An earlier review asked for what follows. Ask for changes again if any of it was not dealt with, "
+               f"whichever file it is in:\n{review['asked']}"] if review.get("asked") else []),
             *(["Look closely at these: code around the tests can hide one that fails.\n"
                + "\n".join(f"- {n}" for n in review["notes"])] if review.get("notes") else []),
             *(["What the program's owner expects, and what the author, asked after its work, "

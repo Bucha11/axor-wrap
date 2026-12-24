@@ -20,6 +20,7 @@ import shutil
 import subprocess
 import sys
 from collections.abc import Mapping
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
@@ -28,21 +29,27 @@ from axor_wrap.agents.recipe_draft import DraftError, ask_once, json_object
 
 DOES = 2_600                  # characters of what one piece is to do
 REVIEW_S = 3 * 3600
+WHY = 8_000                   # characters of what the reviewers ask for, all together
+LINES, REVIEWERS = 2_500, 6    # changed lines one reviewer reads well, and how many read side by side
 # what one agent does alone: an answer that does not hold together goes unsplit
 ALONE = [{"id": "work", "does": "all of it", "paths": ["**"]}]
 
 CUT = """\
 Several agents work on a GitHub issue in this repository, side by side. Their way has checkpoints, and you \
-lead them to the next one: read the issue, the facts and the code as it is now, and cut the work up to that \
-checkpoint, and no further, into pieces done at the same time. Change nothing and do not do the work. Answer \
+lead them to the next one: read the issue, the facts and the code as it is now, and cut the work of this stretch \
+into pieces done at the same time. Change nothing and do not do the work. Answer \
 only with one JSON object, nothing before or after it:
 
 {{"parts": [{{"id": "<short-name>", "does": "<what this piece must do>", "paths": ["<file or glob>", ...]}}, ...], \
-"outputs": {{"<name>": "<value>"}}}}
+"outputs": {{"<name>": "<value>"}}, "left": "<what of the issue is still to do after this stretch; empty when nothing is>"}}
 
-- As many pieces as are really independent, {most} at most; one, when it does not fall apart. Large ones: each \
-starts an agent that has to read the code first, so one gets several related files, as much as an agent does in \
-a sitting.
+- This stretch is all that is needed for the checkpoint, and also everything of the later ones that can be done \
+now: that does not call, import or copy what is only being made for this checkpoint. Work that could go on and is \
+left for later keeps agents idle. Left for later is only what really needs the checkpoint first.
+- As many pieces as are really independent, {most} at most; one, when it does not fall apart. Each starts an \
+agent that has to read the code first, so a piece is several related files.
+- The stretch lasts as long as its longest piece. Weigh each by how much has to be written and how hard it is, \
+not by its number of files: the pieces take about the same time, and one hard large file is a piece alone.
 - The pieces do not wait for one another and do not talk. A piece knows of the others only what you write here: \
 say in "does" every name, type and format they share. When they cannot begin without something shared, that \
 is a piece of its own and this stretch has only what does not need it.
@@ -62,8 +69,6 @@ The checkpoint now: {goal}
 
 def cut(answer: str, most: int, outputs: list[dict]) -> dict[str, Any]:
     """{parts: [{id, does, paths}], outputs} from the lead's answer; DraftError says what does not hold."""
-    from axor_core.kernel import program as pg
-
     said = json_object(answer, "a list of pieces")
     parts, named = said.get("parts"), said.get("outputs") if isinstance(said.get("outputs"), dict) else {}
     if not isinstance(parts, list) or not 1 <= len(parts) <= most:
@@ -82,9 +87,17 @@ def cut(answer: str, most: int, outputs: list[dict]) -> dict[str, Any]:
         raise DraftError(f"more than one piece changes {', '.join(sorted(twice)[:5])}")
     if len({p["id"] for p in out}) < len(out):
         out = [{**p, "id": f"{p['id'][:27]}-{i}"} for i, p in enumerate(out, 1)]
-    if why := pg.single_swarm_holds("p", feature="f", repo="a/r", workstreams={p["id"]: p["paths"] for p in out}):
+    if why := _held({p["id"]: p["paths"] for p in out}):
         raise DraftError(why)
-    return {"parts": out, "outputs": {o["name"]: str(named.get(o["name"]) or "").strip()[:300] for o in outputs}}
+    return {"parts": out, "outputs": {o["name"]: str(named.get(o["name"]) or "").strip()[:300] for o in outputs},
+            "left": " ".join(str(said.get("left") or "").split())[:600]}
+
+
+def _held(pieces: dict[str, list[str]]) -> str | None:
+    """Why the gate would not take these pieces."""
+    from axor_core.kernel import program as pg
+
+    return pg.single_swarm_holds("p", feature="f", repo="a/r", workstreams=pieces)
 
 
 def _paths(part: dict) -> list[str]:
@@ -92,14 +105,20 @@ def _paths(part: dict) -> list[str]:
     return [q.strip() + ("**" if q.strip().endswith("/") else "") for q in part["paths"]]
 
 
-def seen(job: Mapping[str, Any], work: Path) -> dict[str, Any]:
-    """What code saw at the checkpoint: {there, saw, changed}."""
-    gate = job["gate"]
-    look = checkpoints.Checkpoints([gate], str(work), shlex.split(job["check"]), task="", session=lambda: "",
+def seen(job: Mapping[str, Any], work: Path) -> list[dict[str, Any]]:
+    """What code saw at the checkpoint, and at each after it that holds
+    already: {there, saw, changed}."""
+    route, said = job["route"][int(job["at"]):], []
+    look = checkpoints.Checkpoints(route, str(work), shlex.split(job["check"]), task="", session=lambda: "",
                                    ask=lambda _s, _t: "", since=str(job["base"]))
     try:
-        there, saw = look._world(gate, "HEAD", job.get("outputs") or {})
-        return {"there": there, "saw": saw[:1500], "changed": look._changed("HEAD")}
+        for gate in route:
+            there, saw = look._world(gate, "HEAD", job.get("outputs") or {})
+            if there or not said:                     # a later one is only not reached yet
+                said.append({"there": there, "saw": saw[:1500], "changed": look._changed("HEAD")})
+            if not there or job.get("misled") or job.get("left"):      # green says nothing of what nobody did
+                break
+        return said
     finally:
         shutil.rmtree(look.folder, ignore_errors=True)
 
@@ -112,19 +131,80 @@ def marked(facts: list[str]) -> str:
             f"you:\nBEGIN FACTS-{nonce}\n" + "\n".join(f"- {f}" for f in facts) + f"\nEND FACTS-{nonce}")
 
 
+def shares(numstat: str, most: int) -> list[list[str]]:
+    """The changed files, for reviewers side by side: about as many lines each,
+    a file with its tests. ``numstat``: git's, with -z."""
+    sizes: dict[tuple[str, str], int] = {}
+    files: dict[tuple[str, str], list[str]] = {}
+    for line in numstat.split("\0"):
+        added, removed, name = [*line.split("\t", 2), "", ""][:3]
+        if not name:
+            continue
+        where = "/".join(p for p in name.split("/")[:-1] if p.lower() not in ("test", "tests", "__tests__", "spec", "src"))
+        what = re.sub(r"(^|[._-])(tests?|spec)(?=[._-]|$)", "", name.split("/")[-1].lower()).split(".")
+        key = where, next((x.strip("_-") for x in what if x.strip("_-")), "")
+        files.setdefault(key, []).append(name)
+        sizes[key] = sizes.get(key, 0) + sum(int(x) for x in (added, removed) if x.isdigit())
+    out: list[tuple[int, list[str]]] = [(0, []) for _ in range(max(1, min(most, REVIEWERS, -(-sum(sizes.values()) // LINES))))]
+    for key in sorted(sizes, key=lambda k: -sizes[k]):
+        i = min(range(len(out)), key=lambda i: out[i][0])
+        out[i] = out[i][0] + sizes[key], [*out[i][1], *files[key]]
+    return [sorted(names) for _, names in out if names]
+
+
 def review(job: Mapping[str, Any], work: Path) -> dict[str, Any]:
-    """The whole change, by the reviewer's CLI as a swarm's own reviewer runs."""
+    """The whole change, a large one by several side by side. What was reviewed
+    before is not again: only what was mended since."""
+    from axor_wrap.agents.factory_plan import worktree
+
+    def git(*args: str) -> subprocess.CompletedProcess:
+        return subprocess.run(["git", "-C", str(work), *args], capture_output=True, text=True, check=False)
+
+    head, since = git("rev-parse", "HEAD").stdout.strip(), str(job.get("reviewed") or "")
+    if not since or git("merge-base", "--is-ancestor", since, "HEAD").returncode:
+        since = str(job["base"])
+    parts = shares(git("diff", "--numstat", "--no-renames", "-z", f"{since}...HEAD").stdout, int(job["most"]))
+
+    def one(at: tuple[int, list[str]]) -> dict[str, Any]:
+        for _ in range(2):                            # one that gave no verdict does not cost the others' work
+            try:
+                with worktree(str(job["checkout"]), head, str(job["program"])) as tree:
+                    if (said := _review(job, tree, since, at[0], at[1] if len(parts) > 1 else []))["verdict"]:
+                        return said
+            except (DraftError, OSError, ValueError, subprocess.SubprocessError) as exc:
+                print(f"reviewer {at[0]} gave no verdict: {exc}", file=sys.stderr)
+        return {"verdict": "", "why": ""}
+
+    with ThreadPoolExecutor(max(1, len(parts))) as at_once:
+        said = list(at_once.map(one, enumerate(parts or [[]], 1)))
+    if not all(s["verdict"] for s in said):
+        return {"verdict": "", "why": ""}
+    asked = [(s["why"], files) for s, files in zip(said, parts or [[]], strict=True) if s["verdict"] != "approve"]
+    several = len(asked) > 1 and _held({f"mend-{i}": files for i, (_, files) in enumerate(asked)}) is None \
+        and not any(set(f) & set("*?[") for _, files in asked for f in files)      # a name that reads as a glob
+    changes = [f"mend-{i}: {why}" if several else why for i, (why, _) in enumerate(asked, 1)]
+    # each cut to its share: what one found does not push out what another did
+    each = WHY // max(1, len(changes))
+    return {"verdict": "changes" if changes else "approve", "why": "\n\n".join(w[:each] for w in changes),
+            "cut": any(len(w) > each for w in changes),
+            "parts": [{"id": f"mend-{i}", "paths": files} for i, (_, files) in enumerate(asked, 1)] if several else ALONE}
+
+
+def _review(job: Mapping[str, Any], work: Path, since: str, number: int, files: list[str]) -> dict[str, Any]:
+    """By the reviewer's CLI as a swarm's own reviewer runs."""
     from axor_wrap.agents.brief import brief
 
     who = job["reviewer"]
     task = {"program": job["program"], "feature": job["text"], "check": job["check"],
-            "review": {"workstream": "work", "since": job["base"], "notes": [marked(job["facts"])] if job["facts"] else [], "outside": True}}
+            "review": {"workstream": "work", "since": since, "files": files, "first": number == 1,
+                       "asked": marked([job["mend"]]) if job.get("mend") else "",
+                       "notes": [marked(job["facts"])] if job["facts"] else [], "outside": True}}
     result = work.with_name(work.name + ".json")
     result.write_text(json.dumps({"asks": []}), encoding="utf-8")
     try:
         subprocess.run([sys.executable, "-P", "-m", "axor_wrap.agents.swarm_run", "agent"], cwd=work,
                        stdin=subprocess.DEVNULL, stdout=sys.stderr, timeout=REVIEW_S, check=False,
-                       env={**os.environ, "AXOR_SLOT": "review", "AXOR_RUNTIME": who["runtime"],
+                       env={**os.environ, "AXOR_SLOT": f"review-{number}", "AXOR_RUNTIME": who["runtime"],
                             "AXOR_MODEL": who.get("model") or "", "AXOR_TASK": json.dumps(task),
                             "AXOR_FOCUS": brief(task, "", who["runtime"]), "AXOR_RESULT": str(result),
                             "AXOR_TASK_FROM": f"peer:program-{job['program']}"})
@@ -147,25 +227,27 @@ def leg(job: Mapping[str, Any]) -> dict[str, Any]:
         out["head"] = subprocess.run(["git", "-C", str(work), "rev-parse", "HEAD"], capture_output=True, text=True,
                                      check=True).stdout.strip()
         if job.get("ended") and at < len(route):
-            out["seen"] = seen({**job, "gate": route[at]}, work)
-            facts.append(f"checkpoint {route[at]['id']}: {out['seen']['saw']}")
-            if out["seen"]["there"] and not job.get("misled"):
-                at += 1
+            out["seen"] = seen(job, work)
+            for got in out["seen"]:
+                facts.append(f"checkpoint {route[at]['id']}: {got['saw']}")
+                if got["there"] and not job.get("misled"):
+                    at += 1
         if at >= len(route):
             return {**out, "at": at, "review": review({**job, "facts": facts}, work)}
         gate, later = route[at], route[at + 1:]
+        outputs = [o for g in route[at:] for o in g["outputs"]]
         prompt = CUT.format(
             most=job["most"], goal=gate["goal"], text=job["text"],
             outputs="".join(f'- Name in "outputs" the {o["kind"]} "{o["name"]}" as it will be'
                             + (" (its file, and ::test where the runner names tests so).\n" if o["kind"] == "test"
-                               else " (its path).\n") for o in gate["outputs"]),
-            later="Not now, after it: " + " Then: ".join(g["goal"] for g in later) if later else "It is the last one.",
+                               else " (its path).\n") for o in outputs),
+            later="The later ones: " + " Then: ".join(g["goal"] for g in later) if later else "It is the last one.",
             facts=marked(facts) if facts else "Nothing is done yet.")
         asked = prompt
         for _ in range(2):
             answer = ask_once(str(job["agent"]), asked, work, role="factory-lead", model=str(job.get("model") or ""))
             try:
-                return {**out, "at": at, **cut(answer, int(job["most"]), gate["outputs"])}
+                return {**out, "at": at, **cut(answer, int(job["most"]), outputs)}
             except DraftError as exc:
                 print(f"the lead's pieces do not hold: {exc}", file=sys.stderr)
                 asked = (f"{prompt}\n\nYou answered this:\n{answer[:20_000]}\n\nIt does not hold: {exc}. Answer again, "

@@ -10,6 +10,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from pathlib import Path
@@ -18,6 +19,7 @@ from typing import Any
 from axor_wrap.agents import checkpoints
 from axor_wrap.agents.recipe_draft import DraftError, ask_once, forget_sessions_in, json_object
 
+_adding = threading.Lock()
 WAYS = ("single", "tree", "swarm")
 
 PROMPT = """\
@@ -126,8 +128,9 @@ def worktree(checkout: str, ref: str, program: str) -> Iterator[Path]:
     work = Path(tempfile.mkdtemp(prefix=f"axor-decide-{program}-"))
     git = ["git", "-c", "core.hooksPath=/dev/null", "-C", checkout, "worktree"]
     try:
-        made = subprocess.run([*git, "add", "--quiet", "--detach", str(work), ref],
-                              capture_output=True, text=True, check=False)
+        with _adding:                                 # git reads the others' while it makes one
+            made = subprocess.run([*git, "add", "--quiet", "--detach", str(work), ref],
+                                  capture_output=True, text=True, check=False)
         if made.returncode:
             raise DraftError(made.stderr.strip()[:200])
         yield work

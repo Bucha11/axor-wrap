@@ -263,7 +263,12 @@ class ProgramService:
                                                "reviewed_by": list(reviewed_by)}
         self.save()
         # the gate's checks run outside the lock: a join does not wait on them
-        for ws, item in sorted(self.trains.items()):
+        from axor_wrap.agents import limits
+
+        todo = sorted(self.trains.items())
+        for i, (ws, item) in enumerate(todo):
+            if i % limits.CHECKS == 0 and self.gate is not None and len(todo) - i > 1:
+                self._ahead(todo[i:i + limits.CHECKS])
             leg = self.pgw.legs[ws]
             why = self._train(leg, item["result"], tuple(item["reviewed_by"]))
             with self._lock:
@@ -275,6 +280,16 @@ class ProgramService:
         for leg, why in back:
             self._back(leg, why)
         self.save()
+
+    def _ahead(self, items: list) -> None:
+        from axor_wrap.agents.program_gate import Candidate
+
+        try:
+            self.gate.ahead([Candidate(leg.member, ws, str(item["result"].get("digest", ""))[4:],
+                                       fetch=self.remotes.get(leg.member, ""))
+                             for ws, item in items if isinstance(item["result"], dict) and (leg := self.pgw.legs[ws])])
+        except Exception:  # noqa: BLE001 - only time is lost: each is checked in its turn
+            log.exception("no check could be run ahead")
 
     def _cancel(self, member: str, task: Any) -> None:  # noqa: ANN401
         """The member stops on a task that was taken from it; best effort."""
