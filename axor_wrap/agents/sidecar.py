@@ -2111,6 +2111,9 @@ class Sidecar:
             # moved into is mapped to its repository (S1)
             session.recorder.cwd = event.cwd
             self._checkout_seen(event.cwd)
+        if event.access == "none":           # a copy that is only asked: nothing lifts this
+            return self._deny(session, event, "this copy of the agent only answers — make no calls, "
+                              "answer from what you know", "capability")
         state, by = self.posture(session)
         if state == "stopped" and session.parent is not None and by == "own":
             # this subagent alone: it ends, the session that started it goes on

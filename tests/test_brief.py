@@ -44,9 +44,11 @@ def test_answers_are_read_structurally():
     assert probe_answer('{"workstream": "api", "passes": "yes"}') == {} == probe_answer("yes")
     assert session_of("codex", '{"type":"thread.started","thread_id":"t-1"}\n{}') == "t-1"
     assert session_of("claude-code", '{"session_id": "--evil"}') == ""
-    argv = ask_again_argv("claude-code", "s-1", "", "?")
-    assert argv[argv.index("--tools") + 1] == "" and "--fork-session" in argv
-    assert "read-only" in ask_again_argv("codex", "t-1", "", "?")
+    run = ["claude", "-p", "do it", "--settings", "{}", "--strict-mcp-config"]      # as it ran, or the cache is lost
+    assert ask_again_argv("claude-code", run, "do it", "s-1", "", "?") == [
+        "claude", "-p", "?", "--settings", "{}", "--strict-mcp-config", "--resume", "s-1", "--fork-session"]
+    assert "--resume" not in ask_again_argv("claude-code", run, "do it", "", "", "?")
+    assert "read-only" in ask_again_argv("codex", [], "", "t-1", "", "?")
 
 
 FAKE = """#!{python}

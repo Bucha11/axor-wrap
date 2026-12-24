@@ -105,6 +105,7 @@ def test_f2_a_host_runs_a_peer_task_marked_from_outside(world, tmp_path):
     ("program-p", {}, "own:"), ("", {}, "peer:"), ("program-q", {}, "peer:"),
     ("program-p", {"previous": {"outside": False}}, "own:"),
     ("program-p", {"previous": {"outside": True}}, "peer:"),
+    ("program-p", {"context": ["lead: a.py is so"]}, "peer:"),
     ("program-p", {"review": {"outside": True}}, "peer:")])
 def test_the_host_marks_only_its_owner_s_program_as_its_own(world, tmp_path, own, more, mark):
     _owner, signer, host, plane, started, _clock = world

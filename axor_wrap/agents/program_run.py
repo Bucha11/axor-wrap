@@ -180,6 +180,12 @@ class ProgramService:
         from axor_core.federation.program_gateway import PROGRAM_LANE
         from axor_core.taint.causal_root import CausalRoot
 
+        from axor_wrap.agents import program_context
+
+        task = json.loads(text)
+        if "review" not in task:             # the root hands down what bears on this piece
+            known = program_context.handed(self.pgw.program.id, task["workstream"], task["paths"])
+            text = json.dumps({**task, **({"context": known} if known else {})}, sort_keys=True)
         return self._client(swarm).submit(PROGRAM_LANE, lane, text, CausalRoot.constant())
 
     def step(self) -> None:
@@ -263,7 +269,7 @@ class ProgramService:
                                                "reviewed_by": list(reviewed_by)}
         self.save()
         # the gate's checks run outside the lock: a join does not wait on them
-        from axor_wrap.agents import limits
+        from axor_wrap.agents import limits, program_context
 
         todo = sorted(self.trains.items())
         for i, (ws, item) in enumerate(todo):
@@ -276,6 +282,8 @@ class ProgramService:
                 if why:
                     self.refused[ws] = why   # kept: a crash before it goes back retries
                     back.append((leg, why))
+                elif isinstance(item["result"], dict):
+                    program_context.words(self.pgw.program.id, ws, str(item["result"].get("why") or ""))
             self.save()                      # a merge is never forgotten by a crash
         for leg, why in back:
             self._back(leg, why)

@@ -126,6 +126,11 @@ def brief(task: dict, focus: str = "", runtime: str = "") -> str:
     route = checkpoints.of(str(task["program"]), str(task.get("workstream") or ""))
     if route and runtime != "codex":                 # nobody checks them there (swarm_run)
         parts.append(checkpoints.words(route))
+    if isinstance(task.get("context"), list) and task["context"]:
+        from axor_wrap.agents.factory_leg import marked
+
+        parts.append("From the agents before you, what bears on your part. "
+                     + marked([str(c) for c in task["context"]]))
     previous = task.get("previous")
     if isinstance(previous, dict):
         start = "This worktree starts without it."

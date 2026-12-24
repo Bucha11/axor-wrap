@@ -1208,7 +1208,7 @@ async def run_tree(spec: TreeSpec, workspace: str, *, report: Any = None,
                    plane_url: str | None = None, env: dict | None = None,
                    tree_run: str | None = None, ask: Any = None,
                    on_note: Any = None, git: Any = None,
-                   account_env: Any = None) -> TreeRun:
+                   account_env: Any = None, services: bool = True) -> TreeRun:
     """Run ``spec`` in ``workspace``. ``report(node_id) -> dict`` is how the
     executors learn what each node did (default: ask the workspace sidecar).
     With ``plane_url`` the tree run is a Control-Plane node of its own, named
@@ -1219,7 +1219,8 @@ async def run_tree(spec: TreeSpec, workspace: str, *, report: Any = None,
     own account, or its fallback account, starts (default: this machine's accounts,
     axor_wrap.remote.accounts). With ``git`` (a worktrees.TreeGit) the tree works in
     its worktree, a side-by-side node's runs each in one of their own, and the
-    node that keeps one of them has its choice merged."""
+    node that keeps one of them has its choice merged. ``services=False``: its
+    agents get none of the person's own MCP servers and connectors."""
     from axor_core import ChildRole, GovernedSession, presets
     from axor_core.capability.executor import CapabilityExecutor
     from axor_core.contracts.policy import ToolPolicy
@@ -1283,7 +1284,7 @@ async def run_tree(spec: TreeSpec, workspace: str, *, report: Any = None,
         ChildRole(
             node.name,
             executor=CliAgent(node.agent, node.model, workspace=work_dir, tree_run=tree_run,
-                              run_base=git.base if git is not None else "",
+                              run_base=git.base if git is not None else "", services=services,
                               role=node.name, read_only=node.access == "read",
                               command=node.command, timeout=node.timeout, report=report,
                               env=env, fallback=node.fallback,

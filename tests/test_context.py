@@ -189,6 +189,32 @@ def test_a_tree_node_asks_through_axor_context_never_claude_codes_own_dialog() -
                                                            read_only=False)
 
 
+def test_a_copy_that_is_only_asked_can_call_nothing_and_each_try_is_recorded() -> None:
+    for enforce in (True, False):                    # observing lifts it no more than enforcing
+        car = Sidecar("/repo", enforce=enforce, link_factory=lambda n: None)
+        for tool, args in (("Read", {"file_path": "/repo/a"}), ("Bash", {"command": "ls"}), ("Task", {"prompt": "x"}),
+                           ("mcp__axor_context__search", {"query": "x"}), ("mcp__axor_pair__send", {"text": "x"})):
+            out = car.handle(parse_event("claude-code", {"session_id": "c", "hook_event_name": "PreToolUse",
+                                                         "tool_name": tool, "tool_input": args, "tool_use_id": tool},
+                                         env={"AXOR_ACCESS": "none", "AXOR_NODE_ID": "ask.1"}))
+            assert out["allow"] is False and "only answers" in out["reason"], tool
+        assert len(car.node_report("ask.1")["refused"]) == 5
+
+
+def test_a_swarms_agent_gets_none_of_the_persons_own_services(tmp_path, monkeypatch) -> None:
+    from axor_wrap.agents import runners
+
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path))
+    (tmp_path / "config.toml").write_text('[mcp_servers.mail]\ncommand = "x"\n[mcp_servers."a b"]\ncommand = "y"\n')
+    for agent in ("claude-code", "codex"):
+        own = runners.default_argv(agent, "", "p", read_only=False, context_store="/s.json")
+        without = runners.default_argv(agent, "", "p", read_only=False, context_store="/s.json", services=False)
+        added = [a for a in without if a not in own]
+        assert added == (["--strict-mcp-config"] if agent == "claude-code" else [
+            "--disable", "apps", "mcp_servers.mail.enabled=false", 'mcp_servers."a b".enabled=false'])
+        assert any("axor_context" in a for a in without)
+
+
 def test_every_request_is_answered_under_its_own_id_also_before_anything_is_kept(tmp_path):
     """Claude Code waits for ever for an answer that carries no id: a run's first
     agent, asking what earlier ones found, hung there."""
