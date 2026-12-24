@@ -266,9 +266,28 @@ def _write_targets(command: str) -> list[str]:
 
 # an interpreter's own one-liner the download is piped into: it is the code's
 # input (`| python3 -c "import json,sys; …"`), unless the code runs it
-_ONE_LINER = re.compile(r"(?:python3?|node|perl|ruby)\s+-(?:c|e|p|ne|pe)\b", re.I)
-_RUNS_INPUT = re.compile(r"\b(?:exec|eval|compile|system|popen|spawn|execSync|Function|"
+# (python's options that only say how it starts may come first: `python3 -I -c`)
+_ONE_LINER = re.compile(r"(?:python3?\s+(?:-[IsSEuB]+\s+)*-[IsSEuB]*c|(?:node|perl|ruby)\s+-(?:e|p|ne|pe))\b")
+_RUNS_INPUT = re.compile(r"\b(?:exec|eval|(?<!\bre\.)compile|system|popen|spawn|execSync|Function|"
                          r"child_process|subprocess|runpy|__import__)\b")
+
+
+# what the line does after it with what it printed: `eval "$v"`, `| sh`
+_RUNS_AFTER = re.compile(rf"(?:^|[;&|({{]|\b(?:then|do|else)\s)\s*(?:eval|exec)(?![\w.-])"
+                         rf"|^[^;&\n]*\|\s*(?:{_RUN})")
+
+
+def _one_liner_reads(piped: str) -> bool:
+    """``piped`` starts with an interpreter's one-liner that only reads its
+    input: neither its code nor what follows on the line runs it."""
+    m = _ONE_LINER.match(piped)
+    if m is None:
+        return False
+    code = re.match(r"\s*('[^']*'|\"(?:[^\"\\]|\\.)*\")", piped[m.end():], re.S)
+    if code is None:                         # not quoted whole: all of the line is
+        return not _RUNS_INPUT.search(piped.split("\n", 1)[0])
+    after = piped[m.end() + code.end():].split("\n", 1)[0]
+    return not (_RUNS_INPUT.search(code.group(1)) or _RUNS_AFTER.search(after))
 
 
 def _download_and_run(tool: str, args: dict, root: str) -> bool:
@@ -276,11 +295,11 @@ def _download_and_run(tool: str, args: dict, root: str) -> bool:
         return False
     cmd = _without_source_text(args.get("command", ""))
     for m in DOWNLOAD_AND_RUN.finditer(cmd):
-        rest = cmd[m.start():].split("\n", 1)[0]
+        rest = cmd[m.start():]
         if "|" not in m.group(0):
             return True                     # sh <(curl …), eval "$(curl …)"
         piped = rest[rest.index("|") + 1:].lstrip()
-        if not (_ONE_LINER.match(piped) and not _RUNS_INPUT.search(piped)):
+        if not _one_liner_reads(piped):
             return True
     return False
 
@@ -451,7 +470,7 @@ def _code_run(cmd: str, commands: list[list[str]]) -> str:
         body = "\n".join(lines[i:end])
         before = re.split(r"&&|\|\||;|\|", line[:m.start()])[-1]
         after = re.split(r"&&|;", line[m.end():])[0]
-        head = (before.split() or [""])[0].rsplit("/", 1)[-1]
+        head = (_unassigned(before.split()) or [""])[0].rsplit("/", 1)[-1]
         targets = {t.strip("'\"").rsplit("/", 1)[-1] for t in
                    _write_targets(before + " " + after.partition("|")[0])}
         if _PYTHON_HEAD.match(head) or any(t.endswith(".py") for t in targets & ran):
@@ -507,6 +526,15 @@ def _unwrap(words: list[str]) -> list[str]:
         while words and (words[0].startswith("-") or re.fullmatch(r"\d+(?:\.\d+)?[smhd]?", words[0])):
             words = words[1:]
     return words
+
+
+def _unassigned(words: list[str]) -> list[str]:
+    """A command's words without the variables set for it (``N=1 python3 …``):
+    ``N=/opt/node grep …`` runs grep, not node."""
+    i = 0
+    while i < len(words) and re.fullmatch(r"[A-Za-z_]\w*=[^(`]*", words[i]):
+        i += 1
+    return words[i:]
 
 
 def _env_dumps(args: list[str], depth: int) -> bool:
@@ -651,7 +679,7 @@ def _code_reads_dotenv(cmd: str, commands: list[list[str]]) -> bool:
         m = _HEREDOC.search(line)
         if m is None:
             continue
-        before = _unwrap(re.split(r"&&|\|\||;|\|", line[:m.start()])[-1].split())
+        before = _unwrap(_unassigned(re.split(r"&&|\|\||;|\|", line[:m.start()])[-1].split()))
         end = next((k for k in range(n + 1, len(lines)) if lines[k].strip() == m.group(3)), len(lines))
         if before and _INTERPRETER.match(before[0].rsplit("/", 1)[-1]):
             codes.append("\n".join(lines[n + 1:end]))
@@ -733,6 +761,32 @@ def _unquoted(cmd: str) -> str:
 _TRIPLE_QUOTED = re.compile("(?s)'''.*?'''|\"\"\".*?\"\"\"")
 
 
+# a command that says whether a file is there, or lists its folder: `ls ~/.aws`,
+# `[ -f ~/.npmrc ]`, `test -e …`; an ls that goes on into a pipe or a file is not
+_LOOKS = re.compile(
+    r"(?P<at>^|[;&|{\n]|\b(?:then|do|else|if|while|!)\s)\s*"
+    r"(?:(?P<ls>ls(?:\s+[^\s;&|<>()`'\"]+)*(?:\s*(?:2>&1|[12]?>\s*/dev/null))*)"
+    r"|\[\[?\s+(?:!\s+)?-[a-zA-Z]\s+[^\s;&|<>()`\]]+\s+\]\]?"
+    r"|test\s+(?:!\s+)?-[a-zA-Z]\s+[^\s;&|<>()`]+)"
+    r"(?=\s*(?:$|;|\n|&&|\|\||\}))")
+# what hands a name just said on to another command
+_NAMES_USED = re.compile(r"\$_|\$\{_|!\$|(?:\}|\)|\b(?:done|fi|esac))\s*(?:\|(?!\|)|\d?>)|\bexec\b|\bcoproc\b")
+
+
+def _without_looks(code: str) -> str:
+    """The line without the commands that only look whether a secret file is
+    there: they read nothing of it. Kept when their words may go on to a
+    command that reads it (``cat $(ls …)``, ``$_``, a block piped on)."""
+    if _NAMES_USED.search(code):
+        return code
+    def strip(m: re.Match) -> str:
+        before = code[:m.start()]
+        if any(before.count(q) % 2 for q in "'\"`") or before.count("(") > before.count(")"):
+            return m.group(0)
+        return f"{m['at']} :"
+    return _LOOKS.sub(strip, code)
+
+
 def _secret_command(cmd: str, depth: int = 0) -> bool:
     """A shell line that reads a secret: names a secret file, prints the
     environment or a secret variable — however the command is spelled."""
@@ -744,10 +798,10 @@ def _secret_command(cmd: str, depth: int = 0) -> bool:
     # script swaps) is not code it runs
     code = _TRIPLE_QUOTED.sub("''", _without_text(cmd, _WRITES_TEXT))
     shell = _without_text(cmd)
-    used = _KEY_USED.sub(r"\1KEY", code)
+    used = _without_looks(_KEY_USED.sub(r"\1KEY", code))
     if _secret_path(used) or SECRET_ENV.search(code) or WHOLE_ENV.search(_unquoted(shell)):
         return True
-    commands = _chunks(cmd) + _commands(shell)
+    commands = [w for w in map(_unassigned, _chunks(cmd) + _commands(shell)) if w]
     if any(_INTERPRETER.match(_unwrap(words)[0].rsplit("/", 1)[-1] if _unwrap(words) else "")
            for words in commands) and _ENV_CODE.search(cmd) and _ENV_CODE.search(_code_run(cmd, commands)):
         return True
@@ -773,10 +827,16 @@ def _searched_text(cmd: str) -> str:
     return re.sub(r"(?<![\w.-])(sed|grep|rg)\b((?:'[^']*'|[^\n|;&'])*)", strip, cmd)
 
 
+# `docker compose exec -T` (no terminal), as a command of its own on the line:
+# read as curl's -T, a file it sends, when a curl came before it
+_COMPOSE_T = re.compile(r"((?:^|(?<!\\)[;&|(])\s*(?:docker\s+compose|docker-compose|podman\s+compose)\s"
+                        r"[^\n;&|'\"\\]*?\b(?:exec|run)\s+(?:-(?!T\b)\S+\s+)*)-T(?=\s)", re.M)
+
+
 def _sends_out(tool: str, args: dict, root: str) -> bool:
     if tool != "bash":
         return False
-    cmd = _searched_text(_without_text(args.get("command", "")))
+    cmd = _COMPOSE_T.sub(r"\1", _searched_text(_without_text(args.get("command", ""))))
     if NET_PIPE.search(cmd) or REMOTE_COPY.search(cmd):
         return True
     return bool(UPLOAD.search(cmd)) and not _uploads_stay_here(args["command"], cmd)

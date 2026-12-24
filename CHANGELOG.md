@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.5.98 — 2026-12-25
+
+### Fixed
+
+- **Reading a download's JSON is no "download and run".** `curl … | python3 -I -c '…'` was refused for the `-I`, and a word such as `axor-eval` later on the line counted as code. Only the one-liner's own code is read now, all of its lines, and what it prints piped into a shell or handed to `eval` is refused.
+- **`docker compose exec -T` after a curl is no upload.**
+- **Looking whether a secret file is there reads no secret**: `ls ~/.aws`, `[ -f ~/.npmrc ]`, `test -e …`, unless its words go on to another command.
+- A variable set for a command no longer hides it from the secrets rule (`X=1 env`), nor passes for it (`N=/opt/node grep "process.env"`).
+
 ## 0.5.97 — 2026-12-24
 
 ### Fixed
