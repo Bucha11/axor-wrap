@@ -518,3 +518,55 @@ def test_a_new_session_stopped_at_its_sign_in_is_told_once(tmp_path: Path) -> No
     now[0] += 60
     host.tick()
     assert len(plane.pushed) == 1
+
+
+def _model_from_phone(host: Host, plane: Plane, phone: Phone) -> None:
+    plane.commands = [phone.send({"type": "text", "session": "claude-code:s1", "id": "c-0",
+                                  "text": "/model sonnet"})]
+    host.poll_inbox()
+
+
+def test_the_dialog_a_slash_command_opens_goes_to_the_phone() -> None:
+    # "/model" in a cached conversation asks "Switch model?" with its session
+    # "done" and no hook to say so: the phone waited until its send ran out
+    _record("PreToolUse", tool_name="Bash", tool_use_id="t1", tool_input={"command": "npm test"})
+    _record("Stop")
+    pane = Pane(screen("claude-idle.txt"))
+    host, phone, plane = _laptop(pane)
+    host.tick()
+    _model_from_phone(host, plane, phone)
+    plane.posted.clear()
+    host.tick()                                     # its dialog is not drawn yet
+    assert not [f for f in phone.read(plane.posted) if f["type"] == "prompt"]
+    pane.screen = screen("claude-switch-model.txt")
+    host.tick()
+    (prompt,) = [f for f in phone.read(plane.posted) if f["type"] == "prompt"]
+    assert prompt["title"] == "Switch model?" and "tool" not in prompt
+    assert "full history gets" in prompt["detail"]
+    assert labels(prompt) == [("1", "Yes, switch to Sonnet 5.6"), ("2", "No, go back")]
+    # a plane that restarted, long after: still asked
+    clock = host._clock
+    host._clock = lambda: clock() + 100
+    host.tick()
+    host._clock = lambda: clock() + 200
+    host._stale = True
+    plane.posted.clear()
+    host.tick()
+    assert [f["id"] for f in phone.read(plane.posted) if f["type"] == "prompt"] == [prompt["id"]]
+    pane.typed.clear()
+    assert _answer(host, plane, phone, prompt_id=prompt["id"], choice="1")["ok"]
+    assert pane.typed == ["key:1"]
+    pane.screen = screen("claude-idle.txt")
+    plane.posted.clear()
+    host.tick()
+    assert [f for f in phone.read(plane.posted) if f["type"] == "prompt_gone"]
+
+
+def test_a_menu_quoted_in_the_chat_after_a_slash_command_is_no_dialog() -> None:
+    _record("Stop")
+    pane = Pane("● It asks:\n  ❯ 1. Yes\n    2. No\n\n" + screen("claude-idle.txt"))
+    host, phone, plane = _laptop(pane)
+    host.tick()
+    _model_from_phone(host, plane, phone)
+    host.tick()
+    assert not [f for f in phone.read(plane.posted) if f["type"] == "prompt"]
