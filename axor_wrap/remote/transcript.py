@@ -24,6 +24,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+from collections.abc import Iterator
 from pathlib import Path
 import re
 import threading
@@ -389,53 +390,71 @@ def untagged(text: str) -> str:
     return re.sub(r"</?[A-Za-z][\w:-]*(?:\s[^<>]*)?/?>", " ", text)
 
 
-def model(path: str) -> str:
-    """The model a Claude Code session last talked to, as its transcript
-    says it (an assistant line's ``message.model``; Qwen Code's ``model``,
-    beside its message): with another provider behind the agent, the
-    provider's own id. "" when none is there."""
+_SET = re.compile(r"\s*<local-command-stdout>Set (?P<what>model to|effort level to) "
+                  r"(?P<to>`[^`]+`|\S+)")
+_NAMED = re.compile(r"([A-Z][a-z]+) (\d+)\.(\d+)")
+EFFORTS = ("low", "medium", "high", "xhigh", "max")
+
+
+def _tail_lines(path: str) -> Iterator[dict[str, Any]]:
+    """The transcript's last lines, newest first: its answers and what its
+    commands printed."""
     try:
         with open(path, "rb") as f:
             size = os.fstat(f.fileno()).st_size
             f.seek(max(0, size - TOPIC_READ))
             tail = f.read(TOPIC_READ)
     except OSError:
-        return ""
+        return
     for raw in reversed(tail.split(b"\n")):
-        if b'"model"' not in raw:
+        if b'"assistant"' not in raw and b"<local-command-stdout>Set " not in raw:
             continue
         try:
             line = json.loads(raw)
         except ValueError:
             continue
-        message = line.get("message") if isinstance(line, dict) else None
+        if isinstance(line, dict):
+            yield line
+
+
+def _was_set(line: dict[str, Any], what: str) -> str:
+    """What a ``/model`` or ``/effort`` of the person set, as Claude Code said
+    it back; "" for any other line, one that quotes such words among them."""
+    message = line.get("message")
+    said = message.get("content") if line.get("type") == "user" and isinstance(message, dict) \
+        else line.get("content") if line.get("subtype") == "local_command" else None
+    m = _SET.match(said) if isinstance(said, str) else None
+    return m["to"].strip("`") if m and m["what"].startswith(what) else ""
+
+
+def model(path: str) -> str:
+    """The model a session talks to, as its transcript says it: the newest of
+    its last answer's (an assistant line's ``message.model``; Qwen Code's
+    ``model``, beside its message) and a ``/model`` since, which no answer
+    has named yet. With another provider behind the agent, the provider's own
+    id. "" when none is there."""
+    for line in _tail_lines(path):
+        chosen = _was_set(line, "model")
+        if chosen:
+            named = _NAMED.fullmatch(chosen)        # "Opus 5.6": its id, as an answer has it
+            return f"claude-{named[1].lower()}-{named[2]}-{named[3]}" if named else chosen[:128]
+        message = line.get("message")
         got = message.get("model") if isinstance(message, dict) else None
-        got = got or (line.get("model") if isinstance(line, dict) else None)
+        got = got or line.get("model")
         if line.get("type") == "assistant" and isinstance(got, str) and got \
                 and got != "<synthetic>":
             return got[:128]
     return ""
 
 
-_EFFORT_SET = re.compile(rb"Set effort level to (low|medium|high|xhigh|max)\b")
-EFFORTS = ("low", "medium", "high", "xhigh", "max")
-
-
 def effort(path: str, model_id: str = "", settings: str = "") -> str:
-    """A Claude Code session's effort: the last ``/effort`` it took (its
-    transcript keeps what Claude Code said back, "Set effort level to high"),
-    else Claude Code's own setting for that model, else its default one.
-    "" when none says it."""
-    try:
-        with open(path, "rb") as f:
-            size = os.fstat(f.fileno()).st_size
-            f.seek(max(0, size - TOPIC_READ))
-            tail = f.read(TOPIC_READ)
-    except OSError:
-        tail = b""
-    said = _EFFORT_SET.findall(tail)
-    if said:
-        return said[-1].decode()
+    """A Claude Code session's effort: the newest of its last answer's
+    (``effort`` on the line) and an ``/effort`` since, else Claude Code's own
+    setting for that model, else its default one. "" when none says it."""
+    for line in _tail_lines(path):
+        got = _was_set(line, "effort") or (line.get("effort") if line.get("type") == "assistant" else "")
+        if got in EFFORTS:
+            return str(got)
     try:
         held = json.loads(Path(settings).read_text(encoding="utf-8")) if settings else {}
     except (OSError, ValueError):
