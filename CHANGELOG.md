@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.5.99 — 2026-12-25
+
+### Fixed
+
+- **The phone is told which folders you start agents in**, the last used first, remembered after their sessions are gone, a folder that is no repository too. It had to guess from the sessions, which name where an agent went with `cd`: the folder a session was started from was missing, and a swarm's scratch folders in the temporary one were offered. Those, worktrees and the home folder are left out.
+
 ## 0.5.98 — 2026-12-25
 
 ### Fixed

@@ -35,7 +35,7 @@ from axor_wrap.machine import machine_id  # noqa: F401 - this machine's one id, 
 from axor_wrap.remote import accounts as accounts_mod
 from axor_wrap.remote import devices as devices_mod
 from axor_wrap.remote import changes as changes_mod
-from axor_wrap.remote import e2e, past, profiles, prompts, providers, registry, spawn, team, terminal
+from axor_wrap.remote import e2e, folders, past, profiles, prompts, providers, registry, spawn, team, terminal
 from axor_wrap.remote import transcript as transcript_mod
 from axor_wrap.remote import uploads as uploads_mod
 from axor_wrap.remote.transcript import Reader
@@ -148,7 +148,8 @@ class Host:
         self.readers: dict[str, Reader] = {}
         self.watching: set[str] = set()
         self.screens: dict[str, str] = {}
-        self._last_snapshot: tuple[list[dict[str, Any]], list[str]] | None = None
+        self._last_snapshot: tuple[list[dict[str, Any]], list[str], list[str]] | None = None
+        self.start_folders: list[str] = []        # where New session may start (folders.known)
         self.inbox_after = 0
         self._alive: dict[terminal.Pane, tuple[float, bool]] = {}
         self._topics: dict[str, tuple[float, str]] = {}     # session id -> (when, topic)
@@ -363,7 +364,9 @@ class Host:
                 "_calls": rec.get("calls") or [],
                 "_asked": rec.get("asked_tool", ""),
             })
+        offered = folders.known((self._home(rec), float(rec.get("updated") or 0)) for rec in recs)
         with self._lock:
+            self.start_folders = offered
             self.panes, self.spawn_env, self.recent = panes, envs, recent
             self.sessions = {s["id"]: s for s in out}
         return out
@@ -515,9 +518,10 @@ class Host:
         asked, seen = self._look_for_prompts(sessions)
         wire = [{k: v for k, v in s.items() if not k.startswith("_")} for s in sessions]
         terminals = self.terminals()
-        if (wire, terminals) != self._last_snapshot:
-            frames.append({"type": "sessions", "sessions": wire, "terminals": terminals})
-            self._last_snapshot = (wire, terminals)
+        if (wire, terminals, self.start_folders) != self._last_snapshot:
+            frames.append({"type": "sessions", "sessions": wire, "terminals": terminals,
+                           "folders": self.start_folders})
+            self._last_snapshot = (wire, terminals, self.start_folders)
         live = set()
         for s in sessions:
             live.add(s["id"])
@@ -1365,7 +1369,7 @@ class Host:
             self._last_devices = None
             frames = [{"type": "sessions", "terminals": self.terminals(),
                        "sessions": [{k: v for k, v in s.items() if not k.startswith("_")}
-                                    for s in self.snapshot()]},
+                                    for s in self.snapshot()], "folders": self.start_folders},
                       *[{"type": "prompt", "session": sid, **p} for sid, p in list(self.prompts.items())],
                       {"type": "result", "ref": seq, **echo, "ok": True, "error": None}]
         elif kind == "history":

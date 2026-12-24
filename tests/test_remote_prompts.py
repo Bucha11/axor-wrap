@@ -290,6 +290,7 @@ def test_a_permission_goes_to_the_phone_as_a_prompt_and_away_when_answered() -> 
     assert labels(prompt)[0] == ("1", "Yes")
     (sessions,) = [f for f in frames if f["type"] == "sessions"]
     assert sessions["sessions"][0]["prompt"] == prompt["id"]
+    assert isinstance(sessions["folders"], list)         # where New session may start
     # the plane reads none of it
     assert "npm test" not in json.dumps(plane.posted)
 
