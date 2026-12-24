@@ -14,7 +14,7 @@ from axor_core.kernel import program as pg
 from axor_wrap.agents import swarm_run, try_out
 from axor_wrap.agents.brief import brief, probe, probe_answer, same_answer, task_of, verdict_of
 from axor_wrap.agents.program_gate import Candidate, ProgramGateRunner, command_check
-from axor_wrap.agents.runners import ask_again_argv, session_of
+from axor_wrap.agents.runners import GO_ON, _go_on, ask_again_argv, copy_of, session_of
 from tests.test_program_gate import _commit, _git
 
 TASK = {"program": "auth", "member": "ada", "workstream": "api", "feature": "Add SSO login",
@@ -48,6 +48,11 @@ def test_answers_are_read_structurally():
     assert ask_again_argv("claude-code", run, "do it", "s-1", "", "?") == [
         "claude", "-p", "?", "--settings", "{}", "--strict-mcp-config", "--resume", "s-1", "--fork-session"]
     assert "--resume" not in ask_again_argv("claude-code", run, "do it", "", "", "?")
+    child = copy_of("root", run)                     # of the swarm's root: a copy of it is of its own session
+    assert child[-3:] == ["--resume", "root", "--fork-session"]
+    assert copy_of("s-1", child) == [*run, "--resume", "s-1", "--fork-session"] and copy_of("", child) == run
+    assert _go_on("claude-code", child, "do it", "s-2") == [
+        "claude", "-p", GO_ON, "--settings", "{}", "--strict-mcp-config", "--resume", "s-2"]
     assert "read-only" in ask_again_argv("codex", [], "", "t-1", "", "?")
 
 

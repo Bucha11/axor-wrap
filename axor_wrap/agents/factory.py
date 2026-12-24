@@ -648,7 +648,7 @@ class Factory:
         self.deciding[it["program"]] = self.decide(
             {"checkout": e["checkout"], "branch": f"program/{it['program']}", "base": it["base"], "repo": e["repo"],
              "program": it["program"], "check": e["check"], "agent": s["agent"]["runtime"],
-             "model": s["planner"]["model"], "reviewer": s["reviewer"], "most": s["agents"] or limits.agents_fit(),
+             "model": s["planner"]["model"] or s["agent"].get("model") or "", "reviewer": s["reviewer"], "most": s["agents"] or limits.agents_fit(),
              "route": route, "at": it["at_gate"], "reviewed": it.get("reviewed") or "",
              "mend": it.get("mend") or "", "left": it.get("left") or "", "ended": ended, "misled": misled, "facts": facts,
              "outputs": it.get("outputs") or {},

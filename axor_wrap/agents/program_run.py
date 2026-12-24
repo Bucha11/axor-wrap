@@ -185,7 +185,9 @@ class ProgramService:
         task = json.loads(text)
         if "review" not in task:             # the root hands down what bears on this piece
             known = program_context.handed(self.pgw.program.id, task["workstream"], task["paths"])
-            text = json.dumps({**task, **({"context": known} if known else {})}, sort_keys=True)
+            root = program_context.root_of(self.pgw.program.id)
+            text = json.dumps({**task, **({"context": known} if known else {}), **({"root": root} if root else {})},
+                              sort_keys=True)
         return self._client(swarm).submit(PROGRAM_LANE, lane, text, CausalRoot.constant())
 
     def step(self) -> None:

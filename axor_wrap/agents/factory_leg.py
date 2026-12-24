@@ -48,8 +48,9 @@ only with one JSON object, nothing before or after it:
 - This stretch is all that is needed for the checkpoint, and also everything of the later ones that can be done \
 now: that does not call, import or copy what is only being made for this checkpoint. Work that could go on and is \
 left for later keeps agents idle. Left for later is only what really needs the checkpoint first.
-- As many pieces as are really independent, {most} at most; one, when it does not fall apart. Each starts an \
-agent that has to read the code first, so a piece is several related files.
+- The agents are copies of you: each goes on from here, knowing all you have read. So read now what the work \
+leans on and more than one piece needs, and leave to each what only it needs.
+- As many pieces as are really independent, {most} at most; one, when it does not fall apart.
 - The stretch lasts as long as its longest piece. Weigh each by how much has to be written and how hard it is, \
 not by its number of files: the pieces take about the same time, and one hard large file is a piece alone.
 - The pieces do not wait for one another and do not talk. A piece knows of the others only what you write here: \
@@ -257,14 +258,18 @@ def leg(job: Mapping[str, Any]) -> dict[str, Any]:
                                else " (its path).\n") for o in outputs),
             later="The later ones: " + " Then: ".join(g["goal"] for g in later) if later else "It is the last one.",
             facts=marked(facts) if facts else "Nothing is done yet.")
+        # one root for the whole way: it goes on from what it knew at the last checkpoint
+        model, mine = str(job.get("model") or ""), []
+        root = program_context.copy_from(str(job["program"]), program_context.root_of(str(job["program"])), model)
         asked = prompt
         for _ in range(2):
             answer = ""
             try:
-                answer = ask_once(str(job["agent"]), asked, work, role="factory-lead", model=str(job.get("model") or ""),
-                                  within=LEAD_S)
+                answer = ask_once(str(job["agent"]), asked, work, role="factory-lead", model=model,
+                                  within=LEAD_S, root=root, session=mine.append)
                 got = cut(answer, int(job["most"]), outputs)
                 program_context.notes(str(job["program"]), json_object(answer, "notes").get("notes"), _read(work))
+                program_context.keep_root(str(job["program"]), mine[-1], model)
                 return {**out, "at": at, **got}
             except DraftError as exc:
                 print(f"the lead's pieces do not hold: {exc}", file=sys.stderr)

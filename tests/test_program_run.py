@@ -91,6 +91,7 @@ def test_pg11_a_colleague_joins_takes_a_workstream_and_its_head_trains_in(tmp_pa
 
         program_context.notes("auth", [{"file": "web/a", "claim": "is empty"}, {"file": "server/a", "claim": "no"}],
                               {"web/a"})
+        program_context.keep_root("auth", "r-1", "sonnet")
         service.step()                                    # ui goes to bob
         leg = pgw.legs["ui"]
         assert (leg.member, leg.attempt) == ("bob", 1)
@@ -99,6 +100,7 @@ def test_pg11_a_colleague_joins_takes_a_workstream_and_its_head_trains_in(tmp_pa
         assert taken is not None and '"workstream": "ui"' in taken[1]["text"]
         # the root's slice for this piece came in the signed task
         assert json.loads(taken[1]["text"])["context"] == ["lead: web/a is empty"]
+        assert json.loads(taken[1]["text"])["root"] == {"session": "r-1", "model": "sonnet"}
 
         sha = _commit(repo, "bob-ui", {"web/b.ts": "x"})   # bob's agent's work
         inbox.finish(taken[0], {"digest": f"git:{sha}", "claim": "pass", "exit": 0, "why": "server/a needs b.ts"})

@@ -305,10 +305,17 @@ def ask_again_argv(agent: str, argv: list[str], prompt: str, session: str, model
     it calls none of them is the sidecar's to see to (``AXOR_ACCESS=none``).
     Codex is in its read-only sandbox."""
     if agent == "claude-code":
-        at = argv.index(prompt)
-        return [*argv[:at], question, *argv[at + 1:], *(["--resume", session, "--fork-session"] if session else [])]
+        return copy_of(session, [question if a == prompt else a for a in argv])
     return ["codex", "exec", "--json", "--skip-git-repo-check", "--sandbox", "read-only",
             *(["-m", model] if model else []), "resume", session, question]
+
+
+def copy_of(session: str, argv: list[str]) -> list[str]:
+    """``argv`` as a copy of ``session`` ("": of none), whatever it was a copy of."""
+    if "--fork-session" in argv:
+        at = argv.index("--resume")
+        argv = [a for a in [*argv[:at], *argv[at + 2:]] if a != "--fork-session"]
+    return [*argv, *(["--resume", session, "--fork-session"] if session else [])]
 
 
 def ask_again(question: str, session: str, within: float) -> str:
@@ -343,6 +350,8 @@ def _go_on(agent: str, argv: list[str], prompt: str, session: str) -> list[str]:
     if agent == "codex":
         said = argv[:at] if argv[at - 2:at - 1] == ["resume"] else [*argv[:at], "resume", session]
         return [*said, GO_ON, *argv[at + 1:]]
+    if "--fork-session" in argv:                 # it was a copy: now it is itself that goes on
+        argv = copy_of("", argv)
     rest = argv[at + 1:]
     return [*argv[:at], GO_ON, *rest, *([] if "--resume" in rest else ["--resume", session])]
 
@@ -501,8 +510,10 @@ class CliAgent(Invokable):
         protected: tuple[str, ...] = (),
         run_base: str = "",
         services: bool = True,
+        root: str = "",
     ) -> None:
         self.services = services
+        self.root = root                     # the session it starts as a copy of (Claude Code)
         self.context_store = context_store
         # plan W1: the commit a tree's files are judged against — the tree's
         # own base, so what an earlier node merged keeps its provenance
@@ -544,10 +555,11 @@ class CliAgent(Invokable):
         if self.command and not agent:
             return [part.replace("{prompt}", prompt).replace("{model}", self.model)
                     for part in self.command]
-        return default_argv(agent or self.agent, self.model if model is None else model,
+        argv = default_argv(agent or self.agent, self.model if model is None else model,
                             prompt, read_only=self.read_only,
                             last_message_file=last_message_file,
                             context_store=self.context_store, ask_file=ask_file, services=self.services)
+        return copy_of(self.root, argv) if self.root and not agent else argv
 
     async def _run(self, prompt: str, env: dict, agent: str = "",
                    model: str | None = None,
