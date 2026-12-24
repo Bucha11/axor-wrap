@@ -48,7 +48,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from axor_wrap.agents import checkpoints, factory_leg, factory_plan, limits, programs_here, sources
+from axor_wrap.agents import checkpoints, factory_leg, factory_plan, limits, program_context, programs_here, sources
 from axor_wrap.agents import factory_settings as fs
 from axor_wrap.windows import read_list, write_private
 
@@ -616,16 +616,17 @@ class Factory:
         if (more := len(feature) + len(told) + 2 - MAX_ALL) > 0:
             issue["body"] = _cut(it["body"], min(len(it["body"]), _room(now) - 1000) - more)
             feature = words()
-        # a copy of each agent is asked: whose piece a question is about is not known here
-        asked = [{"q": q["text"], "a": q["expected"]} for q in gate["questions"]] \
-            if gate and s["checkpoints"] == "ask" else []
+        asked: dict[str, list[dict]] = {}
+        for q in gate["questions"] if gate and s["checkpoints"] == "ask" else []:
+            for w in _whose(e["checkout"], [f"program/{it['program']}", it["base"]], parts, q["text"]):
+                asked.setdefault(w, []).append({"q": q["text"], "a": q["expected"]})
         self.start(self.call, it["program"], {
             "kind": "launch", "spec": spec(mode, s, len(parts)), "checkout": e["checkout"],
             "check": e["check"], "issue": n, "title": it["title"], "base": it["base"],
             "draft": s["draft"], "slots": len(parts),
             "program": {"feature": feature + (f"\n\n{told}" if told else ""), "repo": e["repo"],
                         "workstreams": {p["id"]: p["paths"] for p in parts},
-                        **({"asks": {p["id"]: asked for p in parts}} if asked else {})}})
+                        **({"asks": asked} if asked else {})}})
         log.info("issue %s#%s: round %s (%s), %d agents", e["repo"], n, it["round"], mode, len(parts))
         it.update(stage="working", why="", finishing="", tries=0, quiet=0, back=[], lead=None, pieces=len(parts),
                   owed=False)
@@ -985,6 +986,18 @@ BACK = ("review", "returned", "checks", "ci")          # work that came back to 
 def _route(e: dict, it: dict) -> list[dict]:
     """The checkpoints of a swarm: at least the whole."""
     return (it.get("route") if e["settings"]["checkpoints"] != "off" else None) or [WHOLE]
+
+
+def _whose(checkout: str, refs: list[str], parts: list[dict], question: str) -> list[str]:
+    """Whose agents are asked: those whose files declare what the question names,
+    all when it names nothing that is there yet."""
+    for ref in refs:
+        try:
+            got = program_context.owners(Path(checkout), ref, {p["id"]: p["paths"] for p in parts}, question)
+        except (OSError, ValueError):
+            continue                                  # no such branch yet
+        return sorted(got) or [p["id"] for p in parts]
+    return [p["id"] for p in parts]
 
 
 def _misread(program: str, asked: int) -> tuple[list[str], bool]:

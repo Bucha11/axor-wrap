@@ -82,6 +82,12 @@ def _names(text: str, name: str) -> bool:
     return re.search(rf"\.{word}\b|\b{word}\s*\(|\bimport\b.*\b{word}\b", text) is not None
 
 
+def owners(repo: Path, ref: str, pieces: dict[str, list[str]], text: str) -> set[str]:
+    """The pieces whose files declare what ``text`` names: what others say of it is a guess."""
+    return {w for w, files in _files(repo, ref, pieces).items()
+            if any(_names(text, name) for body in files.values() for name in _declared(body))}
+
+
 def handed(repo: Path, ref: str, pieces: dict[str, list[str]], piece: str) -> list[str]:
     """The slice for ``piece`` of ``pieces`` ({id: the files it changes})."""
     from axor_core.context.selector import ContextSelector

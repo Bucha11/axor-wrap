@@ -3,6 +3,7 @@ signature turned the repository on. A red CI and people's words start another
 round, an agent's question goes to the issue, and merging is left to a person."""
 from __future__ import annotations
 
+import functools
 import json
 import re
 import shutil
@@ -495,6 +496,10 @@ def test_an_agent_is_told_how_its_neighbours_declare_what_its_files_use(home, tm
         "ui/view.ts (piece ui): export async function openView(id: string): Promise<View> {"]
     assert program_context.handed(repo, "HEAD", pieces, "new") == []
     assert program_context.handed(repo, "HEAD", {"ui": ["ui/**"]}, "ui") == []
+    parts = [{"id": w, "paths": p} for w, p in pieces.items()]
+    whose = functools.partial(factory._whose, str(repo), ["program/none", "HEAD"], parts)
+    assert whose("What does st.span_tree(G) return for an empty G?") == ["store"]
+    assert whose("Is a gap an error?") == [*pieces] == whose("What does not_there_yet() return?")
     said = brief({"program": "p", "workstream": "ui", "paths": ["ui/**"], "context": known})
     assert "def span_tree(" in said and "BEGIN FACTS-" in said
 
