@@ -557,7 +557,8 @@ class Factory:
         base = self.gh.branch(e["checkout"], f"program/{it['program']}", s["base"])
         self.deciding[it["program"]] = self.decide(
             {"checkout": e["checkout"], "base": base, "repo": e["repo"], "program": it["program"],
-             "agent": s["agent"]["runtime"], "model": s["planner"]["model"], "ways": s["ways"],
+             "agent": s["agent"]["runtime"], "model": s["planner"]["model"] or s["agent"].get("model") or "",
+             "ways": s["ways"], "most": s["agents"] or limits.agents_fit(),
              "text": task(e["repo"], {"number": n, "title": it["title"], "body": it["body"]})},
             programs_here.path().with_name(f"program-{it['program']}.log"))
         it["stage"] = "deciding"
@@ -579,7 +580,7 @@ class Factory:
                 x["level"] == "FLAGGED" for x in sources.levels(e["repo"])):
             got = {**got, "way": "swarm", "why": got["why"] + " Reviewed all the same: a source here misled agents twice."}
         plan = f"{MODES[got['way']]}. {got['why']}"
-        it.update(mode=got["way"], route=got.get("route") or [], unclear=got.get("unclear") or [], at_gate=0, facts=[],
+        it.update(mode=got["way"], route=got.get("route") or [], cut=got.get("cut"), unclear=got.get("unclear") or [], at_gate=0, facts=[],
                   ours=it.get("ours", False) and got.get("outside") is False)
         it.pop("gates", None)
         _event(it, "decided", f"{got['way']}: {got['why']}")
@@ -659,17 +660,28 @@ class Factory:
         if "gates" not in it:
             checkpoints.keep(it["program"], {})
         it["gates"] = {"swarm": [g["id"] for g in route]}
+        most, ready = s["agents"] or limits.agents_fit(), it.pop("cut", None)
+        if ready and not (ended or since) and len(ready["parts"]) <= most:       # by who planned it
+            self._cut(e, n, it, ready)
+            return
         it["base"] = self.gh.branch(e["checkout"], f"program/{it['program']}", s["base"])
         wrong, misled = _misread(it["program"], it.get("asked") or {}) if ended else ([], False)
         facts = [*(it.get("facts") or []), *(f"an agent had this wrong: {w}" for w in wrong),
                  *(it.get("lost") or []), *([since] if since else [])]
         self.deciding[it["program"]] = self._leg(e, n, it, {
             "agent": s["agent"]["runtime"], "model": s["planner"]["model"] or s["agent"].get("model") or "",
-            "most": s["agents"] or limits.agents_fit(), "route": route, "at": it["at_gate"],
+            "most": most, "route": route, "at": it["at_gate"],
             "mend": it.get("mend") or "", "left": it.get("left") or "", "ended": ended, "misled": misled, "facts": facts,
             "found": it.get("found") or [], "whole": bool(it.get("whole")), "outputs": it.get("outputs") or {}})
         # work was done that nobody has looked at yet: also after a stop, whoever starts it again
         it.update(stage="deciding", owed=ended, lead={"since": since, "ended": ended, "wrong": wrong, "misled": misled})
+
+    def _cut(self, e: dict, n: int, it: dict, got: dict, since: str = "") -> None:
+        it["outputs"] = {**(it.get("outputs") or {}), **{k: v for k, v in got["outputs"].items() if v}}
+        it["left"] = got.get("left") or ""
+        _event(it, "cut", f"{len(got['parts'])} side by side: {', '.join(p['id'] for p in got['parts'])}"
+               + (f" ({got['why']})" if got.get("why") else ""))
+        self._launch(e, n, it, got["parts"], since)
 
     def _leg(self, e: dict, n: int, it: dict, more: dict) -> Any:  # noqa: ANN401
         return self.decide(
@@ -734,12 +746,8 @@ class Factory:
             it["stretches"] = 0
             self._wait(e, n, it, "stuck", f"The checkpoint was not reached in {STRETCHES} goes: {it['facts'][-1]}")
         elif "review" not in got:
-            it["outputs"] = {**(it.get("outputs") or {}), **{k: v for k, v in got["outputs"].items() if v}}
-            it["left"] = got.get("left") or ""
             it["ours"] = it.get("ours", False) and got.get("outside") is False
-            _event(it, "cut", f"{len(got['parts'])} side by side: {', '.join(p['id'] for p in got['parts'])}"
-                   + (f" ({got['why']})" if got.get("why") else ""))
-            self._launch(e, n, it, got["parts"], lead["since"])
+            self._cut(e, n, it, got, lead["since"])
             if lead["since"]:                         # said whole now, and kept for the stretches after
                 it["facts"] = [*it["facts"], lead["since"][:1200]][-FACTS:]
         elif got["review"]["verdict"] == "approve":

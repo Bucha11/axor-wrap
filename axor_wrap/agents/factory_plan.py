@@ -58,9 +58,17 @@ never see them. Each is about the \
 point of the issue most easily misread at that gate (a limit, what must not change), has one exact answer \
 that follows from the issue, and cannot be answered right by someone who only guesses. None is better than \
 a doubtful one.
-
+{cut}
 {text}
 """
+
+# whoever has read the code for the way cuts it too: another would read it all again
+PIECES = """
+For "swarm" the answer has one more key, "cut": the work of the first stretch in pieces done at the same time, \
+{{"parts": [{{"id": "<short-name>", "does": "<what this piece must do>", "paths": ["<file or glob>", ...]}}, ...], \
+"outputs": {{"<output of a gate>": "<its path, and ::test where the runner names tests so>", ...}}, \
+"left": "<what of the issue is still to do after this stretch; empty when nothing is>"}}
+{rules}"""
 
 
 CONFIRM = """\
@@ -108,8 +116,11 @@ def confirmed(got: dict[str, Any], answer: Callable[[str], str],
     return got
 
 
-def read(answer: str, ways: Sequence[str] = WAYS) -> dict[str, Any]:
-    """{way, why, route} from the agent's answer."""
+def read(answer: str, ways: Sequence[str] = WAYS, most: int = 0) -> dict[str, Any]:
+    """{way, why, route} from the agent's answer, and a swarm's first ``cut``
+    into ``most`` pieces; one that does not hold is left to the lead."""
+    from axor_wrap.agents import factory_leg
+
     said = json_object(answer, "decision")
     if said.get("way") not in ways:
         raise DraftError("the agent named no way to work that is allowed here")
@@ -118,7 +129,13 @@ def read(answer: str, ways: Sequence[str] = WAYS) -> dict[str, Any]:
     # is cheap to mend: it costs the whole session's tokens
     asked = {"single": 0, "tree": 1}.get(said["way"], len(route))
     route = [g if i < asked else {**g, "questions": [], "ask": False} for i, g in enumerate(route)]
-    return {"way": said["way"], "why": " ".join(str(said.get("why") or "").split())[:300], "route": route}
+    got = {"way": said["way"], "why": " ".join(str(said.get("why") or "").split())[:300], "route": route}
+    if most and said["way"] == "swarm":
+        try:
+            got["cut"] = factory_leg.cut(json.dumps(said.get("cut")), most, [o for g in route for o in g["outputs"]])
+        except DraftError as exc:
+            print(f"the planner's pieces do not hold: {exc}", file=sys.stderr)
+    return got
 
 
 @contextmanager
@@ -150,13 +167,14 @@ def heard_outside(work: Path) -> bool:
 
 
 def decide(job: Mapping[str, Any]) -> dict[str, Any]:
-    """``job``: checkout, base, repo, program, agent, model, text, ways."""
-    from axor_wrap.agents import client, sources
+    """``job``: checkout, base, repo, program, agent, model, text, ways, most (a swarm's agents)."""
+    from axor_wrap.agents import client, factory_leg, sources
 
     repo = str(job["repo"])
     with worktree(str(job["checkout"]), str(job["base"]), str(job["program"])) as work:
         def ask(prompt: str, role: str) -> str:
-            return ask_once(str(job["agent"]), prompt, work, role=role, model=str(job.get("model") or ""))
+            return ask_once(str(job["agent"]), prompt, work, role=role, model=str(job.get("model") or ""),
+                            within=factory_leg.LEAD_S)
 
         def noted(answers: list[tuple[str, Any, bool]]) -> None:
             root = client.workspace_root(str(work))
@@ -166,7 +184,10 @@ def decide(job: Mapping[str, Any]) -> dict[str, Any]:
 
         ways = [w for w in WAYS if w in job["ways"]]
         text = "\n\n".join(x for x in (str(job["text"]), sources.words(repo)) if x)
-        got = read(ask(PROMPT.format(text=text, ways=" | ".join(f'"{w}"' for w in ways)), "factory-plan"), ways)
+        most = int(job["most"])
+        pieces = PIECES.format(rules=factory_leg.RULES.format(most=most)) if "swarm" in ways else ""
+        got = read(ask(PROMPT.format(text=text, cut=pieces, ways=" | ".join(f'"{w}"' for w in ways)), "factory-plan"),
+                   ways, most)
         got = confirmed(got, lambda asked: ask(CONFIRM.format(questions=asked, text=text), "factory-confirm"), noted)
         return {**got, "outside": heard_outside(work)}
 
