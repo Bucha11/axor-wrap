@@ -276,13 +276,14 @@ class GitHub:
     def labelled(self, repo: str, number: int, label: str) -> tuple[str, bool, bool]:
         """(who put the label on, whether an outsider's text was changed after
         it: then it is not what the person who labelled it read, whether its
-        author is a person who may change the repository)."""
+        author is a person who may change the repository, and no bot edited it)."""
         owner, _, short = repo.partition("/")
         got = json.loads(_run(["gh", "api", "graphql", "-f", f"o={owner}", "-f", f"r={short}", "-F", f"n={number}",
                                "-f", "query=query($o:String!,$r:String!,$n:Int!){repository(owner:$o,name:$r)"
-                               "{issue(number:$n){authorAssociation author{__typename} lastEditedAt timelineItems(last:100,itemTypes:"
+                               "{issue(number:$n){authorAssociation author{__typename} lastEditedAt"
+                               " userContentEdits(last:100){nodes{editor{__typename}}} timelineItems(last:100,itemTypes:"
                                "[LABELED_EVENT,RENAMED_TITLE_EVENT]){nodes{... on LabeledEvent{createdAt actor{login}"
-                               " label{name}} ... on RenamedTitleEvent{renamed:createdAt}}}}}}"]))[
+                               " label{name}} ... on RenamedTitleEvent{renamed:createdAt by:actor{__typename}}}}}}}"]))[
                                    "data"]["repository"]["issue"]
         nodes = got["timelineItems"]["nodes"]
         ours = [x for x in nodes if (x.get("label") or {}).get("name", "").lower() in (label.lower(), *LABELS)]
@@ -290,7 +291,9 @@ class GitHub:
         edited = max([got["lastEditedAt"] or "", *(x["renamed"] for x in nodes if x.get("renamed"))])
         return str((last.get("actor") or {}).get("login") or ""), \
             got["authorAssociation"] not in TRUSTED and edited > last.get("createdAt", ""), \
-            got["authorAssociation"] in TRUSTED and (got.get("author") or {}).get("__typename") == "User"
+            got["authorAssociation"] in TRUSTED and all((by or {}).get("__typename") == "User" for by in (
+                got.get("author"), *(x.get("editor") for x in (got.get("userContentEdits") or {}).get("nodes") or []),
+                *(x["by"] for x in nodes if x.get("renamed"))))
 
     def said(self, repo: str, number: int, pull: str, since: str) -> list[dict]:
         """What people who may said since: [{id, by, text}], oldest first."""
@@ -574,7 +577,8 @@ class Factory:
                 x["level"] == "FLAGGED" for x in sources.levels(e["repo"])):
             got = {**got, "way": "swarm", "why": got["why"] + " Reviewed all the same: a source here misled agents twice."}
         plan = f"{MODES[got['way']]}. {got['why']}"
-        it.update(mode=got["way"], route=got.get("route") or [], unclear=got.get("unclear") or [], at_gate=0, facts=[])
+        it.update(mode=got["way"], route=got.get("route") or [], unclear=got.get("unclear") or [], at_gate=0, facts=[],
+                  ours=it.get("ours", False) and got.get("outside") is False)
         it.pop("gates", None)
         _event(it, "decided", f"{got['way']}: {got['why']}")
         if s["approve"] == "always" or (s["approve"] == "big" and got["way"] == "swarm"):
@@ -616,8 +620,11 @@ class Factory:
             sources.words(e["repo"])) if x)
         now = stretch({**gate, "outputs": [o for g in _route(e, it)[it["at_gate"]:] for o in g["outputs"]]}, parts, it.get("facts") or [], it.get("outputs") or {}) if gate else ""
 
+        # what a job's log, a reviewer or an earlier agent said may be a page's words
+        ours = it.get("ours", False) and not (since or it.get("facts") or it.get("lost"))
+
         def words() -> str:
-            return task(e["repo"], issue, since, it.get("unclear") if first else None, now, it.get("ours", False))
+            return task(e["repo"], issue, since, it.get("unclear") if first else None, now, ours)
 
         feature = words()
         if (more := len(feature) + len(told) + 2 - MAX_ALL) > 0:
@@ -726,6 +733,7 @@ class Factory:
         elif "review" not in got:
             it["outputs"] = {**(it.get("outputs") or {}), **{k: v for k, v in got["outputs"].items() if v}}
             it["left"] = got.get("left") or ""
+            it["ours"] = it.get("ours", False) and got.get("outside") is False
             _event(it, "cut", f"{len(got['parts'])} side by side: {', '.join(p['id'] for p in got['parts'])}"
                    + (f" ({got['why']})" if got.get("why") else ""))
             self._launch(e, n, it, got["parts"], lead["since"])
@@ -862,6 +870,7 @@ class Factory:
         if got.get("stopped_at") is not None and (got.get("program") or {}).get("seq") != it.get("stopped"):
             it.update(stage="stuck", why="stopped by its owner", stopped=(got.get("program") or {}).get("seq"))
             _event(it, "stopped", "by its owner")
+            programs_here.end(self.reading.pop(it["program"], None))
             return
         streams = got.get("workstreams") or []
         legs = [leg for ws in streams for leg in ws.get("legs") or []]
@@ -933,7 +942,7 @@ class Factory:
         if left and it["at_gate"] >= len(_route(e, it)) and "no change was made" not in next(iter(whys.values())):
             self._wait(e, n, it, "stuck", it["lost"][0], told=True)
         else:
-            if it["program"] in self.reading and it["at_gate"] == len(_route(e, it)) - 1:
+            if it["program"] in self.reading and (not it.get("left") or it["at_gate"] == len(_route(e, it)) - 1):
                 return                                # the last review begins where that one ends
             it["run"] = run
             self._lead(e, n, it, ended=True)
@@ -954,10 +963,9 @@ class Factory:
         it["ci"] = "red" if bad else "green" if checks else ""
         if bad:
             first = bad[0]
-            said = self.gh.log(e["repo"], str(first.get("detailsUrl") or first.get("targetUrl") or ""))
-            it["ours"] = it.get("ours", False) and not said       # a log holds anybody's words
             self._again(e, n, it, "ci", "CI is red on the pull request: "
-                        + ", ".join(str(c.get("name") or c.get("context")) for c in bad) + "\n" + said)
+                        + ", ".join(str(c.get("name") or c.get("context")) for c in bad) + "\n"
+                        + self.gh.log(e["repo"], str(first.get("detailsUrl") or first.get("targetUrl") or "")))
 
     # ── the page ─────────────────────────────────────────────────────────────
 

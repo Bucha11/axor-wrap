@@ -548,12 +548,13 @@ def test_an_agent_is_told_how_its_neighbours_declare_what_its_files_use(home, tm
 
     # it goes out in the signed task of the factory's program, and of no other
     sent = []
-    service = Ns(gate=Ns(repo=repo, head=lambda: "HEAD"),
+    service = Ns(gate=Ns(repo=repo, head=lambda: "HEAD"), merged={"store": "h"}, outside={},
                  pgw=Ns(program=Ns(id="p", workstreams={w: Ns(paths=p) for w, p in pieces.items()})),
                  _client=lambda _s: Ns(submit=lambda _p, _l, text, _r: sent.append(json.loads(text))))
     for feature in ("GitHub issue a/b#1", "Mine"):
         program_run.ProgramService._submit(service, "s", "work", json.dumps(
             {"workstream": "ui", "paths": ["ui/**"], "feature": feature}))
+    assert sent[0]["read_outside"] is True                    # not known what the store's agent read
     assert sent[0]["context"] == known and "root" not in sent[0] and "context" not in sent[1]
 
 
@@ -878,12 +879,45 @@ def test_what_fails_is_said_and_the_other_issues_go_on(home, monkeypatch):
 
 @pytest.mark.parametrize("association, kind, ours", [
     ("OWNER", "User", True), ("COLLABORATOR", "User", True), ("NONE", "User", False),
-    ("CONTRIBUTOR", "User", False), ("MEMBER", "Bot", False), ("OWNER", None, False)])
+    ("CONTRIBUTOR", "User", False), ("MEMBER", "Bot", False), ("OWNER", None, False),
+    ("OWNER", "edited by Bot", False), ("OWNER", "renamed by Bot", False)])
 def test_an_issue_is_ours_when_a_person_who_may_change_the_repository_wrote_it(monkeypatch, association, kind, ours):
+    how, _, who = (kind or "").partition(" by ")
+    kind = "User" if who else kind
     monkeypatch.setattr(factory, "_run", lambda _argv: json.dumps({"data": {"repository": {"issue": {
         "authorAssociation": association, "author": kind and {"__typename": kind}, "lastEditedAt": None,
-        "timelineItems": {"nodes": [{"createdAt": "2026-01-01", "actor": {"login": "ada"}, "label": {"name": "go"}}]}}}}}))
+        "userContentEdits": {"nodes": [{"editor": {"__typename": who if how == "edited" else "User"}}]},
+        "timelineItems": {"nodes": [{"createdAt": "2026-01-01", "actor": {"login": "ada"}, "label": {"name": "go"}},
+                                    {"renamed": "2025-12-01", "by": {"__typename": who if how == "renamed" else "User"}}]}}}}}))
     assert factory.GitHub().labelled("acme/app", 1, "go") == ("ada", False, ours)
+
+
+@pytest.mark.parametrize("planner, lead, ours", [(False, False, True), (True, False, False), (False, True, False),
+                                                 (None, False, False)])
+def test_our_issue_is_from_outside_when_who_planned_or_cut_it_read_a_page(home, monkeypatch, planner, lead, ours):
+    line = Line(home, monkeypatch, _issue(7), mode="auto")
+    line.gh.ours = True
+    line.way = {"way": "swarm", "why": "Big.", "route": GATES, "outside": planner}
+    line.led = [{"at": 0, "parts": PIECES, "outputs": {}, "outside": lead}]
+    for _ in range(4):
+        line.f.step()
+    assert line.started[0][1]["program"]["feature"].startswith(factory.OURS) is ours
+
+
+def test_a_finding_goes_only_to_who_may_mend_it(monkeypatch, tmp_path):
+    from contextlib import nullcontext
+
+    from axor_wrap.agents import factory_leg
+
+    monkeypatch.setattr(factory_plan, "worktree", lambda *_a: nullcontext(tmp_path))
+    monkeypatch.setattr(factory_leg, "shares", lambda *_a: [["a.py"], ["b.py"]])
+    monkeypatch.setattr(factory_leg, "_review", lambda *_a: {"verdict": "changes", "why": "it hangs"})
+    job = {"checkout": ".", "base": "b", "program": "p", "most": 8}
+    assert [p["paths"] for p in factory_leg.review(job, tmp_path)["parts"]] == [["a.py"], ["b.py"]]
+    # how the pieces meet may be mended in any file; two never mend one file
+    assert factory_leg.review({**job, "whole": True}, tmp_path)["parts"] == factory_leg.ALONE
+    found = [{"why": "it is slow", "files": ["b.py"]}]
+    assert factory_leg.review({**job, "found": found}, tmp_path)["parts"] == factory_leg.ALONE
 
 
 def test_our_issue_is_from_outside_again_once_a_job_s_log_is_in_the_task(home, monkeypatch):

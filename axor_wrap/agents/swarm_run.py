@@ -683,7 +683,7 @@ class SwarmHost:
                 a.task = task_of(peer[1]["text"])
                 feature = str(a.task.get("feature", ""))
                 own = peer[1]["peer"] == self.own_peer and a.task \
-                    and (feature.startswith(OURS) or not feature.startswith(OUTSIDE)
+                    and (feature.startswith(OURS) and not a.task.get("read_outside") or not feature.startswith(OUTSIDE)
                          and not a.task.get("context")) and not any(
                     isinstance(a.task.get(k), dict) and a.task[k].get("outside")
                     for k in ("previous", "review"))

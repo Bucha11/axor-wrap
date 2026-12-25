@@ -194,7 +194,9 @@ class ProgramService:
                 known = []                   # it reads the others' files itself
                 log.warning("%s: its neighbours' contracts could not be read: %s", task["workstream"], exc)
             if known:
-                text = json.dumps({**task, "context": known}, sort_keys=True)
+                # code of one that read a page may say what the page said
+                text = json.dumps({**task, "context": known, "read_outside": any(
+                    self.outside.get(w, True) for w in self.merged)}, sort_keys=True)
         return self._client(swarm).submit(PROGRAM_LANE, lane, text, CausalRoot.constant())
 
     def step(self) -> None:
@@ -311,11 +313,14 @@ class ProgramService:
         self.save()
 
     def _coming(self) -> bool:
-        """Whether a piece is still worked on, reviewed, or not yet tried on what is in now."""
-        from axor_core.federation.program_gateway import LIVE
+        """Whether a piece is still worked on or to be again, reviewed, or not yet tried on what is in now."""
+        from axor_core.federation.program_gateway import FENCED, LIVE
 
         return bool(self.pending) or any(t.get("held") != len(self.merged) for t in self.trains.values()) or any(
-            leg.status == LIVE and ws not in self.merged for ws, leg in self.pgw.legs.items())
+            ws not in self.merged and ws not in self.trains and (
+                leg.status in (LIVE, FENCED) or ws in self.refused and not self._spent(ws)
+                and not any(w.startswith(ASKS) for w in self.refused[ws]))
+            for ws, leg in self.pgw.legs.items())
 
     def _ahead(self, items: list) -> None:
         from axor_wrap.agents.program_gate import Candidate

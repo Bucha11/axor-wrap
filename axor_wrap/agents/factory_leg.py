@@ -182,14 +182,17 @@ def review(job: Mapping[str, Any], work: Path) -> dict[str, Any]:
         said = list(at_once.map(one, enumerate(parts or [[]], 1)))
     if not all(s["verdict"] for s in said):
         return {"verdict": "", "why": ""}
-    found = [*(job.get("found") or []), *({"why": s["why"], "files": files} for s, files in
-                                          zip(said, parts or [[]], strict=True) if s["verdict"] != "approve")]
+    # the first of the last review looks at how all the pieces meet: what it finds may be in any file
+    found = [*(job.get("found") or []), *({"why": s["why"], "files": files if i or not job.get("whole") else []}
+                                          for i, (s, files) in enumerate(zip(said, parts or [[]], strict=True))
+                                          if s["verdict"] != "approve")]
     if job.get("early"):
         return {"verdict": "changes" if found else "approve", "later": found}
     fits = max(1, sum(sum(len(f["why"]) for f in found[:i + 1]) <= WHY for i in range(len(found))))
     asked, later = [(f["why"], f["files"]) for f in found[:fits]], found[fits:]
-    several = len(asked) > 1 and _held({f"mend-{i}": files for i, (_, files) in enumerate(asked)}) is None \
-        and not any(set(f) & set("*?[") for _, files in asked for f in files)      # a name that reads as a glob
+    names = [f for _, files in asked for f in files]
+    several = len(asked) > 1 and len(names) == len(set(names)) and all(files for _, files in asked) and _held({f"mend-{i}": files for i, (_, files) in enumerate(asked)}) is None \
+        and not any(set(f) & set("*?[") for f in names)      # a name that reads as a glob
     changes = [f"mend-{i}: {why}" if several else why for i, (why, _) in enumerate(asked, 1)]
     return {"verdict": "changes" if changes else "approve", "why": "\n\n".join(changes), "later": later,
             "parts": [{"id": f"mend-{i}", "paths": files} for i, (_, files) in enumerate(asked, 1)] if several else ALONE}
@@ -224,7 +227,7 @@ def leg(job: Mapping[str, Any]) -> dict[str, Any]:
     """``job``: checkout, branch, base, program, check, text, agent, model,
     reviewer, most, route, at (the checkpoint worked towards), facts, outputs;
     ``ended``: a stretch was worked, so that checkpoint is looked at first."""
-    from axor_wrap.agents.factory_plan import worktree
+    from axor_wrap.agents.factory_plan import heard_outside, worktree
 
     out: dict[str, Any] = {}
     with worktree(str(job["checkout"]), str(job["branch"]), str(job["program"])) as work:
@@ -258,7 +261,7 @@ def leg(job: Mapping[str, Any]) -> dict[str, Any]:
                 answer = ask_once(str(job["agent"]), asked, work, role="factory-lead", model=str(job.get("model") or ""),
                                   within=LEAD_S)
                 got = cut(answer, int(job["most"]), outputs)
-                return {**out, "at": at, **got}
+                return {**out, "at": at, **got, "outside": heard_outside(work)}
             except DraftError as exc:
                 print(f"the lead's pieces do not hold: {exc}", file=sys.stderr)
                 asked = prompt if not answer else (f"{prompt}\n\nYou answered this:\n{answer[:20_000]}\n\nIt does not hold: {exc}. Answer again, "
