@@ -44,7 +44,7 @@ from pathlib import Path
 from typing import Any
 
 from axor_wrap.agents.events import OWN_PROGRAM
-from axor_wrap.agents.factory import OUTSIDE
+from axor_wrap.agents.factory import OURS, OUTSIDE
 from axor_wrap.windows import read_list, write_private
 
 log = logging.getLogger("axor.swarm")
@@ -681,9 +681,10 @@ class SwarmHost:
                 # but for the owner's own program (events.OWN_PROGRAM), unless it
                 # carries words of a run that read outside text
                 a.task = task_of(peer[1]["text"])
+                feature = str(a.task.get("feature", ""))
                 own = peer[1]["peer"] == self.own_peer and a.task \
-                    and not str(a.task.get("feature", "")).startswith(OUTSIDE) \
-                    and not a.task.get("context") and not any(
+                    and (feature.startswith(OURS) or not feature.startswith(OUTSIDE)
+                         and not a.task.get("context")) and not any(
                     isinstance(a.task.get(k), dict) and a.task[k].get("outside")
                     for k in ("previous", "review"))
                 env.update({"AXOR_FOCUS": peer[1]["text"],

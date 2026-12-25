@@ -55,7 +55,7 @@ class Plane:
 class GH:
     def __init__(self, *issues):
         self.listed, self.comments, self.words, self.edited, self.labelled_still = list(issues), [], [], False, set()
-        self.by = "ada"
+        self.by, self.ours = "ada", False
         self.pr = {"state": "OPEN", "headRefOid": "h1", "statusCheckRollup": []}
 
     def issues(self, _repo, _label):
@@ -68,7 +68,7 @@ class GH:
         return f"origin/{base or 'main'}"
 
     def labelled(self, _repo, _n, _label):
-        return self.by, self.edited
+        return self.by, self.edited, self.ours
 
     def still(self, _repo, n, _settings):
         return n in self.labelled_still
@@ -874,6 +874,28 @@ def test_what_fails_is_said_and_the_other_issues_go_on(home, monkeypatch):
     line.f.call = away
     line.f.step()
     assert len([u for u in seen if "programs" in u]) == 2 and factory.of(str(line.repo))["error"] == "#1: no route; #2: no route"
+
+
+@pytest.mark.parametrize("association, kind, ours", [
+    ("OWNER", "User", True), ("COLLABORATOR", "User", True), ("NONE", "User", False),
+    ("CONTRIBUTOR", "User", False), ("MEMBER", "Bot", False), ("OWNER", None, False)])
+def test_an_issue_is_ours_when_a_person_who_may_change_the_repository_wrote_it(monkeypatch, association, kind, ours):
+    monkeypatch.setattr(factory, "_run", lambda _argv: json.dumps({"data": {"repository": {"issue": {
+        "authorAssociation": association, "author": kind and {"__typename": kind}, "lastEditedAt": None,
+        "timelineItems": {"nodes": [{"createdAt": "2026-01-01", "actor": {"login": "ada"}, "label": {"name": "go"}}]}}}}}))
+    assert factory.GitHub().labelled("acme/app", 1, "go") == ("ada", False, ours)
+
+
+def test_our_issue_is_from_outside_again_once_a_job_s_log_is_in_the_task(home, monkeypatch):
+    line = Line(home, monkeypatch, _issue(7))
+    line.gh.ours = True
+    line.f.step()
+    assert line.started[0][1]["program"]["feature"].startswith(factory.OURS + "acme/app#")
+    line.opened()
+    line.gh.pr["statusCheckRollup"] = [{"name": "test", "status": "COMPLETED", "conclusion": "FAILURE"}]
+    line.f.step()
+    feature = line.started[1][1]["program"]["feature"]
+    assert "assert 1 == 2" in feature and feature.startswith(factory.OUTSIDE + "acme/app#")
 
 
 def test_the_issue_is_data_between_markers_and_leaves_room_for_an_answer():
