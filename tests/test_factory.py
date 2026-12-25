@@ -520,13 +520,15 @@ def test_an_agent_is_told_how_its_neighbours_declare_what_its_files_use(home, tm
     repo = tmp_path / "r"
     for name, text in {
             "store/tree.py": "def span_tree(\n    G,\n    weight=None,\n):\n    \"\"\"Spans.\n\n    Returns\n    -------\n"
-                             "    Graph\n        a tree\n\n    Notes\n    \"\"\"\n\ndef update(x): pass\ndef lonely_one(x): pass\n",
+                             "    Graph\n        a tree\n\n    Notes\n    \"\"\"\n\ndef update(x): pass\ndef lonely_one(x): pass\n"
+                             "def gather(x): pass\n",
             "ui/draw.py": "from store.tree import span_tree\n# update it\ndef draw_all(G): return span_tree(G)\ndef update(y): pass\n",
             "ui/view.ts": "export async function openView(id: string): Promise<View> {\n  return x\n}\n",
             "web/page.ts": "import { openView } from '../ui/view'\n",
             "store/tests/test_tree.py": "def span_tree_case(): draw_all(1)\n",
             "examples/a b.py": "lonely_one(1)\n", "examples/both.py": "span_tree(lonely_one(1))\n",
-            "examples/none.py": "span_trees(update(1))\n", "README.md": "span_tree\n"}.items():
+            "examples/none.py": "span_trees(update(1))\n", "README.md": "span_tree\n",
+            "ci.yml": "# gather the rest\n", "examples/word.py": "gather(1)\n"}.items():
         (repo / name).parent.mkdir(parents=True, exist_ok=True)
         (repo / name).write_text(text)
     for args in (["init", "-q"], ["add", "-A"], ["-c", "user.name=a", "-c", "user.email=a@b.invalid", "commit", "-qm", "x"]):
@@ -540,7 +542,7 @@ def test_an_agent_is_told_how_its_neighbours_declare_what_its_files_use(home, tm
         "ui/view.ts (piece ui): export async function openView(id: string): Promise<View> {"]
     assert program_context.handed(repo, "HEAD", pieces, "new") == []
     shown = [k for k in program_context.handed(repo, "HEAD", pieces, "store") if "nobody's piece" in k]
-    assert len(shown) == 1 and "declare: examples/both.py, examples/a b.py. What" in shown[0]
+    assert len(shown) == 1 and "declare: examples/both.py, examples/a b.py, examples/word.py. What" in shown[0]
     assert program_context.handed(repo, "HEAD", {"ui": ["ui/**"]}, "ui") == []
     assert program_context.owners(repo, "HEAD", {"top": ["*.py"], "in": ["store/**"]}, "span_tree()") == {"in"}
     parts = [{"id": w, "paths": p} for w, p in pieces.items()]

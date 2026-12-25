@@ -38,24 +38,36 @@ def _git(repo: Path, *args: str, said: str | None = None, ok: tuple[int, ...] = 
     return got.stdout
 
 
-def _files(repo: Path, ref: str, pieces: dict[str, list[str]]) -> dict[str, dict[str, str]]:
-    """{piece: {file: text}} of what is there now, without the tests."""
-    from axor_core.kernel.program_gate import matches
-
+def _there(repo: Path, ref: str) -> dict[str, str]:
+    """{file: its blob} of what is there now."""
     there = {}
     for line in _git(repo, "ls-tree", "-r", "-l", "-z", ref).decode(errors="replace").split("\0"):
         said, _, name = line.partition("\t")
         _, kind, sha, size = (said.split() + [""] * 4)[:4]
-        if kind == "blob" and int(size) <= LARGEST and not TEST.search(name):
+        if kind == "blob" and int(size) <= LARGEST:
             there[name] = sha
-    of = {f: w for w, paths in pieces.items() for f in there if matches(f, paths)}
-    raw, at = _git(repo, "cat-file", "--batch", said="".join(f"{there[f]}\n" for f in of)), 0
-    out: dict[str, dict[str, str]] = {w: {} for w in pieces}
-    for f, w in of.items():
+    return there
+
+
+def _texts(repo: Path, blobs: dict[str, str]) -> dict[str, str]:
+    raw, at, out = _git(repo, "cat-file", "--batch", said="".join(f"{sha}\n" for sha in blobs.values())), 0, {}
+    for f in blobs:
         end = raw.index(b"\n", at)
         size = int(raw[at:end].split()[-1])
-        out[w][f] = raw[end + 1:end + 1 + size].decode(errors="replace")
+        out[f] = raw[end + 1:end + 1 + size].decode(errors="replace")
         at = end + size + 2
+    return out
+
+
+def _files(repo: Path, ref: str, pieces: dict[str, list[str]]) -> dict[str, dict[str, str]]:
+    """{piece: {file: text}} of what is there now, without the tests."""
+    from axor_core.kernel.program_gate import matches
+
+    there = {f: sha for f, sha in _there(repo, ref).items() if not TEST.search(f)}
+    of = {f: w for w, paths in pieces.items() for f in there if matches(f, paths)}
+    out: dict[str, dict[str, str]] = {w: {} for w in pieces}
+    for f, text in _texts(repo, {f: there[f] for f in of}).items():
+        out[of[f]][f] = text
     return out
 
 
@@ -95,19 +107,18 @@ def owners(repo: Path, ref: str, pieces: dict[str, list[str]], text: str) -> set
 
 
 def _users(repo: Path, ref: str, names: set[str], taken: list[str]) -> list[str]:
-    """The files outside ``taken`` that name any of ``names``, those that name most of them first."""
+    """The files outside ``taken`` that use any of ``names``, those that use most of them first."""
     from axor_core.kernel.program_gate import matches
 
     if not names:
         return []
-    found = _git(repo, "grep", "-IowFz", *(x for n in sorted(names) for x in ("-e", n)), ref, ok=(0, 1)).decode(errors="replace")
-    uses: dict[str, set[str]] = {}
-    for line in found.splitlines():
-        name, _, word = line.partition("\0")
-        uses.setdefault(name.removeprefix(f"{ref}:"), set()).add(word)
+    found = _git(repo, "grep", "--no-color", "-IlwFz", "-f", "-", ref, said="\n".join(names), ok=(0, 1))
+    named = {x.removeprefix(f"{ref}:") for x in found.decode(errors="replace").split("\0")}
     # prose that names it runs nothing
-    return sorted((f for f in uses if not f.endswith((".md", ".rst", ".txt")) and not matches(f, taken)),
-                  key=lambda f: (-len(uses[f]), f))[:SHOWN]
+    texts = _texts(repo, {f: sha for f, sha in _there(repo, ref).items()
+                          if f in named and not f.endswith((".md", ".rst", ".txt")) and not matches(f, taken)})
+    uses = {f: len(_used(text) & names) for f, text in texts.items()}
+    return sorted((f for f, n in uses.items() if n), key=lambda f: (-uses[f], f))[:SHOWN]
 
 
 def handed(repo: Path, ref: str, pieces: dict[str, list[str]], piece: str) -> list[str]:
@@ -134,11 +145,13 @@ def handed(repo: Path, ref: str, pieces: dict[str, list[str]], piece: str) -> li
             users = [g for other, files in texts.items() if other != piece for g in files if name in used[g]]
             if users:
                 said.append((piece, f"{name} of your {f} is used in {', '.join(users[:4])}: keep how it is called and what it returns"))
+    fragments = [ContextFragment(kind="fact", content=text, token_estimate=len(text) // 4 + 1, source=w) for w, text in said]
     own = {name for w, _, name, _ in known if w == piece and several[name] < 2}
     if shown := _users(repo, ref, own, [q for paths in pieces.values() for q in paths]):
-        said.append((piece, f"files that are nobody's piece use what yours declare: {', '.join(shown)}. What they show "
-                            "of it must hold: run those that are tests or examples; what needs another's piece fails until it is in"))
-    fragments = [ContextFragment(kind="fact", content=text, token_estimate=len(text) // 4 + 1, source=w) for w, text in said]
+        text = (f"files that are nobody's piece use what yours declare: {', '.join(shown)}. What they show "
+                "of it must hold: run those that are tests or examples; what needs another's piece fails until it is in")
+        # one line for all of them: it goes in before the single contracts
+        fragments.append(ContextFragment(kind="fact", content=text, token_estimate=len(text) // 4 + 1, source=piece, relevance=2.0))
     total = sum(f.token_estimate for f in fragments)
     return [f.content for f in ContextSelector(SymbolTable()).select_child_slice(
         fragments, " ".join([piece, *pieces[piece]]), min(1.0, TOKENS / total))] if total else []
