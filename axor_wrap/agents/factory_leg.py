@@ -35,15 +35,7 @@ LINES, REVIEWERS = 2_500, 6    # changed lines one reviewer reads well, and how 
 # what one agent does alone: an answer that does not hold together goes unsplit
 ALONE = [{"id": "work", "does": "all of it", "paths": ["**"]}]
 
-CUT = """\
-Several agents work on a GitHub issue in this repository, side by side. Their way has checkpoints, and you \
-lead them to the next one: read the issue, the facts and the code as it is now, and cut the work of this stretch \
-into pieces done at the same time. Change nothing and do not do the work. Answer \
-only with one JSON object, nothing before or after it:
-
-{{"parts": [{{"id": "<short-name>", "does": "<what this piece must do>", "paths": ["<file or glob>", ...]}}, ...], \
-"outputs": {{"<name>": "<value>"}}, "left": "<what of the issue is still to do after this stretch; empty when nothing is>"}}
-
+RULES = """\
 - This stretch is all of the work, the later checkpoints' too. That a piece calls what another one makes is no \
 reason to wait: it is written against the name and signature, which the code declares already or you state in "does", \
 and goes in after the piece it needs. Two pieces that need each other are one. Left for later is only what cannot be written before the result of this \
@@ -58,7 +50,18 @@ say in "does" every name, type and format they share.
 - No two pieces change the same file. "paths" are all the files a piece may change, its tests too; new files \
 are named as they will be.
 - Each piece is merged on its own and the project's check must pass with it.
-- What the facts say is broken, missing or misunderstood is mended in this stretch, first of all.
+"""
+
+CUT = """\
+Several agents work on a GitHub issue in this repository, side by side. Their way has checkpoints, and you \
+lead them to the next one: read the issue, the facts and the code as it is now, and cut the work of this stretch \
+into pieces done at the same time. Change nothing and do not do the work. Answer \
+only with one JSON object, nothing before or after it:
+
+{{"parts": [{{"id": "<short-name>", "does": "<what this piece must do>", "paths": ["<file or glob>", ...]}}, ...], \
+"outputs": {{"<name>": "<value>"}}, "left": "<what of the issue is still to do after this stretch; empty when nothing is>"}}
+
+{rules}- What the facts say is broken, missing or misunderstood is mended in this stretch, first of all.
 {outputs}
 The checkpoint now: {goal}
 {later}
@@ -253,7 +256,7 @@ def leg(job: Mapping[str, Any]) -> dict[str, Any]:
         gate, later = route[at], route[at + 1:]
         outputs = [o for g in route[at:] for o in g["outputs"]]
         prompt = CUT.format(
-            most=job["most"], goal=gate["goal"], text=job["text"],
+            rules=RULES.format(most=job["most"]), goal=gate["goal"], text=job["text"],
             outputs="".join(f'- Name in "outputs" the {o["kind"]} "{o["name"]}" as it will be'
                             + (" (its file, and ::test where the runner names tests so).\n" if o["kind"] == "test"
                                else " (its path).\n") for o in outputs),

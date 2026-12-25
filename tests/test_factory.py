@@ -908,6 +908,28 @@ def test_our_issue_is_from_outside_when_who_planned_or_cut_it_read_a_page(home, 
     assert line.started[0][1]["program"]["feature"].startswith(factory.OURS) is ours
 
 
+def test_who_plans_a_swarm_cuts_its_first_stretch_and_no_lead_reads_it_all_again(home, monkeypatch):
+    cut = {"parts": PIECES, "outputs": {}, "left": ""}
+    for more, fit, legs in (({"cut": cut}, 9, 0), ({}, 9, 1), ({"cut": cut}, 1, 1)):       # less room by now: cut anew
+        factory.path().unlink(missing_ok=True)
+        programs_here.path().unlink(missing_ok=True)
+        monkeypatch.setattr(factory.limits, "agents_fit", lambda fit=fit: fit)
+        line = Line(home, monkeypatch, _issue(7), mode="auto")
+        line.way = {"way": "swarm", "why": "Big.", "route": GATES, **more}
+        for _ in range(3):
+            line.f.step()
+        assert len(line.legs) == legs and line.started[0][1]["slots"] == len(PIECES)
+
+
+def test_a_planner_s_pieces_that_do_not_hold_are_left_to_the_lead():
+    said = {"way": "swarm", "why": "w", "route": GATES, "cut": {"parts": PIECES, "outputs": {}}}
+    assert [p["id"] for p in factory_plan.read(json.dumps(said), most=3)["cut"]["parts"]] == [p["id"] for p in PIECES]
+    for bad in (None, {"parts": []}, {"parts": [PIECES[0], PIECES[0]]}, "x"):
+        got = factory_plan.read(json.dumps({**said, "cut": bad}), most=3)
+        assert "cut" not in got and got["way"] == "swarm"
+    assert "cut" not in factory_plan.read(json.dumps({**said, "way": "tree"}), most=3)
+
+
 def test_a_finding_goes_only_to_who_may_mend_it(monkeypatch, tmp_path):
     from contextlib import nullcontext
 
