@@ -261,6 +261,24 @@ def test_o2_the_org_ceiling_caps_the_swarm_on_the_signer(world, tmp_path):
     assert again.effective.lanes["answers"].replicas == {"default": 1}
 
 
+def test_a_locked_signer_is_reset_by_a_person(world, monkeypatch, capsys):
+    import json
+
+    from axor_wrap import cli, connection
+
+    monkeypatch.setattr(connection, "plane_url", lambda: "http://127.0.0.1:9")
+    monkeypatch.setattr(connection, "ingest_key", lambda: "k")
+    path = swarm_run.state_dir("bot") / swarm_run.SIGNER_STATE
+    path.write_text("{")
+    monkeypatch.setattr("builtins.input", lambda _q: "")
+    assert cli.main(["swarm", "reset-signer", "bot"]) == 1 and path.read_text() == "{"
+    monkeypatch.setattr("builtins.input", lambda _q: "y")
+    assert cli.main(["swarm", "reset-signer", "bot"]) == 0
+    assert "forgets which agents it started" in capsys.readouterr().out
+    assert json.loads(path.read_text())["attempts"] == {}
+    assert cli.main(["swarm", "reset-signer", "other"]) == 2
+
+
 def test_o2_keys_shows_the_ceiling_in_words():
     lines = keys.describe_ceiling({"max_replicas_per_lane": 5},
                                   {"max_replicas_per_lane": 3, "providers": ["anthropic"]})

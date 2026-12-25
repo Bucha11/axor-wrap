@@ -7,7 +7,9 @@ import time
 
 import pytest
 from axor_core.federation import org as fo
+from axor_core.kernel.org import Refusal
 
+from axor_wrap.agents.swarm_pump import take_documents
 from axor_wrap.agents.swarm_signer import HostInfo, SwarmSigner
 from tests.org_kit import DAY, ORG, OrgKit
 
@@ -333,3 +335,129 @@ def test_m13_a_spawn_asked_again_gets_the_same_signature(setup):
     assert again["signed"] == first["signed"]
     out = signer.sign(_spawn("s0", attempt=2, host="h2"))
     assert out["held"] == {"attempt": 1, "live": True}
+
+
+# ── locked: what it kept does not stand ──────────────────────────────────────
+
+LEASE = {"kind": "lease_order", "slot": "s0", "attempt": 1}
+
+
+def _ceiling(org: OrgKit, replicas, seq: int, *, serial: str = "admin-1") -> dict:
+    now = int(time.time())
+    sk, chain = org.admin_sk, [org.admin]
+    if serial != "admin-1":                # another admin of the org
+        sk, pk = fo.new_key()
+        chain = [org.cert(serial, "bob", pk, "org_admin", ("root", "root"), org.root_sk)]
+    doc = fo.sign({"kind": "org_ceiling", "org": ORG, "doc_id": "org_ceiling", "seq": seq, "issued_at": now - 5,
+                   "not_after": now + 30 * DAY, "namespace": "org",
+                   "ceiling": {"max_replicas_per_lane": replicas}}, sk)
+    return {"doc": doc, "chain": chain}
+
+
+@pytest.fixture
+def kept(setup, tmp_path):
+    """A signer that keeps its state, made again at each call."""
+    org, trust, _signer, clock = setup
+    sk, chain = _service(org, "signer-2", "signer")
+
+    def make(**more):
+        return SwarmSigner(trust, "bot", NS, signer_sk=sk, signer_chain=chain, repo=REPO, hosts=HOSTS,
+                           main_sha=lambda: MAIN, clock=clock, state_path=tmp_path / "signer.json", **more)
+
+    env = _spec(org, SPEC, 1)
+    docs = {"org": org.bundle(env), "spec": env}
+    take_documents(make(), docs)
+    return org, trust, clock, make, docs, tmp_path / "signer.json"
+
+
+def test_a_ceiling_that_no_longer_holds_locks_and_no_spec_runs_without_one(kept):
+    org, trust, clock, make, docs, _path = kept
+    first = make()
+    assert first.take_ceiling(_ceiling(org, 1, 5, serial="admin-2")) is None
+    assert first.take_command(_command(org, "halt_merge_train", {}, "c1")) is None
+    assert "signed" in first.sign(_spawn("s0"))
+    org.revoke("admin-2")
+    docs["org"] = org.bundle(docs["spec"])
+    trust.ingest(docs["org"])
+    again = make()
+    for signer in (again, again, make()):                # the next pass, and another restart
+        take_documents(signer, docs)                     # the plane carries no ceiling and no command
+        assert "the org ceiling 5 does not hold" in signer.locked
+        out = signer.sign(_spawn("s1"))
+        assert "locked" in out["refused"] and out["held"] == {"attempt": 0, "live": False}
+        assert signer.sign({**LEASE, "until": clock.t + 60})["held"] == {"attempt": 1, "live": True}
+        assert signer.take_spec(docs["spec"]) and signer.effective is None
+    # an older or the same one lifts nothing; a newer one that holds does, and all that was narrowed is back
+    take_documents(again, {**docs, "ceiling": _ceiling(org, 9, 4)})
+    assert again.locked
+    take_documents(again, {**docs, "ceiling": _ceiling(org, 1, 6)})
+    assert not again.locked and again.effective.merge_halted
+    assert "beyond replicas (1)" in again.sign(_spawn("s1"))["refused"]
+    assert "signed" in again.sign({**LEASE, "until": clock.t + 60})
+    assert make().effective.merge_halted
+
+
+def test_a_ceiling_of_the_admin_s_that_cannot_be_read_locks(kept):
+    org, _trust, _clock, make, docs, _path = kept
+    signer = make()
+    assert signer.take_ceiling(_ceiling(org, 1, 1)) is None
+    # signed by an operator it is no ceiling: nothing changes
+    forged = _ceiling(org, "none", 2)
+    forged = {"doc": fo.sign(forged["doc"]["body"], org.op_sk), "chain": [org.admin, org.op]}
+    assert signer.take_ceiling(forged) and not signer.locked
+    assert "signed" in signer.sign(_spawn("s0"))
+    assert signer.take_ceiling(_ceiling(org, "none", 2))
+    for one in (signer, make()):
+        take_documents(one, docs)
+        assert "org ceiling 2 does not hold" in one.locked and "refused" in one.sign(_spawn("s1"))
+
+
+def test_the_org_s_word_that_comes_late_lets_it_stand_again(setup, tmp_path):
+    org, trust, first, clock = setup
+    first.state_path = tmp_path / "signer.json"
+    assert first.take_ceiling(_ceiling(org, 1, 1)) is None
+    assert first.take_command(_command(org, "halt_merge_train", {}, "c1")) is None
+    root, trust.root = trust.root, lambda now=None: Refusal("not here yet")
+    signer = SwarmSigner(trust, "bot", NS, signer_sk=first._sk, signer_chain=first._chain, repo=REPO, hosts=HOSTS,
+                         main_sha=lambda: MAIN, clock=clock, state_path=first.state_path)
+    assert signer.locked
+    trust.root = root
+    take_documents(signer, {})
+    assert not signer.locked and signer.effective.merge_halted
+    assert signer.effective.lanes["answers"].replicas == {"default": 1}
+
+
+@pytest.mark.parametrize("text", ["", "{", "null", "{}", '{"seq": 3, "attempts": []}'])
+def test_a_state_it_cannot_read_signs_nothing_and_forgets_no_agent(kept, text):
+    _org, _trust, clock, make, docs, path = kept
+    first = make()
+    assert "signed" in first.sign(_spawn("s0")) and "signed" in first.sign(_spawn("s1", host="h2"))
+    path.write_text(text)
+    for signer in (make(), make()):
+        for _pass in range(2):
+            take_documents(signer, docs)
+            for order in (_spawn("s0"), _spawn("s2"), {**LEASE, "until": clock.t + 60}):
+                out = signer.sign(order)
+                assert "state cannot be read" in out["refused"] and "held" not in out
+        assert path.read_text() == text                  # left for a person to look at
+
+
+def test_a_person_resets_it_and_it_waits_for_the_agents_it_forgot(kept):
+    org, _trust, clock, make, docs, path = kept
+    own = _ceiling(org, 1, 1)
+    signer = make(own_ceiling=own)
+    first = signer.sign(_spawn("s0"))["signed"]["doc"]["body"]
+    path.write_text("{")
+    signer = make(own_ceiling=own)                       # it runs while a person resets it
+    aside = SwarmSigner.reset(path, clock.t)
+    assert aside.read_text() == "{"
+    take_documents(signer, docs)
+    assert not signer.locked and signer.effective.lanes["answers"].replicas == {"default": 1}
+    signer.plane_seen()
+    assert "until their leases end" in signer.sign(_spawn("s0"))["refused"]
+    signer = make(own_ceiling=own)                       # a restart does not shorten it
+    assert "until their leases end" in signer.sign(_spawn("s0"))["refused"]
+    clock.t += 901
+    signer.plane_seen()
+    again = signer.sign(_spawn("s0"))["signed"]["doc"]["body"]
+    assert again["seq"] > first["seq"]

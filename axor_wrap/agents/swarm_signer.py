@@ -27,8 +27,10 @@ controller to have done so:
 
 The signer signs only the fields it checked, in the types it checked. It
 writes the spawn labels itself (M4). It keeps its state on disk, so a restart
-loses no narrowing, no live attempt and no order sequence. Every decision,
-signed or refused, is logged. A bare KMS would sign anything, so the signer
+loses no narrowing, no live attempt and no order sequence. What it cannot
+stand on again locks it (``locked``): with an org ceiling that does not hold,
+or a state it cannot read, it signs nothing until a newer ceiling holds or a
+person resets it (``reset``). Every decision, signed or refused, is logged. A bare KMS would sign anything, so the signer
 always fronts it.
 """
 from __future__ import annotations
@@ -46,6 +48,7 @@ from axor_wrap.windows import write_private
 
 log = logging.getLogger("axor.signer")
 _NOT_RUNNING = frozenset({"stop", "pause", "drain"})
+LEASE_MAX = 900
 
 
 @dataclass(frozen=True)
@@ -81,9 +84,9 @@ class SwarmSigner:
     def __init__(self, trust: Any, swarm: str, spec_namespace: str, *,  # noqa: ANN401
                  signer_sk: str, signer_chain: list, repo: str,
                  hosts: dict[str, HostInfo], main_sha: Callable[[], str],
-                 lease_max: int = 900, offline_grace: int = 1800,
+                 lease_max: int = LEASE_MAX, offline_grace: int = 1800,
                  clock: Callable[[], float] = time.time, log_path: Path | None = None,
-                 state_path: Path | None = None) -> None:
+                 state_path: Path | None = None, own_ceiling: dict | None = None) -> None:
         self.trust = trust
         self.swarm = swarm
         self.spec_namespace = spec_namespace
@@ -97,6 +100,7 @@ class SwarmSigner:
         self.clock = clock
         self.log_path = log_path
         self.state_path = state_path
+        self.own_ceiling = own_ceiling         # the org's, from this laptop's own keys: held without the plane
         self._lock = threading.RLock()
         # what is in force: the spec and its commands (_raw) under the org
         # ceiling (O2), which applies last
@@ -110,97 +114,120 @@ class SwarmSigner:
         self._spec_env: dict | None = None
         self._spawned: dict[str, tuple[tuple, dict]] = {}
         self._commands: list[dict] = []
+        self._broken = False           # its state could not be read
+        self._why = ""                 # why what it kept does not stand
+        self._quiet_until = 0.0        # after a reset: agents it forgot may still run
         self.decisions: list[dict] = []
         self._restore()
+        self._own()
 
     # ── what the operator signed ─────────────────────────────────────────────
 
-    def take_spec(self, envelope: Any, *, restoring: bool = False) -> str | None:  # noqa: ANN401
+    def take_spec(self, envelope: Any) -> str | None:  # noqa: ANN401
         """Take a signed spec version. Returns None when taken, else why not.
         A version newer than the one in force widens, so it is taken only on
-        fresh word naming it (O1 heads); an older one never. The version
-        applied before a restart stands again on its chain alone."""
+        fresh word naming it (O1 heads); an older one never, and none while the
+        signer is locked. The version applied before a restart stands again on
+        its chain alone (``_stand``)."""
         from axor_core.kernel import org as ko
         from axor_core.kernel import swarm as sw
 
-        from axor_wrap.agents.signed import _fo_verify, _within
+        from axor_wrap.agents.signed import _fo_verify
 
         with self._lock:
+            if self.locked:
+                return self._refuse("spec", self.locked)
             now = int(self.clock())
-            got = self._verified(envelope, now)
+            got = self._read_spec(envelope, now)
             if isinstance(got, str):
                 return self._refuse("spec", got)
-            doc, body, root, _auth = got
-            seq = body.get("seq")
-            if body.get("kind") != "spec" or body.get("swarm") != self.swarm:
-                return self._refuse("spec", "not this swarm's spec")
-            if not isinstance(seq, int) or isinstance(seq, bool):
-                return self._refuse("spec", "a spec names its seq")
-            if not _within(str(body.get("namespace", "")), self.spec_namespace):
-                return self._refuse("spec", "outside the swarm's namespace")
-            if self.effective is not None and seq <= self.effective.spec.seq:
+            doc, body, root, spec = got
+            if self.effective is not None and spec.seq <= self.effective.spec.seq:
                 return self._refuse("spec", "not newer than the version in force")
-            if not restoring:
-                _ns, fresh, fchain = self.trust._namespace_freshness(str(body["namespace"]))
-                org_f, org_chain = self.trust._org_freshness()
-                refused = ko.may_widen(root, doc, fresh, fchain, org_f, org_chain,
-                                       self.trust.state["crl"], now, _fo_verify)
-                if refused is not None:
-                    return self._refuse("spec", f"not current: {refused.reason}")
-            spec = sw.parse_signed_spec(body, seq)
-            if isinstance(spec, ko.Refusal):
-                return self._refuse("spec", spec.reason)
+            _ns, fresh, fchain = self.trust._namespace_freshness(str(body["namespace"]))
+            org_f, org_chain = self.trust._org_freshness()
+            refused = ko.may_widen(root, doc, fresh, fchain, org_f, org_chain,
+                                   self.trust.state["crl"], now, _fo_verify)
+            if refused is not None:
+                return self._refuse("spec", f"not current: {refused.reason}")
             self._set(sw.effective(spec))
             self._spec_env = envelope
             self._commands = []
-            self._record("spec", True, {"seq": seq})
+            self._why = ""
+            self._record("spec", True, {"seq": spec.seq})
             self._save()
             return None
 
-    def take_command(self, envelope: Any, *, restoring: bool = False) -> str | None:  # noqa: ANN401
-        """Take a signed narrowing command (O3 closed set, M5): one from the
-        swarm's own namespace, or the org's brake. An ops agent's key (M13b,
-        ``service:ops_delegate``) signs only narrowing commands, within the
-        selector its certificate constrains it to, while it is in date; one
-        taken before a restart stands again as it was signed."""
+    def _read_spec(self, envelope: Any, now: int) -> Any:  # noqa: ANN401
+        """``(doc, body, root, spec)``, or why it is not this swarm's."""
         from axor_core.kernel import org as ko
         from axor_core.kernel import swarm as sw
 
         from axor_wrap.agents.signed import _within
 
+        got = self._verified(envelope, now)
+        if isinstance(got, str):
+            return got
+        doc, body, root, _auth = got
+        seq = body.get("seq")
+        if body.get("kind") != "spec" or body.get("swarm") != self.swarm:
+            return "not this swarm's spec"
+        if not isinstance(seq, int) or isinstance(seq, bool):
+            return "a spec names its seq"
+        if not _within(str(body.get("namespace", "")), self.spec_namespace):
+            return "outside the swarm's namespace"
+        spec = sw.parse_signed_spec(body, seq)
+        return spec.reason if isinstance(spec, ko.Refusal) else (doc, body, root, spec)
+
+    def take_command(self, envelope: Any) -> str | None:  # noqa: ANN401
+        """Take a signed narrowing command (O3 closed set, M5): one from the
+        swarm's own namespace, or the org's brake. An ops agent's key (M13b,
+        ``service:ops_delegate``) signs only narrowing commands, within the
+        selector its certificate constrains it to, while it is in date; one
+        taken before a restart stands again as it was signed."""
         with self._lock:
             if self.effective is None:
-                return self._refuse("command", "no spec in force")
-            got = self._verified(envelope, int(self.clock()), as_signed=restoring)
-            if isinstance(got, str):
-                return self._refuse("command", got)
-            body = got[1]
-            if body.get("kind") != "command":
-                return self._refuse("command", "not a command")
-            ns = str(body.get("namespace", ""))
-            if not (_within(ns, self.spec_namespace) or _within(ns, "org")):
-                return self._refuse("command", "outside the swarm's namespace")
-            # a constrained signer (its scope, checked against its chain's
-            # constraints) commands only what its scope selects
-            scope = body.get("scope") or {}
-            selector = body.get("selector")
-            if isinstance(scope, dict) and isinstance(selector, dict):
-                if scope.get("swarm", self.swarm) != self.swarm:
-                    return self._refuse("command", "its signer is bound to another swarm")
-                for k, v in scope.items():
-                    if k in sw.SELECTOR_KEYS and selector.get(k) != v:
-                        return self._refuse("command", f"outside its signer's {k}")
-                if set(scope) & sw.SELECTOR_KEYS and body.get("action") == "halt_merge_train":
-                    return self._refuse("command", "the merge train is the whole swarm's: "
-                                        "a signer bound to a selector cannot halt it")
-            out = sw.apply_command(self._raw, body)
-            if isinstance(out, ko.Refusal):
-                return self._refuse("command", out.reason)
+                return self._refuse("command", self.locked or "no spec in force")
+            out = self._narrowed(self._raw, envelope)
+            if isinstance(out, str):
+                return self._refuse("command", out)
             self._set(out)
             self._commands.append(envelope)
-            self._record("command", True, {"action": body.get("action")})
+            self._record("command", True, {"action": envelope["doc"]["body"].get("action")})
             self._save()
             return None
+
+    def _narrowed(self, raw: Any, envelope: Any, *, as_signed: bool = False) -> Any:  # noqa: ANN401
+        """What is in force with the command on it, or why it does not hold."""
+        from axor_core.kernel import org as ko
+        from axor_core.kernel import swarm as sw
+
+        from axor_wrap.agents.signed import _within
+
+        got = self._verified(envelope, int(self.clock()), as_signed=as_signed)
+        if isinstance(got, str):
+            return got
+        body = got[1]
+        if body.get("kind") != "command":
+            return "not a command"
+        ns = str(body.get("namespace", ""))
+        if not (_within(ns, self.spec_namespace) or _within(ns, "org")):
+            return "outside the swarm's namespace"
+        # a constrained signer (its scope, checked against its chain's
+        # constraints) commands only what its scope selects
+        scope = body.get("scope") or {}
+        selector = body.get("selector")
+        if isinstance(scope, dict) and isinstance(selector, dict):
+            if scope.get("swarm", self.swarm) != self.swarm:
+                return "its signer is bound to another swarm"
+            for k, v in scope.items():
+                if k in sw.SELECTOR_KEYS and selector.get(k) != v:
+                    return f"outside its signer's {k}"
+            if set(scope) & sw.SELECTOR_KEYS and body.get("action") == "halt_merge_train":
+                return ("the merge train is the whole swarm's: "
+                        "a signer bound to a selector cannot halt it")
+        out = sw.apply_command(raw, body)
+        return out.reason if isinstance(out, ko.Refusal) else out
 
     def _set(self, raw: Any) -> None:  # noqa: ANN401
         from axor_core.kernel import swarm as sw
@@ -208,38 +235,117 @@ class SwarmSigner:
         self._raw = raw
         self.effective = sw.cap(raw, self._ceiling)
 
-    def take_ceiling(self, envelope: Any, *, restoring: bool = False) -> str | None:  # noqa: ANN401
+    def take_ceiling(self, envelope: Any) -> str | None:  # noqa: ANN401
         """Take the org ceiling (O2), signed by an ``org_admin``: a newer one
         only. It applies at once over the spec and its commands; a lower one
-        narrows what runs, a higher one gives back no more than the spec."""
+        narrows what runs, a higher one gives back no more than the spec. One
+        the admin signed and this version cannot read may be lower: it locks."""
+        from axor_core.kernel import org as ko
+
+        with self._lock:
+            if self._broken:
+                return self._refuse("ceiling", self.locked)
+            got = self._read_ceiling(envelope)
+            if isinstance(got, str):
+                return self._refuse("ceiling", got)
+            seq, ceiling = got
+            if seq <= self.ceiling_seq:
+                return self._refuse("ceiling", "not newer than the ceiling in force")
+            self._ceiling_env = envelope
+            if isinstance(ceiling, ko.Refusal):
+                self._ceiling, self._why = None, ceiling.reason
+                self._save()
+                return self._refuse("ceiling", ceiling.reason)
+            self._ceiling = ceiling
+            self._record("ceiling", True, {"seq": seq})
+            self._stand()                  # what waited for a ceiling that holds
+            self._save()
+            return None
+
+    def _read_ceiling(self, envelope: Any, *, as_signed: bool = False) -> Any:  # noqa: ANN401
+        """``(seq, the ceiling or a Refusal: it cannot be read)`` of one an
+        ``org_admin`` signed, or why it is none."""
+        from axor_core.kernel import swarm as sw
+
+        got = self._verified(envelope, int(self.clock()), as_signed=as_signed)
+        if isinstance(got, str):
+            return got
+        body, auth = got[1], got[3]
+        seq = body.get("seq")
+        if body.get("kind") != "org_ceiling" or not isinstance(seq, int) \
+                or isinstance(seq, bool):
+            return "not an org ceiling with its seq"
+        if auth.role != "org_admin":
+            return "an org ceiling is an org_admin's"
+        return seq, sw.parse_ceiling(body.get("ceiling"))
+
+    @property
+    def ceiling_seq(self) -> int:
+        """Of the ceiling it runs under, or waits with (0: none)."""
+        return (self._ceiling_env or {}).get("doc", {}).get("body", {}).get("seq", 0)
+
+    # ── locked ───────────────────────────────────────────────────────────────
+
+    @property
+    def locked(self) -> str:
+        """Why it signs nothing ("": it signs). It follows from what is kept,
+        so a restart does not lift it."""
+        way = f"`axor-wrap swarm reset-signer {self.swarm}` on its computer"
+        if self._broken:
+            return f"locked: the signer's state cannot be read; {way} starts it anew"
+        if self._ceiling_env is not None and self._ceiling is None:
+            return (f"locked: the org ceiling {self.ceiling_seq} does not hold ({self._why}); "
+                    f"a newer one, or {way}, lifts it")
+        return ""
+
+    def stand_again(self) -> None:
+        """Locked, or its spec did not stand: tried again on what is kept, for
+        the org's word may have come since, or a person has reset it."""
+        with self._lock:
+            if self.locked or (self._spec_env is not None and self._raw is None):
+                was = self._why
+                if self.state_path is not None:
+                    self._restore()
+                else:
+                    self._stand()
+                self._own()
+                if self._why != was:
+                    log.warning("axor signer of %s: %s", self.swarm, self.locked or self._why or "signs again")
+
+    def _own(self) -> None:
+        if not self._broken and self.own_ceiling and self.own_ceiling["doc"]["body"]["seq"] > self.ceiling_seq:
+            self.take_ceiling(self.own_ceiling)
+
+    def _stand(self) -> None:
+        """Put in force what is kept, verified again: the ceiling first, for no
+        spec runs without the one it had; then the spec and its commands."""
         from axor_core.kernel import org as ko
         from axor_core.kernel import swarm as sw
 
-
-        with self._lock:
-            got = self._verified(envelope, int(self.clock()), as_signed=restoring)
+        self._why = ""
+        if self._ceiling_env is not None and self._ceiling is None:
+            got = self._read_ceiling(self._ceiling_env, as_signed=True)
+            if isinstance(got, str) or isinstance(got[1], ko.Refusal):
+                self._why = got if isinstance(got, str) else got[1].reason
+                return
+            self._ceiling = got[1]
+        if self._raw is None and self._spec_env is not None:
+            got = self._read_spec(self._spec_env, int(self.clock()))
             if isinstance(got, str):
-                return self._refuse("ceiling", got)
-            body, auth = got[1], got[3]
-            seq = body.get("seq")
-            if body.get("kind") != "org_ceiling" or not isinstance(seq, int) \
-                    or isinstance(seq, bool):
-                return self._refuse("ceiling", "not an org ceiling with its seq")
-            held = (self._ceiling_env or {}).get("doc", {}).get("body", {}).get("seq", 0)
-            if seq <= held:
-                return self._refuse("ceiling", "not newer than the ceiling in force")
-            if auth.role != "org_admin":
-                return self._refuse("ceiling", "an org ceiling is an org_admin's")
-            ceiling = sw.parse_ceiling(body.get("ceiling"))
-            if isinstance(ceiling, ko.Refusal):
-                return self._refuse("ceiling", ceiling.reason)
-            self._ceiling, self._ceiling_env = ceiling, envelope
-            if self._raw is not None:
-                self._set(self._raw)
-            self._record("ceiling", True, {"seq": seq})
-            if not restoring:              # the spec and commands are not back yet
-                self._save()
-            return None
+                self._why = f"the spec it ran does not hold: {got}"
+                return
+            raw = sw.effective(got[3])
+            stands = []
+            for env in self._commands:
+                out = self._narrowed(raw, env, as_signed=True)
+                if isinstance(out, str):               # void since its key was compromised
+                    self._refuse("command", out)
+                    continue
+                raw = out
+                stands.append(env)
+            self._raw, self._commands = raw, stands
+        if self._raw is not None:
+            self._set(self._raw)
 
     def plane_seen(self) -> None:
         """The plane answered: its word is current."""
@@ -261,6 +367,11 @@ class SwarmSigner:
         """``{"signed": envelope}`` or ``{"refused": why}``."""
         with self._lock:
             kind = order.get("kind") if isinstance(order, dict) else None
+            if self.locked:
+                why = self._refuse(str(kind), self.locked, order if isinstance(order, dict) else None)
+                # with no state it says nothing of the slot: "none live" would not be true
+                return {"refused": why} if self._broken else \
+                    self._holds({"refused": why}, order.get("slot") if isinstance(order, dict) else None)
             check = {"spawn_order": self._spawn, "lease_order": self._lease,
                      "merge_order": self._merge}.get(str(kind))
             if check is None:
@@ -297,7 +408,9 @@ class SwarmSigner:
     def _refused(self, kind: str, why: str, order: dict, slot: Any) -> dict:  # noqa: ANN401
         """A refusal, with what this signer holds for the slot: the plane
         follows it (the last attempt signed, and whether it is live)."""
-        out: dict = {"refused": self._refuse(kind, why, order)}
+        return self._holds({"refused": self._refuse(kind, why, order)}, slot)
+
+    def _holds(self, out: dict, slot: Any) -> dict:  # noqa: ANN401
         if isinstance(slot, str):
             a = self.attempts.get(slot)
             out["held"] = {"attempt": a.attempt if a else 0, "live": bool(a and a.live)}
@@ -325,6 +438,8 @@ class SwarmSigner:
             return "no spec in force"
         if self._stale():
             return "the plane is unreachable: no new spawns"
+        if self.clock() < self._quiet_until:
+            return "reset: agents it signed before may still run until their leases end"
         slot, lane, variant = _str(order, "slot"), _str(order, "lane"), _str(order, "variant")
         host, attempt = _str(order, "host"), _whole(order, "attempt")
         state = self.effective.lanes.get(lane)
@@ -448,37 +563,56 @@ class SwarmSigner:
         return {"doc": fo.sign(body, self._sk), "chain": self._chain}
 
     def _save(self) -> None:
-        if self.state_path is None:
+        if self.state_path is None or self._broken:      # what cannot be read is a person's to look at
             return
         write_private(self.state_path, {
             "spec": self._spec_env, "commands": self._commands, "ceiling": self._ceiling_env,
             "attempts": {k: asdict(v) for k, v in self.attempts.items()},
             "spawned": {k: [list(v[0]), v[1]] for k, v in self._spawned.items()},
-            "seq": self._seq, "plane_seen_at": self.plane_seen_at})
+            "seq": self._seq, "plane_seen_at": self.plane_seen_at,
+            "quiet_until": self._quiet_until})
 
     def _restore(self) -> None:
-        """What this signer held before a restart: the spec and the commands
-        are verified again, never trusted from the file. The attempts, the
-        order sequence and the plane's last word are taken as kept."""
+        """What this signer held before a restart: the ceiling, the spec and the
+        commands are verified again, never trusted from the file. The attempts,
+        the order sequence and the plane's last word are taken as kept."""
         if self.state_path is None or not self.state_path.exists():
             return
         try:
             body = json.loads(self.state_path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            log.exception("the signer's state could not be read: it signs nothing new")
+            seq, seen, quiet = int(body["seq"]), float(body["plane_seen_at"]), float(body.get("quiet_until") or 0.0)
+            attempts = {str(k): _Attempt(**v) for k, v in body["attempts"].items()}
+            spawned = {str(k): (tuple(v[0]), v[1]) for k, v in body["spawned"].items()}
+            commands = list(body["commands"])
+            ceiling, spec = body["ceiling"], body["spec"]
+            if not all(x is None or isinstance(x["doc"]["body"], dict) for x in (ceiling, spec)):
+                raise ValueError("a kept document is none")
+        except (OSError, ValueError, KeyError, TypeError, AttributeError, IndexError) as exc:
+            if not self._broken:
+                log.error("the signer's state %s could not be read, it signs nothing: %r", self.state_path, exc)
+            self._broken = True
             return
-        self._seq = int(body.get("seq") or 0)
-        self.plane_seen_at = float(body.get("plane_seen_at") or 0.0)
-        self.attempts = {str(k): _Attempt(**v) for k, v in
-                         dict(body.get("attempts") or {}).items()}
-        self._spawned = {str(k): (tuple(v[0]), v[1]) for k, v in
-                         dict(body.get("spawned") or {}).items()}
-        commands = list(body.get("commands") or [])
-        if body.get("ceiling") and self.take_ceiling(body["ceiling"], restoring=True):
-            return       # a ceiling that does not hold: no spec runs uncapped, it waits
-        if body.get("spec") and self.take_spec(body["spec"], restoring=True) is None:
-            for env in commands:
-                self.take_command(env, restoring=True)
+        self._broken = False
+        self._seq, self.plane_seen_at, self._quiet_until = seq, seen, quiet
+        self.attempts, self._spawned = attempts, spawned
+        self._ceiling_env, self._spec_env, self._commands = ceiling, spec, commands
+        self._ceiling = self._raw = self.effective = None
+        self._stand()
+
+    @staticmethod
+    def reset(state_path: Path, now: float) -> Path | None:
+        """A person's word: what was kept is put aside (returned: where), and
+        the signer starts anew. Until the last lease it may have signed is
+        over it starts no agent: it no longer knows which ones run."""
+        aside = None
+        if state_path.exists():
+            aside = state_path.with_name(f"{state_path.stem}.{int(now)}.aside")
+            state_path.rename(aside)
+        write_private(state_path, {
+            "spec": None, "commands": [], "ceiling": None, "attempts": {}, "spawned": {},
+            # past every number it can have used: an order's name is never given twice
+            "seq": int(now), "plane_seen_at": now, "quiet_until": now + LEASE_MAX})
+        return aside
 
     def _verified(self, envelope: Any, now: int, *, as_signed: bool = False) -> Any:  # noqa: ANN401
         """``(doc, body, root, authority)`` of a signed ``{doc, chain}`` under

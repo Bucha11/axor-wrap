@@ -294,6 +294,10 @@ def _build_parser() -> argparse.ArgumentParser:
     s_signer.add_argument("--checkout", type=Path, default=None,
                           help="a clone whose main is the main merges go onto")
     s_signer.add_argument("--once", action="store_true", help="one pass, then exit")
+    s_reset = s_sub.add_parser("reset-signer", help="start a locked signer anew: what it kept is put "
+                                                    "aside, and it starts no agent for 15 minutes")
+    s_reset.add_argument("swarm")
+    s_reset.add_argument("--yes", action="store_true", help="do not ask")
     s_card = s_sub.add_parser("card", help="the swarm's signed federation card, for peer "
                                            "swarms (they declare its public_key in peers)")
     s_card.add_argument("swarm")
@@ -436,6 +440,23 @@ def _cmd_swarm(args: argparse.Namespace) -> int:
             if not args.keep:
                 return 0
             joined_at = time.time()
+    if args.swarm_command == "reset-signer":
+        import time
+
+        from axor_wrap.agents.swarm_signer import SwarmSigner
+
+        kept = swarm_run.state_dir(args.swarm) / swarm_run.SIGNER_STATE
+        if not kept.exists():
+            print(f"error: no signer of swarm {args.swarm} ran on this computer", file=sys.stderr)
+            return 2
+        print(f"  the signer of swarm {args.swarm} forgets which agents it started, the org ceiling and the "
+              "narrowing commands it was given\n  it takes again only what the plane or these keys still hold: "
+              "check the ceiling and the stops after\n  it starts no agent for 15 minutes, until those it "
+              "forgot have no lease left")
+        if not args.yes and input("reset? [y/N] ").strip().lower() not in ("y", "yes"):
+            return 1
+        print(f"reset; what it kept is in {SwarmSigner.reset(kept, time.time())}")
+        return 0
     if args.swarm_command == "signer":
         hosts = {}
         for h in args.host:
