@@ -66,13 +66,15 @@ def take_documents(signer: SwarmSigner, docs: dict) -> None:
 
 
 def pump(signer: SwarmSigner, get: Get, post: Post) -> int:
-    """One pass. Returns how many orders it answered. ``get`` and ``post``
-    raise on a failure; a pass that fails part-way is safe to repeat (a
-    spawn asked again gets the same signature)."""
+    """One pass. Returns how many orders it answered: one that waits for an
+    agent's lease to end is left pending, and asked again on the next pass.
+    ``get`` and ``post`` raise on a failure; a pass that fails part-way is safe
+    to repeat (a spawn asked again gets the same signature)."""
     base = f"/v1/swarms/{signer.swarm}"
     take_documents(signer, get(f"{base}/documents"))
     orders = get(f"{base}/orders")["orders"]
     signer.plane_seen()
+    answered = 0
     for item in orders:
         order = item["order"]
         if order.get("kind") == "fence":
@@ -80,5 +82,8 @@ def pump(signer: SwarmSigner, get: Get, post: Post) -> int:
             answer: dict = {"seen": True}
         else:
             answer = signer.sign(order)
+            if "wait" in answer:
+                continue
         post(f"{base}/orders/{item['n']}/answer", answer)
-    return len(orders)
+        answered += 1
+    return answered

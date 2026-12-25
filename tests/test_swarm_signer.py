@@ -337,6 +337,94 @@ def test_m13_a_spawn_asked_again_gets_the_same_signature(setup):
     assert out["held"] == {"attempt": 1, "live": True}
 
 
+# ── a fence is the plane's word: the agent may still run ─────────────────────
+
+def _full(signer) -> None:
+    """Both of the lane's agents, one on each host."""
+    assert "signed" in signer.sign(_spawn("s0"))
+    assert "signed" in signer.sign(_spawn("s1", host="h2"))
+
+
+def test_a_fenced_agent_counts_until_its_lease_ends(setup):
+    _org, _trust, signer, clock = setup
+    _full(signer)
+    clock.t += 300
+    until = int(clock.t) + 800
+    assert "signed" in signer.sign({"kind": "lease_order", "slot": "s0", "attempt": 1, "until": until})
+    # a plane that fences and asks for others gets no third agent, whatever the slot's name
+    for slot, host in (("s0", "h1"), ("s1", "h2")):
+        signer.fenced(slot, 1)
+    for order in (_spawn("s0", attempt=2, host="h2"), _spawn("s7"), _spawn("s8", host="h2")):
+        out = signer.sign(order)
+        assert "may run until their leases end" in out["wait"] and "refused" not in out
+    clock.t += 700                               # s1's lease (900 s) is over, s0's was renewed
+    signer.plane_seen()
+    assert "signed" in signer.sign(_spawn("s7"))
+    assert signer.sign(_spawn("s8", host="h2"))["until"] == until + 60
+    clock.t = until + 61
+    signer.plane_seen()
+    assert "signed" in signer.sign(_spawn("s0", attempt=2, host="h2"))
+    assert "beyond replicas" in signer.sign(_spawn("s8", host="h2"))["refused"]      # both run: no wait helps
+
+
+def test_the_same_slot_of_the_same_host_goes_on_at_once(setup):
+    """Its host ends the attempt before when it starts the next."""
+    _org, _trust, signer, _clock = setup
+    _full(signer)
+    for attempt in (1, 2, 3):
+        signer.fenced("s0", attempt)
+        assert "signed" in signer.sign(_spawn("s0", attempt=attempt + 1))
+
+
+def test_a_slot_that_moved_leaves_its_agent_counted_over_a_restart(kept):
+    org, trust, clock, make, docs, path = kept
+    signer = make()
+    signer.sign(_spawn("s0"))                    # one of two: there is room to move
+    signer.fenced("s0", 1)
+    clock.t += 100
+    assert "signed" in signer.sign(_spawn("s0", attempt=2, host="h2"))
+    assert "wait" in signer.sign(_spawn("s1"))
+    signer = make()
+    assert "wait" in signer.sign(_spawn("s1"))
+    signer.fenced("s0", 2)                       # and back: the first one is ended there
+    assert "signed" in signer.sign(_spawn("s0", attempt=3))
+    assert "wait" in signer.sign(_spawn("s1"))   # the second may run at h2
+    clock.t += 900 + 61
+    signer.plane_seen()
+    assert "signed" in signer.sign(_spawn("s1"))
+
+
+def test_agents_kept_before_leases_were_count_a_whole_lease(kept):
+    import json
+
+    _org, _trust, clock, make, _docs, path = kept
+    signer = make()
+    _full(signer)
+    signer.fenced("s0", 1)
+    state = json.loads(path.read_text())
+    assert "until" not in state["attempts"]["s0"]          # an axor-wrap from before reads it too
+    del state["until"], state["ending"]
+    path.write_text(json.dumps(state))
+    signer = make()
+    assert not signer.locked
+    assert "wait" in signer.sign(_spawn("s0", attempt=2, host="h2"))
+    clock.t += 961
+    signer.plane_seen()
+    assert "signed" in signer.sign(_spawn("s0", attempt=2, host="h2"))
+
+
+def test_a_wait_is_logged_once_and_takes_nothing(setup):
+    _org, _trust, signer, _clock = setup
+    _full(signer)
+    signer.fenced("s0", 1)
+    said = len(signer.decisions)
+    for _ in range(5):
+        assert "wait" in signer.sign(_spawn("s0", attempt=2, host="h2"))
+    assert len(signer.decisions) == said + 1
+    assert signer.attempts["s0"].attempt == 1 and signer.attempts["s0"].host == "h1"
+    assert "signed" in signer.sign(_spawn("s0", attempt=2))       # asked at its own host instead
+
+
 # ── locked: what it kept does not stand ──────────────────────────────────────
 
 LEASE = {"kind": "lease_order", "slot": "s0", "attempt": 1}

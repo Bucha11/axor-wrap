@@ -9,7 +9,11 @@ controller to have done so:
 * **Spawn:**
   - the order's lane and variant are in force;
   - the slot's previous attempt is fenced;
-  - the spawn stays within ``replicas``;
+  - the spawn stays within ``replicas``, with every attempt that may still run
+    counted: a fence is the plane's word, and does not prove that the agent
+    stopped. A fenced attempt counts until the lease signed for it is over,
+    unless the new one takes its place in the same slot of the same host,
+    which ends the old one first. Such a spawn is not refused: it waits;
   - the host is a known host in one of the spec's pools, never a gate host;
   - the template is the spec's;
   - no stop, pause or drain holds the spawn labels.
@@ -49,6 +53,7 @@ from axor_wrap.windows import write_private
 log = logging.getLogger("axor.signer")
 _NOT_RUNNING = frozenset({"stop", "pause", "drain"})
 LEASE_MAX = 900
+LEASE_SLACK = 60          # a host ends an agent this soon after its lease: its pass, its clock, the kill
 
 
 @dataclass(frozen=True)
@@ -64,6 +69,15 @@ class _Attempt:
     host: str
     attempt: int
     live: bool = True
+    until: float = 0.0        # the end of the last lease signed for it: it may run until then
+
+
+class _Later(Exception):  # noqa: N818 - no failure: the order waits
+    """An order that will hold once agents that may still run have ended."""
+
+    def __init__(self, why: str, until: float) -> None:
+        super().__init__(why)
+        self.until = until
 
 
 def _str(order: dict, key: str) -> str:
@@ -109,6 +123,9 @@ class SwarmSigner:
         self._ceiling: Any = None
         self._ceiling_env: dict | None = None
         self.attempts: dict[str, _Attempt] = {}
+        # fenced attempts whose slot went on at another host, and may still run
+        self._ending: list[tuple[str, _Attempt]] = []
+        self._waits: dict[str, tuple] = {}           # said once: the spawn each slot waits with
         self.plane_seen_at = clock()
         self._seq = 0
         self._spec_env: dict | None = None
@@ -364,7 +381,8 @@ class SwarmSigner:
     # ── orders ───────────────────────────────────────────────────────────────
 
     def sign(self, order: dict) -> dict:
-        """``{"signed": envelope}`` or ``{"refused": why}``."""
+        """``{"signed": envelope}`` or ``{"refused": why}``; or ``{"wait": why,
+        "until": time}``: not yet, and the same order is asked again."""
         with self._lock:
             kind = order.get("kind") if isinstance(order, dict) else None
             if self.locked:
@@ -385,22 +403,33 @@ class SwarmSigner:
                 # the same spawn asked again (its answer was lost): the same
                 # signature, never a second attempt
                 return {"signed": again[1]}
-            before = {k: _Attempt(**asdict(v)) for k, v in self.attempts.items()}
+            before = {k: _Attempt(**asdict(v)) for k, v in self.attempts.items()}, list(self._ending)
             try:
                 checked = check(order)
                 if isinstance(checked, str):
                     raise ValueError(checked)
                 envelope = self._sign_body(str(kind), checked)
+            except _Later as exc:             # raised before anything is taken
+                asked = (order.get("attempt"), order.get("host"))
+                if self._waits.get(str(slot)) != asked:
+                    self._waits[str(slot)] = asked
+                    self._refuse(str(kind), str(exc), order)
+                return {"wait": str(exc), "until": exc.until}
             except (TypeError, ValueError, KeyError) as exc:
-                self.attempts = before            # nothing taken by a refused order
+                self.attempts, self._ending = before            # nothing taken by a refused order
                 return self._refused(str(kind), str(exc), order, slot)
             except Exception as exc:  # noqa: BLE001 - a signing failure takes nothing
-                self.attempts = before
+                self.attempts, self._ending = before
                 return self._refused(str(kind), f"could not sign: {exc}", order, slot)
             if kind == "spawn_order":
                 c = checked
                 self._spawned[c["slot"]] = ((c["attempt"], c["host"], c["lane"],
                                              c["variant"]), envelope)
+                self._waits.pop(c["slot"], None)
+                self.attempts[c["slot"]].until = envelope["doc"]["body"]["not_after"]
+            elif kind == "lease_order":
+                a = self.attempts[checked["slot"]]
+                a.until = max(a.until, checked["until"])
             self._record(str(kind), True, checked)
             self._save()
             return {"signed": envelope}
@@ -471,8 +500,19 @@ class SwarmSigner:
             return "a new slot starts at attempt 1"
         live = sum(1 for a in self.attempts.values()
                    if a.live and (a.lane, a.variant) == (lane, variant))
-        if live + 1 > state.replicas[variant]:
+        room = state.replicas[variant] - live
+        if room < 1:
             return f"beyond replicas ({state.replicas[variant]}) for {lane}/{variant}"
+        now = self.clock()
+        ending = [(s, a) for s, a in (*self._ending, *((s, a) for s, a in self.attempts.items() if not a.live))
+                  if a.until + LEASE_SLACK > now and (s, a.host) != (slot, host)]
+        ends = sorted(a.until for _, a in ending if (a.lane, a.variant) == (lane, variant))
+        if len(ends) >= room:
+            until = ends[len(ends) - room] + LEASE_SLACK
+            raise _Later(f"beyond replicas ({state.replicas[variant]}) for {lane}/{variant}, counting agents "
+                         f"that were fenced and may run until their leases end, in {int(until - now) + 1} s",
+                         until)
+        self._ending = [(s, a) for s, a in ending if s == slot or a is not self.attempts.get(s)]
         self.attempts[slot] = _Attempt(lane, variant, host, attempt)
         egress = list(self.effective.spec.egress)
         return {"slot": slot, "lane": lane, "variant": variant, "attempt": attempt,
@@ -567,7 +607,11 @@ class SwarmSigner:
             return
         write_private(self.state_path, {
             "spec": self._spec_env, "commands": self._commands, "ceiling": self._ceiling_env,
-            "attempts": {k: asdict(v) for k, v in self.attempts.items()},
+            # "until" on its own: an axor-wrap from before it still reads the rest
+            "attempts": {k: {f: x for f, x in asdict(v).items() if f != "until"}
+                         for k, v in self.attempts.items()},
+            "until": {k: v.until for k, v in self.attempts.items()},
+            "ending": [[k, asdict(v)] for k, v in self._ending],
             "spawned": {k: [list(v[0]), v[1]] for k, v in self._spawned.items()},
             "seq": self._seq, "plane_seen_at": self.plane_seen_at,
             "quiet_until": self._quiet_until})
@@ -581,7 +625,11 @@ class SwarmSigner:
         try:
             body = json.loads(self.state_path.read_text(encoding="utf-8"))
             seq, seen, quiet = int(body["seq"]), float(body["plane_seen_at"]), float(body.get("quiet_until") or 0.0)
-            attempts = {str(k): _Attempt(**v) for k, v in body["attempts"].items()}
+            # kept by an axor-wrap from before leases were: at most a whole one from now
+            until, last = body.get("until") or {}, self.clock() + self.lease_max
+            attempts = {str(k): _Attempt(**v, until=float(until.get(k, last)))
+                        for k, v in body["attempts"].items()}
+            ending = [(str(k), _Attempt(**v)) for k, v in body.get("ending") or []]
             spawned = {str(k): (tuple(v[0]), v[1]) for k, v in body["spawned"].items()}
             commands = list(body["commands"])
             ceiling, spec = body["ceiling"], body["spec"]
@@ -594,7 +642,7 @@ class SwarmSigner:
             return
         self._broken = False
         self._seq, self.plane_seen_at, self._quiet_until = seq, seen, quiet
-        self.attempts, self._spawned = attempts, spawned
+        self.attempts, self._ending, self._spawned = attempts, ending, spawned
         self._ceiling_env, self._spec_env, self._commands = ceiling, spec, commands
         self._ceiling = self._raw = self.effective = None
         self._stand()
