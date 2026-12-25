@@ -82,6 +82,8 @@ def brief(task: dict, focus: str = "", runtime: str = "") -> str:
                   " (its interpreter has the project's packages; a bare python3 may not)."
                   " Tests and examples the feature names that this check does not run are run by nobody but you: "
                   "run them all first."
+                  + ("" if review.get("ended") else " Other parts of the feature may still be in the making: "
+                     "one that fails only for want of them is no reason to ask for changes.")
                   if task.get("check") else "")]
               if try_out.available() else []),
             f"The feature:\n{feature}",
@@ -106,8 +108,9 @@ def brief(task: dict, focus: str = "", runtime: str = "") -> str:
             "Approve it when it does its part of the feature, is correct, and weakens no test. "
             "Never ask for a test to be removed or renamed: the gate takes no such change, whoever added the test. "
             "One that is wrong or in the wrong place is mended where it is, or left. "
-            "What the project's docs and docstrings say is meant so. Before you ask for other behaviour, read those "
-            "of every file it goes through, and ask for nothing against them unless the feature does. "
+            "What the project's docs and docstrings said before this change is meant so. Before you ask for other "
+            "behaviour, read those of every file it goes through, and ask for nothing against them unless the "
+            "feature or its owner does. "
             "Otherwise say what must change, concretely: the author sees your words.\n"
             "End with exactly one line: VERDICT: approve   or   VERDICT: changes"]
         return "\n\n".join(parts)

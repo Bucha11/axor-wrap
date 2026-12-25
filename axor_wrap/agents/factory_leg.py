@@ -213,6 +213,7 @@ def _review(job: Mapping[str, Any], work: Path, since: str, number: int, files: 
     who = job["reviewer"]
     task = {"program": job["program"], "feature": job["text"], "check": job["check"],
             "review": {"workstream": "work", "since": since, "files": files, "first": number == 1 and not job.get("early"),
+                       "ended": not job.get("early"),
                        "whole": str(job["base"]) if number == 1 and job.get("whole") else "",
                        "asked": marked([job["mend"]]) if job.get("mend") else "",
                        "notes": [marked(job["facts"])] if job["facts"] else [], "outside": True}}

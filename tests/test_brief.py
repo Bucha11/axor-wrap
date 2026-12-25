@@ -263,7 +263,7 @@ def test_a_reviewer_is_told_that_it_only_reads_and_the_gate_runs_the_tests():
     assert "whole" not in said and "main...HEAD" in brief(
         {"program": "auth", "feature": "f", "review": {"workstream": "api", "whole": "main"}})
     assert "Never ask for a test to be removed" in said          # the gate would send it back, round after round
-    assert "docstrings say is meant so" in said
+    assert "docstrings said before this change is meant so" in said
     for task in ({"program": "auth", "feature": "f", "review": {"workstream": "api"}}, TASK):
         for runtime in ("claude-code", "codex"):
             assert ("try_out(script)" in brief(task, runtime=runtime)) is try_out.available()
@@ -273,6 +273,9 @@ def test_a_reviewer_runs_code_with_what_the_gates_check_runs_it_with():
     check = "/work/.venv/bin/python -m pytest -q"
     said = brief({"program": "auth", "feature": "f", "check": check, "review": {"workstream": "api"}})
     assert (check in said) is try_out.available() is ("run by nobody but you" in said)
+    assert ("still be in the making" in said) is try_out.available()
+    assert "in the making" not in brief({"program": "auth", "feature": "f", "check": check,
+                                         "review": {"workstream": "api", "ended": True}})
 
 
 def test_the_program_s_questions_are_asked_after_the_work_and_never_in_the_brief():
