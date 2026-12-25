@@ -82,6 +82,9 @@ MAX_MEND = 9_000                      # where no stretch is told: what the revie
 MAX_ALL = 24_000
 # a person's word that what is held goes as it is
 ALLOWED = re.compile(r"\s*(allow|go|ok|yes|разрешаю|да|го)[.!]?\s*", re.IGNORECASE)
+GO_WORD = re.compile(r"\s*(go|ok|yes|да|го)[.!]?\s*", re.IGNORECASE)
+CHANGED = "The text of this issue was changed after "         # its wait: nobody who may said yes to this text
+READ_AGAIN = "Read it again: a comment `@axor go` starts it as it is now."
 GO = ("plan", "stuck")                                 # what a go starts; a question needs words
 _HIDES = re.compile("[\u200b-\u200f\u2028-\u202e\u2060-\u2069\ufeff]")
 _CONTROL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f]")
@@ -229,6 +232,10 @@ def task(repo: str, issue: dict, since: str = "", unclear: list[str] | None = No
     return text
 
 
+def _text_of(issue: dict) -> dict:
+    return {"title": title_of(issue), "body": _clean(issue.get("body"))[:MAX_TEXT]}
+
+
 def title_of(issue: dict) -> str:
     return " ".join(_clean(issue.get("title")).split())[:150] or f"Issue {issue['number']}"
 
@@ -334,26 +341,37 @@ class GitHub:
         """(who put the label on, whether an outsider's text was changed after
         it: then it is not what the person who labelled it read, whether its
         author is a person who may change the repository, and no bot edited it)."""
+        nodes, now = self._read(repo, number)
+        ours = [x for x in nodes if (x.get("label") or {}).get("name", "").lower() in (label.lower(), *LABELS)]
+        last = max(ours, key=lambda x: x["createdAt"], default={})
+        return str((last.get("actor") or {}).get("login") or ""), \
+            now["outside"] and now["edited"] > last.get("createdAt", ""), now["ours"]
+
+    def text(self, repo: str, number: int) -> dict:
+        """The issue as it is now, in one look: {title, body, edited (when last,
+        "" never), outside (its author may not change the repository), ours}."""
+        return self._read(repo, number)[1]
+
+    def _read(self, repo: str, number: int) -> tuple[list[dict], dict]:
         owner, _, short = repo.partition("/")
         got = json.loads(_run(["gh", "api", "graphql", "-f", f"o={owner}", "-f", f"r={short}", "-F", f"n={number}",
                                "-f", "query=query($o:String!,$r:String!,$n:Int!){repository(owner:$o,name:$r)"
-                               "{issue(number:$n){authorAssociation author{__typename} lastEditedAt"
+                               "{issue(number:$n){number title body authorAssociation author{__typename} lastEditedAt"
                                " userContentEdits(last:100){nodes{editor{__typename}}} timelineItems(last:100,itemTypes:"
                                "[LABELED_EVENT,RENAMED_TITLE_EVENT]){nodes{... on LabeledEvent{createdAt actor{login}"
                                " label{name}} ... on RenamedTitleEvent{renamed:createdAt by:actor{__typename}}}}}}}"]))[
                                    "data"]["repository"]["issue"]
         nodes = got["timelineItems"]["nodes"]
-        ours = [x for x in nodes if (x.get("label") or {}).get("name", "").lower() in (label.lower(), *LABELS)]
-        last = max(ours, key=lambda x: x["createdAt"], default={})
-        edited = max([got["lastEditedAt"] or "", *(x["renamed"] for x in nodes if x.get("renamed"))])
-        return str((last.get("actor") or {}).get("login") or ""), \
-            got["authorAssociation"] not in TRUSTED and edited > last.get("createdAt", ""), \
-            got["authorAssociation"] in TRUSTED and all((by or {}).get("__typename") == "User" for by in (
+        ours = got["authorAssociation"] in TRUSTED
+        return nodes, {
+            **_text_of(got), "outside": not ours,
+            "edited": max([got["lastEditedAt"] or "", *(x["renamed"] for x in nodes if x.get("renamed"))]),
+            "ours": ours and all((by or {}).get("__typename") == "User" for by in (
                 got.get("author"), *(x.get("editor") for x in (got.get("userContentEdits") or {}).get("nodes") or []),
-                *(x["by"] for x in nodes if x.get("renamed"))))
+                *(x["by"] for x in nodes if x.get("renamed"))))}
 
     def said(self, repo: str, number: int, pull: str, since: str) -> list[dict]:
-        """What people who may said since: [{id, by, text}], oldest first."""
+        """What people who may said since: [{id, by, text, at}], oldest first."""
         def read(path: str) -> list[dict]:
             lines = _run(["gh", "api", "--paginate", f"repos/{repo}/{path}", "--jq", ".[]|tojson"]).splitlines()
             return [x for x in map(json.loads, filter(None, lines))
@@ -370,7 +388,7 @@ class GitHub:
                     for x in read(f"pulls/{n}/comments?per_page=100&since={since}")]
             out += [(x["submitted_at"], f"r{x['id']}", x, x.get("body") or "changes requested") for x in
                     read(f"pulls/{n}/reviews?per_page=100") if x.get("state") == "CHANGES_REQUESTED"]
-        return [{"id": key, "by": (x.get("user") or {}).get("login", ""), "text": text}
+        return [{"id": key, "by": (x.get("user") or {}).get("login", ""), "text": text, "at": ts}
                 for ts, key, x, text in sorted(out, key=lambda t: t[:2]) if ts >= since]
 
     def log(self, repo: str, url: str) -> str:
@@ -515,7 +533,7 @@ class Factory:
                 continue
             time_ = int(times.get(n, 0)) + 1
             it = {"mode": mode, "program": name(repo, issue["number"], time_), "round": 0, "since": _now(),
-                  "seen": [], "title": title_of(issue), "body": _clean(issue.get("body"))[:MAX_TEXT],
+                  "seen": [], **_text_of(issue),
                   "at": round(time.time()), "log": [], "tokens": 0, "label": s["label"], "at_gate": 0, "facts": []}
 
             def take(it: dict, n: str = n, time_: int = time_) -> bool | None:
@@ -524,8 +542,7 @@ class Factory:
                     raise RuntimeError(f"its label was put on by {who or 'someone'}, whose label does not count")
                 _event(it, "taken", f"labelled by {who}" if who else "")
                 if changed:
-                    self._wait(e, int(n), it, "stuck", "The text of this issue was changed after it was labelled. "
-                               "Read it again: a comment `@axor go` starts it as it is now.")
+                    self._wait(e, int(n), it, "stuck", f"{CHANGED}it was labelled. {READ_AGAIN}")
                 else:
                     self._begin(e, int(n), it)
                 times[n] = time_
@@ -617,6 +634,32 @@ class Factory:
         else:
             self._start(e, n, it)
 
+    def _read_as_it_is(self, e: dict, n: int, it: dict, at: str) -> bool:
+        """Whoever said go, at ``at``, read the issue as it stood then: that text
+        is what goes into the work. False: it was changed since, or the plan was
+        made for another text, and they are asked again."""
+        now = self.gh.text(e["repo"], n)
+        text = {"title": now["title"], "body": now["body"]}
+        same, late = all(it[k] == v for k, v in text.items()), now["outside"] and now["edited"] >= at
+        if same and not late:
+            return True
+        if not same:
+            it.update(text, ours=now["ours"])
+            _event(it, "text", "read again: it was changed")
+        if it["stage"] != "plan":
+            if late:
+                self._wait(e, n, it, "stuck", f"{CHANGED}that go. {READ_AGAIN}")
+            return not late
+        anew = "The text of this issue was changed. This is for it as it is now, so read it again.\n\n"
+        if same:                                      # changed and changed back
+            self._wait(e, n, it, "plan", anew + it["why"].removeprefix(anew))
+        elif "route" in it:                           # an agent had planned the other text
+            it.update(mode=AUTO, anew=anew)
+            self._decide(e, n, it)
+        else:
+            self._wait(e, n, it, "plan", f"{anew}The plan: {MODES[it['mode']]}.")
+        return False
+
     def _decide(self, e: dict, n: int, it: dict) -> None:
         s = e["settings"]
         base = self.gh.branch(e["checkout"], f"program/{it['program']}", s["base"])
@@ -649,10 +692,10 @@ class Factory:
                   ours=it.get("ours", False) and got.get("outside") is False)
         it.pop("gates", None)
         _event(it, "decided", f"{got['way']}: {got['why']}")
-        if s["approve"] == "always" or (s["approve"] == "big" and got["way"] == "swarm"):
-            self._wait(e, n, it, "plan", f"The plan: {plan}")
+        if (anew := it.pop("anew", "")) or s["approve"] == "always" or (s["approve"] == "big" and got["way"] == "swarm"):
+            self._wait(e, n, it, "plan", f"{anew}The plan: {plan}")
         else:
-            self._start(e, n, it)
+            self._start(e, n, it, it.pop("word", ""))
             try:
                 self.gh.comment(e["repo"], n, f"axor works on this: {plan}")
             except (RuntimeError, OSError, subprocess.SubprocessError) as exc:
@@ -924,7 +967,7 @@ class Factory:
             if it["mode"] == AUTO:
                 self._decide(e, n, it)
             else:
-                self._start(e, n, it, why)
+                self._start(e, n, it, why or it.pop("word", ""))
             _go_path(e["repo"], n).unlink(missing_ok=True)
             try:                                      # whoever reads the issue sees that it was let go, and how
                 self.gh.comment(e["repo"], n, f"{said}: a person signed it in the axor console.")
@@ -956,12 +999,18 @@ class Factory:
                 return False
             words = "\n\n".join(f"@{x['by']}: {x['text']}" for x in said)
             _event(it, "word", words)
-            if it["mode"] == AUTO:                    # its text had changed: a person read it again
+            approves = it["stage"] == "plan" or (it.get("why") or "").startswith(CHANGED)      # else the text was let in before
+            if approves or it["mode"] == AUTO:
+                if not all(GO_WORD.fullmatch(x["text"]) for x in said):            # told to who works, once it starts
+                    it["word"] = "\n\n".join(filter(None, (it.get("word"), words)))
+                if approves and not self._read_as_it_is(e, n, it, said[-1]["at"]):
+                    return False
+            if it["mode"] == AUTO:
                 self._decide(e, n, it)
                 return False
             it.update(round=0, free=it.get("tokens", 0))      # a person's word: its rounds start over
-            if it["stage"] == "plan" and all(re.fullmatch(r"\s*(go|ok|yes|да|го)[.!]?\s*", x["text"], re.I) for x in said):
-                self._start(e, n, it)
+            if approves:
+                self._start(e, n, it, it.pop("word", ""))
             else:
                 asked = f"The change was not pushed, since it changes {', '.join(held)}. A person said of that:\n\n" if held else \
                     f"The agent had asked: {it['why']}\n\n" if it["stage"] == "asks" else \
