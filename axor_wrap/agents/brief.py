@@ -91,6 +91,10 @@ def brief(task: dict, focus: str = "", runtime: str = "") -> str:
                  "ends. Your verdict is about these files."
                + (" You, the first of them, also see whether anything the feature asks for is missing altogether."
                   if review.get("first") else "")] if review.get("files") else []),
+            *([f"The rest of the change was reviewed while it was made, piece by piece. You also see to the whole, "
+               f"`git diff --stat {review['whole']}...HEAD`: that where one piece calls or imports another, both mean "
+               "the same, and that nothing the feature asks for is missing. Do not review the pieces again."]
+              if review.get("whole") else []),
             *(["An earlier review asked for what follows. Ask for changes again if any of it was not dealt with, "
                f"whichever file it is in:\n{review['asked']}"] if review.get("asked") else []),
             *(["Look closely at these: code around the tests can hide one that fails.\n"

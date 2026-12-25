@@ -97,11 +97,15 @@ class Line:
         monkeypatch.setattr(factory, "_run", lambda _argv, **_k: "h1\n")
         self.proc = SimpleNamespace(kill=lambda: None, poll=lambda: None)          # the last checks run on
         self.way, self.decided, self.thinks, self.tokens = None, [], False, 0
+        self.reads, self.read, self.reads_say = [], None, None     # the review beside the work: jobs, exit, answer
         self.legs, self.led = [], []                 # what a checkpoint's process was asked, and what it says
         self.f = factory.Factory(self.plane, github=self.gh, start=self.start, finish=self.finish,
                                  decide=self.decide, count=lambda _p: self.tokens)
 
     def decide(self, job, _log, module="factory_plan"):
+        if job.get("early"):
+            self.reads.append(job)
+            return SimpleNamespace(kill=lambda: None, poll=lambda: self.read, result=lambda: self.reads_say)
         if module == "factory_leg":
             self.legs.append(job)
             return SimpleNamespace(kill=lambda: None, poll=lambda: 0, result=lambda: self.led.pop(0) if self.led else {"at": job["at"], "parts": PIECES, "outputs": {}})
@@ -239,6 +243,32 @@ def test_a_swarm_goes_from_one_shared_checkpoint_to_the_next_and_is_reviewed_who
         ("base", "reached"), ("all", "reached")]
 
 
+def test_what_is_in_is_reviewed_while_the_others_work_and_mended_at_the_end(home, monkeypatch):
+    line = _at_the_end(home, monkeypatch,
+                       {"at": 2, "seen": [_seen()], "review": {"verdict": "changes", "why": "it hangs on []"}, "head": "h2"},
+                       {"at": 2, "review": {"verdict": "approve", "why": ""}, "head": "h3"}, agents=4)
+    streams = [{"id": w, "gates": [w], "legs": [{"status": s, "refused": []}]} for w, s in (("store", "done"), ("ui", "live"))]
+    line.reports(workstreams=streams, gates=[{"id": "store", "reached": "h1"}, {"id": "ui", "reached": None}])
+    for _ in range(3):
+        line.f.step()
+    [job] = line.reads                                                # one at a time, and once for what is in
+    assert job["reviewed"] == "" and job["most"] == 3 and len(line.legs) == 2
+    _pieces(line)
+    line.f.step()
+    assert len(line.legs) == 2                                        # the last review waits for it
+    found = [{"why": "it hangs on []", "files": ["store/a.py"]}]
+    line.read, line.reads_say = 0, {"head": "h1", "review": {"verdict": "changes", "later": found}}
+    line.f.step()
+    assert len(line.reads) == 1 and (line.legs[2]["reviewed"], line.legs[2]["found"], line.legs[2]["whole"]) == ("h1", found, True)
+    line.f.step()
+    assert "it hangs on []" in line.started[2][1]["program"]["feature"]
+    _pieces(line)
+    line.f.step()
+    line.f.step()
+    assert (line.legs[3]["reviewed"], line.legs[3]["found"], line.legs[3]["whole"]) == ("h2", [], False)
+    assert line.finished == [("origin/main", "h3")] and len(line.reads) == 1
+
+
 def test_a_piece_that_did_not_go_in_is_a_fact_for_the_next_go_and_three_are_enough(home, monkeypatch):
     line = _swarm(home, monkeypatch, {"at": 0, "parts": PIECES, "outputs": {}},
                   *[{"at": 0, "seen": [_seen(False)], "parts": PIECES, "outputs": {}}] * 3)
@@ -317,18 +347,24 @@ def test_a_large_change_is_reviewed_side_by_side_and_then_only_what_was_mended(h
     monkeypatch.setattr(factory_leg, "_review", one)
     job = {"checkout": str(tmp_path), "branch": "work", "base": base, "program": "p", "most": 8}
     assert factory_leg.review(job, tmp_path) == {
-        "verdict": "changes", "why": "it hangs", "cut": False, "parts": factory_leg.ALONE}
+        "verdict": "changes", "why": "it hangs", "later": [], "parts": factory_leg.ALONE}
     assert sorted(f for _, f in said) == [["a.py", "test_a.py"], ["b.py"], ["c.py", "d.py"]]
     assert {s for s, _ in said} == {base}
     said.clear()
     commit(b=2401)
     assert factory_leg.review({**job, "reviewed": first}, tmp_path)["verdict"] == "approve"
     assert said == [(first, [])]                                      # one, told of no share
-    answers = {"a.py": "x" * 6000, "b.py": "y" * 6000}
+    answers = {"a.py": "x" * 3000, "b.py": "y" * 3000, "c.py": "z" * 3000}
     got = factory_leg.review(job, tmp_path)
-    assert got["cut"]                                                 # not all of it told: read whole again
     assert got["parts"] == [{"id": "mend-1", "paths": ["a.py", "test_a.py"]}, {"id": "mend-2", "paths": ["b.py"]}]
-    assert "mend-1: xxx" in got["why"] and "mend-2: yyy" in got["why"]
+    assert "mend-1: xxx" in got["why"] and "mend-2: yyy" in got["why"] and "zzz" not in got["why"]
+    assert got["later"] == [{"why": "z" * 3000, "files": ["c.py", "d.py"]}]          # what cannot be told whole waits
+    answers = {}
+    again = factory_leg.review({**job, "reviewed": "HEAD", "found": got["later"]}, tmp_path)
+    assert again["verdict"] == "changes" and again["why"] == "z" * 3000 and again["later"] == []
+    answers = {"a.py": "it hangs"}
+    assert factory_leg.review({**job, "early": True}, tmp_path) == {
+        "verdict": "changes", "later": [{"why": "it hangs", "files": ["a.py", "test_a.py"]}]}
 
 
 def test_a_checkpoint_after_the_next_is_looked_at_only_past_one_that_holds(tmp_path):

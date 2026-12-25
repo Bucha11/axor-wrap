@@ -154,8 +154,10 @@ def shares(numstat: str, most: int) -> list[list[str]]:
 
 
 def review(job: Mapping[str, Any], work: Path) -> dict[str, Any]:
-    """The whole change, a large one by several side by side. What was reviewed
-    before is not again: only what was mended since."""
+    """The change, a large one by several side by side. What was reviewed before
+    is not again: only what came since. ``early``: while others still work on the
+    rest. ``found``: what was found before and is not mended yet. As much is asked
+    for as can be told whole, the rest (``later``) the next time."""
     from axor_wrap.agents.factory_plan import worktree
 
     def git(*args: str) -> subprocess.CompletedProcess:
@@ -170,7 +172,7 @@ def review(job: Mapping[str, Any], work: Path) -> dict[str, Any]:
         for _ in range(2):                            # one that gave no verdict does not cost the others' work
             try:
                 with worktree(str(job["checkout"]), head, str(job["program"])) as tree:
-                    if (said := _review(job, tree, since, at[0], at[1] if len(parts) > 1 else []))["verdict"]:
+                    if (said := _review(job, tree, since, at[0], at[1] if len(parts) > 1 or job.get("early") else []))["verdict"]:
                         return said
             except (DraftError, OSError, ValueError, subprocess.SubprocessError) as exc:
                 print(f"reviewer {at[0]} gave no verdict: {exc}", file=sys.stderr)
@@ -180,14 +182,16 @@ def review(job: Mapping[str, Any], work: Path) -> dict[str, Any]:
         said = list(at_once.map(one, enumerate(parts or [[]], 1)))
     if not all(s["verdict"] for s in said):
         return {"verdict": "", "why": ""}
-    asked = [(s["why"], files) for s, files in zip(said, parts or [[]], strict=True) if s["verdict"] != "approve"]
+    found = [*(job.get("found") or []), *({"why": s["why"], "files": files} for s, files in
+                                          zip(said, parts or [[]], strict=True) if s["verdict"] != "approve")]
+    if job.get("early"):
+        return {"verdict": "changes" if found else "approve", "later": found}
+    fits = max(1, sum(sum(len(f["why"]) for f in found[:i + 1]) <= WHY for i in range(len(found))))
+    asked, later = [(f["why"], f["files"]) for f in found[:fits]], found[fits:]
     several = len(asked) > 1 and _held({f"mend-{i}": files for i, (_, files) in enumerate(asked)}) is None \
         and not any(set(f) & set("*?[") for _, files in asked for f in files)      # a name that reads as a glob
     changes = [f"mend-{i}: {why}" if several else why for i, (why, _) in enumerate(asked, 1)]
-    # each cut to its share: what one found does not push out what another did
-    each = WHY // max(1, len(changes))
-    return {"verdict": "changes" if changes else "approve", "why": "\n\n".join(w[:each] for w in changes),
-            "cut": any(len(w) > each for w in changes),
+    return {"verdict": "changes" if changes else "approve", "why": "\n\n".join(changes), "later": later,
             "parts": [{"id": f"mend-{i}", "paths": files} for i, (_, files) in enumerate(asked, 1)] if several else ALONE}
 
 
@@ -197,7 +201,8 @@ def _review(job: Mapping[str, Any], work: Path, since: str, number: int, files: 
 
     who = job["reviewer"]
     task = {"program": job["program"], "feature": job["text"], "check": job["check"],
-            "review": {"workstream": "work", "since": since, "files": files, "first": number == 1,
+            "review": {"workstream": "work", "since": since, "files": files, "first": number == 1 and not job.get("early"),
+                       "whole": str(job["base"]) if number == 1 and job.get("whole") else "",
                        "asked": marked([job["mend"]]) if job.get("mend") else "",
                        "notes": [marked(job["facts"])] if job["facts"] else [], "outside": True}}
     result = work.with_name(work.name + ".json")
@@ -224,6 +229,9 @@ def leg(job: Mapping[str, Any]) -> dict[str, Any]:
     at, route = int(job["at"]), job["route"]
     out: dict[str, Any] = {}
     with worktree(str(job["checkout"]), str(job["branch"]), str(job["program"])) as work:
+        if job.get("early"):
+            return {"head": subprocess.run(["git", "-C", str(work), "rev-parse", "HEAD"], capture_output=True, text=True,
+                                           check=True).stdout.strip(), "review": review(job, work)}
         facts = list(job["facts"])
         out["head"] = subprocess.run(["git", "-C", str(work), "rev-parse", "HEAD"], capture_output=True, text=True,
                                      check=True).stdout.strip()

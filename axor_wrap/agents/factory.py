@@ -378,6 +378,7 @@ class Factory:
         self.call, self.gh, self.start, self.finish = call, github or GitHub(), start, finish
         self.decide, self.count = decide, count
         self.deciding: dict[str, Any] = {}           # program -> the agent that decides its way
+        self.reading: dict[str, Any] = {}            # program -> the review of what is in, while others work
         self.finding: dict[str, Any] = {}            # repository -> the search for its check
         self.later: dict[str, tuple[float, str]] = {}    # repository -> when it is searched again, and why
         self.checking: dict[str, Any] = {}           # program -> the process of its last checks
@@ -528,7 +529,7 @@ class Factory:
     def _halt(self, it: dict) -> None:
         """Nothing of an issue runs any more: its agents, who decides, the last checks."""
         programs_here.drop(it["program"])
-        for of_ in (self.deciding, self.checking):
+        for of_ in (self.deciding, self.reading, self.checking):
             programs_here.end(of_.pop(it["program"], None))
 
     def _begin(self, e: dict, n: int, it: dict) -> None:
@@ -631,7 +632,7 @@ class Factory:
                         "workstreams": {p["id"]: p["paths"] for p in parts},
                         **({"asks": asked} if asked else {})}})
         log.info("issue %s#%s: round %s (%s), %d agents", e["repo"], n, it["round"], mode, len(parts))
-        it.update(stage="working", why="", finishing="", tries=0, quiet=0, back=[], lead=None, pieces=len(parts),
+        it.update(stage="working", why="", finishing="", tries=0, quiet=0, back=[], lead=None, pieces=len(parts), read=0,
                   owed=False)
 
     # ── a swarm, from checkpoint to checkpoint ──
@@ -647,17 +648,36 @@ class Factory:
         wrong, misled = _misread(it["program"], it.get("asked") or {}) if ended else ([], False)
         facts = [*(it.get("facts") or []), *(f"an agent had this wrong: {w}" for w in wrong),
                  *(it.get("lost") or []), *([since] if since else [])]
-        self.deciding[it["program"]] = self.decide(
-            {"checkout": e["checkout"], "branch": f"program/{it['program']}", "base": it["base"], "repo": e["repo"],
-             "program": it["program"], "check": e["check"], "agent": s["agent"]["runtime"],
-             "model": s["planner"]["model"] or s["agent"].get("model") or "", "reviewer": s["reviewer"], "most": s["agents"] or limits.agents_fit(),
-             "route": route, "at": it["at_gate"], "reviewed": it.get("reviewed") or "",
-             "mend": it.get("mend") or "", "left": it.get("left") or "", "ended": ended, "misled": misled, "facts": facts,
-             "outputs": it.get("outputs") or {},
-             "text": task(e["repo"], {"number": n, "title": it["title"], "body": it["body"]}, unclear=it.get("unclear"))},
-            programs_here.path().with_name(f"program-{it['program']}.log"), "factory_leg")
+        self.deciding[it["program"]] = self._leg(e, n, it, {
+            "agent": s["agent"]["runtime"], "model": s["planner"]["model"] or s["agent"].get("model") or "",
+            "most": s["agents"] or limits.agents_fit(), "route": route, "at": it["at_gate"],
+            "mend": it.get("mend") or "", "left": it.get("left") or "", "ended": ended, "misled": misled, "facts": facts,
+            "found": it.get("found") or [], "whole": bool(it.get("whole")), "outputs": it.get("outputs") or {}})
         # work was done that nobody has looked at yet: also after a stop, whoever starts it again
         it.update(stage="deciding", owed=ended, lead={"since": since, "ended": ended, "wrong": wrong, "misled": misled})
+
+    def _leg(self, e: dict, n: int, it: dict, more: dict) -> Any:  # noqa: ANN401
+        return self.decide(
+            {"checkout": e["checkout"], "branch": f"program/{it['program']}", "base": it["base"], "repo": e["repo"],
+             "program": it["program"], "check": e["check"], "reviewer": e["settings"]["reviewer"],
+             "reviewed": it.get("reviewed") or "",
+             "text": task(e["repo"], {"number": n, "title": it["title"], "body": it["body"]}, unclear=it.get("unclear")), **more},
+            programs_here.path().with_name(f"program-{it['program']}.log"), "factory_leg")
+
+    def _read(self, e: dict, n: int, it: dict, reached: int) -> None:
+        """What is in is reviewed while other pieces are still worked on, one
+        review at a time; what it finds is mended after the last checkpoint."""
+        if (job := self.reading.get(it["program"])) is not None:
+            if job.poll() is None:
+                return
+            got = self.reading.pop(it["program"]).result() or {}
+            if got.get("review", {}).get("verdict"):  # else the next one reads it
+                it.update(reviewed=got["head"], whole=True, found=[*(it.get("found") or []), *got["review"]["later"]])
+        if it["agents"] and it.get("read", 0) < reached and it["at_gate"] < len(_route(e, it)) and not self._held(e):
+            it["read"] = reached
+            most = e["settings"]["agents"] or limits.agents_fit()
+            self.reading[it["program"]] = self._leg(e, n, it, {
+                "early": True, "most": max(1, most - it["agents"]), "facts": it.get("facts") or []})
 
     def _led(self, e: dict, n: int, it: dict) -> None:
         job, lead = self.deciding.get(it["program"]), it["lead"]
@@ -690,8 +710,9 @@ class Factory:
             self._gate(e, it, it["at_gate"] < got["at"], seen)
         if "review" in got:
             it["mend"] = got["review"]["why"] if got["review"]["verdict"] != "approve" else ""
-            if not got["review"].get("cut"):          # all of it is told: after it only what is mended is read
-                it["reviewed"] = got["head"]
+            # after it only what is mended is read; one still reading has read less
+            it.update(reviewed=got["head"], found=got["review"].get("later") or [], whole=False)
+            programs_here.end(self.reading.pop(it["program"], None))
         run = next((p for p in programs_here.entries() if p["program"] == it["program"]), None)
         if it.get("stretches", 0) >= STRETCHES:
             it["stretches"] = 0
@@ -852,6 +873,7 @@ class Factory:
                            (f"{ws['id']}: " if len(streams) > 1 else "") + said)
         it["agents"] = sum(leg.get("status") == "live" for leg in legs)
         if it["mode"] == "swarm" and not it.get("finishing"):
+            self._read(e, n, it, sum(bool(g.get("reached")) for g in got.get("gates") or []))
             self._met(e, n, it, run, got, streams)
             return
         if not it.get("finishing") and any(x.startswith("stopped after") for x in why):
@@ -905,6 +927,8 @@ class Factory:
         if left and it["at_gate"] >= len(_route(e, it)) and "no change was made" not in next(iter(whys.values())):
             self._wait(e, n, it, "stuck", it["lost"][0], told=True)
         else:
+            if it["program"] in self.reading and it["at_gate"] == len(_route(e, it)) - 1:
+                return                                # the last review begins where that one ends
             it["run"] = run
             self._lead(e, n, it, ended=True)
 
