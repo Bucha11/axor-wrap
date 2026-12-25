@@ -419,7 +419,7 @@ class ProgramGateRunner:
         make, at the same time. Each still takes its turn in ``one``, which
         judges it as ever and only finds the answer there; when one before it
         is refused, its head is another commit and is checked then."""
-        self._ahead, heads = {}, []
+        heads = []                           # what is known of a head already stays
         if not self.program.ceiling.sandbox:
             return
         with _checkout(self.repo, self.head()) as tree:

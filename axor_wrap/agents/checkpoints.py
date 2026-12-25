@@ -303,9 +303,10 @@ class Checkpoints(threading.Thread):
             if w["kind"] == "test_fails_at_base" and (
                     "pytest" not in shlex.join(self.check) or "::" not in args.get("test", "")):      # a whole file
                 return self._fails_at_base(args.get("test", ""), commit)
-            got = asyncio.run(wp.evaluate(w["kind"], wp.World(Path(self.tree), commit, self.base,
-                                                              sandbox=_eval_sandbox(ready)),
-                                          {**args, "command": shlex.join(deps.split(self.check)[1])}))
+            with limits.check_slot():
+                got = asyncio.run(wp.evaluate(w["kind"], wp.World(Path(self.tree), commit, self.base,
+                                                                  sandbox=_eval_sandbox(ready)),
+                                              {**args, "command": shlex.join(deps.split(self.check)[1])}))
             return got.holds, got.reason
 
         with ThreadPoolExecutor(limits.CHECKS) as at_once:

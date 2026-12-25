@@ -100,6 +100,7 @@ def test_checks_run_ahead_of_their_turn_decide_as_they_would_in_it(gate, monkeyp
     good = [Candidate("ada", "api", _commit(repo, "ada", {"server/on": "1"}), spawn_digests=("sha256:a",)),
             Candidate("bob", "ui", _commit(repo, "bob", {"web/b": "1"}), spawn_digests=("sha256:b",))]
     runner.ahead(good)
+    runner.ahead(good)                                                # asked again, not run again
     assert len(ran) == 2 and _git(repo, "rev-parse", "program/auth") == _git(repo, "rev-parse", "main")
     first, second = runner.train(good)
     assert (first.merged, second.merged) == (True, True) and {first.head, second.head} == set(ran[:2])

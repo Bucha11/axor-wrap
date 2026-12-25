@@ -15,7 +15,6 @@ from pathlib import Path
 log = logging.getLogger(__name__)
 AGENT_MB = 250                # an agent's CLI and its sidecar, measured
 SPARE_MB = 1000               # for the checks, which one runaway may fill until it is stopped
-CHECKS = max(3, min((os.cpu_count() or 2) // 2, 6))      # at once, whoever runs them
 LOOK_S = 2.0
 
 
@@ -26,6 +25,10 @@ def _meminfo() -> dict[str, int]:
         return {k: int(v.split()[0]) // 1024 for k, v in (x.split(":", 1) for x in lines)}
     except (OSError, ValueError, IndexError):
         return {}
+
+
+# at once, whoever runs them: by the machine's whole memory, so that every process counts the same
+CHECKS = max(3, min((os.cpu_count() or 2) // 2, _meminfo().get("MemTotal", 9000) // 1500, 6))
 
 
 def agents_fit() -> int:
