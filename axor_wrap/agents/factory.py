@@ -681,14 +681,15 @@ class Factory:
 
     def _read(self, e: dict, n: int, it: dict, reached: int) -> None:
         """What is in is reviewed while other pieces are still worked on, one
-        review at a time; what it finds is mended after the last checkpoint."""
+        review at a time; what it finds is mended after the last checkpoint.
+        Not begun when most are done: the last review would wait for it."""
         if (job := self.reading.get(it["program"])) is not None:
             if job.poll() is None:
                 return
             got = self.reading.pop(it["program"]).result() or {}
             if got.get("review", {}).get("verdict"):  # else the next one reads it
                 it.update(reviewed=got["head"], whole=True, found=[*(it.get("found") or []), *got["review"]["later"]])
-        if it["agents"] and it.get("read", 0) < reached and it["at_gate"] < len(_route(e, it)) and not self._held(e):
+        if it["agents"] * 2 >= max(1, it.get("pieces") or 1) and it.get("read", 0) < reached and it["at_gate"] < len(_route(e, it)) and not self._held(e):
             it["read"] = reached
             most = e["settings"]["agents"] or limits.agents_fit()
             self.reading[it["program"]] = self._leg(e, n, it, {

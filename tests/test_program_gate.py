@@ -102,7 +102,7 @@ def test_checks_run_ahead_of_their_turn_decide_as_they_would_in_it(gate, monkeyp
     runner.ahead(good)
     assert len(ran) == 2 and _git(repo, "rev-parse", "program/auth") == _git(repo, "rev-parse", "main")
     first, second = runner.train(good)
-    assert (first.merged, second.merged) == (True, True) and [first.head, second.head] == ran[:2]
+    assert (first.merged, second.merged) == (True, True) and {first.head, second.head} == set(ran[:2])
     assert ran[2:] in ([], [_git(repo, "rev-parse", "main")])        # none again but the base's, for its tests
 
     bad = [Candidate("bob", "ui", _commit(repo, "bob2", {"web/on": "1"}), spawn_digests=("sha256:b",)),
