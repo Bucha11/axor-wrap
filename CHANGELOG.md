@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.5.103 — 2026-12-25
+
+### Added
+
+- **The factory minds a ChatGPT plan's limit.** From 90% of its 5 hours or its week, read from Codex's own records on this machine, Claude Code reviews in Codex's place (the issue's log says so), and a factory whose code Codex writes begins nothing new until the window resets. What is approved is finished all the same.
+
+### Fixed
+
+- **Codex's tokens count** in what an issue and a day took: the ceilings did not see them.
+
 ## 0.5.102 — 2026-12-25
 
 ### Changed
