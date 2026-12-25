@@ -110,7 +110,8 @@ class Line:
             return SimpleNamespace(kill=lambda: None, poll=lambda: self.read, result=lambda: self.reads_say)
         if module == "factory_leg":
             self.legs.append(job)
-            return SimpleNamespace(kill=lambda: None, poll=lambda: 0, result=lambda: self.led.pop(0) if self.led else {"at": job["at"], "parts": PIECES, "outputs": {}})
+            return SimpleNamespace(kill=lambda: None, poll=lambda: 0, result=functools.cache(     # read again it says the same
+                lambda: self.led.pop(0) if self.led else {"at": job["at"], "parts": PIECES, "outputs": {}}))
         self.decided.append((job["base"], job["agent"], job["text"]))
         return SimpleNamespace(kill=lambda: None, poll=lambda: None if self.thinks else 0, result=lambda: self.way)
 
