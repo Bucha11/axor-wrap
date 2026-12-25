@@ -455,7 +455,7 @@ def test_no_piece_is_cut_while_all_of_them_fit():
     parts[0]["does"] = "y" * 2600 + "END"
     said = factory.stretch(GATES[0], parts, [], {})
     assert said.count("END") == 4 and said.count("(cut: it is longer)") == 7      # the short ones are whole
-    assert 9_900 < len(said) < 10_600
+    assert 9_900 < len(said) < 10_800
 
 
 def test_what_all_who_were_asked_had_wrong_is_mended_before_going_on(home, monkeypatch):

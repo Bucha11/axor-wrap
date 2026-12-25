@@ -44,16 +44,16 @@ only with one JSON object, nothing before or after it:
 {{"parts": [{{"id": "<short-name>", "does": "<what this piece must do>", "paths": ["<file or glob>", ...]}}, ...], \
 "outputs": {{"<name>": "<value>"}}, "left": "<what of the issue is still to do after this stretch; empty when nothing is>"}}
 
-- This stretch is all that is needed for the checkpoint, and also everything of the later ones that can be done \
-now: that does not call, import or copy what is only being made for this checkpoint. Work that could go on and is \
-left for later keeps agents idle. Left for later is only what really needs the checkpoint first.
+- This stretch is all of the work, the later checkpoints' too. That a piece calls what another one makes is no \
+reason to wait: it is written against the name and signature, which the code declares already or you state in "does", \
+and goes in after the piece it needs. Two pieces that need each other are one. Left for later is only what cannot be written before the result of this \
+stretch is seen.
 - As many pieces as are really independent, {most} at most; one, when it does not fall apart. Each starts an \
 agent that has to read the code first, so a piece is several related files.
 - The stretch lasts as long as its longest piece. Weigh each by how much has to be written and how hard it is, \
 not by its number of files: the pieces take about the same time, and one hard large file is a piece alone.
 - The pieces do not wait for one another and do not talk. A piece knows of the others only what you write here: \
-say in "does" every name, type and format they share. When they cannot begin without something shared, that \
-is a piece of its own and this stretch has only what does not need it.
+say in "does" every name, type and format they share.
 - All the "does" together have at most 10,000 characters: what is over is cut off.
 - No two pieces change the same file. "paths" are all the files a piece may change, its tests too; new files \
 are named as they will be.

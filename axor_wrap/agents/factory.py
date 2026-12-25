@@ -196,7 +196,9 @@ def stretch(gate: dict, parts: list[dict], facts: list[str], outputs: dict[str, 
             does[p["id"]] = _cut(p["does"], room // (len(parts) - i))
             room -= len(does[p["id"]])
         lines += ["Several agents do it side by side, each its own piece (its workstream); they are put together "
-                  "after. Do yours, and rely on the others' only as far as it is said here. They wait until the last piece is "
+                  "after. Do yours, and rely on the others' only as far as it is said here or declared in the code. What you call "
+                  "of theirs may not be written yet where you work: call it as it is declared, and write the tests that need it "
+                  "too. They are run when it is in. They wait until the last piece is "
                   "in: when yours does its part and is tested, finish. No long searches for rare cases or for a branch no "
                   "test reaches: reviewers do that after you:",
                   *(f"- {p['id']}: {does[p['id']]}" for p in parts)]
