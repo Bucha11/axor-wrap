@@ -730,7 +730,10 @@ class Factory:
             if time.time() >= it.get("not_before", 0):
                 self._lead(e, n, it, lead["since"], ended=lead["ended"])
             return
-        if job.poll() is None or self._held(e):
+        if job.poll() is None:
+            return
+        # what is approved needs no agent any more, only its last checks and the pull request
+        if self._held(e) and (e.get("paused") or ((job.result() or {}).get("review") or {}).get("verdict") != "approve"):
             return
         if it.get("pieces"):
             view = self.call("GET", f"/v1/programs/{it['program']}", None)

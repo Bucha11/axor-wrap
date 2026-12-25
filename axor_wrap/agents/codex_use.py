@@ -44,16 +44,19 @@ def _counts(path: Path) -> Iterator[dict[str, Any]]:
     for line in reversed(lines):
         if b'"token_count"' in line:
             try:
-                said = json.loads(line)["payload"]
+                got = json.loads(line)
+                if got["payload"]["type"] == "token_count":
+                    yield {**got["payload"], "at": str(got.get("timestamp") or "")}
             except (ValueError, KeyError, TypeError):
                 continue
-            if isinstance(said, dict) and said.get("type") == "token_count":
-                yield said
 
 
-@lru_cache(4096)
+@lru_cache(8192)
 def _folder(path: Path) -> str:
-    return _codex_meta(path).get("cwd", "").replace("\\", "/")
+    """ValueError when its first line is not written yet: that is not remembered."""
+    if not (meta := _codex_meta(path)):
+        raise ValueError(path)
+    return meta.get("cwd", "").replace("\\", "/")
 
 
 def tokens(program: str) -> int:
@@ -64,23 +67,27 @@ def tokens(program: str) -> int:
         try:
             if not of.search(_folder(f)):
                 continue
-        except OSError:
+        except (OSError, ValueError):
             continue
-        use = next((s["info"]["total_token_usage"] for s in _counts(f) if s.get("info")), {})
+        use = next((s["info"].get("total_token_usage") or {} for s in _counts(f) if s.get("info")), {})
         took += int(use.get("input_tokens") or 0) - int(use.get("cached_input_tokens") or 0) + int(use.get("output_tokens") or 0)
     return took
 
 
 def full() -> str:
     """Which window of the plan is nearly used up, and until when; "" for none, or with an API key."""
-    for f in _records()[:20]:
-        got = next((s["rate_limits"] for s in _counts(f) if s.get("rate_limits")), None)
-        if got is None:
-            continue
-        for w in (got.get("secondary"), got.get("primary")):
-            if w and float(w.get("used_percent") or 0) >= FULL and float(w.get("resets_at") or 0) > time.time():
+    said = []
+    for f in _records()[:20]:                        # several run at once: the last word is not in the file written last
+        counts = list(_counts(f))
+        said += [s for s in counts if s.get("rate_limits")][:1] or counts[:1]
+    said = [s for s in said if (s.get("rate_limits") or {}).get("limit_id") in (None, "codex")]
+    got = max(said, key=lambda s: s["at"], default={}).get("rate_limits") or {}
+    for w in (got.get("secondary"), got.get("primary")):
+        try:
+            if w and float(w["used_percent"]) >= FULL and float(w["resets_at"]) > time.time():
                 hours = int(w.get("window_minutes") or 0) // 60
                 return (f"{w['used_percent']:.0f}% of the Codex plan's {'week' if hours >= 168 else f'{hours} hours'} is used, "
                         f"until {time.strftime('%d %b %H:%M', time.localtime(w['resets_at']))}")
-        return ""
+        except (KeyError, TypeError, ValueError):
+            continue
     return ""
