@@ -5,9 +5,11 @@ from __future__ import annotations
 
 import functools
 import json
+import os
 import re
 import shutil
 import subprocess
+import time
 import sys
 from types import SimpleNamespace
 
@@ -1159,6 +1161,50 @@ def test_what_an_issue_took_is_read_from_its_own_sessions(tmp_path, monkeypatch)
         own = line.replace("m1", d)              # and a copy of a session repeats what it began with
         (tmp_path / "projects" / d / "s.jsonl").write_text(f"{line}\n{own}\n{own}\nnot json\n")
     assert factory.spent("issue-7-a") == 333
+
+
+def _codex(home, name, cwd, used=0.0, resets=0.0, **use):
+    f = home / "sessions" / "2026" / "12" / "25" / f"rollout-{name}.jsonl"
+    f.parent.mkdir(parents=True, exist_ok=True)
+    window = {"used_percent": used, "window_minutes": 300, "resets_at": resets}
+    said = [{"type": "session_meta", "payload": {"id": name, "cwd": cwd}},
+            *({"type": "event_msg", "payload": {"type": "token_count", "info": {"total_token_usage": u},
+                                                "rate_limits": {"primary": window, "secondary": None}}}
+              for u in ({"input_tokens": 1, "output_tokens": 1}, use)), {"type": "event_msg", "payload": {"type": "task_complete"}}]
+    f.write_text("".join(json.dumps(x, separators=(",", ":")) + "\n" for x in said))
+
+
+def test_what_codex_took_and_how_full_its_plan_is_are_read_from_its_records(tmp_path, monkeypatch):
+    from axor_wrap.agents import codex_use
+
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path))
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / "none"))
+    assert factory.spent("issue-7-a") == 0 and codex_use.full() == ""
+    use = {"input_tokens": 1000, "cached_input_tokens": 900, "output_tokens": 11}
+    _codex(tmp_path, "a", "/h/worktrees/issue-7-a/local/w1", **use)
+    _codex(tmp_path, "b", "/tmp/axor-decide-issue-7-a-abcd1234", **use)
+    _codex(tmp_path, "c", "/h/worktrees/issue-7-a-2/local/w1", **use)
+    _codex(tmp_path, "d", "/tmp/axor-decide-issue-7-a-2-abcd1234", **use)
+    assert factory.spent("issue-7-a") == 222
+    for used, resets, says in ((95, time.time() + 600, True), (89, time.time() + 600, False), (95, time.time() - 1, False)):
+        _codex(tmp_path, "e", "/x", used, resets, **use)
+        os.utime(tmp_path / "sessions/2026/12/25/rollout-e.jsonl", (time.time() + 5,) * 2)
+        assert ("95% of the Codex plan's 5 hours is used" in codex_use.full()) is says
+
+
+def test_while_the_codex_plan_is_nearly_used_up_claude_reviews_and_codex_begins_nothing(home, monkeypatch):
+    for agent, reviewer, by, held in (("claude-code", "codex", "claude-code", ""), ("codex", "claude-code", "claude-code", "95%")):
+        factory.path().unlink(missing_ok=True)
+        line = Line(home, monkeypatch, _issue(7))
+        e = {**factory.entries()[0], "check": "x"}
+        e["settings"] = {**e["settings"], "agent": {"runtime": agent, "model": "m"}, "reviewer": {"runtime": reviewer, "model": ""}}
+        it = {"log": []}
+        monkeypatch.setattr(factory.codex_use, "full", lambda: "")
+        assert line.f._reviewer(e, it) == e["settings"]["reviewer"] and not it["log"] and line.f._held(e) == ""
+        monkeypatch.setattr(factory.codex_use, "full", lambda: "95%")
+        line.f._reviewer(e, it)
+        assert line.f._reviewer(e, it)["runtime"] == by and line.f._held(e) == held
+        assert len(it["log"]) == (reviewer == "codex")
 
 
 def test_over_its_ceiling_it_is_said_once_also_when_nothing_more_was_spent(home, monkeypatch):
