@@ -285,11 +285,15 @@ class ProgramService:
 
         todo = [(ws, item) for ws, item in sorted(self.trains.items())
                 if item.get("held") != len(self.merged)]
+        ready = 0                            # how many of the next are checked ahead
         for i, (ws, item) in enumerate(todo):
-            if i % limits.CHECKS == 0 and self.gate is not None and len(todo) - i > 1:
+            if ready == 0 and self.gate is not None and len(todo) - i > 1:
                 self._ahead(todo[i:i + limits.CHECKS])
+                ready = limits.CHECKS
             leg = self.pgw.legs[ws]
             why = self._train(leg, item["result"], tuple(item["reviewed_by"]))
+            # one that did not go in was under all those checked ahead after it
+            ready = 0 if why else max(0, ready - 1)
             with self._lock:
                 if why and str(self.pgw.program.feature).startswith(OUTSIDE) \
                         and item["result"].get("claim") == "pass" and why[0] != "no change was made":
