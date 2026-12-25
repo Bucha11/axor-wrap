@@ -229,7 +229,9 @@ def default_argv(agent: str, model: str, prompt: str, *, read_only: bool,
             argv += ["-c", f"mcp_servers.axor_context.command={json.dumps(command)}",
                      "-c", f"mcp_servers.axor_context.args={json.dumps(args)}",
                      # exec has nobody to ask: without it every call is refused
-                     "-c", 'mcp_servers.axor_context.default_tools_approval_mode="approve"']
+                     "-c", 'mcp_servers.axor_context.default_tools_approval_mode="approve"',
+                     # try_out may wait for a free place before its own limit begins
+                     "-c", "mcp_servers.axor_context.tool_timeout_sec=600"]
         return argv + [prompt]
     if agent == "qwen-code":
         # yolo: Qwen Code's own prompts are off (PreToolUse hooks still deny

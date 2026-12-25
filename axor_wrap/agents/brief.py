@@ -63,8 +63,7 @@ def task_of(text: str) -> dict:
 
 
 def brief(task: dict, focus: str = "", runtime: str = "") -> str:
-    """The task in words; ``focus``: what the swarm's spec says its lane does.
-    try_out was not yet tried with Codex: its reviewers are not told of it."""
+    """The task in words; ``focus``: what the swarm's spec says its lane does."""
     parts = [focus] if focus else []
     feature = str(task.get("feature") or "")
     review = task.get("review")
@@ -82,7 +81,7 @@ def brief(task: dict, focus: str = "", runtime: str = "") -> str:
                + (f" Run the code with what the gate's check runs it with: `{deps.check_of(str(task['check']))}`"
                   " (its interpreter has the project's packages; a bare python3 may not)."
                   if task.get("check") else "")]
-              if try_out.available() and runtime != "codex" else []),
+              if try_out.available() else []),
             f"The feature:\n{feature}",
             *(["The change is large, and several reviewers read it side by side, each its own files. Yours:\n"
                + "\n".join(f"- {f}" for f in review["files"])
@@ -105,6 +104,8 @@ def brief(task: dict, focus: str = "", runtime: str = "") -> str:
             "Approve it when it does its part of the feature, is correct, and weakens no test. "
             "Never ask for a test to be removed or renamed: the gate takes no such change, whoever added the test. "
             "One that is wrong or in the wrong place is mended where it is, or left. "
+            "What the project's docs and docstrings say is meant so: ask for nothing against them "
+            "unless the feature does. "
             "Otherwise say what must change, concretely: the author sees your words.\n"
             "End with exactly one line: VERDICT: approve   or   VERDICT: changes"]
         return "\n\n".join(parts)
@@ -121,7 +122,7 @@ def brief(task: dict, focus: str = "", runtime: str = "") -> str:
           "asserts less, and another agent approves it.",
         "Leave your changes in the working tree: they are committed for you when you finish. "
         "Do not push or switch branches."]
-    if try_out.available() and runtime != "codex":
+    if try_out.available():
         parts.append("To try code out, give the script to the axor_context tool try_out(script): it runs on a copy of "
                      "this worktree. A script of your own in a temporary folder, or one piped into an interpreter, "
                      "may be refused here. A refused call is no question for the person: do it with try_out and the "
