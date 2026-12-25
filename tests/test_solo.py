@@ -185,6 +185,34 @@ def test_a_piece_that_calls_what_is_still_being_made_waits_for_it(solo, monkeypa
     assert sent[1:] == [("api", ["api: exit 1"])] and not service.trains
 
 
+def test_those_after_one_that_did_not_go_in_are_checked_ahead_again(solo, monkeypatch):
+    from types import SimpleNamespace
+
+    from axor_core.federation.program_gateway import DONE
+
+    make, _ = solo
+    service, ahead = make().service, []
+    legs = {w: SimpleNamespace(workstream=w, member="ada", status=DONE, lease_until=9e9) for w in "abcd"}
+
+    def train(leg, _result, _by):
+        if leg.workstream == "b":
+            return ["b: exit 1"]
+        service.merged[leg.workstream] = "h"
+        return []
+
+    monkeypatch.setattr(service, "_train", train)
+    monkeypatch.setattr(service, "_back", lambda *_a: None)
+    monkeypatch.setattr(service, "_spent", lambda _ws: False)
+    monkeypatch.setattr("axor_wrap.agents.limits.CHECKS", 4)
+    monkeypatch.setattr(service, "_ahead", lambda items: ahead.append([ws for ws, _ in items]))
+    monkeypatch.setattr(service, "save", lambda: None)
+    service.pgw = SimpleNamespace(program=SimpleNamespace(workstreams={}, feature="GitHub issue a/b#1"), legs=legs,
+                                  members={}, expire=lambda **_k: [])
+    service.trains.update({w: {"result": {"claim": "pass"}, "reviewed_by": []} for w in legs})
+    service.step()
+    assert ahead == [["a", "b", "c", "d"], ["c", "d"]] and set(service.merged) == set("acd")
+
+
 def test_an_author_that_changed_nothing_is_heard(solo):
     from types import SimpleNamespace
 

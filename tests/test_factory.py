@@ -804,7 +804,11 @@ def test_agents_that_say_nothing_for_an_hour_are_told_of(home, monkeypatch):
     line = Line(home, monkeypatch, _issue(7))
     line.f.step()
     line.plane.view["reported_ago"] = None
-    for _ in range(factory.QUIET + 3):
+    line.f.pause = 600
+    for _ in range(4):
+        line.f.step()
+    assert line.stage == "working"
+    for _ in range(4):
         line.f.step()
     assert line.stage == "stuck" and len(line.gh.comments) == 1
 

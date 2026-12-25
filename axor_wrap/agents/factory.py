@@ -59,7 +59,8 @@ MODES = {"single": "one agent, no reviewer", "tree": "one agent plans, builds, r
 LABELS = {f"axor:{m}": m for m in reversed(MODES)}      # of several, the most careful
 PASS_S = 60.0
 DECIDING_S = 10.0                     # a way is chosen in half a minute
-QUIET = 60                            # passes without a word from its agents: a person looks
+WORKING_S = 20.0                      # agents that are done do not wait long for what comes next
+QUIET = 3600                          # seconds awake without a word from its agents: a person looks
 TRIES = 3                             # of the last checks, when their process went away
 TRUSTED = ("OWNER", "MEMBER", "COLLABORATOR")
 BAD = ("FAILURE", "ERROR", "TIMED_OUT", "STARTUP_FAILURE")      # a cancelled one is a person's
@@ -386,6 +387,7 @@ class Factory:
                  count: Callable[[str], int] = spent) -> None:
         self.call, self.gh, self.start, self.finish = call, github or GitHub(), start, finish
         self.decide, self.count = decide, count
+        self.pause = PASS_S                          # between two looks
         self.deciding: dict[str, Any] = {}           # program -> the agent that decides its way
         self.reading: dict[str, Any] = {}            # program -> the review of what is in, while others work
         self.finding: dict[str, Any] = {}            # repository -> the search for its check
@@ -679,14 +681,15 @@ class Factory:
 
     def _read(self, e: dict, n: int, it: dict, reached: int) -> None:
         """What is in is reviewed while other pieces are still worked on, one
-        review at a time; what it finds is mended after the last checkpoint."""
+        review at a time; what it finds is mended after the last checkpoint.
+        Not begun when most are done: the last review would wait for it."""
         if (job := self.reading.get(it["program"])) is not None:
             if job.poll() is None:
                 return
             got = self.reading.pop(it["program"]).result() or {}
             if got.get("review", {}).get("verdict"):  # else the next one reads it
                 it.update(reviewed=got["head"], whole=True, found=[*(it.get("found") or []), *got["review"]["later"]])
-        if it["agents"] and it.get("read", 0) < reached and it["at_gate"] < len(_route(e, it)) and not self._held(e):
+        if it["agents"] * 2 >= max(1, it.get("pieces") or 1) and it.get("read", 0) < reached and it["at_gate"] < len(_route(e, it)) and not self._held(e):
             it["read"] = reached
             most = e["settings"]["agents"] or limits.agents_fit()
             self.reading[it["program"]] = self._leg(e, n, it, {
@@ -861,7 +864,7 @@ class Factory:
         got = self.call("GET", f"/v1/programs/{it['program']}", None)
         ago = got.get("reported_ago")
         if run is None or (got.get("program") or {}).get("seq") != run.get("seq") or ago is None or ago > 300:
-            it["quiet"] = int(it.get("quiet", 0)) + 1     # counted awake: a laptop's sleep is no silence
+            it["quiet"] = int(it.get("quiet", 0)) + int(self.pause)     # counted awake: a laptop's sleep is no silence
             if it["quiet"] >= QUIET:
                 self._wait(e, n, it, "stuck", "Its agents said nothing for an hour. See the log on that computer: "
                            f"~/.axor/program-{it['program']}.log")
@@ -1082,4 +1085,6 @@ def run(factory: Factory, stop: threading.Event) -> None:
             factory.step()
         except Exception:  # noqa: BLE001 - one bad pass does not end them
             log.exception("a factory pass failed")
-        stop.wait(DECIDING_S if factory.deciding or factory.finding else PASS_S)
+        factory.pause = DECIDING_S if factory.deciding or factory.finding else WORKING_S if any(
+            it["stage"] == "working" for e in entries() for it in (e.get("open") or {}).values()) else PASS_S
+        stop.wait(factory.pause)

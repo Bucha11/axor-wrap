@@ -113,8 +113,13 @@ def seen(job: Mapping[str, Any], work: Path) -> list[dict[str, Any]]:
     look = checkpoints.Checkpoints(route, str(work), shlex.split(job["check"]), task="", session=lambda: "",
                                    ask=lambda _s, _t: "", since=str(job["base"]))
     try:
-        for gate in route:
-            there, saw = look._world(gate, "HEAD", job.get("outputs") or {})
+        def world(gate: dict) -> tuple[bool, str]:
+            return look._world(gate, "HEAD", job.get("outputs") or {})
+
+        # all the work is in: they are all to be there, and are looked at side by side
+        with ThreadPoolExecutor(max(1, len(route))) as at_once:
+            saws = (at_once.map if not job.get("left") and not job.get("misled") else map)(world, route)
+        for there, saw in saws:
             if there or not said:                     # a later one is only not reached yet
                 said.append({"there": there, "saw": saw[:1500], "changed": look._changed("HEAD")})
             if not there or job.get("misled") or job.get("left"):      # green says nothing of what nobody did
