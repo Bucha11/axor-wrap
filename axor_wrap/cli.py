@@ -251,6 +251,8 @@ def _build_parser() -> argparse.ArgumentParser:
     pr_fin.add_argument("--base", default="main")
     pr_fin.add_argument("--yes", action="store_true", help="approve without asking")
     pr_fin.add_argument("--head", default="", help="approve only this commit")
+    pr_fin.add_argument("--allow", action="append", default=[], metavar="BLOB:PATH",
+                        help="with --yes: a file CI runs, or that guards the agents, that a person let through as it is")
     pr_fin.add_argument("--closes", type=int, default=0, help="the GitHub issue its PR closes")
     pr_fin.add_argument("--title", default="", help="its PR's title")
     pr_fin.add_argument("--draft", action="store_true", help="open its PR as a draft")
@@ -558,7 +560,10 @@ def _cmd_program(args: argparse.Namespace) -> int:
                                                       sandbox=program.ceiling.sandbox),
                                         approve=approve,
                                         remote=args.remote, base=args.base, closes=args.closes,
-                                        title=args.title, draft=args.draft)
+                                        title=args.title, draft=args.draft,
+                                        # who types y has read it; --yes is a process that has not
+                                        allowed={p: blob for blob, _, p in (x.partition(":") for x in args.allow)}
+                                        if args.yes else None)
         except (SystemExit, Exception) as exc:
             say("refused", why=str(exc) or type(exc).__name__)
             raise

@@ -1,5 +1,22 @@
 # Changelog
 
+## Unreleased
+
+### Security
+
+- **An agent can no longer have axor's own git run its code outside the sandbox.** git takes programs to run from the repository it finds, and in a worktree the way there is a small file in the agent's folder. By replacing it, or by leaving a repository of its own inside its work, an agent could have the host, the checkpoints or a tree's next commit run a program with the owner's rights. The repository of every such worktree is now noted before an agent is in it, and named to git from then on (`agents/safe_git`). A repository found inside the work is left out of the commit.
+- **A read-only node's `try_out` copies its worktree only.** It asked git where the top was, and an agent's own `.git` could name the owner's home folder.
+- **A change of what CI runs is not pushed by itself.** A pushed branch starts its workflows before anyone reads the pull request. When the work changes `.github/**`, another CI's configuration, or what guards the agents, the factory shows the change on the issue and pushes nothing until a person answers `@axor allow`. The answer is for exactly that content: changed again, it is asked again. `program finish --yes` refuses such a change unless it is named with `--allow`; without `--yes` it is shown before you answer. What is on GitHub already is asked of GitHub, not of local names for it.
+- **The gate takes no change of the agents' own guard** (`.axor/**`, the settings files of Claude Code, Codex and Qwen Code), by whatever way it was written.
+
+### Changed
+
+- The rule `persistence` also refuses changes to git's own files that name programs (`.git`, `.git/config` and those of its worktrees and submodules) and `git config` of a hook folder, a filter, an ssh command and the like. Reading them, `git config user.email` and `git remote` stay as they were. A repository that needs more turns the rule off in `.axor/rules.json`, as before.
+
+### Fixed
+
+- An empty repository an agent left in its work made the whole stage's commit fail.
+
 ## 0.5.103 — 2026-12-25
 
 ### Added

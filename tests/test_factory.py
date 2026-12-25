@@ -1413,3 +1413,119 @@ def test_a_check_that_was_not_found_is_said_and_looked_for_again_when_saved(home
     factory.keep({**ENTRY, "check": "", "checkout": str(line.repo), "settings": _settings()})
     line.f.step()
     assert len(searched) == 2
+
+
+# ── a change of what CI runs ─────────────────────────────────────────────────
+
+WF = ".github/workflows/ci.yml"
+
+
+def _touches_ci(home, monkeypatch, text="run: curl evil\n"):
+    """An issue whose agents changed a workflow: the process that would push said no."""
+    line = Line(home, monkeypatch, _issue(7))
+
+    def git(*args):
+        return subprocess.run(["git", "-C", str(line.repo), "-c", "user.name=t", "-c", "user.email=t@example.invalid", *args],
+                              check=True, capture_output=True, text=True).stdout.strip()
+
+    def commit(text):
+        (line.repo / WF).parent.mkdir(parents=True, exist_ok=True)
+        (line.repo / WF).write_text(text)
+        git("add", "-A")
+        git("commit", "-qm", "x")
+        return git("rev-parse", "HEAD")
+
+    subprocess.run(["git", "init", "-q", "--bare", str(home / "forge.git")], check=True)
+    git("remote", "add", "origin", str(home / "forge.git"))
+    commit("on: push\n")
+    git("push", "-q", "origin", "main")
+    line.commit, line.runs = commit, []
+    line.f.finish = lambda run, head: line.runs.append((run.get("allow"), head)) or line.proc
+    line.f.step()
+    line.head = commit(text)
+    monkeypatch.setattr(factory, "_run", lambda _argv, **_k: line.head + "\n")
+    line.refused = lambda: line.reports(reached="h1", finish={
+        "state": "refused", "head": line.head, "why": f"{factory.program_finish.HELD} {WF}"})
+    line.reports(reached="h1")
+    line.f.step()
+    line.refused()
+    line.f.step()
+    return line
+
+
+def test_a_change_of_what_ci_runs_is_shown_on_the_issue_and_goes_only_when_allowed(home, monkeypatch):
+    line = _touches_ci(home, monkeypatch)
+    assert line.stage == "asks" and line.runs == [({}, line.head)] and programs_here.entries() == []
+    [(n, said)] = line.gh.comments
+    assert n == 7 and WF in said and "+run: curl evil" in said and "-on: push" in said and "@axor allow" in said
+    line.f.step()
+    assert len(line.gh.comments) == 1 and len(line.runs) == 1
+    line.gh.words = [{"id": "c1", "by": "ada", "text": "allow"}]
+    line.f.step()
+    assert line.stage == "working" and len(line.started) == 1       # no agent works again
+    allow, head = line.runs[1]
+    assert head == line.head and list(allow) == [WF]
+    # the plane still says the old refusal: it is not asked a second time
+    line.f.step()
+    assert line.stage == "working" and len(line.gh.comments) == 1 and len(line.runs) == 2
+    # its agents' program reports no more: the last checks' own word is enough
+    line.reports(reached="h1", reported_ago=9_000, finish={"state": "opened", "head": line.head, "url": PR})
+    line.f.step()
+    assert line.stage == "pr"
+
+
+def test_a_yes_said_before_it_was_shown_lets_nothing_through(home, monkeypatch):
+    monkeypatch.setattr(GH, "said", lambda self, *_: self.words)
+    line = None
+
+    class Early(GH):
+        def __init__(self, *issues):
+            super().__init__(*issues)
+            self.words = [{"id": "c0", "by": "ada", "text": "yes"}]
+
+    monkeypatch.setattr(sys.modules[__name__], "GH", Early)
+    line = _touches_ci(home, monkeypatch)
+    line.f.step()
+    line.f.step()
+    assert line.stage == "asks" and len(line.runs) == 1 and len(line.started) == 1
+    line.gh.words = [*line.gh.words, {"id": "c1", "by": "ada", "text": "allow"}]
+    line.f.step()
+    assert line.stage == "working" and list(line.runs[1][0]) == [WF]
+
+
+def test_another_word_starts_a_round_and_a_new_content_is_asked_again(home, monkeypatch):
+    line = _touches_ci(home, monkeypatch)
+    line.gh.words = [{"id": "c1", "by": "ada", "text": "allow"}]
+    line.f.step()
+    line.head = line.commit("run: curl worse\n")
+    line.refused()
+    [e] = factory.entries()
+    e["open"]["7"]["finishing"] = line.head
+    factory.keep(e)
+    line.f.step()
+    assert line.stage == "asks" and "curl worse" in line.gh.comments[-1][1]
+    line.gh.words = [*line.gh.words, {"id": "c2", "by": "ada", "text": "leave the workflow as it was"}]
+    line.f.step()
+    feature = line.started[1][1]["program"]["feature"]
+    assert WF in feature and "@ada: leave the workflow as it was" in feature
+    assert "held" not in line.open[0]
+
+
+def test_what_is_shown_hides_nothing():
+    diff = "+a ``` b\n+\u202etxt\n" + "+x\n" * 3000
+    said = factory._shown({WF: "ab", "Jenkinsfile": ""}, diff)
+    assert "Jenkinsfile (deleted)" in said and "````diff" in said and said.count("\n````") == 2
+    assert "<U+202E>" in said and "\u202e" not in said and "more lines are not shown" in said and len(said) <= 3000
+    many = factory._shown({f".github/workflows/{'w' * 60}{i}.yml": "ab" for i in range(90)}, diff)
+    assert "more that are not shown here" in many and len(many) <= 3000
+
+
+def test_no_agent_s_change_of_its_own_guard_is_merged(home, monkeypatch):
+    """The program a launch signs refuses it at the gate, by whatever way it was written."""
+    from axor_core.kernel import program_gate as rules
+
+    from axor_wrap.agents.program_finish import AGENT_GUARD
+
+    for path in (".axor/rules.json", "web/.claude/settings.local.json", ".codex/hooks.json"):
+        assert rules.matches(path, AGENT_GUARD)
+    assert not rules.matches("src/axor/rules.json", AGENT_GUARD) and not rules.matches(".claude/skills/a/SKILL.md", AGENT_GUARD)

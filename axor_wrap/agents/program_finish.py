@@ -8,17 +8,62 @@
 2. **The owner's approval** of that commit, signed with the program-owner key.
 3. **The end holds** (:func:`axor_core.kernel.route.may_end`): then, and
    only then, the integration branch goes to the forge and one PR to main.
+
+A pushed branch may run by itself: a workflow it changed starts on the push,
+with what CI holds, before anybody reads the pull request. So a change of
+those files (``GUARDED``) is pushed only once a person let exactly that
+content through (``allowed``), whoever asks for the push.
 """
 from __future__ import annotations
 
 import re
 import subprocess
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any
 
 from axor_wrap.agents.program_gate import Check, ProgramGateRunner, _git
+
+
+# what governs the agents themselves: no agent's to change, by any way there
+AGENT_GUARD = ("**/.axor/**", "**/.claude/settings.json", "**/.claude/settings.local.json", "**/.codex/hooks.json",
+               "**/.codex/config.toml", "**/.qwen/settings.json", "**/.qwen/.env")
+# what a forge or a CI reads from the branch that is pushed
+GUARDED = (".github/**", ".circleci/**", ".buildkite/**", ".azure-pipelines/**", ".woodpecker/**", ".gitlab-ci.yml",
+           "azure-pipelines.yml", ".travis.yml", "Jenkinsfile", "bitbucket-pipelines.yml", ".woodpecker.yml",
+           ".drone.yml", ".cirrus.yml", "appveyor.yml", ".appveyor.yml", *AGENT_GUARD)
+HELD = "it changes what CI runs, or what guards the agents, and nobody allowed that:"
+
+
+def guarded(repo: Path, base: str, head: str, branch: str, remote: str = "origin") -> tuple[dict[str, str], str]:
+    """({path: its blob at ``head``, "" where it is deleted} of the guarded files
+    that are neither as the base has them nor in the remote's ``branch`` already,
+    the commit the work is compared with). What is there now is asked of the
+    remote: a local ``origin/main`` is a file an agent's git may have written."""
+    from axor_core.kernel.program_gate import matches
+
+    from axor_wrap.agents.worktrees import _files
+
+    asked = [f"refs/heads/{base.removeprefix(f'{remote}/')}", f"refs/heads/{branch}"]
+    said = _git(repo, "ls-remote", remote, *asked, check=False, GIT_TERMINAL_PROMPT="0")
+    there = {ref: sha for sha, _, ref in (x.partition("\t") for x in said.stdout.splitlines())} \
+        if said.returncode == 0 else {}
+    for sha in there.values():
+        if _git(repo, "cat-file", "-e", f"{sha}^{{commit}}", check=False).returncode:
+            _git(repo, "fetch", "--quiet", remote, sha, GIT_TERMINAL_PROMPT="0")
+    tip = there.get(asked[0]) or base                 # no remote to ask: nothing goes there either
+    since = _git(repo, "merge-base", tip, head).stdout.strip()
+    known = [_files(repo, rev) for rev in (since, tip, there.get(asked[1])) if rev]
+    now = _files(repo, head)
+    return {p: now.get(p, "") for p in sorted({p for files in (now, *known) for p in files})
+            if matches(p, GUARDED) and all(files.get(p) != now.get(p) for files in known)}, since
+
+
+def changes(repo: Path, since: str, head: str, files: list[str]) -> str:
+    return _git(repo, "--literal-pathspecs", "diff", "--no-ext-diff", "--no-textconv", "--no-color", "--no-renames",
+                since, head, "--", *files).stdout
 
 
 def gate_identity(keys: dict, program: str, *, now: int | None = None) -> dict:
@@ -68,10 +113,11 @@ def finish(keys: dict, program: Any, repo: Path, check: Check, *,  # noqa: ANN40
            approve: Callable[[str, str], bool], remote: str = "origin",
            base: str = "main", run: Callable[..., Any] = subprocess.run,
            now: int | None = None, closes: int = 0, title: str = "",
-           draft: bool = False) -> str:
+           draft: bool = False, allowed: Mapping[str, str] | None = MappingProxyType({})) -> str:
     """Check, sign, approve, end: the PR's URL, or SystemExit saying why not.
     ``approve(head, summary)`` asks the owner; ``closes``: the issue it came from, ``title`` its title.
-    ``base`` may be the remote's branch (``origin/main``)."""
+    ``base`` may be the remote's branch (``origin/main``). ``allowed``: what a person
+    let through of the guarded files ({path: blob}); None: ``approve`` shows them to one."""
     from axor_core.federation import org as fo
     from axor_core.kernel import org as ko
     from axor_core.kernel import program_gate as rules
@@ -87,6 +133,14 @@ def finish(keys: dict, program: Any, repo: Path, check: Check, *,  # noqa: ANN40
     def authority(doc: dict, chain: list) -> Any:  # noqa: ANN401
         return ko.chain_valid(root, chain, doc, now, None, fo.verify)
 
+    def held(head: str) -> list[str]:
+        files, _ = guarded(repo, base, head, program.integration_branch, remote)
+        return [p for p, blob in files.items() if (allowed or {}).get(p) != blob]
+
+    if allowed is not None:                           # first: the checks take their time
+        at = _git(repo, "rev-parse", f"refs/heads/{program.integration_branch}", check=False).stdout.strip()
+        if at and (names := held(at)):
+            raise SystemExit(f"{HELD} {', '.join(names)}")
     head, failed = final_check(program, repo, check, base)
     if failed:
         raise SystemExit("the integration head does not pass:\n  " + "\n  ".join(failed))
@@ -116,7 +170,11 @@ def finish(keys: dict, program: Any, repo: Path, check: Check, *,  # noqa: ANN40
             raise SystemExit(f"gate {g.id}: {got.reason}")
         reached[g.id] = got[f"{g.id}.sha"]
     stat = _git(repo, "diff", "--stat", f"{base_sha}..{head}").stdout.strip()
-    if not approve(head, stat):
+    names = held(head)
+    if names and allowed is not None:                 # the branch moved while it was checked
+        raise SystemExit(f"{HELD} {', '.join(names)}")
+    if not approve(head, stat + (f"\nIt changes what CI runs, or what guards the agents: {', '.join(names)}"
+                                 if names else "")):
         raise SystemExit("not approved: the program goes on")
     approval = {**common, "kind": "approval", "doc_id": f"approve/{program.id}/{head}",
                 "decision": "approve", "head_sha": head}

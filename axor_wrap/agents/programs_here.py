@@ -88,7 +88,8 @@ def finish(entry: dict, head: str) -> subprocess.Popen:
             *(["--closes", str(entry["issue"])] if entry.get("issue") else []),
             *(["--base", entry["base"]] if entry.get("base") else []),
             *(["--title", entry["title"]] if entry.get("title") else []),
-            *(["--draft"] if entry.get("draft") else [])]
+            *(["--draft"] if entry.get("draft") else []),
+            *(x for p, blob in (entry.get("allow") or {}).items() for x in ("--allow", f"{blob}:{p}"))]
     with open(Path.home() / ".axor" / f"program-{entry['program']}.log", "a", encoding="utf-8") as out:
         return subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT,
                          cwd=entry["checkout"], start_new_session=True)

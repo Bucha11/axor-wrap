@@ -93,6 +93,8 @@ def test_an_issue_s_work_keeps_its_issue_and_one_agent_alone_is_said_to_have_no_
     sign = SimpleNamespace(keys_command="sign", swarm="bot", id="r1", yes=True)
     assert kk.run(sign) == 0
     assert posted["/v1/programs/bot"]["doc"]["body"]["ceiling"]["cross_member_review"] is False
+    # and no way of work lets an agent's change of its own guard in
+    assert "**/.axor/**" in posted["/v1/programs/bot"]["doc"]["body"]["ceiling"]["protected_paths"]
     assert "NOT reviewed by another agent" in capsys.readouterr().out
     ask.pop("issue")                                  # started again from the page
     assert kk.run(sign) == 0

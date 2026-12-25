@@ -16,7 +16,8 @@ Once a minute, with the machine's own ``gh``, an issue moves on:
 
 - ``deciding``: the issue is read and the way to work chosen;
 - ``working``: its agents work, each change checked in the sandbox. All in:
-  every check again, then the pull request (agents/program_finish);
+  every check again, then the pull request (agents/program_finish). A change of
+  what CI runs is not pushed before a person allows it on the issue;
 - ``pr``: a red CI, a review asking for changes, a line comment, or a comment
   starting with ``@axor`` starts another round on the same branch;
 - ``asks``: an agent asked something. The question is written to the issue, and
@@ -55,6 +56,7 @@ from axor_wrap.agents import (
     factory_plan,
     limits,
     program_context,
+    program_finish,
     programs_here,
     sources,
 )
@@ -78,6 +80,9 @@ MAX_STRETCH = 13_000
 MAX_SINCE = 3_500
 MAX_MEND = 9_000                      # where no stretch is told: what the reviewers of the whole ask for
 MAX_ALL = 24_000
+# a person's word that what is held goes as it is
+ALLOWED = re.compile(r"\s*(allow|go|ok|yes|разрешаю|да|го)[.!]?\s*", re.IGNORECASE)
+_HIDES = re.compile("[\u200b-\u200f\u2028-\u202e\u2060-\u2069\ufeff]")
 _CONTROL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f]")
 
 
@@ -805,13 +810,31 @@ class Factory:
         else:
             self._start(e, n, it, since, parts)
 
-    def _wait(self, e: dict, n: int, it: dict, stage: str, why: str, *, told: bool = False) -> None:
+    def _hold(self, e: dict, n: int, it: dict, run: dict) -> bool:
+        """The change is done, and touches what CI runs or what guards the agents:
+        shown on the issue, and not pushed before a person says so. False when
+        they let exactly this content through already."""
+        at, branch = Path(e["checkout"]), f"program/{it['program']}"
+        files, since = program_finish.guarded(at, it["base"], it["finishing"], branch)
+        files = {p: blob for p, blob in files.items() if (it.get("allow") or {}).get(p) != blob}
+        if not files:
+            return False
+        # what was said before it was shown lets nothing through
+        before = [x["id"] for x in self.gh.said(e["repo"], n, it.get("pr", "") if e["settings"]["comments"] else "", it["since"])]
+        self._wait(e, n, it, "asks", _shown(files, program_finish.changes(at, since, it["finishing"], list(files))),
+                   head="The work is done, but it changes what CI runs, or what guards the agents. Nothing is pushed yet:",
+                   ends="Say `@axor allow` and exactly this goes, or what to do otherwise after `@axor`.")
+        it.update(held=files, before=before, run=run)
+        return True
+
+    def _wait(self, e: dict, n: int, it: dict, stage: str, why: str, *, told: bool = False, head: str = "",
+              ends: str = "") -> None:
         """A person is needed: said on the issue, once, and on their phone
         (``told``: the plane saw it in the report and said so already)."""
-        head = {"asks": "An agent asks:", "plan": "axor would work on this so."}.get(stage, "This needs a person:")
-        self.gh.comment(e["repo"], n, f"{head}\n\n{why[:3000]}\n\n" + (
+        head = head or {"asks": "An agent asks:", "plan": "axor would work on this so."}.get(stage, "This needs a person:")
+        self.gh.comment(e["repo"], n, f"{head}\n\n{why[:3000]}\n\n" + (ends or (
             "Say `@axor go`, or what to do otherwise after `@axor`." if stage == "plan" else
-            "Answer in a comment that starts with `@axor`, and it goes on."))
+            "Answer in a comment that starts with `@axor`, and it goes on.")))
         it.update(stage=stage, why=why[:1500])
         _event(it, stage, why)
         if not told:
@@ -871,6 +894,17 @@ class Factory:
             return False                              # heard when it may work again
         if said:
             it["seen"] = [*it["seen"], *(x["id"] for x in said)]
+            held, before = it.pop("held", None), it.pop("before", [])
+            if held and all(ALLOWED.fullmatch(x["text"]) for x in said):
+                if all(x["id"] in before for x in said):       # said before they saw it: they are still asked
+                    it.update(held=held, before=before)
+                    return False
+                it["allow"] = {**(it.get("allow") or {}), **held}
+                _event(it, "word", f"@{said[-1]['by']} allowed {', '.join(held)}")
+                programs_here.keep(it["run"])
+                it.update(stage="working", why="", lead=None, tries=0, quiet=0)
+                self._finish(e, it["run"], it, it["finishing"])
+                return False
             words = "\n\n".join(f"@{x['by']}: {x['text']}" for x in said)
             _event(it, "word", words)
             if it["mode"] == AUTO:                    # its text had changed: a person read it again
@@ -880,7 +914,8 @@ class Factory:
             if it["stage"] == "plan" and all(re.fullmatch(r"\s*(go|ok|yes|да|го)[.!]?\s*", x["text"], re.I) for x in said):
                 self._start(e, n, it)
             else:
-                asked = f"The agent had asked: {it['why']}\n\n" if it["stage"] == "asks" else \
+                asked = f"The change was not pushed, since it changes {', '.join(held)}. A person said of that:\n\n" if held else \
+                    f"The agent had asked: {it['why']}\n\n" if it["stage"] == "asks" else \
                     f"A review had asked for: {it['mend']}\n\n" if it["stage"] == "stuck" and it.get("mend") else ""
                 self._start(e, n, it, asked + words)
         elif it["stage"] == "pr" and s["ci"]:
@@ -888,10 +923,14 @@ class Factory:
         return False
 
     def _working(self, e: dict, n: int, it: dict) -> None:
-        run = next((p for p in programs_here.entries() if p["program"] == it["program"]), None)
+        run = next((p for p in programs_here.entries() if p["program"] == it["program"]),
+                   it.get("run") if it.get("finishing") else None)
         got = self.call("GET", f"/v1/programs/{it['program']}", None)
         ago = got.get("reported_ago")
-        if run is None or (got.get("program") or {}).get("seq") != run.get("seq") or ago is None or ago > 300:
+        done = got.get("finish") or {}
+        # the last checks are a process of their own: their word counts when its agents' program is over
+        ended = run is not None and it.get("finishing") and done.get("head") == it["finishing"] and done.get("state") in ("opened", "refused")
+        if not ended and (run is None or (got.get("program") or {}).get("seq") != run.get("seq") or ago is None or ago > 300):
             it["quiet"] = int(it.get("quiet", 0)) + int(self.pause)     # counted awake: a laptop's sleep is no silence
             if it["quiet"] >= QUIET:
                 self._wait(e, n, it, "stuck", "Its agents said nothing for an hour. See the log on that computer: "
@@ -933,13 +972,16 @@ class Factory:
                 self._finish(e, run, it, _run(["git", "-C", e["checkout"], "rev-parse",
                                                f"refs/heads/program/{it['program']}"]).strip())
             return
-        done = got.get("finish") or {}
-        if done.get("head") == it["finishing"] and done.get("state") == "opened":
+        refused = str(done.get("why") or "") if ended and done["state"] == "refused" else None
+        held = refused is not None and refused.startswith(program_finish.HELD)
+        if held and self._hold(e, n, it, run):
+            return
+        if ended and done["state"] == "opened":
             it.update(stage="pr", pr=done["url"], head=it["finishing"], why="", owed=False)
             _event(it, "pr", done["url"])
             programs_here.drop(it["program"])
-        elif done.get("head") == it["finishing"] and done.get("state") == "refused":
-            said = str(done.get("why"))
+        elif refused is not None and not held:        # held: said before it was allowed, and asked again since
+            said = refused
             if said.startswith("the integration head does not pass"):
                 if self._held(e):
                     return                            # its next round begins when it may
@@ -979,7 +1021,7 @@ class Factory:
             self._lead(e, n, it, ended=True)
 
     def _finish(self, e: dict, run: dict, it: dict, head: str) -> None:
-        self.checking[it["program"]] = self.finish(run, head)
+        self.checking[it["program"]] = self.finish({**run, "allow": it.get("allow") or {}}, head)
         it.update(finishing=head, tries=int(it.get("tries", 0)) + 1)
 
     def _ci(self, e: dict, n: int, it: dict) -> None:
@@ -1034,6 +1076,30 @@ class Factory:
         if bool(got.get("paused")) != bool(e.get("paused")):
             _note(repo, paused=bool(got.get("paused")))      # it holds over a restart of this daemon
         return True
+
+
+def _shown(files: dict[str, str], diff: str) -> str:
+    """The files, and what changes in them, in a block nothing in it can end."""
+    def plain(text: str) -> str:                      # what would hide or reorder text is written out
+        return _HIDES.sub(lambda m: f"<U+{ord(m[0]):04X}>", _clean(text))
+
+    names, room = [], 1_200
+    for p, blob in files.items():
+        name = f"- {plain(' '.join(p.split())).replace('`', '<backtick>')}{'' if blob else ' (deleted)'}"
+        room -= len(name) + 1
+        if room < 0:
+            names.append(f"- and {len(files) - len(names)} more that are not shown here: read them on that computer first")
+            break
+        names.append(name)
+    lines, shown, room = plain(diff).splitlines(), [], 2_600 - sum(map(len, names))
+    for line in lines:
+        room -= len(line) + 1
+        if room < 0:
+            break
+        shown.append(line)
+    fence = "`" * max(3, 1 + max(map(len, re.findall("`+", "\n".join(shown))), default=0))
+    left = f"\n{len(lines) - len(shown)} more lines are not shown here: read them on that computer first." if len(shown) < len(lines) else ""
+    return "\n".join(names) + f"\n\n{fence}diff\n" + "\n".join(shown) + f"\n{fence}{left}"
 
 
 def board_id(repo: str) -> str:

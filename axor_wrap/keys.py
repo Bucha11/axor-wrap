@@ -581,7 +581,7 @@ def _post_launch(call: Any, keys: dict, swarm: str, r: dict,  # noqa: ANN401
     from axor_core.kernel import program as pg
     from axor_core.kernel import swarm as sw
 
-    from axor_wrap.agents import program_gate, programs_here
+    from axor_wrap.agents import program_finish, program_gate, programs_here
     from axor_wrap.agents import program_run as pr
     from axor_wrap.agents.swarm_run import RUNTIMES, federation_key
 
@@ -596,6 +596,7 @@ def _post_launch(call: Any, keys: dict, swarm: str, r: dict,  # noqa: ANN401
     alone = (spec.get("template") or {}).get("id") in ("single", "tree", "legs")
     if alone:                                # nobody of it reviews: the factory has a swarm's whole change reviewed
         body["ceiling"] = {**body["ceiling"], "cross_member_review": False}
+    body["ceiling"] = {**body["ceiling"], "protected_paths": list(program_finish.AGENT_GUARD)}
     merged = pr.merged_here(swarm, work["feature"])
     runtimes = sorted({str(v.get("runtime")) for v in (spec.get("variants") or {}).values()
                        if isinstance(v, dict)} & set(RUNTIMES))
@@ -675,6 +676,7 @@ def _post_factory(r: dict, yes: bool | Ask) -> bool:
                      f"  each change is checked by {checked} (sandboxed; only what stands before :: has a network)",
                      "  this computer looks once a minute with its gh, signs each issue's work, pushes its branch,",
                      "  opens its pull request and writes to the issue by itself; merging stays yours",
+                     "  a change of what CI runs is not pushed before a person allows it on the issue",
                      _mark(entry)], yes):
         return False
     factory.keep(entry)
@@ -687,8 +689,8 @@ def _post_finish(keys: dict, program: str, yes: bool | Ask) -> bool:
     program's page says how it went."""
     import subprocess
 
+    from axor_wrap.agents import program_finish, programs_here
     from axor_wrap.agents import program_run as pr
-    from axor_wrap.agents import programs_here
 
     entry = next((e for e in programs_here.entries() if e["program"] == program), None)
     if entry is None:
@@ -703,17 +705,19 @@ def _post_finish(keys: dict, program: str, yes: bool | Ask) -> bool:
         return got.stdout.strip()
 
     head = git("rev-parse", f"refs/heads/{p.integration_branch}")
+    guarded, _ = program_finish.guarded(Path(entry["checkout"]), "main", head, p.integration_branch)
     stat = git("diff", "--stat", f"main...{head}").splitlines()
     if not _confirm([f"program {program} to main: {p.feature}",
                      f"  {p.repo}: {p.integration_branch} at {head}",
                      f"  every check runs again, then this computer pushes {p.integration_branch} "
                      "to origin and opens a pull request; merging it stays yours",
+                     *(f"  it changes what CI runs, or what guards the agents: {path}" for path in guarded),
                      *(f"  {line.strip()}" for line in (stat if len(stat) <= 40 else
                                                         [*stat[:39], "...", stat[-1]])),
                      _mark({"program": program, "seq": p.seq, "head": head,
                             "check": entry["check"]})], yes):
         return False
-    programs_here.finish(entry, head)
+    programs_here.finish({**entry, "allow": guarded}, head)
     print(f"checking program {program} at {head[:12]}; its page says how it went")
     return True
 
