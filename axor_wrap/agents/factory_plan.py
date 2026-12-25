@@ -16,7 +16,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
-from axor_wrap.agents import checkpoints
+from axor_wrap.agents import checkpoints, safe_git
 from axor_wrap.agents.recipe_draft import DraftError, ask_once, forget_sessions_in, json_object
 
 _adding = threading.Lock()
@@ -143,17 +143,17 @@ def worktree(checkout: str, ref: str, program: str) -> Iterator[Path]:
     """``ref`` in a worktree of its own, taken away after. Named by the
     program: what was spent on it is counted by it (factory.spent)."""
     work = Path(tempfile.mkdtemp(prefix=f"axor-decide-{program}-"))
-    git = ["git", "-c", "core.hooksPath=/dev/null", "-C", checkout, "worktree"]
     try:
         with _adding:                                 # git reads the others' while it makes one
-            made = subprocess.run([*git, "add", "--quiet", "--detach", str(work), ref],
-                                  capture_output=True, text=True, check=False)
+            made = safe_git.run(checkout, "worktree", "add", "--quiet", "--detach", str(work), ref)
         if made.returncode:
             raise DraftError(made.stderr.strip()[:200])
+        safe_git.pin(work)                            # before an agent is in it
         yield work
     finally:
-        subprocess.run([*git, "remove", "--force", str(work)], capture_output=True, check=False)
+        safe_git.run(checkout, "worktree", "remove", "--force", str(work))
         shutil.rmtree(work, ignore_errors=True)
+        safe_git.forget(work)
         forget_sessions_in(work)
 
 

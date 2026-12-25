@@ -157,9 +157,10 @@ def checkout_result(workdir: Path, code: int | None) -> dict:
     """What an agent's run comes to: the commit its checkout is at."""
     import subprocess
 
+    from axor_wrap.agents import safe_git
+
     try:
-        sha = subprocess.run(["git", "-C", str(workdir), "rev-parse", "HEAD"],
-                             capture_output=True, text=True, timeout=10).stdout.strip()
+        sha = safe_git.run(workdir, "rev-parse", "HEAD", timeout=10).stdout.strip()
     except (OSError, subprocess.SubprocessError):
         sha = ""
     return {"digest": f"git:{sha}" if sha else "", "claim": "pass" if code == 0 else "fail",

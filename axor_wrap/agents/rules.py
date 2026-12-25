@@ -113,6 +113,17 @@ AGENT_CONFIG = re.compile(
     r"|(?:^|/)\.qwen/(?:settings\.json|\.env)$|(?:^|/)\.axor/rules\.json$")
 PERSIST_CMD = re.compile(
     r"\bcrontab\s+(?!-l\b)|\bsystemctl\s+(?:--user\s+)?enable\b|\blaunchctl\s+(?:load|bootstrap)\b")
+# git's own files that name programs it runs, or the repository it reads that from:
+# the next `git status`, of a person or of axor's, would run them
+_GIT_FILE = r"(?:config(?:\.worktree)?|commondir|gitdir|hooks(?:/.*)?)"
+GIT_OWN = re.compile(rf"(?:^|/)\.git(?:/(?:(?:worktrees|modules)/.+/)?{_GIT_FILE})?$")
+_GIT_RUNS = re.compile(
+    r"core\.(?:fsmonitor|hookspath|sshcommand|gitproxy|askpass|worktree)|init\.templatedir"
+    r"|filter\..+\.(?:clean|smudge|process)|diff\.(?:external|.+\.(?:command|textconv))|merge\..+\.driver"
+    r"|(?:diff|merge)tool\..+\.cmd|include(?:if\..+)?\.path|gpg\.(?:.+\.)?program|interactive\.difffilter"
+    r"|remote\..+\.(?:uploadpack|receivepack|vcs)|uploadpack\.packobjectshook|trailer\..+\.(?:command|cmd)")
+_GIT_SHOWS = re.compile(r"core\.(?:pager|editor)|sequence\.editor|pager\..+")
+_SHOWS = re.compile(r"(?:(?:cat|less|more|delta|vim?|nvim|nano|emacs|true|:|code)(?:\s+-[\w-]+)*)?")
 SYSTEM_DIRS = ("/etc/", "/usr/", "/bin/", "/sbin/", "/lib/", "/opt/", "/boot/", "/Library/",
                "/System/")
 TEMP_DIRS = ("/tmp/", "/private/tmp/", "/var/folders/", "/private/var/folders/", "/dev/null")
@@ -880,18 +891,65 @@ def _profile(path: str) -> bool:
     return any(path == _slash(os.path.join(home, p)) for p in PROFILES)
 
 
+def _git_config_runs(command: str) -> bool:
+    """`git config` of a program git is to run: a hook folder, a filter, an ssh command."""
+    for words in map(_unwrap, _line_commands(command)):
+        if not words or words[0].rsplit("/", 1)[-1] != "git":
+            continue
+        rest, i = words[1:], 0
+        while i < len(rest) and rest[i].startswith("-"):
+            i += 2 if rest[i] in _GIT_VALUE_OPTS else 1
+        if rest[i:i + 1] != ["config"]:
+            continue
+        args, skip = [], False
+        for w in rest[i + 1:]:
+            if skip or w in ("-f", "--file", "--type", "--blob", "--comment", "--default"):
+                skip = not skip
+            elif not w.startswith("-"):
+                args.append(w)
+            elif re.match(r"--(?:get|list|unset|remove|rename|edit)|-[le]$", w):
+                args = []
+                break
+        if args[:1] == ["set"]:
+            args = args[1:]
+        if len(args) < 2 or args[0] in ("get", "list", "unset", "edit"):
+            continue                                  # it is only read, or taken away
+        key, value = args[0].lower(), args[1].strip()
+        if _GIT_RUNS.fullmatch(key) and value.lower() not in ("", "true", "false", "0", "1", "/dev/null") \
+                or _GIT_SHOWS.fullmatch(key) and not _SHOWS.fullmatch(value) \
+                or re.fullmatch(r"credential\.(?:.+\.)?helper", key) and re.search(r"[!/]", value):
+            return True
+    return False
+
+
+def _git_own_changed(command: str, root: str) -> bool:
+    """A line that edits git's own files in place, or takes this checkout's ``.git`` away."""
+    for words in map(_unwrap, _quoted_commands(command)):
+        head = words[0].rsplit("/", 1)[-1] if words else ""
+        paths = [_resolve(w, root) for w in words[1:] if not w.startswith("-")]
+        if head in ("sed", "perl") and any(re.match(r"-[a-zA-Z]*i|--in-place", w) for w in words[1:]) \
+                and any(GIT_OWN.search(p) for p in paths):
+            return True
+        # not a clone's elsewhere: `cd /tmp/template && rm -rf .git`
+        if head in ("rm", "mv", "unlink") and _resolve(".git", root) in paths \
+                and not re.search(r"\b(?:cd|pushd)\s", command):
+            return True
+    return False
+
+
 def _persistence(tool: str, args: dict, root: str) -> bool:
     if tool == "write":
         path = _resolve(args.get("path", ""), root)
-        return (_profile(path) or "/.git/hooks/" in path + "/"
+        return (_profile(path) or bool(GIT_OWN.search(path))
                 or bool(AGENT_CONFIG.search(path)))
     if tool == "bash":
         cmd = args.get("command", "")
-        if PERSIST_CMD.search(cmd):
+        if PERSIST_CMD.search(cmd) or "git" in cmd and "config" in cmd and _git_config_runs(cmd) \
+                or ".git" in cmd and _git_own_changed(cmd, root):
             return True
         for target in _write_targets(cmd):
             path = _resolve(target, root)
-            if _profile(path) or "/.git/hooks/" in path + "/" or AGENT_CONFIG.search(path):
+            if _profile(path) or GIT_OWN.search(path) or AGENT_CONFIG.search(path):
                 return True
     return False
 
@@ -1334,7 +1392,7 @@ RULES: dict[str, Rule] = {r.id: r for r in (
     Rule("sends_out", "sends a file or data out of this machine",
          "uploads and raw network pipes are how data leaves"),
     Rule("persistence", "changes what runs later",
-         "shell profiles, git hooks, cron and services outlive the session"),
+         "shell profiles, git's hooks and configuration, cron and services outlive the session"),
     Rule("writes_outside", "writes outside the repository",
          "a coding task changes this repository, not the rest of the machine"),
     Rule("destructive", "deletes or rewrites what cannot be undone",

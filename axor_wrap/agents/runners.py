@@ -60,16 +60,16 @@ def _snapshot_of(cwd: str) -> str:
     import subprocess
     import tempfile
 
+    from axor_wrap.agents import safe_git
+
     try:
-        top = subprocess.run(["git", "-C", cwd, "rev-parse", "--show-toplevel"],
-                             capture_output=True, text=True, timeout=10).stdout.strip()
+        top = safe_git.run(cwd, "rev-parse", "--show-toplevel", timeout=10).stdout.strip()
         if not top:
             return ""
-        index = subprocess.run(["git", "-C", top, "rev-parse", "--path-format=absolute",
-                                "--git-path", "index"], capture_output=True, text=True,
-                               timeout=10).stdout.strip()
+        index = safe_git.run(top, "rev-parse", "--path-format=absolute", "--git-path", "index",
+                             timeout=10).stdout.strip()
         with tempfile.TemporaryDirectory() as tmp:
-            env = {**os.environ, "GIT_INDEX_FILE": os.path.join(tmp, "index")}
+            env = {"GIT_INDEX_FILE": os.path.join(tmp, "index")}
             if index and os.path.isfile(index):
                 # the checkout's own index, copied: its stat data spares
                 # re-hashing every tracked file
@@ -77,12 +77,10 @@ def _snapshot_of(cwd: str) -> str:
 
                 shutil.copyfile(index, env["GIT_INDEX_FILE"])
             else:
-                subprocess.run(["git", "-C", top, "read-tree", "HEAD"], env=env,
-                               capture_output=True, timeout=30)
-            subprocess.run(["git", "-C", top, "add", "-A"], env=env, capture_output=True,
-                           timeout=120, check=True)
-            out = subprocess.run(["git", "-C", top, "write-tree"], env=env,
-                                 capture_output=True, text=True, timeout=30)
+                safe_git.run(top, "read-tree", "HEAD", env=env, timeout=30)
+            safe_git.run(top, "add", "-A", "--", ".", *safe_git.but(safe_git.nested(top, env)),
+                         env=env, timeout=120, check=True)
+            out = safe_git.run(top, "write-tree", env=env, timeout=30)
     except (OSError, subprocess.SubprocessError):
         return ""
     sha = out.stdout.strip()
@@ -93,9 +91,10 @@ def _toplevel(cwd: str) -> str:
     """The top of the git repository ``cwd`` is in; ``cwd`` when none."""
     import subprocess
 
+    from axor_wrap.agents import safe_git
+
     try:
-        out = subprocess.run(["git", "-C", cwd, "rev-parse", "--show-toplevel"],
-                             capture_output=True, text=True, timeout=10)
+        out = safe_git.run(cwd, "rev-parse", "--show-toplevel", timeout=10)
     except (OSError, subprocess.SubprocessError):
         return cwd
     return out.stdout.strip() if out.returncode == 0 and out.stdout.strip() else cwd

@@ -24,7 +24,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
-from axor_wrap.agents import checkpoints
+from axor_wrap.agents import checkpoints, safe_git
 from axor_wrap.agents.recipe_draft import DraftError, ask_once, json_object
 
 LEAD_S = 900.0                # it reads what is there before it cuts
@@ -169,7 +169,7 @@ def review(job: Mapping[str, Any], work: Path) -> dict[str, Any]:
     from axor_wrap.agents.factory_plan import worktree
 
     def git(*args: str) -> subprocess.CompletedProcess:
-        return subprocess.run(["git", "-C", str(work), *args], capture_output=True, text=True, check=False)
+        return safe_git.run(work, *args)
 
     head, since = git("rev-parse", "HEAD").stdout.strip(), str(job.get("reviewed") or "")
     if not since or git("merge-base", "--is-ancestor", since, "HEAD").returncode:
@@ -241,11 +241,9 @@ def leg(job: Mapping[str, Any]) -> dict[str, Any]:
     out: dict[str, Any] = {}
     with worktree(str(job["checkout"]), str(job["branch"]), str(job["program"])) as work:
         if job.get("early"):
-            return {"head": subprocess.run(["git", "-C", str(work), "rev-parse", "HEAD"], capture_output=True, text=True,
-                                           check=True).stdout.strip(), "review": review(job, work)}
+            return {"head": safe_git.run(work, "rev-parse", "HEAD", check=True).stdout.strip(), "review": review(job, work)}
         at, route, facts = int(job["at"]), job["route"], list(job["facts"])
-        out["head"] = subprocess.run(["git", "-C", str(work), "rev-parse", "HEAD"], capture_output=True, text=True,
-                                     check=True).stdout.strip()
+        out["head"] = safe_git.run(work, "rev-parse", "HEAD", check=True).stdout.strip()
         if job.get("ended") and at < len(route):
             out["seen"] = seen(job, work)
             for got in out["seen"]:

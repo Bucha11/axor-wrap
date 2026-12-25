@@ -16,12 +16,11 @@ import json
 import logging
 import shlex
 import shutil
-import subprocess
 import tempfile
 from pathlib import Path
 from typing import Any
 
-from axor_wrap.agents import try_out
+from axor_wrap.agents import safe_git, try_out
 from axor_wrap.agents.recipe_draft import DraftError, ask_once, forget_sessions_in, json_object
 
 MAX_EACH = 3
@@ -119,12 +118,11 @@ def draft_plan(spec: dict[str, Any], root: Path, *, agent: str = "claude-code") 
                        + (f" (after {', '.join(after[ws])})" if after.get(ws) else "")
                        for ws, paths in parts.items())
     work = Path(tempfile.mkdtemp(prefix="axor-plan-"))
-    git = ["git", "-c", "core.hooksPath=/dev/null", "-C", str(root), "worktree"]
     try:
-        made = subprocess.run([*git, "add", "--quiet", "--detach", str(work), "refs/heads/main"],
-                              capture_output=True, text=True, check=False)
+        made = safe_git.run(root, "worktree", "add", "--quiet", "--detach", str(work), "refs/heads/main")
         if made.returncode:
             raise DraftError(f"{root} has no branch main to read: {made.stderr.strip()[:200]}")
+        safe_git.pin(work)                            # before an agent is in it
         prompt = PROMPT.format(each=MAX_EACH, longest=MAX_CHECK, check=spec["check"], parts=listed,
                                feature=spec["feature"])
         plan = read_plan(ask_once(agent, prompt, work, role="program-plan"), parts)
@@ -137,8 +135,9 @@ def draft_plan(spec: dict[str, Any], root: Path, *, agent: str = "claude-code") 
             except (DraftError, OSError) as exc:
                 log.warning("the checks stay as first proposed: %s", exc)
     finally:
-        subprocess.run([*git, "remove", "--force", str(work)], capture_output=True, check=False)
+        safe_git.run(root, "worktree", "remove", "--force", str(work))
         shutil.rmtree(work, ignore_errors=True)
+        safe_git.forget(work)
         forget_sessions_in(work)
     return {**plan, "agent": agent}
 

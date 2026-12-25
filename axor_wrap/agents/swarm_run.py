@@ -34,6 +34,7 @@ import json
 import logging
 import os
 import re
+import shutil
 import signal
 import subprocess
 import sys
@@ -43,6 +44,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from axor_wrap.agents import safe_git
 from axor_wrap.agents.events import OWN_PROGRAM
 from axor_wrap.agents.factory import OURS, OUTSIDE
 from axor_wrap.windows import read_list, write_private
@@ -213,9 +215,7 @@ def git_main(checkout: Path | None) -> Callable[[], str]:
     def main_sha() -> str:
         if checkout is None:
             return ""
-        out = subprocess.run(["git", "-C", str(checkout), "rev-parse", "refs/heads/main"],
-                             capture_output=True, text=True, check=False)
-        return out.stdout.strip()
+        return safe_git.run(checkout, "rev-parse", "refs/heads/main").stdout.strip()
     return main_sha
 
 
@@ -325,10 +325,15 @@ class SwarmHost:
         """Worktrees a host that was killed left: what their agents committed
         is kept for the next attempt (refs/axor/...), the trees go."""
         for tree in sorted(self._trees().glob("*")):
-            head = self._in(tree, "rev-parse", "HEAD").stdout.strip()
+            try:
+                safe_git.adopt(self.workdir, tree)
+                head = self._in(tree, "rev-parse", "HEAD").stdout.strip()
+            except safe_git.NotPinned as exc:
+                log.warning("%s", exc)
+                head = ""
             if head and self._git("rev-list", "-1", head, "--not", "--branches").stdout.strip():
                 self._git("update-ref", f"refs/axor/{self.swarm}/{tree.name}", head)
-            self._git("worktree", "remove", "--force", str(tree))
+            self._gone(tree)
         self._git("worktree", "prune")
 
     def _trees(self) -> Path:
@@ -398,9 +403,14 @@ class SwarmHost:
     # ── each agent works in its own worktree: what it commits is its own ──
 
     def _git(self, *args: str) -> subprocess.CompletedProcess:
-        return subprocess.run(["git", "-C", str(self.workdir), "-c", "core.hooksPath=/dev/null",
-                               *args], capture_output=True, encoding="utf-8",
-                              errors="surrogateescape", timeout=600, check=False)
+        return safe_git.run(self.workdir, *args)
+
+    def _gone(self, tree: Path) -> None:
+        """The worktree taken away, one whose ``.git`` its agent changed too."""
+        if self._git("worktree", "remove", "--force", str(tree)).returncode:
+            shutil.rmtree(tree, ignore_errors=True)
+            self._git("worktree", "prune")
+        safe_git.forget(tree)
 
     def _tree(self, a: _Agent, slot: str, key: str, task: dict) -> Path | None:
         """A detached worktree for one task: at the head a review names, at
@@ -429,10 +439,11 @@ class SwarmHost:
         name = f"{slot.replace('/', '_')}.{a.attempt}.{mark}"
         tree = self._trees() / name
         if tree.exists():
-            self._git("worktree", "remove", "--force", str(tree))
+            self._gone(tree)
         if not sha or self._git("worktree", "add", "--force", "--detach", str(tree),
                                 sha).returncode:
             return None
+        safe_git.pin(tree)                            # nobody was in it yet
         a.base_sha = sha
         if merged and sha in (left, named) and not isinstance(review, dict) and \
                 self._git("rev-parse", "--verify", "--quiet", merged).returncode == 0 and \
@@ -444,18 +455,14 @@ class SwarmHost:
         return tree
 
     def _in(self, tree: Path, *args: str, **kw: Any) -> subprocess.CompletedProcess:  # noqa: ANN401
-        """git in an agent's worktree, as its owner: no hook fires."""
+        """git in an agent's worktree, as its owner (agents/safe_git)."""
         who = [] if self._ident(tree) else \
             ["-c", "user.name=axor swarm", "-c", "user.email=swarm@axor.invalid"]
-        return subprocess.run(["git", "-C", str(tree), "-c", "core.hooksPath=/dev/null",
-                               "-c", "commit.gpgsign=false", *who, *args], capture_output=True,
-                              encoding="utf-8", errors="surrogateescape",      # any file name
-                              timeout=600, check=False, **kw)
+        return safe_git.run(tree, *who, *args, agents=True, **kw)
 
     @staticmethod
     def _ident(tree: Path) -> bool:
-        return subprocess.run(["git", "-C", str(tree), "var", "GIT_AUTHOR_IDENT"],
-                              capture_output=True, check=False).returncode == 0
+        return safe_git.run(tree, "var", "GIT_AUTHOR_IDENT", agents=True).returncode == 0
 
     def _commit(self, a: _Agent) -> None:
         """What the agent left uncommitted in its workstream's paths becomes a
@@ -478,8 +485,9 @@ class SwarmHost:
                           "HEAD").stdout.split("\0")) if since else set()
         listed = git("ls-files", "-z", "-m", "-o", "-d", "--exclude-standard",
                      *(f"--exclude={x}" for x in _LEAVINGS)).stdout
+        inside = safe_git.nested(a.tree)     # a repository in it is no work of its own
         mine = sorted({f for f in listed.split("\0")
-                       if f and (f in touched or matches(f, [str(p) for p in paths]))})
+                       if f and f.rstrip("/") not in inside and (f in touched or matches(f, [str(p) for p in paths]))})
         if mine:
             git("--literal-pathspecs", "add", "-A", "--pathspec-from-file=-",
                 "--pathspec-file-nul", input="\0".join(mine))
@@ -511,11 +519,10 @@ class SwarmHost:
         """Its commit stays reachable (refs/axor/...), its worktree goes."""
         if a.tree is None:
             return
-        head = subprocess.run(["git", "-C", str(a.tree), "rev-parse", "HEAD"],
-                              capture_output=True, text=True, check=False).stdout.strip()
+        head = self._in(a.tree, "rev-parse", "HEAD").stdout.strip()
         if head and head != a.base_sha:      # it committed: kept, else nothing to keep
             self._git("update-ref", f"refs/axor/{self.swarm}/{a.tree.name}", head)
-        self._git("worktree", "remove", "--force", str(a.tree))
+        self._gone(a.tree)
         a.tree = None
 
     def _end(self, proc: Any) -> None:  # noqa: ANN401
@@ -842,6 +849,8 @@ def _agent_main(workdir: str) -> int:
     runtime = os.environ["AXOR_RUNTIME"]
     if runtime not in RUNTIMES:
         return 2
+    with contextlib.suppress(OSError):               # off git; its agent has not begun yet
+        safe_git.pin(workdir)
     laid = deps.lay(str(task["check"]), Path(workdir)) if task.get("check") else ""
     if laid:
         log.info("%s", laid)

@@ -38,7 +38,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from axor_wrap.agents import deps, limits
+from axor_wrap.agents import deps, limits, safe_git
 
 log = logging.getLogger(__name__)
 _SHA = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
@@ -79,10 +79,10 @@ def _env() -> dict[str, str]:
 
 def _git(repo: Path, *args: str, check: bool = True, **env: str) -> subprocess.CompletedProcess:
     # no hook fires: with a relative core.hooksPath it would be a member's own code
-    return subprocess.run(["git", "-C", str(repo), "-c", "core.hooksPath=/dev/null",
-                           "-c", "commit.gpgsign=false", *args], capture_output=True,
+    argv, more = safe_git.command(repo, *args)
+    return subprocess.run(argv, capture_output=True,
                           encoding="utf-8", errors="surrogateescape",
-                          check=check, timeout=600, env={**_env(), **env})
+                          check=check, timeout=600, env={**_env(), **env, **more})
 
 
 _adding = threading.Lock()
@@ -95,10 +95,12 @@ def _checkout(repo: Path, rev: str) -> Iterator[Path]:
     try:
         with _adding:                                 # git reads the others' while it makes one
             _git(repo, "worktree", "add", "--quiet", "--detach", str(tree), rev)
+        safe_git.pin(tree)                            # before any code of a member's runs there
         yield tree
     finally:
         _git(repo, "worktree", "remove", "--force", str(tree), check=False)
         shutil.rmtree(tree, ignore_errors=True)
+        safe_git.forget(tree)
 
 
 def _names(out: str) -> list[str]:

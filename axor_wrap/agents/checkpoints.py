@@ -30,16 +30,15 @@ import asyncio
 import json
 import logging
 import os
-import subprocess
 import tempfile
 import threading
 import time
-import uuid
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
+from axor_wrap.agents import safe_git
 from axor_wrap.windows import write_private
 
 log = logging.getLogger(__name__)
@@ -151,6 +150,9 @@ class Checkpoints(threading.Thread):
                  answered: Callable[[list[tuple[str, Any, bool]]], None] = lambda _a: None) -> None:
         super().__init__(name="axor-checkpoints", daemon=True)
         self.route, self.tree, self.check, self.task = route, worktree, check, task
+        # before its agent begins; what is made of a commit is made in the repository
+        # itself, not through a folder the agent writes to
+        self.repo = Path((safe_git.pinned(worktree) or safe_git.pin(worktree)).common)
         self.session, self.ask, self.expects = session, ask, expects
         self.noted, self.told = noted, answered
         self.folder = tempfile.mkdtemp(prefix="axor-gate-")
@@ -254,10 +256,8 @@ class Checkpoints(threading.Thread):
     # ── the world ──
 
     def _git(self, *args: str, **env: str) -> str:
-        return subprocess.run(["git", "-C", self.tree, "-c", "core.hooksPath=/dev/null", "-c", "commit.gpgsign=false",
-                               "-c", "user.name=axor checkpoint", "-c", "user.email=checkpoint@axor.invalid", *args],
-                              capture_output=True, text=True, timeout=300, check=True,
-                              stdin=subprocess.DEVNULL, env={**os.environ, **env}).stdout
+        return safe_git.run(self.tree, "-c", "user.name=axor checkpoint", "-c", "user.email=checkpoint@axor.invalid",
+                            *args, agents=True, timeout=300, check=True, env=env).stdout
 
     def _commit(self) -> str:
         """The worktree as it is, in a commit of its own: its index and branch stay."""
@@ -268,8 +268,9 @@ class Checkpoints(threading.Thread):
             self._git("read-tree", "HEAD", **env)
             names = self._git("ls-files", "-z", "-m", "-o", "-d", "--exclude-standard",
                               *(f"--exclude={x}" for x in _LEAVINGS), **env).split("\0")
+            inside = safe_git.nested(self.tree, env)
             # a sandbox's masks (devices over dotfiles) are no work of the agent's
-            names = [n for n in names if n and (os.path.lexists(p := Path(self.tree, n)) is False
+            names = [n for n in names if n and n.rstrip("/") not in inside and (os.path.lexists(p := Path(self.tree, n)) is False
                                                 or p.is_symlink() or p.is_file())]
             for i in range(0, len(names), 200):
                 self._git("--literal-pathspecs", "add", "-A", "--", *names[i:i + 200], **env)
@@ -287,8 +288,9 @@ class Checkpoints(threading.Thread):
         from axor_wrap.agents import deps, limits
         from axor_wrap.agents.program_gate import _checkout, _eval_sandbox, command_check
 
+        commit = self._git("rev-parse", "--verify", f"{commit}^{{commit}}").strip()     # HEAD is the worktree's own
         try:
-            ready = deps.prepared(deps.split(self.check)[0], Path(self.tree), commit)
+            ready = deps.prepared(deps.split(self.check)[0], self.repo, commit)
         except deps.NotReady as exc:
             return False, f"the dependencies could not be got ready: {exc}"
 
@@ -297,7 +299,7 @@ class Checkpoints(threading.Thread):
             if w["kind"] == "tests_pass":
                 with self.at_head:                    # once, for all the checkpoints
                     if commit not in self.passed:
-                        with _checkout(Path(self.tree), commit) as tree:
+                        with _checkout(self.repo, commit) as tree:
                             self.passed[commit] = command_check(self.check)(tree, gate["id"])
                     return self.passed[commit]
             if w["kind"] == "test_fails_at_base" and (
@@ -306,7 +308,7 @@ class Checkpoints(threading.Thread):
             if w["kind"] == "file_exists":            # a test's name says its file too
                 args = {**args, "path": args.get("path", "").split("::")[0]}
             with limits.check_slot():
-                got = asyncio.run(wp.evaluate(w["kind"], wp.World(Path(self.tree), commit, self.base,
+                got = asyncio.run(wp.evaluate(w["kind"], wp.World(self.repo, commit, self.base,
                                                                   sandbox=_eval_sandbox(ready)),
                                               {**args, "command": shlex.join(deps.split(self.check)[1])}))
             return got.holds, got.reason
@@ -323,14 +325,13 @@ class Checkpoints(threading.Thread):
         name = test.split("::")[0].strip()
         if not name or name.startswith(("/", "-")) or ".." in name.split("/") or name not in self._changed(commit):
             return False, f"{name or 'the test'}: name the file of the test you added or changed, from the repository's root"
-        with _checkout(Path(self.tree), self.base) as tree:
-            self._git("--work-tree", str(tree), "--literal-pathspecs", "checkout", commit, "--", name,
-                      GIT_INDEX_FILE=str(Path(self.folder, f"put-{uuid.uuid4().hex}")))
+        with _checkout(self.repo, self.base) as tree:
+            safe_git.run(tree, "--literal-pathspecs", "checkout", commit, "--", name, agents=True, check=True)
             if command_check(self.check)(tree, name)[0]:
                 return False, f"{name} passes on the code as it was: it shows no bug"
         with self.at_base:                            # once, for all the tests
             if not self.whole_at_base:
-                with _checkout(Path(self.tree), self.base) as tree:
+                with _checkout(self.repo, self.base) as tree:
                     self.whole_at_base, why = command_check(self.check)(tree, name)
                 if not self.whole_at_base:
                     return False, f"the check fails on the code as it was without {name} too, so it shows nothing: {why}"

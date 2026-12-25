@@ -36,7 +36,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from axor_wrap.agents import checks, own_rules, rules, taxonomy, team_skills
+from axor_wrap.agents import checks, own_rules, rules, safe_git, taxonomy, team_skills
 from axor_wrap.agents import operator_keys as operators
 from axor_wrap.agents.repo import repo_identity
 from axor_wrap.agents.events import CLAUDE_LIKE, OWN_PROGRAM, HookEvent
@@ -1744,8 +1744,7 @@ class Sidecar:
         ignored = self._ignored.get(real)
         if ignored is None:
             try:
-                ignored = subprocess.run(["git", "-C", top, "check-ignore", "-q", "--", rel],
-                                         capture_output=True, timeout=10).returncode == 0
+                ignored = safe_git.run(top, "check-ignore", "-q", "--", rel, timeout=10).returncode == 0
             except (OSError, subprocess.SubprocessError):
                 ignored = False
             self._ignored[real] = ignored
