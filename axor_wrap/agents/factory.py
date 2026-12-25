@@ -48,7 +48,16 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from axor_wrap.agents import checkpoints, factory_leg, factory_plan, limits, program_context, programs_here, sources
+from axor_wrap.agents import (
+    checkpoints,
+    codex_use,
+    factory_leg,
+    factory_plan,
+    limits,
+    program_context,
+    programs_here,
+    sources,
+)
 from axor_wrap.agents import factory_settings as fs
 from axor_wrap.windows import read_list, write_private
 
@@ -219,8 +228,7 @@ def mode_of(issue: dict, settings: dict) -> str | None:
 
 def spent(program: str) -> int:
     """Tokens without cache reads, over every session of an issue: who decided,
-    who works, reviews and is asked. Claude Code's own records; Codex keeps none
-    we can tell apart, so its work is not counted."""
+    who works, reviews and is asked. From Claude Code's own records and Codex's."""
     home = Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude") / "projects"
     slug = re.sub(r"[^A-Za-z0-9]", "-", program)
     seen: dict[str, dict] = {}                    # over all files: a copy of a session repeats its messages
@@ -235,7 +243,7 @@ def spent(program: str) -> int:
                         seen[m["id"]] = m["usage"]
         except (OSError, ValueError):
             continue
-    return sum(int(u.get(k) or 0) for u in seen.values()
+    return codex_use.tokens(program) + sum(int(u.get(k) or 0) for u in seen.values()
                for k in ("input_tokens", "cache_creation_input_tokens", "output_tokens"))
 
 
@@ -515,7 +523,16 @@ class Factory:
         today = (e.get("days") or {}).get(_day(), 0)
         if s["tokens_day"] and today >= s["tokens_day"]:
             return f"{today:,} tokens spent today, of {s['tokens_day']:,}"
-        return ""
+        return codex_use.full() if s["agent"]["runtime"] == "codex" else ""
+
+    def _reviewer(self, e: dict, it: dict) -> dict:
+        """Who reviews: Claude Code in Codex's place while the Codex plan has no room."""
+        who, agent = e["settings"]["reviewer"], e["settings"]["agent"]
+        if who["runtime"] != "codex" or not (why := codex_use.full()):
+            return who
+        if all(x["what"] != "reviewer" for x in it["log"]):
+            _event(it, "reviewer", f"Claude Code reviews in Codex's place: {why}")
+        return agent if agent["runtime"] == "claude-code" else {"runtime": "claude-code", "model": ""}
 
     def _count(self, e: dict, taken: dict) -> None:
         """What each issue took, and the day."""
@@ -686,7 +703,7 @@ class Factory:
     def _leg(self, e: dict, n: int, it: dict, more: dict) -> Any:  # noqa: ANN401
         return self.decide(
             {"checkout": e["checkout"], "branch": f"program/{it['program']}", "base": it["base"], "repo": e["repo"],
-             "program": it["program"], "check": e["check"], "reviewer": e["settings"]["reviewer"],
+             "program": it["program"], "check": e["check"], "reviewer": self._reviewer(e, it),
              "reviewed": it.get("reviewed") or "",
              "text": task(e["repo"], {"number": n, "title": it["title"], "body": it["body"]}, unclear=it.get("unclear")), **more},
             programs_here.path().with_name(f"program-{it['program']}.log"), "factory_leg")
@@ -713,7 +730,10 @@ class Factory:
             if time.time() >= it.get("not_before", 0):
                 self._lead(e, n, it, lead["since"], ended=lead["ended"])
             return
-        if job.poll() is None or self._held(e):
+        if job.poll() is None:
+            return
+        # what is approved needs no agent any more, only its last checks and the pull request
+        if self._held(e) and (e.get("paused") or ((job.result() or {}).get("review") or {}).get("verdict") != "approve"):
             return
         if it.get("pieces"):
             view = self.call("GET", f"/v1/programs/{it['program']}", None)
