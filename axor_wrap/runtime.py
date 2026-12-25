@@ -81,6 +81,20 @@ def _build_governor(kwargs: dict[str, object]) -> object:
     return ToolCallGovernor(**kwargs)  # type: ignore[arg-type]
 
 
+ERROR_TEXT_MAX = 2000
+
+
+def _error_text(text: str) -> str:
+    """What a failed call failed with, as the plane is told it: "error" alone
+    said nothing of why. Personal data and credentials are taken out (a driver's
+    message quotes its connection string), and a long one is cut. An answer
+    that is no error never leaves the process."""
+    from axor_wrap.pii import redact_text
+
+    clean = redact_text(text)   # before the cut: half a token matches no pattern
+    return clean if len(clean) <= ERROR_TEXT_MAX else clean[:ERROR_TEXT_MAX] + "…"
+
+
 class WrappedToolset:
     """Governed execution of a set of tool callables.
 
@@ -195,9 +209,9 @@ class WrappedToolset:
         self._by_tool = {str(m.get("id")): m for m in self.manifests}
         self.experiment = experiment
         # per kernel verdict, in order: (tool, "ok" | "error", kernel recorded a
-        # result, the fault the test bench injected) for a call that ran; None
-        # for one refused before it ran
-        self._ran: list[tuple[str, str, bool, dict | None] | None] = []
+        # result, the fault the test bench injected, what a failed one failed
+        # with) for a call that ran; None for one refused before it ran
+        self._ran: list[tuple[str, str, bool, dict | None, str] | None] = []
         # calls held by a pause / stop, each with how many verdicts came before it
         self._held: list[tuple[int, dict[str, object]]] = []
         if task:
@@ -304,11 +318,19 @@ class WrappedToolset:
             ran = self._ran[i] if i < len(self._ran) else None
             if ran is not None and ran[3]:
                 lines.append({"kind": "fault_injected", "payload": dict(ran[3])})
+            start = len(lines)
             lines.extend(group)
             if ran is not None and not ran[2]:
                 ref = f"r{len(lines)}"
                 lines.append({"kind": "tool_result", "causal_root": ref,
                               "payload": {"tool": ran[0], "status": ran[1], "value_ref": ref}})
+            if ran is not None and ran[1] == "error":
+                # the kernel's own line for the result says "ok" of an answer
+                # that is an error: it reads where a value came from, not what it says
+                for line in lines[start:]:
+                    if line["kind"] == "tool_result":
+                        line["payload"].update(  # type: ignore[attr-defined]
+                            {"status": "error", **({"preview": ran[4]} if ran[4] else {})})
         lines.extend(line for _, line in held)
         if answer is not None:
             from axor_wrap.observe import reconstruct_claim
@@ -413,8 +435,9 @@ class WrappedToolset:
         skipped = faulted and exp.skips_tool(name)  # type: ignore[union-attr]
         try:
             output = None if skipped else self._tools[name](**executed_args)
-        except Exception:
-            self._ran.append((name, "error", False, None))
+        except Exception as exc:
+            self._ran.append((name, "error", False, None,
+                              _error_text(f"{type(exc).__name__}: {exc}")))
             raise
         # a governor that keeps no trace (a stand-in) recorded no result either
         before = len(getattr(self._governor, "trace_events", ()))
@@ -424,8 +447,10 @@ class WrappedToolset:
         fault = None
         if faulted:
             output, fault = exp.apply(name, output)  # type: ignore[union-attr]
-        self._ran.append((name, "error" if isinstance(output, dict) and output.get("error") else "ok",
-                          len(getattr(self._governor, "trace_events", ())) > before, fault))
+        error = output.get("error") if isinstance(output, dict) else None
+        self._ran.append((name, "error" if error else "ok",
+                          len(getattr(self._governor, "trace_events", ())) > before, fault,
+                          _error_text(error if isinstance(error, str) else repr(error)) if error else ""))
         if recorded is not None:
             recorded.executed, recorded.result = True, output
             recorded.executed_args = executed_args

@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.5.100 — 2026-12-25
+
+### Added
+
+- **A production agent's failed call says what it failed with.** The plane was told only "error". The exception's type and message, or the tool's own `error`, go with it now (up to 2000 characters, personal data and credentials taken out); an answer that is no error still never leaves the process. An error a tool that reads outside text returned was recorded as "ok".
+
 ## 0.5.99 — 2026-12-25
 
 ### Fixed
