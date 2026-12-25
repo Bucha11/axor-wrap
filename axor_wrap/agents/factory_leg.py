@@ -226,13 +226,12 @@ def leg(job: Mapping[str, Any]) -> dict[str, Any]:
     ``ended``: a stretch was worked, so that checkpoint is looked at first."""
     from axor_wrap.agents.factory_plan import worktree
 
-    at, route = int(job["at"]), job["route"]
     out: dict[str, Any] = {}
     with worktree(str(job["checkout"]), str(job["branch"]), str(job["program"])) as work:
         if job.get("early"):
             return {"head": subprocess.run(["git", "-C", str(work), "rev-parse", "HEAD"], capture_output=True, text=True,
                                            check=True).stdout.strip(), "review": review(job, work)}
-        facts = list(job["facts"])
+        at, route, facts = int(job["at"]), job["route"], list(job["facts"])
         out["head"] = subprocess.run(["git", "-C", str(work), "rev-parse", "HEAD"], capture_output=True, text=True,
                                      check=True).stdout.strip()
         if job.get("ended") and at < len(route):

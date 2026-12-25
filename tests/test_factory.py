@@ -365,6 +365,8 @@ def test_a_large_change_is_reviewed_side_by_side_and_then_only_what_was_mended(h
     answers = {"a.py": "it hangs"}
     assert factory_leg.review({**job, "early": True}, tmp_path) == {
         "verdict": "changes", "later": [{"why": "it hangs", "files": ["a.py", "test_a.py"]}]}
+    got = factory_leg.leg({**job, "early": True, "facts": []})              # it works towards no checkpoint
+    assert got["head"] == git("rev-parse", "work") and got["review"]["verdict"] == "changes"
 
 
 def test_a_checkpoint_after_the_next_is_looked_at_only_past_one_that_holds(tmp_path):
