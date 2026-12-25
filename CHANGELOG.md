@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.5.101 — 2026-12-25
+
+### Added
+
+- **A session says the production problem it was given is fixed.** A new `axor_pair` tool, `handoff_fixed` (what was changed, the pull request), and the message that brings the problem says to use it. Only a runner's job could report a fix, so a handoff given to a session stayed "being fixed". Needs Control Plane 0.7.141; a session started before the update gets the tool once it is restarted.
+
 ## 0.5.100 — 2026-12-25
 
 ### Added
