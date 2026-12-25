@@ -1103,6 +1103,98 @@ def test_a_plan_may_wait_for_its_owner_s_word(home, monkeypatch):
     assert len(line.started) == 1
 
 
+def _go(n=7, yes=True, repo="acme/app"):
+    """The signature behind the page's button, as this computer's keys give it."""
+    shown = []
+
+    def ask(lines):
+        shown.extend(lines)
+        return yes
+
+    return kk._post_go({"operator": "ada"}, {"kind": "go", "repo": repo, "issue": n}, ask), shown
+
+
+def _waits_with_a_plan(home, monkeypatch, issue=None, **settings):
+    line = Line(home, monkeypatch, issue or _issue(7), mode="auto", approve="big", **settings)
+    line.way = {"way": "swarm", "why": "Three layers."}
+    line.f.step()
+    line.f.step()
+    assert line.stage == "plan"
+    return line
+
+
+def test_a_plan_is_approved_by_a_signature_and_not_by_the_plane(home, monkeypatch):
+    line = _waits_with_a_plan(home, monkeypatch, _issue(7, "Fix login", "One\n\u202etwo\n" + "x\n" * 100), tokens_issue=500_000)
+    line.f.do["acme/app"] = [{"issue": 7, "act": "again", "id": "a1"}]       # a plane says it by itself
+    line.f.step()
+    assert line.stage == "plan" and not line.legs and not line.started
+    assert factory.entries()[0]["acted"] == ["a1"]    # and is not asked for ever
+    no, shown = _go(yes=False)
+    line.f.step()
+    text = "\n".join(shown)
+    assert not no and line.stage == "plan"
+    assert "approve the plan of acme/app#7: Fix login" in text and "Three layers." in text and "500,000 more" in text
+    assert "<U+202E>two" in text and "42 more lines" in text and "fingerprint" in shown[-1]
+    assert _go()[0]
+    line.f.step()
+    line.f.step()
+    assert len(line.started) == 1 and not list((home / ".axor").glob("factory-go-*"))
+    assert any(x["what"] == "again" and "ada" in x["why"] for x in line.open[0]["log"])
+    said = line.gh.comments[-1][1]
+    assert said.startswith("The plan is approved") and "ada" not in said
+    with pytest.raises(SystemExit, match="does not wait for a go"):
+        _go()
+
+
+def test_a_go_is_for_what_was_shown_and_nothing_after_it(home, monkeypatch):
+    line = _waits_with_a_plan(home, monkeypatch)
+    assert _go()[0]
+    [e] = factory.entries()
+    e["open"]["7"]["why"] = "The plan: something else."
+    factory.keep(e)
+    line.f.step()
+    assert line.stage == "plan" and not line.legs and not line.started
+    assert not list((home / ".axor").glob("factory-go-*"))                    # over, also when the old plan is back
+    for n, repo in ((8, "acme/app"), (7, "acme/other")):
+        with pytest.raises(SystemExit, match="refused"):
+            _go(n, repo=repo)
+    with pytest.raises(SystemExit, match="by its number"):
+        _go("7")
+
+
+def test_a_question_is_not_answered_by_a_go(home, monkeypatch):
+    line = Line(home, monkeypatch, _issue(7))
+    line.f.step()
+    line.reports(factory.ASKS + "Web or phone?", "stopped after 1 attempts: its agent asks you")
+    line.f.step()
+    assert line.stage == "asks"
+    with pytest.raises(SystemExit, match="does not wait for a go"):
+        _go()
+
+
+def test_a_request_to_go_on_is_listed_shown_and_signed(home, monkeypatch, capsys):
+    line = _waits_with_a_plan(home, monkeypatch)
+    waiting = [{"id": "r1", "kind": "go", "repo": "acme/app", "issue": 7},
+               {"id": "r2", "kind": "factory", "on": False, "repo": "acme/app"}]
+    closed = []
+
+    def call(method, url, body):
+        return {"requests": waiting} if method == "GET" else closed.append((url, body["status"]))
+
+    monkeypatch.setattr(kk, "_plane", lambda: call)
+    monkeypatch.setattr(kk, "load", lambda: {"operator": "ada"})
+    assert kk.run(SimpleNamespace(keys_command="requests", swarm="factory-acme-app")) == 0
+    out = capsys.readouterr().out
+    assert "let acme/app#7 go on" in out and "stop taking the issues of acme/app" in out
+    lines = kk.show_request(call, {"operator": "ada"}, "factory-acme-app", "r1")
+    assert not closed and not list((home / ".axor").glob("factory-go-*"))     # shown, not signed
+    assert kk.sign_request(call, {"operator": "ada"}, "factory-acme-app", "r1", lambda again: again == lines)
+    assert closed == [("/v1/swarms/factory-acme-app/requests/r1/close", "done")]
+    line.f.step()
+    line.f.step()
+    assert len(line.started) == 1
+
+
 def test_the_page_pauses_stops_and_tries_again(home, monkeypatch):
     line = Line(home, monkeypatch, _issue(7))
     line.plane.asks = {"paused": True}
@@ -1111,10 +1203,14 @@ def test_the_page_pauses_stops_and_tries_again(home, monkeypatch):
     line.gh.listed.append(_issue(8))
     line.f.step()
     assert len(line.started) == 1 and line.board["held"] == "paused"
-    line.plane.asks = {"do": [{"issue": 7, "act": "again", "id": "a1"}]}
+    line.plane.asks = {"paused": True}
     line.f.step()
     assert line.stage == "stuck" and line.open[0]["why"] == "stopped from the page"
+    _go()
+    line.f.step()
+    assert line.stage == "stuck"                      # paused: the go is kept
     line.plane.asks = {}
+    line.f.step()                                     # it hears that it may
     line.f.step()
     assert [x["stage"] for x in line.open] == ["working", "working"]
 
@@ -1313,7 +1409,7 @@ def test_trying_again_tells_the_agent_where_it_had_stopped(home, monkeypatch):
     line.gh.pr["statusCheckRollup"] = [{"name": "lint", "status": "COMPLETED", "conclusion": "FAILURE"}]
     line.f.step()
     assert line.stage == "stuck"
-    line.f.do["acme/app"] = [{"issue": 7, "act": "again", "id": "a1"}]
+    assert _go()[0]
     line.f.step()
     text = line.started[-1][1]["program"]["feature"]
     assert len(line.started) == 2 and "It had stopped here: after 1 rounds: CI is red" in text and "lint" in text

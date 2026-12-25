@@ -683,6 +683,36 @@ def _post_factory(r: dict, yes: bool | Ask) -> bool:
     return True
 
 
+def _post_go(keys: dict, r: dict, yes: bool | Ask) -> bool:
+    """An issue that waits for a person goes on: its plan is approved, or what
+    stopped is tried again (agents/factory). The yes is for exactly the plan
+    and the text shown; the factory's next look takes it."""
+    from axor_wrap.agents import factory
+
+    repo, n = str(r.get("repo") or ""), r.get("issue")
+    if not isinstance(n, int) or isinstance(n, bool):
+        raise SystemExit("refused: a go names an issue by its number")
+    try:
+        e, it = factory.asked_go(repo, n)
+    except ValueError as exc:
+        raise SystemExit(f"refused: {exc}") from None
+    wanted, most = factory.mark(it), e["settings"]["tokens_issue"]
+    why, text = (factory.plain(x).splitlines() for x in (it.get("why"), it["body"]))
+    if not _confirm([(f"approve the plan of {repo}#{n}" if it["stage"] == "plan" else f"let {repo}#{n} go on")
+                     + f": {factory.plain(it['title'])}",
+                     "  the plan:" if it["stage"] == "plan" else "  it had stopped:", *(f"    {line}" for line in why),
+                     f"  it took {it.get('tokens', 0):,} tokens; it may take "
+                     + (f"{most:,} more" if most else "as many more as it needs")
+                     + f", in {e['settings']['rounds']} more rounds",
+                     "  the text it works on:", *(f"    {line}" for line in text[:GO_LINES]),
+                     *([f"    ... {len(text) - GO_LINES} more lines: read them on the issue"] if len(text) > GO_LINES else []),
+                     _mark({"repo": repo, "issue": n, "go": wanted, "tokens": most})], yes):
+        return False
+    factory.go(e["repo"], n, wanted, keys["operator"])
+    print(f"{repo}#{n} goes on within a minute")
+    return True
+
+
 def _post_finish(keys: dict, program: str, yes: bool | Ask) -> bool:
     """The program's work goes to main: shown here, then a process of its own
     runs every check again at exactly the head shown and opens the PR; the
@@ -731,6 +761,9 @@ def _program_seq(call: Any, program: str) -> int:  # noqa: ANN401
     except WorkerError:
         return 0
     return int(got.get("seq") or 0)
+
+
+GO_LINES = 60                    # of an issue's text, on a phone; the fingerprint is of all of it
 
 
 def _kept_seq(program: str) -> int:
@@ -784,6 +817,8 @@ def sign_request(call: Any, keys: dict, swarm: str, rid: str,  # noqa: ANN401
               if r["kind"] == "factory" else
               _post_finish(keys, swarm, yes)
               if r["kind"] == "finish" else
+              _post_go(keys, r, yes)
+              if r["kind"] == "go" else
               _post_command(call, keys, swarm, str(r.get("action")),
                             r.get("selector"), r.get("params"), yes))
     except Unanswered:
@@ -866,6 +901,9 @@ def run(args: Any) -> int:  # noqa: ANN401
                     what = ("spec version" if r["kind"] == "spec" else
                             "start on this machine" if r["kind"] == "launch" else
                             "check the work, open its PR" if r["kind"] == "finish" else
+                            f"let {r.get('repo')}#{r.get('issue')} go on" if r["kind"] == "go" else
+                            f"{'take' if r.get('on') else 'stop taking'} the issues of {r.get('repo')}"
+                            if r["kind"] == "factory" else
                             f"{r['action']} {json.dumps(r.get('selector'))}")
                     print(f"{swarm} {r['id']}: {what}  → axor-wrap keys sign {swarm} {r['id']}")
             if not n:

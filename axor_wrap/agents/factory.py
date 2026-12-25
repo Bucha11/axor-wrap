@@ -82,6 +82,7 @@ MAX_MEND = 9_000                      # where no stretch is told: what the revie
 MAX_ALL = 24_000
 # a person's word that what is held goes as it is
 ALLOWED = re.compile(r"\s*(allow|go|ok|yes|разрешаю|да|го)[.!]?\s*", re.IGNORECASE)
+GO = ("plan", "stuck")                                 # what a go starts; a question needs words
 _HIDES = re.compile("[\u200b-\u200f\u2028-\u202e\u2060-\u2069\ufeff]")
 _CONTROL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f]")
 
@@ -121,6 +122,48 @@ def _note(repo: str, **more: Any) -> None:  # noqa: ANN401
     """Remember of a repository, unless it was turned off meanwhile."""
     with _lock:
         write_private(path(), [{**e, **more} if e["repo"] == repo else e for e in entries()])
+
+
+# ── a person's go from the page, signed on this computer (keys._post_go) ──
+
+def _go_path(repo: str, n: int) -> Path:
+    # a file of its own: the signer may be another process than the one that keeps factory.json
+    return path().with_name(f"factory-go-{board_id(repo)}-{n}.json")
+
+
+def asked_go(repo: str, n: int) -> tuple[dict, dict]:
+    """(the repository's entry, the issue) that waits for a person's go; ValueError when it does not."""
+    e = next((e for e in entries() if _same(e, repo)), None)
+    if e is None:
+        raise ValueError(f"the issues of {repo} are not taken on this computer")
+    it = (e.get("open") or {}).get(str(n))
+    if it is None or it["stage"] not in GO:
+        raise ValueError(f"{repo}#{n} does not wait for a go now")
+    return e, it
+
+
+def mark(it: dict) -> str:
+    """What a go is for: this plan or this stop, of this text. Neither a later one nor the same words again."""
+    at = max((x["at"] for x in it.get("log", []) if x["what"] in (*GO, "stopped")), default=0)
+    return hashlib.sha256(json.dumps([it["program"], it["stage"], it["round"], at, it["title"], it["body"], it["mode"],
+                                      it.get("why"), it.get("route"), it.get("cut")], sort_keys=True).encode()).hexdigest()
+
+
+def go(repo: str, n: int, wanted: str, by: str) -> None:
+    write_private(_go_path(repo, n), {"mark": wanted, "by": by})
+
+
+def _gone_for(repo: str, n: int, it: dict) -> dict | None:
+    """The go signed for exactly what waits; one for anything else is over."""
+    at = _go_path(repo, n)
+    try:
+        got = json.loads(at.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if isinstance(got, dict) and got.get("mark") == mark(it):
+        return got
+    at.unlink(missing_ok=True)
+    return None
 
 
 def of(checkout: str) -> dict | None:
@@ -873,14 +916,20 @@ class Factory:
             it.update(stage="stuck", why="stopped from the page")
             _event(it, "stopped", "from the page")
             return False
-        if act == "again" and it["stage"] in ("stuck", "plan"):
+        if it["stage"] in GO and (signed := _gone_for(e["repo"], n, it)) and not self._held(e):
             why = f"It had stopped here: {it['why']}" if it["stage"] == "stuck" and it["round"] else ""
+            said = "The plan is approved" if it["stage"] == "plan" else "It goes on"
             it.update(round=0, free=it.get("tokens", 0))
-            _event(it, "again", "from the page")
+            _event(it, "again", f"signed by {signed['by']} on this computer")
             if it["mode"] == AUTO:
                 self._decide(e, n, it)
             else:
                 self._start(e, n, it, why)
+            _go_path(e["repo"], n).unlink(missing_ok=True)
+            try:                                      # whoever reads the issue sees that it was let go, and how
+                self.gh.comment(e["repo"], n, f"{said}: a person signed it in the axor console.")
+            except (RuntimeError, OSError, subprocess.SubprocessError) as exc:
+                log.warning("issue %s#%s: the go was not written there: %s", e["repo"], n, exc)
             return False
         if it["stage"] == "deciding":
             self._decided(e, n, it)
@@ -1044,8 +1093,9 @@ class Factory:
 
     def _board(self, repo: str) -> bool:
         """Where everything is, for the page. The answer is what it asks: a pause,
-        and to stop an issue or try again, said until it is ``acted``. None goes
-        past what was signed: a stop narrows, and trying again is what it does."""
+        and to stop an issue, said until it is ``acted``. Both only narrow. What
+        starts work is not the plane's to ask: a go is signed here (``go``), and
+        an older page's unsigned "again" is only put aside."""
         e = next((x for x in entries() if x["repo"] == repo), None)
         if e is None:
             return False
@@ -1078,11 +1128,13 @@ class Factory:
         return True
 
 
+def plain(text: Any) -> str:  # noqa: ANN401
+    """What would hide or reorder text is written out."""
+    return _HIDES.sub(lambda m: f"<U+{ord(m[0]):04X}>", _clean(text))
+
+
 def _shown(files: dict[str, str], diff: str) -> str:
     """The files, and what changes in them, in a block nothing in it can end."""
-    def plain(text: str) -> str:                      # what would hide or reorder text is written out
-        return _HIDES.sub(lambda m: f"<U+{ord(m[0]):04X}>", _clean(text))
-
     names, room = [], 1_200
     for p, blob in files.items():
         name = f"- {plain(' '.join(p.split())).replace('`', '<backtick>')}{'' if blob else ' (deleted)'}"

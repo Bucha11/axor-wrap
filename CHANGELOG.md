@@ -11,10 +11,12 @@
 
 ### Changed
 
+- **A plan is approved, and an issue that stopped is tried again, only by a signature on this computer.** The plane's word was enough, so whoever held the plane could start work and give an issue its whole token ceiling again. A go is now a signing request (`keys sign`, or your paired phone) that shows the plan or the stop, the issue's text and what it may take; it holds for exactly that, and the issue says that it was given. An unsigned "again" from an older console starts nothing. `@axor go` on the issue works as before.
 - The rule `persistence` also refuses changes to git's own files that name programs (`.git`, `.git/config` and those of its worktrees and submodules) and `git config` of a hook folder, a filter, an ssh command and the like. Reading them, `git config user.email` and `git remote` stay as they were. A repository that needs more turns the rule off in `.axor/rules.json`, as before.
 
 ### Fixed
 
+- `axor-wrap keys requests` stopped with an error when a factory waited to be turned on or off.
 - An empty repository an agent left in its work made the whole stage's commit fail.
 
 ## 0.5.103 — 2026-12-25
