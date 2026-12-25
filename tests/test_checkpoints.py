@@ -79,6 +79,17 @@ def test_a_route_is_walked_in_order_and_each_gate_is_seen_in_the_code(agent):
     assert len(status.splitlines()) == 1                                       # its branch did not move
 
 
+def test_a_file_is_looked_for_by_the_name_of_a_test_in_it_too(agent):
+    agent.test_written()
+    subprocess.run(["git", "-C", str(agent.tree), "add", "-A"], check=True)
+    subprocess.run(["git", "-C", str(agent.tree), "-c", "user.name=t", "-c", "user.email=t@example.invalid",
+                    "commit", "-qm", "x"], check=True)
+    gate = {"id": "g", "world": [{"kind": "file_exists", "args": {"path": "$out.bug"}}]}
+    assert agent.points._world(gate, "HEAD", {"bug": BUG})[0]
+    assert not agent.points._world(gate, "HEAD", {"bug": "tests/test_none.py::test_odd"})[0]
+    assert not agent.points._world(gate, "HEAD", {})[0]
+
+
 def test_a_second_attempt_is_measured_from_where_the_work_began(agent):
     agent.test_written()
     agent.mended()
