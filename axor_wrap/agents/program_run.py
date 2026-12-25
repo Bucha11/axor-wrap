@@ -194,7 +194,9 @@ class ProgramService:
                 known = []                   # it reads the others' files itself
                 log.warning("%s: its neighbours' contracts could not be read: %s", task["workstream"], exc)
             if known:
-                text = json.dumps({**task, "context": known}, sort_keys=True)
+                # code of one that read a page may say what the page said
+                text = json.dumps({**task, "context": known, "read_outside": any(
+                    self.outside.get(w, True) for w in self.merged)}, sort_keys=True)
         return self._client(swarm).submit(PROGRAM_LANE, lane, text, CausalRoot.constant())
 
     def step(self) -> None:
@@ -279,22 +281,46 @@ class ProgramService:
         self.save()
         # the gate's checks run outside the lock: a join does not wait on them
         from axor_wrap.agents import limits
+        from axor_wrap.agents.factory import OUTSIDE
 
-        todo = sorted(self.trains.items())
+        todo = [(ws, item) for ws, item in sorted(self.trains.items())
+                if item.get("held") != len(self.merged)]
         for i, (ws, item) in enumerate(todo):
             if i % limits.CHECKS == 0 and self.gate is not None and len(todo) - i > 1:
                 self._ahead(todo[i:i + limits.CHECKS])
             leg = self.pgw.legs[ws]
             why = self._train(leg, item["result"], tuple(item["reviewed_by"]))
             with self._lock:
+                if why and str(self.pgw.program.feature).startswith(OUTSIDE) \
+                        and item["result"].get("claim") == "pass" and why[0] != "no change was made":
+                    # cut by a lead, it may call what another piece is still making (a program its owner
+                    # wrote says so in its route): tried again after each that goes in
+                    item.update(held=len(self.merged), why=why)
+                    continue
                 self.trains.pop(ws)
                 if why:
                     self.refused[ws] = why   # kept: a crash before it goes back retries
                     back.append((leg, why))
             self.save()                      # a merge is never forgotten by a crash
+        with self._lock:
+            if self.trains and not self._coming():       # nobody to wait for: it is their own
+                for ws, item in self.trains.items():
+                    self.refused[ws] = item["why"]
+                    back.append((self.pgw.legs[ws], item["why"]))
+                self.trains.clear()
         for leg, why in back:
             self._back(leg, why)
         self.save()
+
+    def _coming(self) -> bool:
+        """Whether a piece is still worked on or to be again, reviewed, or not yet tried on what is in now."""
+        from axor_core.federation.program_gateway import FENCED, LIVE
+
+        return bool(self.pending) or any(t.get("held") != len(self.merged) for t in self.trains.values()) or any(
+            ws not in self.merged and ws not in self.trains and (
+                leg.status in (LIVE, FENCED) or ws in self.refused and not self._spent(ws)
+                and not any(w.startswith(ASKS) for w in self.refused[ws]))
+            for ws, leg in self.pgw.legs.items())
 
     def _ahead(self, items: list) -> None:
         from axor_wrap.agents.program_gate import Candidate

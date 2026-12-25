@@ -55,7 +55,7 @@ class Plane:
 class GH:
     def __init__(self, *issues):
         self.listed, self.comments, self.words, self.edited, self.labelled_still = list(issues), [], [], False, set()
-        self.by = "ada"
+        self.by, self.ours = "ada", False
         self.pr = {"state": "OPEN", "headRefOid": "h1", "statusCheckRollup": []}
 
     def issues(self, _repo, _label):
@@ -68,7 +68,7 @@ class GH:
         return f"origin/{base or 'main'}"
 
     def labelled(self, _repo, _n, _label):
-        return self.by, self.edited
+        return self.by, self.edited, self.ours
 
     def still(self, _repo, n, _settings):
         return n in self.labelled_still
@@ -97,11 +97,15 @@ class Line:
         monkeypatch.setattr(factory, "_run", lambda _argv, **_k: "h1\n")
         self.proc = SimpleNamespace(kill=lambda: None, poll=lambda: None)          # the last checks run on
         self.way, self.decided, self.thinks, self.tokens = None, [], False, 0
+        self.reads, self.read, self.reads_say = [], None, None     # the review beside the work: jobs, exit, answer
         self.legs, self.led = [], []                 # what a checkpoint's process was asked, and what it says
         self.f = factory.Factory(self.plane, github=self.gh, start=self.start, finish=self.finish,
                                  decide=self.decide, count=lambda _p: self.tokens)
 
     def decide(self, job, _log, module="factory_plan"):
+        if job.get("early"):
+            self.reads.append(job)
+            return SimpleNamespace(kill=lambda: None, poll=lambda: self.read, result=lambda: self.reads_say)
         if module == "factory_leg":
             self.legs.append(job)
             return SimpleNamespace(kill=lambda: None, poll=lambda: 0, result=lambda: self.led.pop(0) if self.led else {"at": job["at"], "parts": PIECES, "outputs": {}})
@@ -239,6 +243,32 @@ def test_a_swarm_goes_from_one_shared_checkpoint_to_the_next_and_is_reviewed_who
         ("base", "reached"), ("all", "reached")]
 
 
+def test_what_is_in_is_reviewed_while_the_others_work_and_mended_at_the_end(home, monkeypatch):
+    line = _at_the_end(home, monkeypatch,
+                       {"at": 2, "seen": [_seen()], "review": {"verdict": "changes", "why": "it hangs on []"}, "head": "h2"},
+                       {"at": 2, "review": {"verdict": "approve", "why": ""}, "head": "h3"}, agents=4)
+    streams = [{"id": w, "gates": [w], "legs": [{"status": s, "refused": []}]} for w, s in (("store", "done"), ("ui", "live"))]
+    line.reports(workstreams=streams, gates=[{"id": "store", "reached": "h1"}, {"id": "ui", "reached": None}])
+    for _ in range(3):
+        line.f.step()
+    [job] = line.reads                                                # one at a time, and once for what is in
+    assert job["reviewed"] == "" and job["most"] == 3 and len(line.legs) == 2
+    _pieces(line)
+    line.f.step()
+    assert len(line.legs) == 2                                        # the last review waits for it
+    found = [{"why": "it hangs on []", "files": ["store/a.py"]}]
+    line.read, line.reads_say = 0, {"head": "h1", "review": {"verdict": "changes", "later": found}}
+    line.f.step()
+    assert len(line.reads) == 1 and (line.legs[2]["reviewed"], line.legs[2]["found"], line.legs[2]["whole"]) == ("h1", found, True)
+    line.f.step()
+    assert "it hangs on []" in line.started[2][1]["program"]["feature"]
+    _pieces(line)
+    line.f.step()
+    line.f.step()
+    assert (line.legs[3]["reviewed"], line.legs[3]["found"], line.legs[3]["whole"]) == ("h2", [], False)
+    assert line.finished == [("origin/main", "h3")] and len(line.reads) == 1
+
+
 def test_a_piece_that_did_not_go_in_is_a_fact_for_the_next_go_and_three_are_enough(home, monkeypatch):
     line = _swarm(home, monkeypatch, {"at": 0, "parts": PIECES, "outputs": {}},
                   *[{"at": 0, "seen": [_seen(False)], "parts": PIECES, "outputs": {}}] * 3)
@@ -317,18 +347,26 @@ def test_a_large_change_is_reviewed_side_by_side_and_then_only_what_was_mended(h
     monkeypatch.setattr(factory_leg, "_review", one)
     job = {"checkout": str(tmp_path), "branch": "work", "base": base, "program": "p", "most": 8}
     assert factory_leg.review(job, tmp_path) == {
-        "verdict": "changes", "why": "it hangs", "cut": False, "parts": factory_leg.ALONE}
+        "verdict": "changes", "why": "it hangs", "later": [], "parts": factory_leg.ALONE}
     assert sorted(f for _, f in said) == [["a.py", "test_a.py"], ["b.py"], ["c.py", "d.py"]]
     assert {s for s, _ in said} == {base}
     said.clear()
     commit(b=2401)
     assert factory_leg.review({**job, "reviewed": first}, tmp_path)["verdict"] == "approve"
     assert said == [(first, [])]                                      # one, told of no share
-    answers = {"a.py": "x" * 6000, "b.py": "y" * 6000}
+    answers = {"a.py": "x" * 3000, "b.py": "y" * 3000, "c.py": "z" * 3000}
     got = factory_leg.review(job, tmp_path)
-    assert got["cut"]                                                 # not all of it told: read whole again
     assert got["parts"] == [{"id": "mend-1", "paths": ["a.py", "test_a.py"]}, {"id": "mend-2", "paths": ["b.py"]}]
-    assert "mend-1: xxx" in got["why"] and "mend-2: yyy" in got["why"]
+    assert "mend-1: xxx" in got["why"] and "mend-2: yyy" in got["why"] and "zzz" not in got["why"]
+    assert got["later"] == [{"why": "z" * 3000, "files": ["c.py", "d.py"]}]          # what cannot be told whole waits
+    answers = {}
+    again = factory_leg.review({**job, "reviewed": "HEAD", "found": got["later"]}, tmp_path)
+    assert again["verdict"] == "changes" and again["why"] == "z" * 3000 and again["later"] == []
+    answers = {"a.py": "it hangs"}
+    assert factory_leg.review({**job, "early": True}, tmp_path) == {
+        "verdict": "changes", "later": [{"why": "it hangs", "files": ["a.py", "test_a.py"]}]}
+    got = factory_leg.leg({**job, "early": True, "facts": []})              # it works towards no checkpoint
+    assert got["head"] == git("rev-parse", "work") and got["review"]["verdict"] == "changes"
 
 
 def test_a_checkpoint_after_the_next_is_looked_at_only_past_one_that_holds(tmp_path):
@@ -419,7 +457,7 @@ def test_no_piece_is_cut_while_all_of_them_fit():
     parts[0]["does"] = "y" * 2600 + "END"
     said = factory.stretch(GATES[0], parts, [], {})
     assert said.count("END") == 4 and said.count("(cut: it is longer)") == 7      # the short ones are whole
-    assert 9_900 < len(said) < 10_600
+    assert 9_900 < len(said) < 10_800
 
 
 def test_what_all_who_were_asked_had_wrong_is_mended_before_going_on(home, monkeypatch):
@@ -510,12 +548,13 @@ def test_an_agent_is_told_how_its_neighbours_declare_what_its_files_use(home, tm
 
     # it goes out in the signed task of the factory's program, and of no other
     sent = []
-    service = Ns(gate=Ns(repo=repo, head=lambda: "HEAD"),
+    service = Ns(gate=Ns(repo=repo, head=lambda: "HEAD"), merged={"store": "h"}, outside={},
                  pgw=Ns(program=Ns(id="p", workstreams={w: Ns(paths=p) for w, p in pieces.items()})),
                  _client=lambda _s: Ns(submit=lambda _p, _l, text, _r: sent.append(json.loads(text))))
     for feature in ("GitHub issue a/b#1", "Mine"):
         program_run.ProgramService._submit(service, "s", "work", json.dumps(
             {"workstream": "ui", "paths": ["ui/**"], "feature": feature}))
+    assert sent[0]["read_outside"] is True                    # not known what the store's agent read
     assert sent[0]["context"] == known and "root" not in sent[0] and "context" not in sent[1]
 
 
@@ -836,6 +875,61 @@ def test_what_fails_is_said_and_the_other_issues_go_on(home, monkeypatch):
     line.f.call = away
     line.f.step()
     assert len([u for u in seen if "programs" in u]) == 2 and factory.of(str(line.repo))["error"] == "#1: no route; #2: no route"
+
+
+@pytest.mark.parametrize("association, kind, ours", [
+    ("OWNER", "User", True), ("COLLABORATOR", "User", True), ("NONE", "User", False),
+    ("CONTRIBUTOR", "User", False), ("MEMBER", "Bot", False), ("OWNER", None, False),
+    ("OWNER", "edited by Bot", False), ("OWNER", "renamed by Bot", False)])
+def test_an_issue_is_ours_when_a_person_who_may_change_the_repository_wrote_it(monkeypatch, association, kind, ours):
+    how, _, who = (kind or "").partition(" by ")
+    kind = "User" if who else kind
+    monkeypatch.setattr(factory, "_run", lambda _argv: json.dumps({"data": {"repository": {"issue": {
+        "authorAssociation": association, "author": kind and {"__typename": kind}, "lastEditedAt": None,
+        "userContentEdits": {"nodes": [{"editor": {"__typename": who if how == "edited" else "User"}}]},
+        "timelineItems": {"nodes": [{"createdAt": "2026-01-01", "actor": {"login": "ada"}, "label": {"name": "go"}},
+                                    {"renamed": "2025-12-01", "by": {"__typename": who if how == "renamed" else "User"}}]}}}}}))
+    assert factory.GitHub().labelled("acme/app", 1, "go") == ("ada", False, ours)
+
+
+@pytest.mark.parametrize("planner, lead, ours", [(False, False, True), (True, False, False), (False, True, False),
+                                                 (None, False, False)])
+def test_our_issue_is_from_outside_when_who_planned_or_cut_it_read_a_page(home, monkeypatch, planner, lead, ours):
+    line = Line(home, monkeypatch, _issue(7), mode="auto")
+    line.gh.ours = True
+    line.way = {"way": "swarm", "why": "Big.", "route": GATES, "outside": planner}
+    line.led = [{"at": 0, "parts": PIECES, "outputs": {}, "outside": lead}]
+    for _ in range(4):
+        line.f.step()
+    assert line.started[0][1]["program"]["feature"].startswith(factory.OURS) is ours
+
+
+def test_a_finding_goes_only_to_who_may_mend_it(monkeypatch, tmp_path):
+    from contextlib import nullcontext
+
+    from axor_wrap.agents import factory_leg
+
+    monkeypatch.setattr(factory_plan, "worktree", lambda *_a: nullcontext(tmp_path))
+    monkeypatch.setattr(factory_leg, "shares", lambda *_a: [["a.py"], ["b.py"]])
+    monkeypatch.setattr(factory_leg, "_review", lambda *_a: {"verdict": "changes", "why": "it hangs"})
+    job = {"checkout": ".", "base": "b", "program": "p", "most": 8}
+    assert [p["paths"] for p in factory_leg.review(job, tmp_path)["parts"]] == [["a.py"], ["b.py"]]
+    # how the pieces meet may be mended in any file; two never mend one file
+    assert factory_leg.review({**job, "whole": True}, tmp_path)["parts"] == factory_leg.ALONE
+    found = [{"why": "it is slow", "files": ["b.py"]}]
+    assert factory_leg.review({**job, "found": found}, tmp_path)["parts"] == factory_leg.ALONE
+
+
+def test_our_issue_is_from_outside_again_once_a_job_s_log_is_in_the_task(home, monkeypatch):
+    line = Line(home, monkeypatch, _issue(7))
+    line.gh.ours = True
+    line.f.step()
+    assert line.started[0][1]["program"]["feature"].startswith(factory.OURS + "acme/app#")
+    line.opened()
+    line.gh.pr["statusCheckRollup"] = [{"name": "test", "status": "COMPLETED", "conclusion": "FAILURE"}]
+    line.f.step()
+    feature = line.started[1][1]["program"]["feature"]
+    assert "assert 1 == 2" in feature and feature.startswith(factory.OUTSIDE + "acme/app#")
 
 
 def test_the_issue_is_data_between_markers_and_leaves_room_for_an_answer():

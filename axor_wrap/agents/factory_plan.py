@@ -140,6 +140,15 @@ def worktree(checkout: str, ref: str, program: str) -> Iterator[Path]:
         forget_sessions_in(work)
 
 
+def heard_outside(work: Path) -> bool:
+    """Whether an agent this process asked in ``work`` read text from outside
+    (a page): then its answer may be that text's. Not known is yes."""
+    from axor_wrap.agents import client
+
+    root = client.workspace_root(str(work))
+    return any(client.node_report(root, node).get("outside") is not False for node in list(client._TOKENS))
+
+
 def decide(job: Mapping[str, Any]) -> dict[str, Any]:
     """``job``: checkout, base, repo, program, agent, model, text, ways."""
     from axor_wrap.agents import client, sources
@@ -158,7 +167,8 @@ def decide(job: Mapping[str, Any]) -> dict[str, Any]:
         ways = [w for w in WAYS if w in job["ways"]]
         text = "\n\n".join(x for x in (str(job["text"]), sources.words(repo)) if x)
         got = read(ask(PROMPT.format(text=text, ways=" | ".join(f'"{w}"' for w in ways)), "factory-plan"), ways)
-        return confirmed(got, lambda asked: ask(CONFIRM.format(questions=asked, text=text), "factory-confirm"), noted)
+        got = confirmed(got, lambda asked: ask(CONFIRM.format(questions=asked, text=text), "factory-confirm"), noted)
+        return {**got, "outside": heard_outside(work)}
 
 
 class Deciding:

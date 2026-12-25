@@ -8,6 +8,7 @@ import json
 import sys
 import time
 
+import pytest
 from axor_core.federation import org as fo
 
 from axor_wrap import keys as kk
@@ -176,6 +177,23 @@ def test_pg7_the_owner_s_pause_holds_bob_s_program_work_and_nothing_else(world, 
     host.step()
     assert started[0].env["AXOR_TASK_FROM"] == "peer:theirs"   # the next task is taken
     assert host.inbox.take("answers", "x")[0] == "program-auth/t1/1"   # the held one waits
+
+
+@pytest.mark.parametrize("feature, more, mark", [
+    ("GitHub issue of ours, a/b#1", {"context": ["def f()"]}, "own:"),
+    ("GitHub issue of ours, a/b#1", {"context": ["def f()"], "read_outside": True}, "peer:"),
+    ("GitHub issue of ours, a/b#1", {"previous": {"outside": True}}, "peer:"),
+    ("GitHub issue a/b#1\n\nGitHub issue of ours, ", {}, "peer:"),
+    ("Mine", {}, "own:"), ("Mine", {"context": ["def f()"]}, "peer:")])
+def test_an_issue_of_ours_is_the_owner_s_own_work(world, tmp_path, monkeypatch, feature, more, mark):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    _owner, signer, host, plane, started, _clock = world
+    host.inbox, host.own_peer = sg.Inbox(tmp_path / "inbox.json"), "program-auth"
+    host.inbox.add("program-auth/t1/1", "program-auth", "answers", json.dumps(
+        {"program": "auth", "member": "bob", "workstream": "ui", "feature": feature, **more}))
+    plane["orders"] = [{"pub": 1, "kind": "spawn_order", "signed": signer.sign(_spawn())["signed"]}]
+    host.step()
+    assert started[0].env["AXOR_TASK_FROM"] == mark + "program-auth"
 
 
 def test_pg7_the_owner_s_stop_ends_running_program_work(world, tmp_path, monkeypatch):

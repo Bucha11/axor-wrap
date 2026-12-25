@@ -44,16 +44,16 @@ only with one JSON object, nothing before or after it:
 {{"parts": [{{"id": "<short-name>", "does": "<what this piece must do>", "paths": ["<file or glob>", ...]}}, ...], \
 "outputs": {{"<name>": "<value>"}}, "left": "<what of the issue is still to do after this stretch; empty when nothing is>"}}
 
-- This stretch is all that is needed for the checkpoint, and also everything of the later ones that can be done \
-now: that does not call, import or copy what is only being made for this checkpoint. Work that could go on and is \
-left for later keeps agents idle. Left for later is only what really needs the checkpoint first.
+- This stretch is all of the work, the later checkpoints' too. That a piece calls what another one makes is no \
+reason to wait: it is written against the name and signature, which the code declares already or you state in "does", \
+and goes in after the piece it needs. Two pieces that need each other are one. Left for later is only what cannot be written before the result of this \
+stretch is seen.
 - As many pieces as are really independent, {most} at most; one, when it does not fall apart. Each starts an \
 agent that has to read the code first, so a piece is several related files.
 - The stretch lasts as long as its longest piece. Weigh each by how much has to be written and how hard it is, \
 not by its number of files: the pieces take about the same time, and one hard large file is a piece alone.
 - The pieces do not wait for one another and do not talk. A piece knows of the others only what you write here: \
-say in "does" every name, type and format they share. When they cannot begin without something shared, that \
-is a piece of its own and this stretch has only what does not need it.
+say in "does" every name, type and format they share.
 - All the "does" together have at most 10,000 characters: what is over is cut off.
 - No two pieces change the same file. "paths" are all the files a piece may change, its tests too; new files \
 are named as they will be.
@@ -154,8 +154,10 @@ def shares(numstat: str, most: int) -> list[list[str]]:
 
 
 def review(job: Mapping[str, Any], work: Path) -> dict[str, Any]:
-    """The whole change, a large one by several side by side. What was reviewed
-    before is not again: only what was mended since."""
+    """The change, a large one by several side by side. What was reviewed before
+    is not again: only what came since. ``early``: while others still work on the
+    rest. ``found``: what was found before and is not mended yet. As much is asked
+    for as can be told whole, the rest (``later``) the next time."""
     from axor_wrap.agents.factory_plan import worktree
 
     def git(*args: str) -> subprocess.CompletedProcess:
@@ -170,7 +172,7 @@ def review(job: Mapping[str, Any], work: Path) -> dict[str, Any]:
         for _ in range(2):                            # one that gave no verdict does not cost the others' work
             try:
                 with worktree(str(job["checkout"]), head, str(job["program"])) as tree:
-                    if (said := _review(job, tree, since, at[0], at[1] if len(parts) > 1 else []))["verdict"]:
+                    if (said := _review(job, tree, since, at[0], at[1] if len(parts) > 1 or job.get("early") else []))["verdict"]:
                         return said
             except (DraftError, OSError, ValueError, subprocess.SubprocessError) as exc:
                 print(f"reviewer {at[0]} gave no verdict: {exc}", file=sys.stderr)
@@ -180,14 +182,19 @@ def review(job: Mapping[str, Any], work: Path) -> dict[str, Any]:
         said = list(at_once.map(one, enumerate(parts or [[]], 1)))
     if not all(s["verdict"] for s in said):
         return {"verdict": "", "why": ""}
-    asked = [(s["why"], files) for s, files in zip(said, parts or [[]], strict=True) if s["verdict"] != "approve"]
-    several = len(asked) > 1 and _held({f"mend-{i}": files for i, (_, files) in enumerate(asked)}) is None \
-        and not any(set(f) & set("*?[") for _, files in asked for f in files)      # a name that reads as a glob
+    # the first of the last review looks at how all the pieces meet: what it finds may be in any file
+    found = [*(job.get("found") or []), *({"why": s["why"], "files": files if i or not job.get("whole") else []}
+                                          for i, (s, files) in enumerate(zip(said, parts or [[]], strict=True))
+                                          if s["verdict"] != "approve")]
+    if job.get("early"):
+        return {"verdict": "changes" if found else "approve", "later": found}
+    fits = max(1, sum(sum(len(f["why"]) for f in found[:i + 1]) <= WHY for i in range(len(found))))
+    asked, later = [(f["why"], f["files"]) for f in found[:fits]], found[fits:]
+    names = [f for _, files in asked for f in files]
+    several = len(asked) > 1 and len(names) == len(set(names)) and all(files for _, files in asked) and _held({f"mend-{i}": files for i, (_, files) in enumerate(asked)}) is None \
+        and not any(set(f) & set("*?[") for f in names)      # a name that reads as a glob
     changes = [f"mend-{i}: {why}" if several else why for i, (why, _) in enumerate(asked, 1)]
-    # each cut to its share: what one found does not push out what another did
-    each = WHY // max(1, len(changes))
-    return {"verdict": "changes" if changes else "approve", "why": "\n\n".join(w[:each] for w in changes),
-            "cut": any(len(w) > each for w in changes),
+    return {"verdict": "changes" if changes else "approve", "why": "\n\n".join(changes), "later": later,
             "parts": [{"id": f"mend-{i}", "paths": files} for i, (_, files) in enumerate(asked, 1)] if several else ALONE}
 
 
@@ -197,7 +204,8 @@ def _review(job: Mapping[str, Any], work: Path, since: str, number: int, files: 
 
     who = job["reviewer"]
     task = {"program": job["program"], "feature": job["text"], "check": job["check"],
-            "review": {"workstream": "work", "since": since, "files": files, "first": number == 1,
+            "review": {"workstream": "work", "since": since, "files": files, "first": number == 1 and not job.get("early"),
+                       "whole": str(job["base"]) if number == 1 and job.get("whole") else "",
                        "asked": marked([job["mend"]]) if job.get("mend") else "",
                        "notes": [marked(job["facts"])] if job["facts"] else [], "outside": True}}
     result = work.with_name(work.name + ".json")
@@ -219,12 +227,14 @@ def leg(job: Mapping[str, Any]) -> dict[str, Any]:
     """``job``: checkout, branch, base, program, check, text, agent, model,
     reviewer, most, route, at (the checkpoint worked towards), facts, outputs;
     ``ended``: a stretch was worked, so that checkpoint is looked at first."""
-    from axor_wrap.agents.factory_plan import worktree
+    from axor_wrap.agents.factory_plan import heard_outside, worktree
 
-    at, route = int(job["at"]), job["route"]
     out: dict[str, Any] = {}
     with worktree(str(job["checkout"]), str(job["branch"]), str(job["program"])) as work:
-        facts = list(job["facts"])
+        if job.get("early"):
+            return {"head": subprocess.run(["git", "-C", str(work), "rev-parse", "HEAD"], capture_output=True, text=True,
+                                           check=True).stdout.strip(), "review": review(job, work)}
+        at, route, facts = int(job["at"]), job["route"], list(job["facts"])
         out["head"] = subprocess.run(["git", "-C", str(work), "rev-parse", "HEAD"], capture_output=True, text=True,
                                      check=True).stdout.strip()
         if job.get("ended") and at < len(route):
@@ -251,7 +261,7 @@ def leg(job: Mapping[str, Any]) -> dict[str, Any]:
                 answer = ask_once(str(job["agent"]), asked, work, role="factory-lead", model=str(job.get("model") or ""),
                                   within=LEAD_S)
                 got = cut(answer, int(job["most"]), outputs)
-                return {**out, "at": at, **got}
+                return {**out, "at": at, **got, "outside": heard_outside(work)}
             except DraftError as exc:
                 print(f"the lead's pieces do not hold: {exc}", file=sys.stderr)
                 asked = prompt if not answer else (f"{prompt}\n\nYou answered this:\n{answer[:20_000]}\n\nIt does not hold: {exc}. Answer again, "

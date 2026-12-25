@@ -134,6 +134,57 @@ def test_a_single_swarm_runs_its_program_build_lane_writes_review_lane_reviews(s
         s.gateway.server.stop()
 
 
+def test_a_piece_that_calls_what_is_still_being_made_waits_for_it(solo, monkeypatch):
+    from types import SimpleNamespace
+
+    from axor_core.federation.program_gateway import DONE, LIVE
+
+    make, _ = solo
+    s = make()
+    service, tried, sent = s.service, [], []
+    legs = {w: SimpleNamespace(workstream=w, member="ada", status=st, lease_until=9e9) for w, st in (("api", DONE), ("ui", LIVE))}
+    ours, right = {"claim": "pass", "digest": "git:a"}, {"ui"}
+
+    def train(leg, _result, _by):
+        tried.append(leg.workstream)
+        if leg.workstream in right:
+            service.merged[leg.workstream] = "h"
+            return []
+        return [f"{leg.workstream}: exit 1"]
+
+    monkeypatch.setattr(service, "_train", train)
+    monkeypatch.setattr(service, "_back", lambda leg, why: sent.append((leg.workstream, why)))
+    monkeypatch.setattr(service, "_ahead", lambda _items: None)
+    monkeypatch.setattr(service, "_spent", lambda _ws: False)
+    monkeypatch.setattr(service, "save", lambda: None)
+    service.pgw = SimpleNamespace(program=SimpleNamespace(workstreams={}, feature="GitHub issue a/b#1"), legs=legs, members={}, expire=lambda **_k: [])
+    service.trains["api"] = {"result": ours, "reviewed_by": []}
+    for _ in range(3):
+        service.step()
+    assert tried == ["api"] and not sent                 # once, and then only when something came in
+    legs["ui"].status, right = DONE, {"ui", "api"}
+    service.trains["ui"] = {"result": ours, "reviewed_by": []}
+    service.step()
+    service.step()
+    assert tried == ["api", "ui", "api"] and set(service.merged) == {"api", "ui"} and not sent and not service.trains
+
+    service.merged.clear()
+    tried.clear()
+    right = set()
+    service.trains.update({w: {"result": ours, "reviewed_by": []} for w in legs})
+    service.step()                                       # nobody is left to wait for: both go back
+    assert tried == ["api", "ui"] and sent == [("api", ["api: exit 1"]), ("ui", ["ui: exit 1"])] and not service.trains
+
+    sent.clear()
+    service.refused.clear()
+    service.trains.update(api={"result": ours, "reviewed_by": []}, ui={"result": {"claim": "fail"}, "reviewed_by": []})
+    service.step()                                       # the one it may need is made again: it waits on
+    assert sent == [("ui", ["ui: exit 1"])] and set(service.trains) == {"api"}
+    monkeypatch.setattr(service, "_spent", lambda _ws: True)
+    service.step()                                       # that one is given up
+    assert sent[1:] == [("api", ["api: exit 1"])] and not service.trains
+
+
 def test_an_author_that_changed_nothing_is_heard(solo):
     from types import SimpleNamespace
 
