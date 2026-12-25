@@ -313,6 +313,14 @@ def sign_program(keys: dict, body: dict, seq: int, *, now: int | None = None) ->
             "chain": [keys["certs"]["admin"], owner["cert"]]}
 
 
+def post_program(call: Any, keys: dict, signed: dict) -> None:  # noqa: ANN401
+    """The program to the plane, with the org's root: the plane checks the
+    signature before it keeps a version, and a program may have no swarm
+    there that brought the root already."""
+    program = signed["doc"]["body"]["program"]["id"]
+    call("POST", f"/v1/programs/{program}", {**signed, "org": {"root": [keys["genesis"]]}})
+
+
 def _sign_with(body: dict, sk: str) -> dict:
     from axor_core.federation import org as fo
 
@@ -553,6 +561,8 @@ def _post_ceiling(call: Any, keys: dict, new: dict, yes: bool | Ask) -> bool:  #
     from axor_core.kernel import org as ko
     from axor_core.kernel import swarm as sw
 
+    from axor_wrap.worker import WorkerError
+
     if isinstance(sw.parse_ceiling(new), ko.Refusal):
         raise SystemExit(sw.parse_ceiling(new).reason)
     held = keys.get("ceiling")
@@ -565,7 +575,13 @@ def _post_ceiling(call: Any, keys: dict, new: dict, yes: bool | Ask) -> bool:  #
     keys["ceiling"], last["issued_at"] = env, now
     _save(keys)
     for swarm in call("GET", "/v1/swarms", None)["swarms"]:
-        call("POST", f"/v1/swarms/{swarm}/ceiling", env)
+        try:
+            call("POST", f"/v1/swarms/{swarm}/ceiling", env)
+        except WorkerError as exc:
+            if exc.status != 409:
+                raise
+            # another org's swarm in the same workspace: this ceiling is not over it
+            print(f"swarm {swarm} did not take it: {exc}")
     print(f"signed and posted: org ceiling version {env['doc']['body']['seq']}")
     return True
 
@@ -640,7 +656,7 @@ def _post_launch(call: Any, keys: dict, swarm: str, r: dict,  # noqa: ANN401
     if not _confirm(lines, yes) or not _post_spec(call, keys, swarm, spec, True):
         return False
     run["seq"] = seq = max(_program_seq(call, swarm), _kept_seq(swarm)) + 1
-    call("POST", f"/v1/programs/{swarm}", pr.sign_and_keep(keys, body, seq))
+    post_program(call, keys, pr.sign_and_keep(keys, body, seq))
     programs_here.keep(run)
     print(f"started: this machine's daemon runs program {swarm} "
           "(stop it from the console)")

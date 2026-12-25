@@ -545,7 +545,7 @@ def _cmd_program(args: argparse.Namespace) -> int:
         key = signed["doc"]["body"]["program"]["gateway"]["key"]
         print(f"program {program} version {args.seq} signed; its gateway is the peer "
               f'"program-{program}" with public_key {key} (for your swarm spec\'s peers)')
-        keys._plane()("POST", f"/v1/programs/{program}", signed)
+        keys.post_program(keys._plane(), k, signed)
         print("posted to the plane")
         return 0
     from axor_wrap.agents.program_gate import command_check
