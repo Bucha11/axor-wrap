@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.5.102 — 2026-12-25
+
+### Changed
+
+- **A swarm on an issue begins sooner.** The agent that decides how the issue is worked on also cuts the first stretch into pieces; a second one read the same code again before. With no planner model set, it runs on the agents' model.
+- **An agent of a swarm is told which examples and tests use what its files declare**, found by code in any language: what broke where two pieces meet was in files nobody had named to it.
+- **Codex tries code out as Claude Code does**, on a sandboxed copy (`try_out`), as an author and as a reviewer. A reviewer runs the tests and examples the project's check does not, asks for nothing against what the docs said before the change, and knows when the other pieces are still being written.
+
+### Fixed
+
+- **A checkpoint that asks for a test's file finds it.** It looked for a file called `tests/test_a.py::test_b`, so it was never reached and the swarm stopped after three goes.
+
 ## 0.5.101 — 2026-12-25
 
 ### Added
