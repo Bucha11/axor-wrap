@@ -15,7 +15,7 @@ from pathlib import Path
 log = logging.getLogger(__name__)
 AGENT_MB = 250                # an agent's CLI and its sidecar, measured
 SPARE_MB = 1000               # for the checks, which one runaway may fill until it is stopped
-CHECKS = 3                    # at once, whoever runs them
+CHECKS = max(3, min((os.cpu_count() or 2) // 2, 6))      # at once, whoever runs them
 LOOK_S = 2.0
 
 

@@ -163,7 +163,7 @@ class Checkpoints(threading.Thread):
         self.lost = ""                                # the gate it was twice off course at
         self.over = threading.Event()
         self.whole_at_base = False                    # the check passes on the code the work began from
-        self.at_base = threading.Lock()
+        self.at_base, self.at_head = threading.Lock(), threading.Lock()
         self.passed: dict[str, tuple[bool, str]] = {}      # commit -> what the whole check said
 
     # ── the agent's calls: files, its tool server is another process ──
@@ -295,10 +295,11 @@ class Checkpoints(threading.Thread):
         def look(w: dict) -> tuple[bool, str]:
             args = {k: known.get(v[5:], "") if v.startswith("$out.") else v for k, v in w["args"].items()}
             if w["kind"] == "tests_pass":
-                if commit not in self.passed:
-                    with _checkout(Path(self.tree), commit) as tree:
-                        self.passed[commit] = command_check(self.check)(tree, gate["id"])
-                return self.passed[commit]
+                with self.at_head:                    # once, for all the checkpoints
+                    if commit not in self.passed:
+                        with _checkout(Path(self.tree), commit) as tree:
+                            self.passed[commit] = command_check(self.check)(tree, gate["id"])
+                    return self.passed[commit]
             if w["kind"] == "test_fails_at_base" and (
                     "pytest" not in shlex.join(self.check) or "::" not in args.get("test", "")):      # a whole file
                 return self._fails_at_base(args.get("test", ""), commit)
