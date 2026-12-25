@@ -2,7 +2,7 @@
 
 Contracts, taken by code from the branch all pieces go into: how what its files
 name is declared in the files of the others, and who among them names what its
-own files declare. Nothing the root said or thought is in it; what the issue
+own files declare, and which files of nobody's (examples, tests) do. Nothing the root said or thought is in it; what the issue
 asks, its own part and the facts of the last checkpoint are in the task itself.
 Cut to a budget by the kernel's rule for a child (ContextSelector.
 select_child_slice) and sent in the signed envelope, so an agent on another
@@ -21,6 +21,7 @@ from itertools import takewhile
 from pathlib import Path
 
 TOKENS = 3_000                # of context with one task
+SHOWN = 12                    # files outside all pieces named to one agent
 LARGEST = 500_000             # bytes of a file: what is larger was made by a program
 DECLARED = re.compile(
     r"^(?:(?:export|default|public|pub(?:\([a-z]+\))?|internal|abstract|final|sealed|data|open|async|static|unsafe)\s+)*"
@@ -93,6 +94,22 @@ def owners(repo: Path, ref: str, pieces: dict[str, list[str]], text: str) -> set
     return {w for w, files in _files(repo, ref, pieces).items() if any(named & _declared(t).keys() for t in files.values())}
 
 
+def _users(repo: Path, ref: str, names: set[str], taken: list[str]) -> list[str]:
+    """The files outside ``taken`` that name any of ``names``, those that name most of them first."""
+    from axor_core.kernel.program_gate import matches
+
+    if not names:
+        return []
+    found = _git(repo, "grep", "-IowFz", *(x for n in sorted(names) for x in ("-e", n)), ref, ok=(0, 1)).decode(errors="replace")
+    uses: dict[str, set[str]] = {}
+    for line in found.splitlines():
+        name, _, word = line.partition("\0")
+        uses.setdefault(name.removeprefix(f"{ref}:"), set()).add(word)
+    # prose that names it runs nothing
+    return sorted((f for f in uses if not f.endswith((".md", ".rst", ".txt")) and not matches(f, taken)),
+                  key=lambda f: (-len(uses[f]), f))[:SHOWN]
+
+
 def handed(repo: Path, ref: str, pieces: dict[str, list[str]], piece: str) -> list[str]:
     """The slice for ``piece`` of ``pieces`` ({id: the files it changes})."""
     from axor_core.context.selector import ContextSelector
@@ -117,6 +134,10 @@ def handed(repo: Path, ref: str, pieces: dict[str, list[str]], piece: str) -> li
             users = [g for other, files in texts.items() if other != piece for g in files if name in used[g]]
             if users:
                 said.append((piece, f"{name} of your {f} is used in {', '.join(users[:4])}: keep how it is called and what it returns"))
+    own = {name for w, _, name, _ in known if w == piece and several[name] < 2}
+    if shown := _users(repo, ref, own, [q for paths in pieces.values() for q in paths]):
+        said.append((piece, f"files that are nobody's piece use what yours declare: {', '.join(shown)}. What they show "
+                            "of it must hold: run those that are tests or examples; what needs another's piece fails until it is in"))
     fragments = [ContextFragment(kind="fact", content=text, token_estimate=len(text) // 4 + 1, source=w) for w, text in said]
     total = sum(f.token_estimate for f in fragments)
     return [f.content for f in ContextSelector(SymbolTable()).select_child_slice(
