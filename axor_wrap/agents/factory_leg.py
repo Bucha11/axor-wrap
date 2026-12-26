@@ -51,6 +51,7 @@ say in "does" every name, type and format they share.
 - No two pieces change the same file, and no two "paths" could name the same one: beside a piece that has "src/**" none \
 has "src/a.py". "paths" are all the files a piece may change, its tests too; new files are named as they will be.
 - Each piece is merged on its own and the project's check must pass with it.
+- In "why" say what the pieces are cut along and which other cut you decided against: whoever leads after you reads it.
 """
 
 CUT = """\
@@ -60,11 +61,13 @@ into pieces done at the same time. Change nothing and do not do the work. Answer
 only with one JSON object, nothing before or after it:
 
 {{"parts": [{{"id": "<short-name>", "does": "<what this piece must do>", "paths": ["<file or glob>", ...]}}, ...], \
-"outputs": {{"<name>": "<value>"}}, "left": "<what of the issue is still to do after this stretch; empty when nothing is>"}}
+"outputs": {{"<name>": "<value>"}}, "left": "<what of the issue is still to do after this stretch; empty when nothing is>", \
+"why": "<two sentences>"}}
 
 {rules}- What the facts say is broken, missing or misunderstood, and what a review asks for in them, is mended in this \
 stretch, first of all. Where a fact names the commit of a piece that did not go in, its work is not lost: name that \
 commit in the "does" of whoever takes it up.
+- A piece whose agent said that it is too large for one is cut into smaller ones: what is left of it, in the files it had.
 {outputs}
 The checkpoint now: {goal}
 {later}
@@ -97,7 +100,8 @@ def cut(answer: str, most: int, outputs: list[dict], files: Iterable[str] = ()) 
     if why := clash({p["id"]: p["paths"] for p in out}, files):
         raise DraftError(f"{why}: name the files of each piece so that no two could change the same one")
     return {"parts": out, "outputs": {o["name"]: str(named.get(o["name"]) or "").strip()[:300] for o in outputs},
-            "left": " ".join(str(said.get("left") or "").split())[:600]}
+            "left": " ".join(str(said.get("left") or "").split())[:600],
+            "why": " ".join(str(said.get("why") or "").split())[:600]}
 
 
 def apart(known: code_graph.Graph | None, parts: list[dict]) -> None:
@@ -274,7 +278,7 @@ def leg(job: Mapping[str, Any]) -> dict[str, Any]:
             out["seen"] = seen(job, work)
             for got in out["seen"]:
                 facts.append(f"checkpoint {route[at]['id']}: {got['saw']}")
-                if got["there"] and not job.get("misled"):
+                if got["there"] and not job.get("misled") and not job.get("help"):
                     at += 1
         if at >= len(route):
             return {**out, "at": at, "review": review({**job, "facts": facts}, work)}
@@ -291,7 +295,10 @@ def leg(job: Mapping[str, Any]) -> dict[str, Any]:
                             + (" (its file, and ::test where the runner names tests so).\n" if o["kind"] == "test"
                                else " (its path).\n") for o in outputs),
             later="The later ones: " + " Then: ".join(g["goal"] for g in later) if later else "It is the last one.",
-            facts="\n\n".join(x for x in (marked(facts) if facts else "Nothing is done yet.", mapped(known, job["text"])) if x))
+            facts="\n\n".join(x for x in (
+                marked(facts) if facts else "Nothing is done yet.",
+                "How the work was cut before, why, and what its agents were answered. Hold to it, or say in \"why\" what "
+                "changed. " + marked(job["memory"]) if job.get("memory") else "", mapped(known, job["text"])) if x))
         asked, there, held = prompt, files_of(work), None
         for _ in range(3):
             answer = ""

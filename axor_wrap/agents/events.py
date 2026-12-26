@@ -101,6 +101,8 @@ class HookEvent:
     # the run's task came from outside (AXOR_TASK_FROM, a peer swarm's): it
     # can only make the prompt less trusted, never more
     task_from: str = ""
+    # an agent of a swarm (AXOR_NO_SPAWN): it starts no agents of its own
+    no_spawn: bool = False
 
     def to_wire(self) -> dict:
         return dict(self.__dict__)
@@ -157,6 +159,7 @@ def parse_event(agent: str, raw: str | dict, env: dict | None = None) -> HookEve
         runner=env.get("AXOR_RUNNER", "") not in ("", "0"),
         job_key=_job_key(env),
         task_from=env.get("AXOR_TASK_FROM", "")[:128],
+        no_spawn=env.get("AXOR_NO_SPAWN", "") not in ("", "0"),
     )
 
 

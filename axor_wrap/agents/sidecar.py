@@ -485,6 +485,9 @@ class _Session:
     notes_asked: float = 0.0       # when the plane was last asked for pair notes
     unfinished: str = ""           # what is left of its route: said when it stops short
     unfinished_said: int = 0
+    # what its runner has to tell it, once each: (which, text, whether it is outside text)
+    news: list = field(default_factory=list)
+    news_had: set = field(default_factory=set)
     transcript_pos: int = -1       # where the agent's transcript was last read
     memory_given: bool = False     # the team's memory was given to this session
     plan_said: bool = False        # the developer was told the plan does not show it
@@ -2001,6 +2004,7 @@ class Sidecar:
                 answer = self._with_memory(session, event, answer)
             if event.kind in ("post_tool", "prompt"):
                 answer = self._with_notes(session, event, answer)
+                answer = self._with_news(session, answer)
                 answer = self._with_plan(session, answer)
             elif event.kind == "stop" and event.agent in CLAUDE_LIKE \
                     and session.parent is None:
@@ -2008,6 +2012,7 @@ class Sidecar:
                 # answer above all — keeps it going instead of waiting for
                 # the developer's next prompt (Claude Code's Stop: block)
                 given = self._with_notes(session, event, {"allow": True}, force=True)
+                given = self._with_news(session, given)
                 if session.unfinished and session.unfinished_said < 2:
                     session.unfinished_said += 1
                     note = given.get("note")
@@ -2017,6 +2022,19 @@ class Sidecar:
                               **({"user_message": given["user_message"]}
                                  if given.get("user_message") else {})}
             return answer
+
+    def _with_news(self, session: _Session, answer: dict) -> dict:
+        """What its runner told of the pieces that went in meanwhile (agents/live)."""
+        if not session.news:
+            return answer
+        news, session.news = session.news, []
+        for text, outside in news:
+            if outside:
+                self._register_read(session, text, ["unknown_external"], False)
+                _came_from_outside(session, "what other pieces of the work changed")
+        said = "\n\n".join(text for text, _ in news)
+        prior = answer.get("note")
+        return {**answer, "note": f"{prior}\n\n{said}" if prior else said}
 
     def _with_plan(self, session: _Session, answer: dict) -> dict:
         """Past the free plan (a second developer, a second agent family) the
@@ -2125,6 +2143,9 @@ class Sidecar:
         if event.access == "none":           # a copy that is only asked: nothing lifts this
             return self._deny(session, event, "this copy of the agent only answers — make no calls, "
                               "answer from what you know", "capability")
+        if event.no_spawn and taxonomy.canonical(event.agent, event.tool, event.tool_input)[0] == "delegate":
+            return self._deny(session, event, "an agent of a swarm starts no agents of its own: how many work is its "
+                              "owner's to say. Do this piece yourself", "capability", halt=False)
         state, by = self.posture(session)
         if state == "stopped" and session.parent is not None and by == "own":
             # this subagent alone: it ends, the session that started it goes on
@@ -3073,6 +3094,17 @@ class Sidecar:
             session.unfinished = text[:500]
             return {"ok": True}
 
+    def tell(self, node_id: str, token: str, n: int, text: str, outside: bool) -> dict:
+        """Its runner: news for the node, the ``n``-th; said to it once."""
+        with self._lock:
+            session = self.by_node.get(node_id)
+            if session is None or not token or not self._token_holds(node_id, token):
+                return {"ok": False}
+            if n not in session.news_had:
+                session.news_had.add(n)
+                session.news.append((text[:8000], outside))
+            return {"ok": True}
+
     def close(self) -> None:
         with contextlib.suppress(Exception):
             self._save_provenance(force=True)
@@ -3157,6 +3189,10 @@ async def serve(root: str, path: str, *, idle: float | None = None) -> None:
             elif message.get("op") == "expects":
                 answer = sidecar.expects(str(message.get("node_id", "")), str(message.get("token", "")),
                                          str(message.get("text", "")))
+            elif message.get("op") == "tell":
+                answer = sidecar.tell(str(message.get("node_id", "")), str(message.get("token", "")),
+                                      int(message.get("n") or 0), str(message.get("text", "")),
+                                      message.get("outside") is not False)
             elif message.get("op") == "register":
                 board = message.get("board")
                 answer = sidecar.register(str(message.get("node_id", "")),

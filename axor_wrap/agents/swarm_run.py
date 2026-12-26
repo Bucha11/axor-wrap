@@ -931,7 +931,7 @@ def _agent_main(workdir: str) -> int:
     workspace sidecar and the hooks govern it as any tree node."""
     import asyncio
 
-    from axor_wrap.agents import client, deps, sources
+    from axor_wrap.agents import client, deps, live, sources
     from axor_wrap.agents.brief import task_of, verdict_of
     from axor_wrap.agents.runners import UNAVAILABLE_WORDS
     from axor_wrap.agents.tree import NodeSpec, TreeSpec, run_tree
@@ -954,7 +954,13 @@ def _agent_main(workdir: str) -> int:
     node = NodeSpec(name=re.sub(r"[^A-Za-z0-9_]", "_", os.environ.get("AXOR_SLOT", "agent")),
                     agent=runtime, model=os.environ.get("AXOR_MODEL", ""),
                     access="read" if review else "write", timeout=RUN_MAX_S)
-    spec = TreeSpec(task="\n\n".join(filter(None, [os.environ.get("AXOR_FOCUS") or "Work on the lane's focus.", laid])),
+    # one agent, or one that goes through a tree of steps, may use its CLI's subagents; those of a swarm may not
+    alone = os.environ.get("AXOR_TEMPLATE", "").startswith(("single@", "tree@"))
+    if not alone:
+        os.environ["AXOR_NO_SPAWN"] = "1"
+    beside = None if review or alone or not result else _beside(workdir, task)
+    spec = TreeSpec(task="\n\n".join(filter(None, [os.environ.get("AXOR_FOCUS") or "Work on the lane's focus.", laid,
+                                                   live.words(bool(beside.lead)) if beside is not None else ""])),
                     nodes=_tree_nodes(node) if not review and
                     os.environ.get("AXOR_TEMPLATE", "").startswith("tree@") else [node])
     used, over = os.environ.pop("AXOR_USAGE", ""), threading.Event()
@@ -966,6 +972,9 @@ def _agent_main(workdir: str) -> int:
     if watch is not None:
         os.environ.update(AXOR_GATE_DIR=watch.folder, MCP_TOOL_TIMEOUT="1900000")
         watch.start()
+    if beside is not None:
+        os.environ.update(AXOR_LIVE_DIR=beside.folder, AXOR_LIVE_LEAD="1" if beside.lead else "", MCP_TOOL_TIMEOUT="1900000")
+        beside.start()
     reports: list[dict] = []
 
     def report(node_id: str) -> dict:
@@ -973,6 +982,8 @@ def _agent_main(workdir: str) -> int:
         return reports[-1]
 
     run = asyncio.run(run_tree(spec, workdir, report=report, services=False))
+    if beside is not None:
+        beside.over.set()
     if telling is not None:
         over.set()
         telling.join(10.0)
@@ -1002,6 +1013,8 @@ def _agent_main(workdir: str) -> int:
                 said["why"], done = f"checkpoint {watch.lost}: {last['verdict']}: {last['saw']}", False
         elif done and asks:                  # its owner's own questions, asked when it is done
             said["probe"] = _probe(asks)
+        if beside is not None and beside.help:
+            said["help"] = beside.help
         if not review:                       # for whoever is misled by the same (agents/sources)
             said["read"] = sources.reads([c for r in reports for c in r.get("calls") or []], workdir)
         write_private(Path(result), said)
@@ -1016,6 +1029,42 @@ def _sessions(workdir: str) -> set[str]:
     root = client.workspace_root(workdir)
     return {s for s in (CliAgent.last_session[1], *(
         client.node_report(root, node).get("session") for node in list(client._TOKENS))) if s}
+
+
+def _beside(workdir: str, task: dict) -> Any:  # noqa: ANN401
+    """What its agent hears of the other pieces and may ask (agents/live); None:
+    it works for no program."""
+    from axor_wrap.agents import client, live
+    from axor_wrap.agents.runners import ASKED_NODE
+
+    if not task.get("program") or not task.get("workstream"):
+        return None
+    root, had = client.workspace_root(workdir), set()
+
+    def nodes() -> list[tuple[str, str]]:
+        return [(n, t) for n, t in list(client._TOKENS.items()) if not n.startswith(ASKED_NODE)]
+
+    def tell(n: int, text: str) -> None:
+        for node, token in nodes():
+            if (node, n) not in had:
+                with contextlib.suppress(OSError, ValueError):
+                    if client._request(client.socket_path(root), {"op": "tell", "node_id": node, "token": token, "n": n,
+                                                                  "text": text, "outside": beside.led}, 5.0).get("ok"):
+                        had.add((node, n))
+
+    def labels() -> list[str]:
+        """Of what its agent has read: its question may carry it."""
+        got = [r for node, _ in nodes() if (r := client.node_report(root, node)).get("known")]
+        if got and all(r.get("outside") is False for r in got):
+            return []
+        return sorted({str(s) for r in got for s in r.get("sources") or []}) or ["child_agent"]
+
+    try:
+        beside = live.Live(workdir, task, tell=tell, labels=labels)
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        log.warning("its agent hears nothing of the other pieces: %s", exc)
+        return None
+    return beside
 
 
 def _checkpoints(workdir: str, task: dict) -> Any:  # noqa: ANN401

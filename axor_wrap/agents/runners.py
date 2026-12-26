@@ -41,6 +41,8 @@ _READ_ONLY_CLAUDE_TOOLS = "Write,Edit,MultiEdit,NotebookEdit"
 # Claude Code's own question to its person: nobody is there to answer it in a
 # headless run — a node asks through the tree's ``axor_context`` ask tool
 _ASK_CLAUDE_TOOL = "AskUserQuestion"
+# what starts other agents (Agent was called Task): not for an agent of a swarm
+_SPAWN_CLAUDE_TOOLS = "Agent,Task,Workflow"
 _READ_ONLY_QWEN_TOOLS = "write_file,edit,notebook_edit"
 # Qwen Code reads a "system defaults" settings file named by this variable: its
 # hooks run beside the user's and the project's, need no approval and load in
@@ -191,20 +193,23 @@ def _no_codex_servers() -> list[str]:
 def default_argv(agent: str, model: str, prompt: str, *, read_only: bool,
                  last_message_file: str = "",
                  permission_mode: str = "bypassPermissions",
-                 context_store: str = "", ask_file: str = "", services: bool = True) -> list[str]:
+                 context_store: str = "", ask_file: str = "", services: bool = True,
+                 spawns: bool = True) -> list[str]:
     """The non-interactive command line for an agent. Approval prompts cannot
     be answered in a tree, so the CLI's own prompts are off; the axor hooks are
     the gate (Claude Code runs PreToolUse hooks in every permission mode).
     ``services=False``: without the MCP servers and connectors of the person
     whose machine this is (their mail, their tracker, their paired sessions):
-    what a repository's text talks an agent into must not reach those."""
+    what a repository's text talks an agent into must not reach those.
+    ``spawns=False``: without the tools that start other agents."""
     if agent == "claude-code":
         argv = ["claude", "-p", prompt, "--output-format", "json",
                 "--settings", _claude_hooks(), "--permission-mode", permission_mode]
         if model:
             argv += ["--model", model]
         disallowed = [*([_READ_ONLY_CLAUDE_TOOLS] if read_only else []),
-                      *([_ASK_CLAUDE_TOOL] if context_store and ask_file else [])]
+                      *([_ASK_CLAUDE_TOOL] if context_store and ask_file else []),
+                      *([] if spawns else [_SPAWN_CLAUDE_TOOLS])]
         if disallowed:
             argv += ["--disallowedTools", ",".join(disallowed)]
         if context_store:
@@ -223,8 +228,13 @@ def default_argv(agent: str, model: str, prompt: str, *, read_only: bool,
             argv += ["--output-last-message", last_message_file]
         if not services:                             # first: the table is set whole, then ours goes into it
             argv += ["--disable", "apps", "--disable", "plugins", *_no_codex_servers()]
+        if not spawns:                               # as a setting: one a version does not know changes nothing
+            argv += ["-c", "features.multi_agent=false"]
         if context_store:
             command, args = _context_server(context_store, ask_file)
+            # Codex hands its servers no environment of its own
+            argv += [x for name in ("AXOR_LIVE_DIR", "AXOR_LIVE_LEAD") if (v := os.environ.get(name))
+                     for x in ("-c", f"mcp_servers.axor_context.env.{name}={json.dumps(v)}")]
             argv += ["-c", f"mcp_servers.axor_context.command={json.dumps(command)}",
                      "-c", f"mcp_servers.axor_context.args={json.dumps(args)}",
                      # exec has nobody to ask: without it every call is refused
@@ -553,7 +563,8 @@ class CliAgent(Invokable):
         return default_argv(agent or self.agent, self.model if model is None else model,
                             prompt, read_only=self.read_only,
                             last_message_file=last_message_file,
-                            context_store=self.context_store, ask_file=ask_file, services=self.services)
+                            context_store=self.context_store, ask_file=ask_file, services=self.services,
+                            spawns=os.environ.get("AXOR_NO_SPAWN", "") in ("", "0"))
 
     async def _run(self, prompt: str, env: dict, agent: str = "",
                    model: str | None = None,

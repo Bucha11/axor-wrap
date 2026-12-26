@@ -67,7 +67,7 @@ PIECES = """
 For "swarm" the answer has one more key, "cut": the work of the first stretch in pieces done at the same time, \
 {{"parts": [{{"id": "<short-name>", "does": "<what this piece must do>", "paths": ["<file or glob>", ...]}}, ...], \
 "outputs": {{"<output of a gate>": "<its path, and ::test where the runner names tests so>", ...}}, \
-"left": "<what of the issue is still to do after this stretch; empty when nothing is>"}}
+"left": "<what of the issue is still to do after this stretch; empty when nothing is>", "why": "<two sentences>"}}
 {rules}"""
 
 

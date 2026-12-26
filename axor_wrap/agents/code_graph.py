@@ -20,7 +20,7 @@ import posixpath
 import re
 import sqlite3
 import subprocess
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from contextlib import closing
 from dataclasses import dataclass, field
 from itertools import combinations, takewhile
@@ -514,6 +514,12 @@ def seen(work: Path, ref: str = "HEAD") -> Graph | None:
 def graph(repo: Path, ref: str) -> Graph:
     """Of what is committed at ``ref``; OSError when that cannot be read."""
     return _graph(str(repo), _git(repo, "rev-parse", "--verify", "--quiet", f"{ref}^{{tree}}").decode().strip())
+
+
+def beside(repo: Path, ref: str, mine: str, is_mine: Callable[[str], bool]) -> Graph:
+    """:func:`graph` of ``ref`` with one piece's own files as they are at ``mine``."""
+    there = {f: b for f, b in _there(repo, ref).items() if not is_mine(f)}
+    return Graph(_sources(repo, there | {f: b for f, b in _there(repo, mine).items() if is_mine(f)}))
 
 
 # ── what is told of it ───────────────────────────────────────────────────────

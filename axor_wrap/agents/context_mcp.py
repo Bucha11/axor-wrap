@@ -16,6 +16,9 @@ is how it pulls the rest. Two tools:
 …and, where there is a sandbox, ``try_out(script)``: a shell script run on a
 copy of the node's worktree (:mod:`axor_wrap.agents.try_out`).
 
+…and, for an agent of a program that works beside others, ``ask_lead`` and
+``need_help`` (:mod:`axor_wrap.agents.live`).
+
 Every answer carries ``provenance``: whether the item (or any result) is
 untrusted. The sidecar reads that from the tool's response and marks the pull
 as an untrusted read in the puller's session — so untrusted context reaches a
@@ -75,6 +78,20 @@ GATE_TOOL = {
         "gate": {"type": "string"},
         "outputs": {"type": "object", "additionalProperties": {"type": "string"}}},
         "required": ["gate"]}}
+LEAD_TOOL = {
+    "name": "ask_lead",
+    "description": "Ask how your piece of the work meets the others': what a function, class or file of another "
+                   "piece is called with, returns or will be, who does what. Code answers from what is declared; "
+                   "with to_lead, whoever leads this work does. It can take a few minutes: wait for the answer.",
+    "inputSchema": {"type": "object", "properties": {
+        "question": {"type": "string"}, "to_lead": {"type": "boolean", "default": False}},
+        "required": ["question"]}}
+HELP_TOOL = {
+    "name": "need_help",
+    "description": "Say that your piece of the work is too large for one agent: why, and what of it is left. You then "
+                   "leave what you have in a state that holds and end; the lead gives what is left out anew.",
+    "inputSchema": {"type": "object", "properties": {"why": {"type": "string"}, "left": {"type": "string"}},
+                    "required": ["why", "left"]}}
 GATE_WAIT_S = 1800.0
 ASKED = ("Your question is with the person. End your turn now, saying only that you wait "
          "for their answer: this step runs again with it.")
@@ -114,12 +131,12 @@ def _get(store: ContextStore, ref: str) -> dict:
             "provenance": {"untrusted": item.untrusted, "sources": item.sources}}
 
 
-def _report_gate(folder: str, args: dict) -> dict:
-    """Hand the report to the agent's runner (agents/checkpoints) and wait."""
+def _handed(folder: str, said: dict) -> dict:
+    """Hand it to the agent's runner (agents/checkpoints, agents/live) and wait."""
     name = uuid.uuid4().hex
     ask, answer = Path(folder, f"ask-{name}.json"), Path(folder, f"answer-{name}.json")
     part = ask.with_suffix(".part")
-    part.write_text(json.dumps({"gate": args.get("gate"), "outputs": args.get("outputs")}), encoding="utf-8")
+    part.write_text(json.dumps(said), encoding="utf-8")
     part.rename(ask)                             # seen whole or not at all
     until = time.monotonic() + GATE_WAIT_S
     while time.monotonic() < until:
@@ -127,7 +144,7 @@ def _report_gate(folder: str, args: dict) -> dict:
             return json.loads(answer.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             time.sleep(0.5)
-    return {"verdict": "refused", "tell": "Nobody answered: go on without this checkpoint."}
+    return {}
 
 
 def handle(store_path: str, request: dict, ask_file: str = "") -> dict | None:
@@ -140,6 +157,8 @@ def handle(store_path: str, request: dict, ask_file: str = "") -> dict | None:
     elif method == "tools/list":
         result = {"tools": [*TOOLS, *([ASK_TOOL] if ask_file else []),
                             *([GATE_TOOL] if os.environ.get("AXOR_GATE_DIR") else []),
+                            *([LEAD_TOOL] if os.environ.get("AXOR_LIVE_DIR") else []),
+                            *([HELP_TOOL] if os.environ.get("AXOR_LIVE_DIR") and os.environ.get("AXOR_LIVE_LEAD") else []),
                             *([TRY_TOOL] if try_out.available() else [])]}
     elif method == "tools/call":
         params = request.get("params") or {}
@@ -156,11 +175,20 @@ def handle(store_path: str, request: dict, ask_file: str = "") -> dict | None:
                 "content": [{"type": "text", "text": json.dumps(body)}],
                 "isError": "error" in body}}
         if params.get("name") == "report_gate" and os.environ.get("AXOR_GATE_DIR"):
-            body = {**_report_gate(os.environ["AXOR_GATE_DIR"], args),
+            body = {**(_handed(os.environ["AXOR_GATE_DIR"], {"gate": args.get("gate"), "outputs": args.get("outputs")})
+                       or {"verdict": "refused", "tell": "Nobody answered: go on without this checkpoint."}),
                     "provenance": {"untrusted": False, "sources": []}}
             return {"jsonrpc": "2.0", "id": rid, "result": {
                 "content": [{"type": "text", "text": json.dumps(body, ensure_ascii=False)}],
                 "isError": False}}
+        if params.get("name") in ("ask_lead", "need_help") and os.environ.get("AXOR_LIVE_DIR"):
+            # its runner says what is outside text in the answer
+            body = {"provenance": {"untrusted": False, "sources": []},
+                    **(_handed(os.environ["AXOR_LIVE_DIR"], {**args, "help": params["name"] == "need_help"})
+                       or {"answer": "Nobody answered: go on by your task."})}
+            return {"jsonrpc": "2.0", "id": rid, "result": {
+                "content": [{"type": "text", "text": json.dumps(body, ensure_ascii=False)}],
+                "isError": "error" in body}}
         if params.get("name") == "try_out":
             code, out = try_out.run_script(str(args.get("script") or ""))
             # the worktree's own code, offline: nothing outside in what it says

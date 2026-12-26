@@ -60,6 +60,7 @@ from axor_wrap.agents import (
     factory_leg,
     factory_plan,
     limits,
+    live,
     program_context,
     program_finish,
     programs_here,
@@ -794,6 +795,10 @@ class Factory:
             it["asked"][q["text"]] = len(whose)
             for w in whose:
                 asked.setdefault(w, []).append({"q": q["text"], "a": q["expected"]})
+        # who answers for the pieces while they are worked on (agents/live)
+        live.keep(it["program"], {
+            "agent": s["agent"]["runtime"], "model": s["planner"]["model"] or s["agent"].get("model") or "",
+            "checkout": e["checkout"], "text": feature, "parts": parts, "memory": it.get("memory") or []} if swarm else {})
         self.start(self.call, it["program"], {
             "kind": "launch", "spec": spec(mode, s, len(parts)), "checkout": e["checkout"],
             "check": e["check"], "issue": n, "title": it["title"], "base": it["base"],
@@ -820,19 +825,28 @@ class Factory:
             return
         it["base"] = self.gh.branch(e["checkout"], f"program/{it['program']}", s["base"])
         wrong, misled = _misread(it["program"], it.get("asked") or {}, it.get("unsure") or []) if ended else ([], False)
+        if ended:                                     # what the lead told its agents, for the one who leads now
+            said = live.said(it["program"])
+            it["memory"] = list(dict.fromkeys([*(it.get("memory") or []), *live.answered(said)]))[-MEMORY:]
+            it["ours"] = it.get("ours", False) and not any(x.get("sources") for x in said)
         facts = [*(it.get("facts") or []), *(f"an agent had this wrong: {w}" for w in wrong),
                  *(it.get("lost") or []), *([since] if since else [])]
         self.deciding[it["program"]] = self._leg(e, n, it, {
             "agent": s["agent"]["runtime"], "model": s["planner"]["model"] or s["agent"].get("model") or "",
             "most": most, "route": route, "at": it["at_gate"],
             "mend": it.get("mend") or "", "left": it.get("left") or "", "ended": ended, "misled": misled, "facts": facts,
+            "help": bool(ended and it.get("help")), "memory": it.get("memory") or [],
             "found": it.get("found") or [], "whole": bool(it.get("whole")), "outputs": it.get("outputs") or {}})
         # work was done that nobody has looked at yet: also after a stop, whoever starts it again
-        it.update(stage="deciding", owed=ended, lead={"since": since, "ended": ended, "wrong": wrong, "misled": misled})
+        it.update(stage="deciding", owed=ended, lead={"since": since, "ended": ended, "wrong": wrong, "misled": misled,
+                                                         "help": bool(ended and it.get("help"))})
 
     def _cut(self, e: dict, n: int, it: dict, got: dict, since: str = "") -> None:
         it["outputs"] = {**(it.get("outputs") or {}), **{k: v for k, v in got["outputs"].items() if v}}
-        it["left"] = got.get("left") or ""
+        it["left"], it["help"] = got.get("left") or "", False
+        cut = "; ".join(f"{p['id']} ({', '.join(p['paths'])[:200]})" for p in got["parts"])
+        it["memory"] = [*(it.get("memory") or []), f"the work was cut into {cut[:900]}"
+                        + (f". Why: {got['why']}" if got.get("why") else "")][-MEMORY:]
         _event(it, "cut", f"{len(got['parts'])} side by side: {', '.join(p['id'] for p in got['parts'])}"
                + (f" ({got['why']})" if got.get("why") else ""))
         self._launch(e, n, it, got["parts"], since)
@@ -927,7 +941,8 @@ class Factory:
     def _gate(self, e: dict, it: dict, reached: bool, seen: dict) -> None:
         """What the shared checkpoint came to, as every agent after it is told."""
         gate, wrong, lost = _route(e, it)[it["at_gate"]], it["lead"]["wrong"], it.get("lost") or []
-        verdict = ("misread" if it["lead"]["misled"] else "context_lag" if wrong else "reached") if seen["there"] \
+        verdict = ("misread" if it["lead"]["misled"] else "not_yet" if it["lead"].get("help") else
+                   "context_lag" if wrong else "reached") if seen["there"] \
             else "not_yet" if lost else "belief_gap"
         checkpoints.walked(it["program"], "swarm", {"gate": gate["id"], "verdict": verdict, "at": round(time.time()),
                                                     "saw": seen["saw"][:500], "wrong": []})
@@ -1188,6 +1203,11 @@ class Factory:
             return
         it["lost"] = [f"piece {ws} did not go in: {'; '.join(x for x in w if not x.startswith('stopped after'))[:600]}"
                       + _work_of(e["checkout"], it["program"], ws) for ws, w in whys.items()]
+        for ws, x in _helped(it["program"]).items():
+            into = "what it did is not in" if ws in whys else "what it did is in"
+            it["lost"].append(f"piece {ws} is too large for one agent, it says: {x['why']}. {into}. Left of it: {x['left']}")
+            it["left"] = "; ".join(y for y in (it.get("left") or "", x["left"]) if y)[:1500]
+            it["help"] = True
         if left and it["at_gate"] >= len(_route(e, it)) and "no change was made" not in next(iter(whys.values())):
             self._wait(e, n, it, "stuck", it["lost"][0], told=True)
         else:
@@ -1333,6 +1353,7 @@ WHOLE = {"id": "whole", "goal": "Everything the issue asks is there, and a test 
 ASKED = 2                                              # agents with the same wrong idea: the task is misread
 STRETCHES = 3                                          # goes at one checkpoint
 FACTS = 12
+MEMORY = 16                                            # cuts, and answers to agents, a lead is told of
 RETRY_S = 900
 BACK = ("review", "returned", "checks", "ci")          # work that came back to its agent
 
@@ -1359,6 +1380,15 @@ def _kept(program: str) -> dict:
     from axor_wrap.agents import program_run
 
     return json.loads(program_run.commands_path(program).with_name("state.json").read_text(encoding="utf-8"))
+
+
+def _helped(program: str) -> dict[str, dict]:
+    """The pieces whose agents said they were too large for one: {piece: {why, left}}."""
+    try:
+        got = _kept(program).get("help") or {}
+        return {str(w): {"why": str(x["why"]), "left": str(x["left"])} for w, x in got.items()}
+    except (OSError, ValueError, AttributeError, TypeError, KeyError):
+        return {}
 
 
 def _work_of(checkout: str, program: str, piece: str) -> str:

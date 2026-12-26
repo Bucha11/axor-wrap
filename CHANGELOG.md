@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+### Added
+
+- **Agents of a program hear what changed under them.** When another's piece goes in, code compares what this agent's files use of it, before and after, and says what is declared otherwise with the agent's next tool result, or before Claude Code ends its turn. Nothing is said of changes it does not use. Where the task is all its owner's words, only the files are named.
+- **They may ask while they work.** `ask_lead` answers from what is declared on the program's branch, then, in the factory, asks the lead, who sees the pieces, the reasons of the cut and its earlier answers. An answer is outside text when the question was, when the lead read some, or when an earlier answer it was given was. At most 8 questions a run, 3 of them to the lead, 20 lead answers a stretch.
+- **`need_help`: a piece too large for one.** Its agent leaves what holds and says what is left. The piece does not go back to the same agent; the lead cuts what is left when the stretch ends, and the checkpoint counts as not reached until then.
+- **The next lead knows why the work was cut so**: the pieces, the reason given, and what agents were answered.
+
 ### Security
 
 - **An agent can no longer have axor's own git run its code outside the sandbox.** git takes programs to run from the repository it finds, and in a worktree the way there is a small file in the agent's folder. By replacing it, or by leaving a repository of its own inside its work, an agent could have the host, the checkpoints or a tree's next commit run a program with the owner's rights. The repository of every such worktree is now noted before an agent is in it, and named to git from then on (`agents/safe_git`). A repository found inside the work is left out of the commit.
@@ -17,6 +24,7 @@
 
 - **A plan is approved, and an issue that stopped is tried again, only by a signature on this computer.** The plane's word was enough, so whoever held the plane could start work and give an issue its whole token ceiling again. A go is now a signing request (`keys sign`, or your paired phone) that shows the plan or the stop, the issue's text and what it may take; it holds for exactly that, and the issue says that it was given. An unsigned "again" from an older console starts nothing. `@axor go` on the issue works as before.
 - **A program is posted with its org's root**, so a console that checks signatures can check it. The next console keeps only versions their org's keys signed; it refuses a program from an older axor-wrap when no swarm of that org is in the workspace.
+- **Agents of a swarm start no agents of their own.** Their CLI's subagents were still there. One agent (`single`) and a `tree` keep them.
 - **The console is told what Sentinel marks in a repository**: levels, reasons and how many, and no names; a file is a salted hash that is the same each time. `axor-wrap connect --file-names on` tells it the names too, for that console only.
 - A new org ceiling goes to every swarm that takes it. One that refuses it (another org's, in the same workspace) is named, and no longer keeps it from the rest.
 - The rule `persistence` also refuses changes to git's own files that name programs (`.git`, `.git/config` and those of its worktrees and submodules) and `git config` of a hook folder, a filter, an ssh command and the like. Reading them, `git config user.email` and `git remote` stay as they were. A repository that needs more turns the rule off in `.axor/rules.json`, as before.

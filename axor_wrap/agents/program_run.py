@@ -69,6 +69,8 @@ class ProgramService:
         self.mates: dict[str, dict[str, str]] = {}
         # what did not go in of the feature before this one: {workstream, head, why, paths, outside}
         self.left: list[dict] = []
+        # workstream -> {why, left}: its agent said it is too large for one
+        self.help: dict[str, dict[str, str]] = {}
         self.on_hold: dict[str, str] = {}            # workstream -> why its head does not merge now
         # (head) -> why the swarm holds it back, and its agent's labels: of a swarm that runs in this process
         self.swarm_holds: Callable[[str], tuple[str, dict]] = lambda _digest: ("", {})
@@ -269,6 +271,7 @@ class ProgramService:
                     self._answered(leg, got[0])
                     self.facts.pop(leg.workstream, None)     # an earlier head's
                     self.mates.pop(leg.workstream, None)
+                    self._helps(leg.workstream, got[0])
                     digest = str(got[0].get("digest", "")) if isinstance(got[0], dict) else ""
                     if digest.startswith("git:"):
                         self.heads[leg.workstream] = digest[4:]
@@ -342,6 +345,12 @@ class ProgramService:
         for leg, why in back:
             self._back(leg, why)
         self.save()
+
+    def _helps(self, ws: str, result: Any) -> None:  # noqa: ANN401
+        said = result.get("help") if isinstance(result, dict) else None
+        self.help.pop(ws, None)
+        if isinstance(said, dict) and said.get("left"):
+            self.help[ws] = {"why": str(said.get("why") or "not said")[:600], "left": str(said["left"])[:1500]}
 
     def _held(self, ws: str, member: str, digest: str) -> str:
         """Why a head may not merge now ("": it may): asked before each merge.
@@ -709,6 +718,13 @@ class ProgramService:
                 self.tries[ws] = max(self.tries[ws], self._most(ws))
                 log.warning("%s: %s", ws, "; ".join(why)[:500])
                 return
+            if ws in self.help:
+                # the same again would be too large again: whoever cuts the work gives it out anew
+                why.append(f"stopped after {self.tries[ws]} attempts: its agent says it is too large for one "
+                           f"({self.help[ws]['why']}). Left of it: {self.help[ws]['left']}")
+                self.tries[ws] = max(self.tries[ws], self._most(ws))
+                log.warning("%s: %s", ws, why[-1][:500])
+                return
             if self._spent(ws):
                 why.append(f"stopped after {self.tries[ws]} attempts: press Start in the console and "
                            "sign it to go on")
@@ -906,6 +922,7 @@ class ProgramService:
                      "feature": self.pgw.program.feature,
                      "reached": dict(self.reached), "reviews": list(self.reviews),
                      "trains": dict(self.trains), "mates": dict(self.mates), "left": list(self.left),
+                     "help": dict(self.help),
                      "paths": {ws: list(w.paths) for ws, w in self.pgw.program.workstreams.items()},
                      "pending": {ws: {"result": p["result"], "reviewer": p["reviewer"],
                                       "slot": p.get("slot", ""), "asked": p.get("asked", 0),
@@ -931,7 +948,7 @@ class ProgramService:
             self.endpoints = {m: e for m, e in (state.get("endpoints") or {}).items()
                               if m in self.pgw.members}
             self.known |= set(state.get("known") or ())
-            for key in ("merged", "refused", "reached", "heads", "facts", "tries", "outside", "mates"):
+            for key in ("merged", "refused", "reached", "heads", "facts", "tries", "outside", "mates", "help"):
                 setattr(self, key, dict(state.get(key) or {}))
             self.left = [x for x in state.get("left") or [] if isinstance(x, dict)]
             # a workstream taken out of the program: put back, it is new work
@@ -939,6 +956,7 @@ class ProgramService:
                            if ws in self.pgw.program.workstreams}
             if state.get("seq") != self.pgw.program.seq:
                 self.tries = {}              # a new version: its owner said go on
+                self.help = {}
             self.reviews = list(state.get("reviews") or [])
             self.trains = {ws: t for ws, t in (state.get("trains") or {}).items()
                            if ws in self.pgw.legs}

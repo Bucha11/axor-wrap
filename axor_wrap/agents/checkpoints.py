@@ -142,6 +142,30 @@ def words(route: list[dict]) -> str:
               "a checkpoint that is not reached. The work is done when the last one is.")
 
 
+def _git(tree: str, *args: str, **env: str) -> str:
+    return safe_git.run(tree, "-c", "user.name=axor checkpoint", "-c", "user.email=checkpoint@axor.invalid",
+                        *args, agents=True, timeout=300, check=True, env=env).stdout
+
+
+def snapshot(at: str) -> str:
+    """The worktree as it is, in a commit of its own: its index and branch stay."""
+    from axor_wrap.agents.swarm_run import _LEAVINGS
+
+    with tempfile.TemporaryDirectory() as d:
+        env = {"GIT_INDEX_FILE": str(Path(d, "index"))}
+        _git(at, "read-tree", "HEAD", **env)
+        names = _git(at, "ls-files", "-z", "-m", "-o", "-d", "--exclude-standard",
+                     *(f"--exclude={x}" for x in _LEAVINGS), **env).split("\0")
+        inside = safe_git.nested(at, env)
+        # a sandbox's masks (devices over dotfiles) are no work of the agent's
+        names = [n for n in names if n and n.rstrip("/") not in inside and (os.path.lexists(p := Path(at, n)) is False
+                                                                            or p.is_symlink() or p.is_file())]
+        for i in range(0, len(names), 200):
+            _git(at, "--literal-pathspecs", "add", "-A", "--", *names[i:i + 200], **env)
+        tree = _git(at, "write-tree", **env).strip()
+    return _git(at, "commit-tree", tree, "-p", "HEAD", "-m", "checkpoint").strip()
+
+
 class Checkpoints(threading.Thread):
     """Answers one agent's ``report_gate`` calls, from its runner's process."""
 
@@ -266,26 +290,10 @@ class Checkpoints(threading.Thread):
     # ── the world ──
 
     def _git(self, *args: str, **env: str) -> str:
-        return safe_git.run(self.tree, "-c", "user.name=axor checkpoint", "-c", "user.email=checkpoint@axor.invalid",
-                            *args, agents=True, timeout=300, check=True, env=env).stdout
+        return _git(self.tree, *args, **env)
 
     def _commit(self) -> str:
-        """The worktree as it is, in a commit of its own: its index and branch stay."""
-        from axor_wrap.agents.swarm_run import _LEAVINGS
-
-        with tempfile.TemporaryDirectory() as d:
-            env = {"GIT_INDEX_FILE": str(Path(d, "index"))}
-            self._git("read-tree", "HEAD", **env)
-            names = self._git("ls-files", "-z", "-m", "-o", "-d", "--exclude-standard",
-                              *(f"--exclude={x}" for x in _LEAVINGS), **env).split("\0")
-            inside = safe_git.nested(self.tree, env)
-            # a sandbox's masks (devices over dotfiles) are no work of the agent's
-            names = [n for n in names if n and n.rstrip("/") not in inside and (os.path.lexists(p := Path(self.tree, n)) is False
-                                                or p.is_symlink() or p.is_file())]
-            for i in range(0, len(names), 200):
-                self._git("--literal-pathspecs", "add", "-A", "--", *names[i:i + 200], **env)
-            tree = self._git("write-tree", **env).strip()
-        return self._git("commit-tree", tree, "-p", "HEAD", "-m", "checkpoint").strip()
+        return snapshot(self.tree)
 
     def _changed(self, commit: str) -> list[str]:
         return [n for n in self._git("diff", "--name-only", "-z", self.base, commit).split("\0") if n]
