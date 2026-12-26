@@ -101,12 +101,12 @@ def _read_doc(doc: Any) -> Share:  # noqa: ANN401
 
 
 def root(keys: Mapping[str, Any], program: str, *, to: str, paths: Sequence[str], agents: int, starts: int, tokens: int,
-         lasts_s: int, now: int) -> dict[str, Any]:
+         lasts_s: int, now: int, levels: int = LEVELS) -> dict[str, Any]:
     """The operator's grant to a tree: ``{doc, chain}``."""
     from axor_wrap import keys as kk
 
     share = {"v": VERSION, "program": program, "node": ROOT, "of": "", "to": to, "paths": list(paths), "agents": agents,
-             "starts": starts, "tokens": tokens, "levels": LEVELS, "issued_at": now, "not_after": now + lasts_s}
+             "starts": starts, "tokens": tokens, "levels": levels, "issued_at": now, "not_after": now + lasts_s}
     _read(share)
     body = {"kind": "grant", "org": keys["org"], "doc_id": f"grant/{program}", "seq": now, "issued_at": now,
             "not_after": now + lasts_s, "namespace": kk.namespace(dict(keys), program), "share": share}
