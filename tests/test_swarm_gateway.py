@@ -68,6 +68,30 @@ def test_f2_a_peer_task_reaches_a_lane_s_agent_and_its_result_goes_back(tmp_path
     assert [v["status"] for v in held.values()] == ["reported"]
 
 
+def test_a_task_nobody_waits_for_any_more_is_taken_back_from_the_peer(tmp_path, monkeypatch):
+    """A lead stopped the neighbour it had asked (agents/lead_run)."""
+    monkeypatch.setenv("HOME", str(tmp_path))
+    theirs_docs = _docs("theirs", "ours", receive_lanes=["answers"])
+    service = sg.GatewayService(sg.make_gateway("theirs", theirs_docs["spec"]["doc"]["body"]), sg.inbox_for("theirs"),
+                                host="127.0.0.1", port=0, card=swarm_run.swarm_card("theirs", theirs_docs))
+    service.server.start()
+    slept: list[float] = []
+
+    def sleep(s: float) -> None:
+        slept.append(s)
+        service.step()
+
+    try:
+        ours = sg.make_gateway("ours", _docs("ours", "theirs", send_lanes=["asks"])["spec"]["doc"]["body"])
+        got = sg.ask(ours, "theirs", service.server.url, from_lane="asks", lane="answers", text="docs", wait_s=30, sleep=sleep, poll_s=0,
+                     ended=lambda: len(slept) > 1)
+        service.step()
+    finally:
+        service.server.stop()
+    assert got["cancelled"] and got["result"] is None
+    assert sg.inbox_for("theirs").take("answers", "answers/default/0") is None      # nobody there begins it
+
+
 def test_f2_asking_a_lane_the_peer_does_not_take_is_refused(tmp_path, monkeypatch):
     from axor_core.federation.peer_http import PeerRefused
 

@@ -45,7 +45,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from axor_wrap.agents import base_branch, open_prs, proc_groups, safe_git, usage
+from axor_wrap.agents import base_branch, live, open_prs, proc_groups, safe_git, usage
 from axor_wrap.agents.events import OWN_PROGRAM
 from axor_wrap.agents.factory import OURS, OUTSIDE
 from axor_wrap.windows import read_list, write_private
@@ -58,6 +58,7 @@ KILL_AFTER_S = 10.0           # a stopped agent's group gets SIGKILL after this
 
 # what a host can run itself: the CLIs with a sandbox it can turn on (K1)
 RUNTIMES = ("claude-code", "codex")
+LED = "lead@"                   # the template of a slot that runs a lead and its agents (agents/lead_run)
 RUN_MAX_S = 3 * 3600.0          # an agent CLI still at one task then hangs: its attempt failed
 _LABEL_ENV = {"runtime": "AXOR_RUNTIME", "provider": "AXOR_PROVIDER", "model": "AXOR_MODEL",
               "account_class": "AXOR_ACCOUNT_CLASS"}
@@ -272,6 +273,47 @@ def _program_labels(peer: Any) -> dict:  # noqa: ANN401
             if isinstance(task.get(k), str) and task[k]}
 
 
+def git_in(tree: Path, *args: str, **kw: Any) -> subprocess.CompletedProcess:  # noqa: ANN401
+    """git in an agent's worktree, as its owner (agents/safe_git)."""
+    who = [] if safe_git.run(tree, "var", "GIT_AUTHOR_IDENT", agents=True).returncode == 0 else \
+        ["-c", "user.name=axor swarm", "-c", "user.email=swarm@axor.invalid"]
+    return safe_git.run(tree, *who, *args, agents=True, **kw)
+
+
+def commit_work(tree: Path, task: dict, base_sha: str) -> None:
+    """What the agent left uncommitted in its workstream's paths becomes a
+    commit: its CLI's sandbox may keep it from the repository's ``.git``.
+    Files outside those paths (a tool's leavings) are left out, but for
+    one its commits already changed: taking that back counts."""
+    from axor_core.kernel.program_gate import matches
+
+    paths = task.get("paths")
+    if not isinstance(paths, list):
+        return
+
+    def git(*args: str, **kw: Any) -> subprocess.CompletedProcess:  # noqa: ANN401
+        return git_in(tree, *args, **kw)
+
+    git("reset", "-q")                       # only what is chosen here goes in
+    since = git("merge-base", f"refs/heads/{live.branch_of(task)}", "HEAD").stdout.strip() or base_sha
+    touched = set(git("diff", "--no-renames", "--name-only", "-z", since,
+                      "HEAD").stdout.split("\0")) if since else set()
+    listed = git("ls-files", "-z", "-m", "-o", "-d", "--exclude-standard",
+                 *(f"--exclude={x}" for x in _LEAVINGS)).stdout
+    inside = safe_git.nested(tree)           # a repository in it is no work of its own
+    mine = sorted({f for f in listed.split("\0")
+                   if f and f.rstrip("/") not in inside and (f in touched or matches(f, [str(p) for p in paths]))})
+    if mine:
+        git("--literal-pathspecs", "add", "-A", "--pathspec-from-file=-",
+            "--pathspec-file-nul", input="\0".join(mine))
+    if git("diff", "--cached", "--quiet").returncode == 0:
+        return
+    title = " ".join(str(task.get("feature") or "").split())[:60]
+    done = git("commit", "-q", "-m", f"{task.get('workstream')}: {title}")
+    if done.returncode:
+        log.warning("its work could not be committed: %s", done.stderr.strip()[:300])
+
+
 @dataclass
 class _Agent:
     attempt: int
@@ -290,7 +332,7 @@ class _Agent:
     tokens: int = 0
     run: tuple[int, int] = (0, 0)
     counted: float = 0.0         # when it was looked at last
-    used: Path | None = None     # where a run in the host's own checkout tells it
+    used: Path | None = None     # where a run tells it: one in the host's own checkout, one of a lead's tree
     waits: str = ""              # why it begins nothing new, as said last
 
 
@@ -479,48 +521,11 @@ class SwarmHost:
         return tree
 
     def _in(self, tree: Path, *args: str, **kw: Any) -> subprocess.CompletedProcess:  # noqa: ANN401
-        """git in an agent's worktree, as its owner (agents/safe_git)."""
-        who = [] if self._ident(tree) else \
-            ["-c", "user.name=axor swarm", "-c", "user.email=swarm@axor.invalid"]
-        return safe_git.run(tree, *who, *args, agents=True, **kw)
-
-    @staticmethod
-    def _ident(tree: Path) -> bool:
-        return safe_git.run(tree, "var", "GIT_AUTHOR_IDENT", agents=True).returncode == 0
+        return git_in(tree, *args, **kw)
 
     def _commit(self, a: _Agent) -> None:
-        """What the agent left uncommitted in its workstream's paths becomes a
-        commit: its CLI's sandbox may keep it from the repository's ``.git``.
-        Files outside those paths (a tool's leavings) are left out, but for
-        one its commits already changed: taking that back counts."""
-        from axor_core.kernel.program_gate import matches
-
-        paths = a.task.get("paths")
-        if a.tree is None or not isinstance(paths, list):
-            return
-
-        def git(*args: str, **kw: Any) -> subprocess.CompletedProcess:  # noqa: ANN401
-            return self._in(a.tree, *args, **kw)
-
-        git("reset", "-q")                   # only what is chosen here goes in
-        since = git("merge-base", f"refs/heads/program/{a.task.get('program')}",
-                    "HEAD").stdout.strip() or a.base_sha
-        touched = set(git("diff", "--no-renames", "--name-only", "-z", since,
-                          "HEAD").stdout.split("\0")) if since else set()
-        listed = git("ls-files", "-z", "-m", "-o", "-d", "--exclude-standard",
-                     *(f"--exclude={x}" for x in _LEAVINGS)).stdout
-        inside = safe_git.nested(a.tree)     # a repository in it is no work of its own
-        mine = sorted({f for f in listed.split("\0")
-                       if f and f.rstrip("/") not in inside and (f in touched or matches(f, [str(p) for p in paths]))})
-        if mine:
-            git("--literal-pathspecs", "add", "-A", "--pathspec-from-file=-",
-                "--pathspec-file-nul", input="\0".join(mine))
-        if git("diff", "--cached", "--quiet").returncode == 0:
-            return
-        title = " ".join(str(a.task.get("feature") or "").split())[:60]
-        done = git("commit", "-q", "-m", f"{a.task.get('workstream')}: {title}")
-        if done.returncode:
-            log.warning("its work could not be committed: %s", done.stderr.strip()[:300])
+        if a.tree is not None:
+            commit_work(a.tree, a.task, a.base_sha)
 
     def _finished(self, a: _Agent, code: int | None) -> dict:
         """What the run comes to: its commit, its exit code, and what it said."""
@@ -596,7 +601,7 @@ class SwarmHost:
             return
         a.counted = self.clock()
         try:
-            now = usage.of_folder(a.tree) if a.tree is not None else usage.told(a.used)
+            now = usage.told(a.used) if a.used is not None else usage.of_folder(a.tree)
         except OSError as exc:
             log.warning("what an agent took could not be read: %s", exc)
             return
@@ -772,11 +777,13 @@ class SwarmHost:
             return
         a.labels = {**a.base_labels, **_program_labels(peer)}
         env["AXOR_FOCUS"] = self.focus.get(lane, "")
-        if peer is None:                     # it works where the host's owner may be working too
+        led = env.get("AXOR_TEMPLATE", "").startswith(LED)       # it runs agents in worktrees of their own
+        if peer is None or led:              # it works where the host's owner may be working too
             a.used = state_dir(self.swarm) / "usage" / (hashlib.sha256(slot.encode()).hexdigest()[:24] + ".json")
             a.used.parent.mkdir(exist_ok=True, mode=0o700)
             a.used.unlink(missing_ok=True)
             env["AXOR_USAGE"] = str(a.used)
+        if peer is None:
             state = self.effective.lanes.get(lane) if self.effective is not None else None
             if state is not None and (state.open_prs or state.open_prs_per_agent) and self.open_prs is not None:
                 env["AXOR_FOCUS"] += (
@@ -914,6 +921,24 @@ def variant_agent(runtimes: tuple[str, ...], workdir: Path) -> Callable[[dict], 
     return start
 
 
+def with_keeper() -> None:
+    """An agent of a lead's tree ends when the keeper it was started by is
+    gone, with all it started: nobody would take in what it does."""
+    keeper = os.environ.pop("AXOR_KEEPER", "")
+    if not keeper:
+        return
+
+    def watch() -> None:
+        while str(os.getppid()) == keeper:
+            time.sleep(1.0)
+        log.warning("its keeper is gone: it ends")
+        _killpg(os.getpgrp(), signal.SIGTERM)
+        time.sleep(KILL_AFTER_S)
+        _killpg(os.getpgrp(), signal.SIGKILL)
+
+    threading.Thread(target=watch, name="axor-keeper", daemon=True).start()
+
+
 def _tree_nodes(node: Any) -> list:  # noqa: ANN401
     """The template ``tree``: one agent plans, builds, reads its own change with
     fresh eyes, and mends what it found."""
@@ -935,15 +960,20 @@ def _agent_main(workdir: str) -> int:
     workspace sidecar and the hooks govern it as any tree node."""
     import asyncio
 
-    from axor_wrap.agents import client, deps, live, sources
+    from axor_wrap.agents import client, deps, sources
     from axor_wrap.agents.brief import task_of, verdict_of
     from axor_wrap.agents.runners import UNAVAILABLE_WORDS
     from axor_wrap.agents.tree import NodeSpec, TreeSpec, run_tree
 
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))   # a fence: clean up, then go
     task, result = task_of(os.environ.pop("AXOR_TASK", "")), os.environ.pop("AXOR_RESULT", "")
     review = isinstance(task.get("review"), dict)
+    if not review and os.environ.get("AXOR_TEMPLATE", "").startswith(LED):
+        from axor_wrap.agents import lead_run
+
+        return lead_run.main(workdir, task, result)
     asks = json.loads(Path(result).read_text(encoding="utf-8"))["asks"] if result else []
-    signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))   # a fence: clean up, then go
+    with_keeper()
     runtime = os.environ["AXOR_RUNTIME"]
     if runtime not in RUNTIMES:
         return 2
@@ -1035,10 +1065,23 @@ def _sessions(workdir: str) -> set[str]:
         client.node_report(root, node).get("session") for node in list(client._TOKENS))) if s}
 
 
+def labels(workdir: str) -> list[str]:
+    """Of what the agent at work here has read: its words may carry it."""
+    from axor_wrap.agents import client
+    from axor_wrap.agents.runners import ASKED_NODE
+
+    root = client.workspace_root(workdir)
+    got = [r for node in list(client._TOKENS) if not node.startswith(ASKED_NODE)
+           and (r := client.node_report(root, node)).get("known")]
+    if got and all(r.get("outside") is False for r in got):
+        return []
+    return sorted({str(s) for r in got for s in r.get("sources") or []}) or ["child_agent"]
+
+
 def _beside(workdir: str, task: dict) -> Any:  # noqa: ANN401
     """What its agent hears of the other pieces and may ask (agents/live); None:
     it works for no program."""
-    from axor_wrap.agents import client, live
+    from axor_wrap.agents import client
     from axor_wrap.agents.runners import ASKED_NODE
 
     if not task.get("program") or not task.get("workstream"):
@@ -1053,18 +1096,11 @@ def _beside(workdir: str, task: dict) -> Any:  # noqa: ANN401
             if (node, n) not in had:
                 with contextlib.suppress(OSError, ValueError):
                     if client._request(client.socket_path(root), {"op": "tell", "node_id": node, "token": token, "n": n,
-                                                                  "text": text, "outside": beside.led}, 5.0).get("ok"):
+                                                                  "text": text, "outside": beside.led or n in beside.outside}, 5.0).get("ok"):
                         had.add((node, n))
 
-    def labels() -> list[str]:
-        """Of what its agent has read: its question may carry it."""
-        got = [r for node, _ in nodes() if (r := client.node_report(root, node)).get("known")]
-        if got and all(r.get("outside") is False for r in got):
-            return []
-        return sorted({str(s) for r in got for s in r.get("sources") or []}) or ["child_agent"]
-
     try:
-        beside = live.Live(workdir, task, tell=tell, labels=labels)
+        beside = live.Live(workdir, task, tell=tell, labels=lambda: labels(workdir), box=os.environ.pop("AXOR_LEAD_BOX", ""))
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
         log.warning("its agent hears nothing of the other pieces: %s", exc)
         return None

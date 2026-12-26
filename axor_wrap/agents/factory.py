@@ -59,6 +59,7 @@ from axor_wrap.agents import (
     codex_use,
     factory_leg,
     factory_plan,
+    lead_files,
     limits,
     live,
     program_context,
@@ -72,12 +73,15 @@ from axor_wrap.windows import read_list, write_private
 log = logging.getLogger(__name__)
 AUTO = "auto"
 MODES = {"single": "one agent, no reviewer", "tree": "one agent plans, builds, reviews and mends",
-         "swarm": "agents side by side from checkpoint to checkpoint, another reviews the whole"}
+         "swarm": "agents side by side from checkpoint to checkpoint, another reviews the whole",
+         "lead": "an agent leads others it starts as the work goes; another reviews the whole"}
+BIG = ("swarm", "lead")                                 # several agents: what "approve: big" waits for
 LABELS = {f"axor:{m}": m for m in reversed(MODES)}      # of several, the most careful
 BOARD_CHARS, BOARD_ISSUES = 950_000, 200               # the plane takes a million characters, and shows 200
 PASS_S = 60.0
 DECIDING_S = 10.0                     # a way is chosen in half a minute
 WORKING_S = 20.0                      # agents that are done do not wait long for what comes next
+LEAD_H = 24                           # hours a lead and all it started may take for one round
 QUIET = 3600                          # seconds awake without a word from its agents: a person looks
 TRIES = 3                             # of the last checks, when their process went away
 TRUSTED = ("OWNER", "MEMBER", "COLLABORATOR")      # others are never asked about: they are strangers there
@@ -286,7 +290,7 @@ def stretch(gate: dict, parts: list[dict], facts: list[str], outputs: dict[str, 
 def mode_of(issue: dict, settings: dict) -> str | None:
     """The way its labels say, or None when they say nothing."""
     names = {str(x.get("name", "")).lower() for x in issue.get("labels") or [] if isinstance(x, dict)}
-    return next((m for label, m in LABELS.items() if label in names),
+    return next((m for label, m in LABELS.items() if label in names and (m != "lead" or fs.leads(settings))),
                 settings["mode"] if settings["label"].lower() in names else None)
 
 
@@ -352,12 +356,12 @@ class GitHub:
                                "--json", "number,title,body,url,labels,updatedAt"]))
         return [i for i in got if isinstance(i, dict) and isinstance(i.get("number"), int)]
 
-    def labels(self, repo: str, ready: str) -> None:
-        """The labels, in a repository that has not got them yet."""
+    def labels(self, repo: str, ready: str, lead: bool = False) -> None:
+        """The labels, in a repository that has not got them yet; that of a ``lead`` only where one may work."""
         have = {x["name"].lower() for x in json.loads(_run(
             ["gh", "label", "list", "--repo", repo, "--limit", "5000", "--json", "name"]))}
         for label, words in ((ready, "axor: lead this to a pull request"),
-                             *((f"axor:{m}", f"axor: {w}") for m, w in MODES.items())):
+                             *((f"axor:{m}", f"axor: {w}") for m, w in MODES.items() if m != "lead" or lead)):
             if label.lower() not in have:
                 _run(["gh", "label", "create", label, "--repo", repo, "--description", words])
 
@@ -480,7 +484,10 @@ def sign_and_run(call: Callable, swarm: str, launch: dict) -> None:
     from axor_wrap import keys as kk
 
     with kk.SIGNING:
-        kk._post_launch(call, kk.load(), swarm, launch, lambda _lines: True)
+        keys = kk.load()
+        if launch.get("lead"):
+            lead_files.prepare(keys, swarm, launch)
+        kk._post_launch(call, keys, swarm, launch, lambda _lines: True)
 
 
 def _now() -> str:
@@ -550,7 +557,7 @@ class Factory:
 
         try:
             if e.get("labels") != s["label"]:
-                self.gh.labels(repo, s["label"])
+                self.gh.labels(repo, s["label"], fs.leads(s))
                 _note(repo, labels=s["label"])
             if not e["check"] and not e.get("off"):
                 failed += self._find(e)
@@ -675,7 +682,7 @@ class Factory:
         """Decide how, or start when the way is said."""
         if it["mode"] == AUTO:
             self._decide(e, n, it)
-        elif e["settings"]["approve"] == "always" or (e["settings"]["approve"] == "big" and it["mode"] == "swarm"):
+        elif e["settings"]["approve"] == "always" or (e["settings"]["approve"] == "big" and it["mode"] in BIG):
             self._wait(e, n, it, "plan", f"The plan: {MODES[it['mode']]}.")
         else:
             self._start(e, n, it)
@@ -739,7 +746,7 @@ class Factory:
                   ours=it.get("ours", False) and got.get("outside") is False)
         it.pop("gates", None)
         _event(it, "decided", f"{got['way']}: {got['why']}")
-        if (anew := it.pop("anew", "")) or s["approve"] == "always" or (s["approve"] == "big" and got["way"] == "swarm"):
+        if (anew := it.pop("anew", "")) or s["approve"] == "always" or (s["approve"] == "big" and got["way"] in BIG):
             self._wait(e, n, it, "plan", f"{anew}The plan: {plan}")
         else:
             self._start(e, n, it, it.pop("word", ""))
@@ -771,7 +778,9 @@ class Factory:
         if not swarm:
             # a later round has its own reason (a red CI, a person's word): the check is its checkpoint
             route = [] if s["checkpoints"] == "off" or not first else it.get("route") or []
-            checkpoints.keep(it["program"], {"work": [g if s["checkpoints"] == "ask" else {**g, "ask": False} for g in route]})
+            # a lead's are looked at by its keeper, over the whole (agents/lead_run)
+            checkpoints.keep(it["program"], {} if mode == "lead" else {
+                "work": [g if s["checkpoints"] == "ask" else {**g, "ask": False} for g in route]})
             it["gates"] = {"work": [g["id"] for g in route]} if route else {}
         told = "\n\n".join(x for x in (
             f"What the owner of this repository asks of every agent here:\n{s['notes']}" if s["notes"] else "",
@@ -803,12 +812,22 @@ class Factory:
             "kind": "launch", "spec": spec(mode, s, len(parts)), "checkout": e["checkout"],
             "check": e["check"], "issue": n, "title": it["title"], "base": it["base"],
             "draft": s["draft"], "slots": len(parts),
+            **({"lead": self._share(e, it, feature, route)} if mode == "lead" else {}),
             "program": {"feature": feature + (f"\n\n{told}" if told else ""), "repo": e["repo"],
                         "workstreams": {p["id"]: p["paths"] for p in parts},
                         **({"asks": asked} if asked else {})}})
         log.info("issue %s#%s: round %s (%s), %d agents", e["repo"], n, it["round"], mode, len(parts))
         it.update(stage="working", why="", finishing="", tries=0, quiet=0, back=[], lead=None, pieces=len(parts), read=0,
                   owed=False)
+
+    def _share(self, e: dict, it: dict, text: str, route: list[dict]) -> dict:
+        """What the lead of an issue may use (agents/lead_files.prepare): what is left to the issue."""
+        s = e["settings"]
+        agents, most = max(2, s["agents"] or limits.agents_fit()), s["tokens_issue"]
+        return {"agent": s["agent"], "reviewer": self._reviewer(e, it), "route": route, "text": text, "neighbours": s["neighbours"],
+                "lead": {"runtime": s["agent"]["runtime"], "model": s["planner"]["model"] or s["agent"]["model"]},
+                "agents": agents, "starts": max(12, 6 * agents), "hours": LEAD_H,
+                "tokens": max(1, most - (it.get("tokens", 0) - it.get("free", 0))) if most else 0}
 
     # ── a swarm, from checkpoint to checkpoint ──
 
@@ -1032,6 +1051,7 @@ class Factory:
             self._tell(it, state.lower(), url=it["pr"])
             _event(it, state.lower(), "")
             it.update(stage="done", why="", result=state.lower(), ended=round(time.time()))
+            self._forget(e, it)
             _past(e["repo"], n, it)                   # not taken again until its label was gone
         if not listed and not self.gh.still(
                 e["repo"], n, {**s, "label": it.get("label") or s["label"]}):   # the label it was taken by
@@ -1039,6 +1059,7 @@ class Factory:
                 _event(it, "dropped", "its label was taken off, or it was closed")
                 _past(e["repo"], n, {**it, "result": "dropped", "ended": round(time.time())})
             self._halt(it)
+            self._forget(e, it)
             return True
         if it["stage"] == "done":
             return False
@@ -1111,6 +1132,10 @@ class Factory:
         elif it["stage"] == "pr" and s["ci"]:
             self._ci(e, n, it)
         return False
+
+    def _forget(self, e: dict, it: dict) -> None:
+        if it["mode"] == "lead":
+            lead_files.forget(e["checkout"], it["program"])
 
     def _working(self, e: dict, n: int, it: dict) -> None:
         run = next((p for p in programs_here.entries() if p["program"] == it["program"]),
@@ -1252,6 +1277,9 @@ class Factory:
                 _event(it, "stopped", "from the page")
                 it["before"] = None
                 ended.append((int(d["issue"]), it))
+            if d["act"] == "prune" and it["stage"] == "working" and it["mode"] == "lead" and d.get("node"):
+                lead_files.prune(it["program"], str(d["node"]))      # only less runs: its lead goes on without
+                _event(it, "stopped", f"{str(d['node'])[:80]}, from the page")
             acted.append(d["id"])
         if acted != (e.get("acted") or []):
             _note(repo, open=taken, acted=acted[-100:])     # the plane says it again until it hears this
@@ -1272,8 +1300,10 @@ class Factory:
             if it["stage"] == "done":
                 continue
             walk = checkpoints.walked(it["program"])
+            tree = lead_files.shown(it["program"]) if it["mode"] == "lead" else []
             issues.append({**_line(n, it), "stage": it["stage"], "why": str(it.get("why") or "")[:600],
-                           "ci": it.get("ci") or "", "agents": it.get("agents", 0) if it["stage"] == "working" else 0,
+                           "ci": it.get("ci") or "", "agents": (sum(x["state"] == "running" for x in tree) if tree else it.get("agents", 0)) if it["stage"] == "working" else 0,
+                           **({"tree": tree} if tree else {}),
                            "log": it.get("log", [])[-20:],
                            "gates": [{"part": ws, "gates": gates, "said": [
                                {k: str(w.get(k) or "")[:300] for k in ("gate", "verdict", "saw")} | {"at": w.get("at")}
@@ -1289,7 +1319,7 @@ class Factory:
             log.warning("the board of %s was not taken: %s", repo, exc)
             return False
         got = got if isinstance(got, dict) else {}
-        self._acts(repo, [d for d in got.get("do") or [] if d.get("act") in ("stop", "again") and d.get("issue") and d.get("id")])
+        self._acts(repo, [d for d in got.get("do") or [] if d.get("act") in ("stop", "again", "prune") and d.get("issue") and d.get("id")])
         if bool(got.get("paused")) != bool(e.get("paused")):
             _note(repo, paused=bool(got.get("paused")))      # it holds over a restart of this daemon
         return True
@@ -1307,6 +1337,7 @@ def _fitting(board: dict) -> dict:
             break
         was = len(json.dumps(it, ensure_ascii=False))
         it.update(log=it["log"][-1:], gates=[])
+        it.pop("tree", None)
         size -= was - len(json.dumps(it, ensure_ascii=False))
     return board
 

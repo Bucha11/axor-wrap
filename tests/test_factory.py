@@ -64,7 +64,7 @@ class GH:
     def issues(self, _repo, _label):
         return list(self.listed)
 
-    def labels(self, repo, _ready):
+    def labels(self, repo, _ready, _lead=False):
         self.made = [*getattr(self, "made", []), repo]
 
     def branch(self, _checkout, _branch, base=""):
@@ -2103,3 +2103,63 @@ def test_no_agent_s_change_of_its_own_guard_is_merged(home, monkeypatch):
     for path in (".axor/rules.json", "web/.claude/settings.local.json", ".codex/hooks.json"):
         assert rules.matches(path, AGENT_GUARD)
     assert not rules.matches("src/axor/rules.json", AGENT_GUARD) and not rules.matches(".claude/skills/a/SKILL.md", AGENT_GUARD)
+
+
+# ── the way "lead" (agents/lead_run) ──
+
+def test_a_lead_works_only_where_its_owner_said_so(home, monkeypatch):
+    assert "lead" not in factory_settings.DEFAULTS["ways"]
+    labels = ["axor:ready", "axor:lead"]
+    line = Line(home, monkeypatch, _issue(1, labels=labels), mode="tree")
+    line.f.step()
+    assert [b["spec"]["template"]["id"] for _, b in line.started] == ["tree"]
+    assert not any("lead" in w for w in factory_settings.words(_settings()))
+    prompts = []
+    monkeypatch.setattr(factory_plan, "ask_once", lambda _r, prompt, *_a, **_k: prompts.append(prompt) or (_ for _ in ()).throw(ValueError))
+    job = {"repo": "a/b", "checkout": str(line.repo), "base": "HEAD", "program": "p", "agent": "claude-code", "text": "t", "most": 3}
+    subprocess.run(["git", "-C", str(line.repo), "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "x"], check=True)
+    for ways in (factory_settings.DEFAULTS["ways"], ["tree", "lead"]):
+        with pytest.raises(ValueError):
+            factory_plan.decide({**job, "ways": ways})
+    assert '"lead"' not in prompts[0] and '- "lead":' in prompts[1] and '"tree" | "lead"' in prompts[1]
+
+
+def test_a_lead_gets_what_is_left_to_the_issue_and_its_tree_is_on_the_page(home, monkeypatch):
+    monkeypatch.setenv("HOME", str(home))
+    from axor_wrap import keys as kk
+    from axor_wrap.agents import lead_files
+
+    line = Line(home, monkeypatch, _issue(1, labels=["axor:lead"]), ways=["tree", "lead"], agents=4, tokens_issue=1000)
+    line.tokens = 300
+    line.f.step()
+    [(program, launch)] = line.started
+    said = launch["lead"]
+    assert launch["spec"]["template"]["id"] == "lead" and launch["slots"] == 1
+    assert (said["agents"], said["starts"], said["tokens"]) == (4, 24, 1000)
+    lead_files.prepare(kk.init("acme", "ada"), program, launch)
+    job = json.loads((lead_files.folder(program) / "job.json").read_text())
+    assert job["grant"]["doc"]["body"]["share"]["agents"] == 4 and "Fix login" in job["text"]
+    node = {"name": "root", "parent": "", "kind": "root", "state": "running", "does": "all", "paths": ["**"], "used": 5, "at": 1, "ended": 0,
+            "why": "", "may": {"agents": 4, "starts": 24, "tokens": 1000}}
+    (lead_files.folder(program) / "state.json").write_text(json.dumps({"nodes": {"root": node, "api": {**node, "name": "api", "parent": "root", "kind": "leaf"}}}))
+    line.plane.asks = {"do": [{"id": "d1", "act": "prune", "issue": 1, "node": "api"}]}
+    line.f.step()
+    [issue] = line.board["issues"]
+    assert [(n["id"], n["used"]) for n in issue["tree"]] == [("root", 10), ("api", 5)] and issue["agents"] == 2
+    assert [json.loads(f.read_text()) for f in (lead_files.folder(program) / "asked").glob("*.json")] == [{"stop": "api"}]
+    assert line.stage == "working"                    # the rest goes on
+
+
+def test_a_plan_for_a_lead_waits_like_one_for_a_swarm(home, monkeypatch):
+    line = Line(home, monkeypatch, _issue(1, labels=["axor:lead"]), ways=["lead"], approve="big")
+    line.f.step()
+    assert line.stage == "plan" and not line.started
+
+
+@pytest.mark.parametrize("odd", [{"remote": "ext::sh -c x"}, {"remote": "--upload-pack=x"}, {"url": "file:///etc"}, {"more": "x"}])
+def test_a_neighbour_is_said_in_words_and_no_command_hides_in_it(odd):
+    good = {"swarm": "mine", "peer": "theirs", "url": "https://far.example:8443", "from": "asks", "lane": "build", "remote": "origin"}
+    said = factory_settings.words(_settings(ways=["lead"], neighbours={"berlin": good}))
+    assert any("berlin: theirs at https://far.example:8443" in w and "fetched from origin" in w for w in said)
+    with pytest.raises(ValueError):
+        _settings(ways=["lead"], neighbours={"berlin": {**good, **odd}})

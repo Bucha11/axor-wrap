@@ -402,11 +402,13 @@ def lease_until(path: Path | str) -> float | None:
 def ask(gateway: Any, peer: str, url: str, *, from_lane: str, lane: str,  # noqa: ANN401
         text: str, wait_s: float, clock: Callable[[], float] = time.time,
         sleep: Callable[[float], None] = time.sleep, poll_s: float = POLL_S,
-        card: dict | None = None, part_of: Part | None = None) -> dict:
+        card: dict | None = None, part_of: Part | None = None,
+        ended: Callable[[], bool] = lambda: False) -> dict:
     """Send ``text`` to ``peer``'s ``lane`` and wait up to ``wait_s`` for its
     result. A wait that runs out fences the task on our side. ``card``
     (:func:`card_of`) is shown to the peer, so it knows whose we are.
-    ``part_of``: the task here this is a part of; it ends with that one."""
+    ``part_of``: the task here this is a part of; it ends with that one.
+    ``ended``: whether whoever asks wants it no more."""
     from axor_core.federation.peer_http import HttpPeerTransport
     from axor_core.taint.causal_root import CausalRoot
 
@@ -423,7 +425,7 @@ def ask(gateway: Any, peer: str, url: str, *, from_lane: str, lane: str,  # noqa
     deadline = clock() + wait_s
     again = clock() + RENEW_S
     while True:
-        if part_of is not None and part_of.look():
+        if ended() or (part_of is not None and part_of.look()):
             client.cancel(task)
             return {"peer": peer, "task_id": task.task_id, "channel": grant.level,
                     "result": None, "cancelled": True}

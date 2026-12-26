@@ -83,3 +83,41 @@ def meet(p: str, q: str) -> bool:
                 seen.add(nxt)
                 todo.append(nxt)
     return False
+
+
+def inside(p: str, within: Iterable[str]) -> bool:
+    """Whether every path ``p`` names is named by one of ``within``. Told from
+    the patterns alone; one too tangled to tell is not."""
+    mine, theirs = _parts(p), [_parts(q) for q in within]
+    # any character that none of them writes out is like any other
+    letters = {x for parts in (mine, *theirs) for x in parts if len(x) == 1 and x not in "*?"} | {"/", "\0"}
+
+    def settled(parts: list[str], at: Iterable[_At]) -> frozenset[_At]:
+        out, todo = set(at), list(at)
+        while todo:
+            for nxt in _ways(parts, todo.pop())[0]:
+                if nxt not in out:
+                    out.add(nxt)
+                    todo.append(nxt)
+        return frozenset(out)
+
+    def after(parts: list[str], at: frozenset[_At], letter: str) -> frozenset[_At]:
+        return settled(parts, {nxt for x in at for c, nxt in _ways(parts, x)[1]
+                               if c == letter or c == "." or (c == "" and letter != "/")})
+
+    first = settled(mine, [(0, False)]), tuple(settled(q, [(0, False)]) for q in theirs)
+    todo, seen = [first], {first}
+    while todo:
+        here, there = todo.pop()
+        if (len(mine), False) in here and not any((len(q), False) in x for q, x in zip(theirs, there, strict=True)):
+            return False
+        for letter in letters:
+            if not (nxt := after(mine, here, letter)):
+                continue
+            state = nxt, tuple(after(q, x, letter) for q, x in zip(theirs, there, strict=True))
+            if state not in seen:
+                if len(seen) >= 5_000:
+                    return False
+                seen.add(state)
+                todo.append(state)
+    return True

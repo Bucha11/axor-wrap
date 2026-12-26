@@ -14,6 +14,10 @@ It runs in the agent's runner (``swarm_run agent``), next to the agent's CLI:
   state that holds, and the lead gives the rest out anew at the next cut, with
   the files and the agents there are.
 
+Under a lead that stays (agents/lead_run) the answer is the lead's own: the
+question goes to it through a folder of the keeper's (``box``), and what it
+writes to the agent, asked or not, comes the way news do.
+
 Words keep their mark: an answer is outside text when the question was, when
 the lead read some, or when an earlier answer it was given was (``sources``).
 
@@ -46,6 +50,7 @@ QUESTIONS, OF_LEAD = 8, 3     # of one agent's run; those the lead is asked
 STRETCH = 20                  # the lead's answers in one stretch, to all its agents
 TURN_S, ANSWER_S = 120.0, 420.0          # another's question goes first; the lead reads and answers
 LONGEST = 2_000
+BOX_S = 240.0                 # a question waits so long for a lead that stays; its answer may come later
 PLAIN = re.compile(r"[\w./@+-]{1,200}")
 
 ASK = """\
@@ -141,26 +146,35 @@ def _way(x: program_context.Moved) -> str:
     return f"{now} (it was: {was})" if was is not None else f"{now} (it was not there before)"
 
 
+def branch_of(task: Mapping[str, Any]) -> str:
+    """The branch this work goes into: its program's, or its lead's."""
+    return str(task.get("into") or f"program/{task.get('program')}")
+
+
 class Live(threading.Thread):
     """Beside one agent, from before its CLI starts until it ended."""
 
     def __init__(self, worktree: str, task: Mapping[str, Any], *, tell: Callable[[int, str], None],
-                 labels: Callable[[], list[str]], ask: Callable[[dict[str, Any]], dict[str, Any]] | None = None) -> None:
+                 labels: Callable[[], list[str]], ask: Callable[[dict[str, Any]], dict[str, Any]] | None = None, box: str = "") -> None:
         from axor_wrap.agents.factory import OUTSIDE
 
         super().__init__(name="axor-live", daemon=True)
         self.tree, self.task = worktree, task
         self.program, self.piece = str(task["program"]), str(task.get("workstream") or "")
-        self.ref = f"refs/heads/program/{self.program}"
+        self.ref = f"refs/heads/{branch_of(task)}"
         # the repository itself, not through a folder the agent writes to
         self.repo = Path((safe_git.pinned(worktree) or safe_git.pin(worktree)).common)
         self.tell, self.labels, self.ask = tell, labels, ask or _ask
-        self.lead = lead_of(self.program)
+        self.lead, self.box = {"box": box} if box else lead_of(self.program), box
         self.led = str(task.get("feature")).startswith(OUTSIDE)
         self.folder = tempfile.mkdtemp(prefix="axor-live-")
         self.over = threading.Event()
         self.at = ""                                  # what of the branch the agent has or was told of
         self.told: list[str] = []
+        self.outside: set[int] = set()                # which of them are outside text, whatever the task is
+        self.heard: set[str] = set()                  # of the box
+        self.waiting: list[dict[str, Any]] | None = None       # what came for a question that waits
+        self.lock = threading.Lock()
         self.help: dict[str, str] = {}
         self.asked = self.of_lead = 0
 
@@ -174,12 +188,32 @@ class Live(threading.Thread):
                 except Exception as exc:  # noqa: BLE001 - it works on without, and the gate sees to the rest
                     log.warning("what went in could not be compared: %s", exc)
             looks += 1
+            self.unbox()
             for i, text in enumerate(self.told):      # again: one of its sessions may have begun only now
                 self.tell(i, text)
             for name in sorted(os.listdir(self.folder)):
                 if name.startswith("ask-") and name.endswith(".json") and name not in done:
                     done.add(name)
                     threading.Thread(target=self._answer, args=(name,), daemon=True).start()
+
+    def unbox(self) -> None:
+        """What the lead wrote to this agent."""
+        names = sorted(Path(self.box).glob("tell-*.json")) if self.box else []
+        for f in names:
+            if f.name in self.heard:
+                continue
+            try:
+                got = json.loads(f.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            self.heard.add(f.name)
+            with self.lock:
+                if self.waiting is not None:
+                    self.waiting.append(got)
+                    continue
+                if got.get("outside") is not False:
+                    self.outside.add(len(self.told))
+                self.told.append(f"The lead of this work writes: {got.get('text')}")
 
     def _answer(self, name: str) -> None:
         try:
@@ -246,6 +280,8 @@ class Live(threading.Thread):
     def _lead_says(self, question: str) -> dict[str, Any]:
         from axor_wrap.agents.signed import _locked
 
+        if self.box:
+            return self._box_says(question)
         self.of_lead += 1
         if self.of_lead > OF_LEAD:
             return {"answer": f"You asked the lead {OF_LEAD} times: go on by your task and what it said."}
@@ -275,6 +311,25 @@ class Live(threading.Thread):
                 self.of_lead -= 1
                 return {"answer": "The lead is busy with another's question: go on with something else and ask again later."}
             time.sleep(1.0)
+
+    def _box_says(self, question: str) -> dict[str, Any]:
+        """The lead is at work itself: asked through its keeper."""
+        with self.lock:
+            if self.waiting is not None:
+                return {"answer": "Another question of yours is with the lead: wait for that answer first."}
+            self.waiting = []
+        marks = self.labels()
+        write_private(Path(self.box, f"say-{time.time_ns()}.json"), {"question": question, "outside": bool(marks)})
+        until = time.monotonic() + BOX_S
+        while not self.waiting and time.monotonic() < until and not self.over.is_set():
+            time.sleep(LOOK_S)
+        with self.lock:
+            got, self.waiting = self.waiting, None
+        if not got:
+            return {"answer": "The lead has your question. Go on with what does not hang on it: the answer comes with a later tool "
+                              "result."}
+        outside = any(x.get("outside") is not False for x in got)
+        return {"answer": "\n".join(str(x.get("text")) for x in got), "provenance": _from(["child_agent"] if outside else [])}
 
     def _needs(self, asked: Mapping[str, Any]) -> dict[str, Any]:
         why, left = (" ".join(str(asked.get(k) or "").split())[:n] for k, n in (("why", 600), ("left", 1_500)))

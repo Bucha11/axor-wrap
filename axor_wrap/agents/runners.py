@@ -233,7 +233,7 @@ def default_argv(agent: str, model: str, prompt: str, *, read_only: bool,
         if context_store:
             command, args = _context_server(context_store, ask_file)
             # Codex hands its servers no environment of its own
-            argv += [x for name in ("AXOR_LIVE_DIR", "AXOR_LIVE_LEAD") if (v := os.environ.get(name))
+            argv += [x for name in ("AXOR_LIVE_DIR", "AXOR_LIVE_LEAD", "AXOR_LEAD_DIR", "AXOR_LEAD_MAY") if (v := os.environ.get(name))
                      for x in ("-c", f"mcp_servers.axor_context.env.{name}={json.dumps(v)}")]
             argv += ["-c", f"mcp_servers.axor_context.command={json.dumps(command)}",
                      "-c", f"mcp_servers.axor_context.args={json.dumps(args)}",
