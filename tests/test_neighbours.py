@@ -32,7 +32,7 @@ class Two:
         (tmp_path / "acme").mkdir()
         _git(tmp_path, "init", "-q", "--bare", "-b", "main", "acme/api.git")
         self.clone = tmp_path / "clone"
-        _git(tmp_path, "clone", "-q", str(tmp_path / "acme/api.git"), str(self.clone))
+        _git(tmp_path, "clone", "-q", (tmp_path / "acme/api.git").as_posix(), str(self.clone))
         _git(self.clone, "commit", "-q", "--allow-empty", "-m", "base")
         _git(self.clone, "push", "-q", "origin", "HEAD:main")
         monkeypatch.setattr(programs_here, "cannot_run_here", lambda _r: "")
@@ -271,7 +271,7 @@ def test_one_computer_does_pieces_for_two_and_goes_on_for_the_other(two):
 
 
 def test_a_computer_that_cannot_do_the_work_says_so_first(two):
-    _git(two.clone, "remote", "set-url", "origin", str(two.tmp / "acme/gone.git"))
+    _git(two.clone, "remote", "set-url", "origin", (two.tmp / "acme/gone.git").as_posix())
     with pytest.raises(SystemExit, match="may not write to acme/gone"):
         two.offer()
     _git(two.clone, "remote", "remove", "origin")
