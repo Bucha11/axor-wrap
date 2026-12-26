@@ -445,6 +445,50 @@ def test_an_approved_change_does_not_wait_for_a_limit_and_one_to_be_mended_does(
         assert len(line.started) == (2 if done else 3)
 
 
+def _unfinished(line, why):
+    from axor_wrap.agents import program_run
+
+    [one] = line.open
+    kept = program_run.commands_path(one["program"]).with_name("state.json")
+    kept.parent.mkdir(parents=True, exist_ok=True)
+    kept.write_text(json.dumps({"unfinished": {"work": why} if why else {}}))
+
+
+def test_a_tree_that_did_not_get_to_its_own_review_is_reviewed_by_another(home, monkeypatch):
+    line = Line(home, monkeypatch, _issue(2, labels=["axor:tree"]))
+    monkeypatch.setattr(factory, "RETRY_S", -1)
+    parts = [{"id": f"mend-{i}", "paths": [f"{i}.py"]} for i in (1, 2)]
+    line.led = [None, {"at": 0, "head": "h1", "review": {"verdict": "changes", "why": "it hangs on []", "parts": parts}},
+                {"at": 0, "head": "h2", "review": {"verdict": "approve", "why": ""}}]
+    line.f.step()
+    _unfinished(line, "axor refused to start it")
+    line.reports(reached="h1")
+    line.f.step()
+    assert line.stage == "deciding" and not line.finished
+    assert line.legs[0]["route"] == [] and "axor refused to start it" in line.legs[0]["facts"][0]
+    line.f = factory.Factory(line.plane, github=line.gh, start=line.start, finish=line.finish,      # the daemon starts again
+                             decide=line.decide, count=lambda _p: 0)
+    for _ in range(4):                                                # the first gave no verdict: asked again
+        line.f.step()
+    assert len(line.legs) == 3 and len(line.started) == 2 and not line.finished
+    work = line.started[1][1]
+    assert work["spec"]["template"]["id"] == "tree" and list(work["program"]["workstreams"]) == ["work"]
+    assert "it hangs on []" in work["program"]["feature"]
+    line.reports(reached="h1")                                        # again without its own review
+    line.f.step()
+    line.f.step()
+    assert line.finished == [("origin/main", "h2")] and line.stage == "working" and line.legs[-1]["reviewed"] == "h1"
+
+
+def test_a_tree_that_reviewed_itself_needs_no_other(home, monkeypatch):
+    line = Line(home, monkeypatch, _issue(2, labels=["axor:tree"]))
+    line.f.step()
+    _unfinished(line, "")
+    line.reports(reached="h1")
+    line.f.step()
+    assert line.finished == [("origin/main", "h1")] and not line.legs
+
+
 def test_a_review_that_never_came_is_asked_for_again_by_a_person_s_go(home, monkeypatch):
     line = _at_the_end(home, monkeypatch, *[None] * 4, APPROVED)
     monkeypatch.setattr(factory, "RETRY_S", -1)

@@ -71,6 +71,8 @@ class ProgramService:
         self.left: list[dict] = []
         # workstream -> {why, left}: its agent said it is too large for one
         self.help: dict[str, dict[str, str]] = {}
+        # workstream -> why its agent's run failed, though its head passed the gate and went in
+        self.unfinished: dict[str, str] = {}
         self.on_hold: dict[str, str] = {}            # workstream -> why its head does not merge now
         # (head) -> why the swarm holds it back, and its agent's labels: of a swarm that runs in this process
         self.swarm_holds: Callable[[str], tuple[str, dict]] = lambda _digest: ("", {})
@@ -797,6 +799,9 @@ class ProgramService:
         """Its head went in."""
         self._saw(leg, result, out)
         self.merged[leg.workstream] = out.head
+        self.unfinished.pop(leg.workstream, None)
+        if result.get("claim") != "pass":
+            self.unfinished[leg.workstream] = str(result.get("why") or "its run failed")[:600]
         self.refused.pop(leg.workstream, None)
         self.mates.pop(leg.workstream, None)
         for gate in self.pgw.program.workstreams[leg.workstream].gates:
@@ -923,7 +928,7 @@ class ProgramService:
                      "feature": self.pgw.program.feature,
                      "reached": dict(self.reached), "reviews": list(self.reviews),
                      "trains": dict(self.trains), "mates": dict(self.mates), "left": list(self.left),
-                     "help": dict(self.help),
+                     "help": dict(self.help), "unfinished": dict(self.unfinished),
                      "paths": {ws: list(w.paths) for ws, w in self.pgw.program.workstreams.items()},
                      "pending": {ws: {"result": p["result"], "reviewer": p["reviewer"],
                                       "slot": p.get("slot", ""), "asked": p.get("asked", 0),
@@ -949,7 +954,7 @@ class ProgramService:
             self.endpoints = {m: e for m, e in (state.get("endpoints") or {}).items()
                               if m in self.pgw.members}
             self.known |= set(state.get("known") or ())
-            for key in ("merged", "refused", "reached", "heads", "facts", "tries", "outside", "mates", "help"):
+            for key in ("merged", "refused", "reached", "heads", "facts", "tries", "outside", "mates", "help", "unfinished"):
                 setattr(self, key, dict(state.get(key) or {}))
             self.left = [x for x in state.get("left") or [] if isinstance(x, dict)]
             # a workstream taken out of the program: put back, it is new work

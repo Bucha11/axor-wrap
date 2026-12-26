@@ -867,6 +867,16 @@ class Factory:
         it.update(stage="deciding", owed=ended, lead={"since": since, "ended": ended, "wrong": wrong, "misled": misled,
                                                          "help": bool(ended and it.get("help"))})
 
+    def _whole(self, e: dict, n: int, it: dict, why: str) -> None:
+        """A tree's agent reviews its own change. When its run ended before that, the
+        check passes all the same: another agent reads the change then, as a swarm's."""
+        if not it.get("lead"):
+            _event(it, "reads", f"Its own review did not run, so another agent reviews the change: {why}")
+        self.deciding[it["program"]] = self._leg(e, n, it, {
+            "route": [], "at": 0, "most": e["settings"]["agents"] or limits.agents_fit(), "mend": it.get("mend") or "",
+            "facts": [f"its author's run ended before it had reviewed the change: {why}"]})
+        it.update(stage="deciding", lead={"since": "", "ended": False, "wrong": [], "misled": False, "unread": why})
+
     def _cut(self, e: dict, n: int, it: dict, got: dict, since: str = "") -> None:
         it["outputs"] = {**(it.get("outputs") or {}), **{k: v for k, v in got["outputs"].items() if v}}
         it["left"], it["help"] = got.get("left") or "", False
@@ -905,7 +915,10 @@ class Factory:
         job, lead = self.deciding.get(it["program"]), it["lead"]
         if job is None:                               # the daemon was started again, or it is tried again
             if time.time() >= it.get("not_before", 0):
-                self._lead(e, n, it, lead["since"], ended=lead["ended"])
+                if it["mode"] == "tree":
+                    self._whole(e, n, it, lead["unread"])
+                else:
+                    self._lead(e, n, it, lead["since"], ended=lead["ended"])
             return
         if job.poll() is None:
             return
@@ -961,7 +974,7 @@ class Factory:
         else:
             it["lead"] = None
             self._again(e, n, it, "review", got["review"]["why"] or "The review asks for changes.",
-                        got["review"].get("parts") or factory_leg.ALONE)
+                        it["mode"] == "swarm" and got["review"].get("parts") or factory_leg.ALONE)
         self.deciding.pop(it["program"], None)
 
     def _gate(self, e: dict, it: dict, reached: bool, seen: dict) -> None:
@@ -1197,6 +1210,10 @@ class Factory:
             return
         if not it.get("finishing"):
             if programs_here.done(run, got, time.time()):
+                if it["mode"] == "tree" and (why := _unfinished(it["program"])):
+                    it["run"] = run
+                    self._whole(e, n, it, why)
+                    return
                 self._finish(e, run, it, _run(["git", "-C", e["checkout"], "rev-parse",
                                                f"refs/heads/program/{it['program']}"]).strip())
             return
@@ -1432,6 +1449,14 @@ def _helped(program: str) -> dict[str, dict]:
         return {str(w): {"why": str(x["why"]), "left": str(x["left"])} for w, x in got.items()}
     except (OSError, ValueError, AttributeError, TypeError, KeyError):
         return {}
+
+
+def _unfinished(program: str) -> str:
+    """Why the run of an agent whose work is in failed ("": none did, or nobody knows)."""
+    try:
+        return "; ".join(str(x) for x in (_kept(program).get("unfinished") or {}).values())[:600]
+    except (OSError, ValueError, AttributeError):
+        return ""
 
 
 def _work_of(checkout: str, program: str, piece: str) -> str:

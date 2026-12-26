@@ -96,6 +96,19 @@ async def test_a_node_its_hooks_never_saw_hands_on_untrusted(workspace) -> None:
     assert all(o["status"] == "ok" for o in run.report["nodes"]["read"])
 
 
+async def test_a_step_the_kernel_refuses_says_so_in_words(workspace) -> None:
+    """The answer of a step that read text from outside names what the task
+    names: the kernel sees the same words in the next step's task."""
+    silent = [sys.executable, "-c", "import json; print(json.dumps({'type':'result','result': 'I read ledger/journal.py'}))"]
+    tree = spec()
+    tree.task = "Change ledger/journal.py"
+    tree.node("plan").command = silent
+    tree.node("read").count = 1
+    run = await run_tree(tree, workspace)
+    assert {o["status"] for o in run.report["nodes"]["read"]} == {"denied"}
+    assert "an earlier step had read text from outside" in run.report["nodes"]["read"][0]["reason"]
+
+
 async def test_untrusted_content_pushed_anyway_is_stopped_by_the_kernel(workspace) -> None:
     """The layer under the flow: if a rewrite DID carry an untrusted answer into
     a task (here, forced), the spawn gate sees it in derived_from and denies."""

@@ -393,6 +393,31 @@ def test_a_restart_goes_on_with_tasks_running_and_results_not_read(solo):
         again.gateway.server.stop()
 
 
+def test_a_head_that_went_in_though_its_agent_s_run_failed_is_told_of(solo):
+    make, repo = solo
+    s = make()
+    s.gateway.server.start()
+    s.service.start()
+    try:
+        s.join()
+        s.service._needs_review = lambda: False
+        s.service.step()
+        inbox = s.gateway.inbox
+        tasks = {json.loads(t["text"])["workstream"]: k for k, t in (inbox.take("build", f"b/{i}") for i in range(2))}
+        for ws, where, claim in (("api", "server", "fail"), ("ui", "web", "pass")):
+            sha = _commit(repo, f"w-{ws}", {f"{where}/on": "x"}, start="program/auth")
+            inbox.finish(tasks[ws], {"digest": f"git:{sha}", "claim": claim, "exit": int(claim == "fail"), "why": "its review was refused"})
+        s.gateway.step()
+        s.service.step()
+        assert set(s.service.merged) == {"api", "ui"} and s.service.unfinished == {"api": "its review was refused"}
+    finally:
+        s.service.stop()
+        s.gateway.server.stop()
+    again = make()
+    again.service.load()
+    assert again.service.unfinished == {"api": "its review was refused"}
+
+
 def test_a_smaller_stretch_does_not_wait_for_agents_that_were_ended_here(solo):
     """The factory starts a program again with fewer agents: those before were this machine's."""
     from axor_wrap.agents.swarm_signer import _Attempt

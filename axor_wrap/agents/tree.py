@@ -1050,6 +1050,9 @@ class TreeExecutor(Invokable):
             return [{"status": "failed", "reason": result} if failed
                     else {"status": "ok", "output": result}]
         reason = (result or {}).get("reason") if isinstance(result, dict) else None
+        if reason is None and isinstance(result, dict) and result.get("category") == "spawn_denied":
+            # the kernel says no more to who asked; its trace has the rule
+            reason = "axor refused to start it, most often because an earlier step had read text from outside"
         return [{"status": "denied", "reason": reason or str(result)}] * n
 
     def _guard_stage(self, stage: list[NodeSpec], before: str,
