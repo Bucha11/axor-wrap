@@ -1675,7 +1675,7 @@ class Sidecar:
         """The root the bytes at ``path`` carry now: their writer's (W2); text
         from outside when they changed since the run's base with no write
         recorded here, or cannot be hashed (W1, fail closed); None when they
-        are as the base had them, or not judged (no run: a session of its own
+        are as the base had them, or there are none, or not judged (no run: a session of its own
         is not marked by what another one read; outside the run's checkout,
         ignored by git)."""
         from axor_core.taint.causal_root import CausalRoot
@@ -1691,8 +1691,8 @@ class Sidecar:
         if now == "":
             return None
         base = self._base_blob(session, path)
-        if base is _OUTSIDE:
-            return None
+        if base is _OUTSIDE or (base is None and now == EMPTY_BLOB):
+            return None              # a new file with nothing in it says nothing, whoever made it
         if now is None or (
                 base != now and (base is None or base != _blob_id(path, lf=True))):
             return CausalRoot.cross_process_in()          # W1: a writer nobody saw
