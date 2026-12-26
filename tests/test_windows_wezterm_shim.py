@@ -26,6 +26,7 @@ from axor_wrap.remote.terminal import AGENT_ANCHOR, Pane
 from tests import kept
 
 on_windows = pytest.mark.skipif(not windows.IS_WINDOWS, reason="needs native Windows")
+SLOW = 180      # seconds: the first start of a program on a CI runner took 43 once, and over 60 twice
 WEZ = r"C:\Program Files\WezTerm\wezterm.exe"
 
 
@@ -208,7 +209,7 @@ def test_the_agent_process_is_the_nearest_that_is_not_python_or_a_shell(tmp_path
     js = ("const r=require('child_process').spawnSync(process.env.SHELL_CMD,"
           "['/d','/c',process.env.PY,process.env.PROBE],{encoding:'utf8'});"
           "process.stdout.write(r.stdout)")
-    out = subprocess.run([node, "-e", js], capture_output=True, text=True, timeout=60,
+    out = subprocess.run([node, "-e", js], capture_output=True, text=True, timeout=SLOW,
                          env={**os.environ, "SHELL_CMD": "cmd.exe", "PY": sys.executable,
                               "PROBE": str(probe)}).stdout.split()
     tag, running = out[0], out[1]

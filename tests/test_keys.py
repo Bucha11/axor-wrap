@@ -9,6 +9,7 @@ import time
 
 import pytest
 from axor_core.federation import org as fo
+from axor_core.kernel import swarm as sw
 
 from axor_wrap import keys
 from axor_wrap.agents.signed import OrgTrust
@@ -80,18 +81,23 @@ def test_a_spec_without_the_org_s_word_naming_it_is_not_taken(owner, tmp_path):
     assert signer.effective is None
 
 
+# what a lane that names neither has: an axor-core before 0.14 read them as 0 and 1
+NO_LIMIT = "open_prs no limit, open_prs_per_agent no limit" if hasattr(sw, "not_enforced") \
+    else "open_prs 0, open_prs_per_agent 1"
+
+
 def test_changes_in_words():
     old = {"swarm": "bot", **SPEC}
     new = {"swarm": "bot", **SPEC, "lanes": {"answers": {"replicas": 3},
                                             "review": {"replicas": 1}}, "pools": ["ci"]}
     assert keys.describe_spec(old, new) == [
         "answers: 2 → 3 agents",
-        "lane review added: 1 agent (default 1), open_prs 0, open_prs_per_agent 1",
+        f"lane review added: 1 agent (default 1), {NO_LIMIT}",
         'pools: ["laptops"] → ["ci"]']
     # a new swarm: everything it signs is shown
     assert keys.describe_spec(None, {**old, "budgets": {"usd_total": 5}}) == [
         "a new swarm",
-        "lane answers: 2 agents (default 2), open_prs 0, open_prs_per_agent 1",
+        f"lane answers: 2 agents (default 2), {NO_LIMIT}",
         'budgets: {"usd_total": 5}', 'pools: ["laptops"]',
         'template: {"id": "worker", "version": "7"}']
     # a lane's task, and the commands a new version ends
@@ -175,3 +181,40 @@ def test_keys_signs_what_the_console_asked_or_declines_it(owner, monkeypatch):
     assert cmd_path == "/v1/swarms/bot/commands" and cmd["doc"]["body"]["spec_seq"] == 1
     assert (close1, done) == ("/v1/swarms/bot/requests/r1/close", {"status": "done"})
     assert (close2, declined) == ("/v1/swarms/bot/requests/r2/close", {"status": "declined"})
+
+
+def test_a_ceiling_reaches_every_swarm_that_takes_it(owner, capsys):
+    """One of another org in the same workspace refuses it: the rest still get it."""
+    from axor_wrap.worker import WorkerError
+
+    took = []
+
+    def call(method, path, body):
+        if method == "GET":
+            return {"swarms": ["a", "b", "c"]}
+        if path == "/v1/swarms/b/ceiling":
+            raise WorkerError("HTTP 409 the statement is for another org", status=409)
+        took.append(path)
+        return {}
+
+    assert keys._post_ceiling(call, owner, {"max_replicas_per_lane": 2}, True)
+    assert took == ["/v1/swarms/a/ceiling", "/v1/swarms/c/ceiling"]
+    assert "swarm b did not take it" in capsys.readouterr().out
+
+    def away(method, path, body):
+        if method == "GET":
+            return {"swarms": ["a"]}
+        raise WorkerError("not reached")
+
+    with pytest.raises(WorkerError):                 # any other failure is one
+        keys._post_ceiling(away, owner, {"max_replicas_per_lane": 1}, True)
+
+
+def test_a_program_goes_to_the_plane_with_its_org_s_root(owner):
+    """The plane checks its signature; a program may have no swarm there."""
+    posted = []
+    signed = keys.sign_program(owner, {"program": {"id": "auth"}}, 1)
+    keys.post_program(lambda *a: posted.append(a), owner, signed)
+    (method, path, body), = posted
+    assert (method, path) == ("POST", "/v1/programs/auth")
+    assert body == {**signed, "org": {"root": [owner["genesis"]]}}

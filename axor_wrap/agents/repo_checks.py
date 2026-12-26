@@ -18,6 +18,8 @@ from collections.abc import Callable, Iterable, Mapping
 from pathlib import Path
 from typing import Any
 
+from axor_wrap.agents import safe_git
+
 MOST = 5
 _NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
 _DEV = ("dev", "test", "tests", "testing")
@@ -127,8 +129,7 @@ _KINDS = {"node": ("package.json",), "java": ("pom.xml", "build.gradle", "build.
 
 def _kinds(repo: Path) -> set[str]:
     """The build tools of all its folders."""
-    names = subprocess.run(["git", "-C", str(repo), "ls-files", "-z"], capture_output=True, text=True, errors="replace",
-                           check=True).stdout.split("\0")
+    names = safe_git.run(repo, "ls-files", "-z", check=True).stdout.split("\0")
     return {k for k, ends in _KINDS.items() for n in names if n.rsplit("/", 1)[-1].endswith(ends)}
 
 

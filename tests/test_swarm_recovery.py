@@ -9,6 +9,8 @@ import sys
 import time
 from pathlib import Path
 
+import pytest
+
 from axor_wrap.agents import swarm_run
 from axor_wrap.agents.signed import OrgTrust
 from axor_wrap.agents.swarm_gateway import Inbox
@@ -54,7 +56,10 @@ def test_a_file_name_that_is_no_text_stops_nothing(world, tmp_path):
     tree = Path(started[0].env["AXOR_WORKTREE"])
     (tree / "src").mkdir()
     (tree / "src/x.py").write_text("work")
-    open(os.fsencode(tree) + b"/caf\xe9.txt", "w").close()
+    try:
+        open(os.fsencode(tree) + b"/caf\xe9.txt", "w").close()
+    except OSError:
+        pytest.skip("this file system takes no such name")
     started[0].code = 0
     before = len(plane["reports"])
     host.step()

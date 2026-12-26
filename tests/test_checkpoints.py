@@ -17,7 +17,7 @@ ROUTE = [
     {"id": "shown", "goal": "A test shows the bug.", "outputs": [{"name": "bug", "kind": "test"}],
      "world": [{"kind": "test_fails_at_base", "args": {"test": "$out.bug"}}]},
     {"id": "fixed", "goal": "The bug is gone.", "world": [{"kind": "tests_pass"}],
-     "questions": [{"text": "What does half(3) return now?", "schema": "number", "expected": "1.5"}]},
+     "questions": [{"text": "What does half(3) return now?", "schema": "number", "expected": "1.5", "sure": True}]},
 ]
 BUG = "tests/test_half.py::test_odd"
 
@@ -110,7 +110,10 @@ def test_an_agent_that_thinks_it_is_there_is_told_what_the_check_saw(agent):
     agent.knows |= {"pass": "no", "half(3)": "1"}
     says = agent.says
     agent.says = lambda s, q: says(s, q) if s else "maybe"
-    assert agent.points.report("fixed", {})["verdict"] == "not_yet"            # it knows
+    got = agent.points.report("fixed", {})                                     # it knows, and has the task wrong too
+    assert got["verdict"] == "misread" and "What does half(3) return now? 1.5" in got["tell"] and "1 failed" in got["tell"]
+    agent.knows["half(3)"] = "1.5"
+    assert agent.points.report("fixed", {})["verdict"] == "not_yet"
 
 
 def test_one_that_has_the_task_wrong_does_not_pass_on_green_tests(agent):
@@ -126,6 +129,28 @@ def test_one_that_has_the_task_wrong_does_not_pass_on_green_tests(agent):
     agent.says = says
     agent.knows["half(3)"] = "1.5"
     assert agent.points.report("fixed", {})["verdict"] == "reached"
+
+
+def test_what_only_one_model_read_in_the_task_is_told_and_holds_back_no_code_that_passes(agent):
+    del agent.points.route[1]["questions"][0]["sure"]
+    agent.test_written()
+    agent.points.report("shown", {"bug": BUG})
+    agent.knows |= {"half(3)": "1", "pass": "no"}
+    got = agent.points.report("fixed", {})                                     # the code is not there: it is told now
+    assert got["verdict"] == "misread" and "half(3) return now? 1.5" in got["tell"] and not got["reached"]
+    agent.mended()
+    agent.knows["pass"] = "yes"
+    got = agent.points.report("fixed", {})
+    assert got["reached"] and "half(3) return now? 1.5" in got["tell"] and "last checkpoint" in got["tell"]
+
+
+def test_the_last_word_on_a_task_misread_says_what_it_asks(agent):
+    agent.test_written()
+    agent.points.report("shown", {"bug": BUG})
+    agent.mended()
+    agent.knows |= {"half(3)": "1", "pass": "yes"}
+    tells = [agent.points.report("fixed", {})["tell"] for _ in range(checkpoints.ATTEMPTS)]
+    assert "Stop now" in tells[-1] and "half(3) return now? 1.5" in tells[-1] and agent.points.lost == "fixed"
 
 
 def test_one_that_lost_the_facts_gets_them_and_goes_on(agent):

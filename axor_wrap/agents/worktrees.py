@@ -24,10 +24,13 @@ import json
 import os
 import re
 import shlex
+import shutil
 import subprocess
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+
+from axor_wrap.agents import safe_git
 
 EXCLUDE = "/.axor/worktrees/"
 CHECK_TIMEOUT_S = 600.0
@@ -37,18 +40,19 @@ MAX_DIFF = 200_000
 MAX_RESULT_JSON = 250_000
 # a keep node's answer ends with this line: KEEP: <attempt number, from 1>
 KEEP_LINE = re.compile(r"KEEP:\s*(\d+)")
-_GIT_OPTS = ("-c", "core.longpaths=true", "-c", "commit.gpgsign=false")
+_GIT_OPTS = ("-c", "core.longpaths=true")
 
 
 class GitError(RuntimeError):
     """git failed; the message is git's own."""
 
 
-def git(cwd: str | Path, *args: str, check: bool = True, timeout: float = 120) -> str:
+def git(cwd: str | Path, *args: str, check: bool = True, timeout: float = 120,
+        agents: bool = False) -> str:
+    """git in ``cwd``: in a worktree of a tree's (``agents``: it must be one),
+    the repository it was made from, whatever its ``.git`` says since."""
     try:
-        out = subprocess.run(["git", *_GIT_OPTS, *args], cwd=str(cwd), capture_output=True,
-                             text=True, encoding="utf-8", errors="replace",
-                             stdin=subprocess.DEVNULL, timeout=timeout, check=False)
+        out = safe_git.run(cwd, *_GIT_OPTS, *args, timeout=timeout, errors="replace", agents=agents)
     except (OSError, subprocess.SubprocessError) as exc:
         raise GitError(f"git {args[0]}: {exc}") from None
     if check and out.returncode != 0:
@@ -79,7 +83,8 @@ def commit_all(cwd: str | Path, message: str, leave: tuple[str, ...] = (),
     """Commit everything in the worktree at ``cwd`` but the paths in
     ``leave``; True when there was something to commit. The repository's own
     commit hooks are not run: nobody is there to answer them."""
-    spec = ["--", ".", *(f":(exclude){p}" for p in leave)]
+    # a repository inside it is no work of its own, and git would run what that one says
+    spec = ["--", ".", *(f":(exclude){p}" for p in leave), *safe_git.but(safe_git.nested(cwd))]
     git(cwd, "add", "-A", *spec)
     if not git(cwd, "diff", "--cached", "--name-only", check=False):
         return False
@@ -209,6 +214,7 @@ class TreeGit:
     def _add(self, path: Path, branch: str, start: str) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
         git(self.repo, "worktree", "add", "-q", "-b", branch, str(path), start)
+        safe_git.pin(path)                       # nobody was in it yet
         if self.codex:
             # Codex reads its hooks from the project it runs in: a worktree gets
             # them, and they are never committed when the repository has none
@@ -303,9 +309,13 @@ class TreeGit:
                 continue
             try:
                 git(self.repo, "worktree", "remove", "--force", str(a.path))
-                a.removed = True
-            except GitError as exc:
-                self.notes.append(f"the worktree of {node} {a.run} could not be removed ({exc})")
+            except GitError as exc:              # its agent changed its .git, or a file is held open
+                shutil.rmtree(a.path, ignore_errors=True)
+                if a.path.exists():
+                    self.notes.append(f"the worktree of {node} {a.run} could not be removed ({exc})")
+                    continue
+            a.removed = True
+            safe_git.forget(a.path)
         git(self.repo, "worktree", "prune", check=False)
 
     # ── after the run ────────────────────────────────────────────────────────

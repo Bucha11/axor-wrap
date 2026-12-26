@@ -111,8 +111,9 @@ def draft_recipe(text: str, *, agent: str = "claude-code") -> dict[str, Any]:
 
 
 def ask_once(agent: str, prompt: str, work: Path, *, role: str, model: str = "",
-             within: float = TIMEOUT_S) -> str:
-    """One read-only run of ``agent`` in ``work``, governed as any node: its answer."""
+             within: float = TIMEOUT_S, task_from: str = "") -> str:
+    """One read-only run of ``agent`` in ``work``, governed as any node: its answer.
+    ``task_from``: whose words the prompt carries when not its owner's (events.OWN_PROGRAM)."""
     from axor_wrap.agents import client
     from axor_wrap.agents.contract import refusal
 
@@ -129,7 +130,8 @@ def ask_once(agent: str, prompt: str, work: Path, *, role: str, model: str = "",
 
     env = dict(os.environ)
     env.update({"AXOR_NODE_ID": f"{role}.{agent}.{uuid.uuid4().hex[:8]}",
-                "AXOR_ROLE": role, "AXOR_ACCESS": "read"})
+                "AXOR_ROLE": role, "AXOR_ACCESS": "read",
+                **({"AXOR_TASK_FROM": task_from} if task_from else {})})
     client.ensure_sidecar(client.workspace_root(str(work)))
     client.issue_node(client.workspace_root(str(work)), env["AXOR_NODE_ID"], env)
     fd, last = tempfile.mkstemp(prefix="axor-last-", suffix=".txt")

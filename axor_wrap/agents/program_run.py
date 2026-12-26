@@ -19,6 +19,7 @@ import subprocess
 import threading
 import time
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -28,6 +29,10 @@ JOIN_MAX_BYTES = 256_000
 RETRY_S = 900.0               # an agent out of quota or signed out is tried again after
 ASKS = "its agent's run failed: asks you: "
 REVIEW_ASKS = 2               # times more a review is asked for when none came
+
+
+class OnHold(Exception):  # noqa: N818 - no failure: the head waits
+    """Merging is halted, or the agent whose head it is is quarantined."""
 
 
 class ProgramService:
@@ -45,6 +50,9 @@ class ProgramService:
         self.reached: dict[str, str] = {}            # gate -> the head it last passed at
         if gate is not None:
             gate.reached = lambda: list(self.reached)
+            gate.halted = lambda c: self._held(c.workstream, c.member, f"git:{c.sha}")
+        self._book: Any = None                       # the repository's reputation (_reputation)
+        self._top = ""                               # its checkout, as that book names it
         self.reviews: list[dict] = []                # who reviewed whom (PG6)
         self.pending: dict[str, dict] = {}           # workstream -> its head waiting for review
         # workstream -> its head on its way into the train (kept: a restart trains it)
@@ -57,10 +65,22 @@ class ProgramService:
         self.known: set[str] = set(pgw.program.members)   # who this feature's work was shared with
         self.tries: dict[str, int] = {}              # workstream -> heads refused, this version
         self.waits: dict[str, float] = {}            # workstream -> not asked again before
+        # workstream -> the heads it was last tried together with, none of which went in
+        self.mates: dict[str, dict[str, str]] = {}
+        # what did not go in of the feature before this one: {workstream, head, why, paths, outside}
+        self.left: list[dict] = []
+        # workstream -> {why, left}: its agent said it is too large for one
+        self.help: dict[str, dict[str, str]] = {}
+        # workstream -> why its agent's run failed, though its head passed the gate and went in
+        self.unfinished: dict[str, str] = {}
+        self.on_hold: dict[str, str] = {}            # workstream -> why its head does not merge now
+        # (head) -> why the swarm holds it back, and its agent's labels: of a swarm that runs in this process
+        self.swarm_holds: Callable[[str], tuple[str, dict]] = lambda _digest: ("", {})
         self.renewed = False                         # load() found another feature's state
         self.state_path: Any = None                  # kept across a restart, when set
         self.board: Any = None                       # the program's board (PG9), when set
         self._lock = threading.Lock()
+        self._over = threading.Event()
         service = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -185,6 +205,13 @@ class ProgramService:
         from axor_wrap.agents.factory import OUTSIDE
 
         task = json.loads(text)
+        if "review" not in task and (left := self._left(task)):
+            task = {**task, **left}
+            text = json.dumps(task, sort_keys=True)
+        if "review" not in task and self.gate is not None \
+                and (words := self._misleading(str(task.get("feature")))):
+            task = {**task, "misleading": words}
+            text = json.dumps(task, sort_keys=True)
         # the factory's: of a task its owner wrote, the code's words would make one from outside
         if "review" not in task and self.gate is not None and str(task.get("feature")).startswith(OUTSIDE):
             try:
@@ -195,7 +222,7 @@ class ProgramService:
                 log.warning("%s: its neighbours' contracts could not be read: %s", task["workstream"], exc)
             if known:
                 # code of one that read a page may say what the page said
-                text = json.dumps({**task, "context": known, "read_outside": any(
+                text = json.dumps({**task, "context": known, "read_outside": bool(task.get("read_outside")) or any(
                     self.outside.get(w, True) for w in self.merged)}, sort_keys=True)
         return self._client(swarm).submit(PROGRAM_LANE, lane, text, CausalRoot.constant())
 
@@ -244,7 +271,10 @@ class ProgramService:
                     continue
                 if self.pgw.finished(leg.workstream, leg.task):
                     self._claim(leg, got[0])
+                    self._answered(leg, got[0])
                     self.facts.pop(leg.workstream, None)     # an earlier head's
+                    self.mates.pop(leg.workstream, None)
+                    self._helps(leg.workstream, got[0])
                     digest = str(got[0].get("digest", "")) if isinstance(got[0], dict) else ""
                     if digest.startswith("git:"):
                         self.heads[leg.workstream] = digest[4:]
@@ -262,6 +292,8 @@ class ProgramService:
                                                         "task": None}
                     else:
                         done.append((leg, got[0], ()))
+        asked += self._looks()               # outside the lock: the check runs
+        with self._lock:
             # after the results: work finished while this gateway was down counts
             old = {ws: (leg.member, leg.task) for ws, leg in self.pgw.legs.items()
                    if leg.status == LIVE and now >= leg.lease_until}
@@ -281,24 +313,27 @@ class ProgramService:
         self.save()
         # the gate's checks run outside the lock: a join does not wait on them
         from axor_wrap.agents import limits
-        from axor_wrap.agents.factory import OUTSIDE
 
+        self.on_hold = {ws: why for ws, item in sorted(self.trains.items())
+                        if (why := self._held(ws, self.pgw.legs[ws].member, _digest(item["result"])))}
         todo = [(ws, item) for ws, item in sorted(self.trains.items())
-                if item.get("held") != len(self.merged)]
+                if item.get("held") != len(self.merged) and ws not in self.on_hold]
         ready = 0                            # how many of the next are checked ahead
         for i, (ws, item) in enumerate(todo):
             if ready == 0 and self.gate is not None and len(todo) - i > 1:
                 self._ahead(todo[i:i + limits.CHECKS])
                 ready = limits.CHECKS
             leg = self.pgw.legs[ws]
-            why = self._train(leg, item["result"], tuple(item["reviewed_by"]))
+            try:
+                why = self._train(leg, item["result"], tuple(item["reviewed_by"]))
+            except OnHold as exc:            # it came while others were checked
+                self.on_hold[ws] = str(exc)
+                continue
             # one that did not go in was under all those checked ahead after it
             ready = 0 if why else max(0, ready - 1)
             with self._lock:
-                if why and str(self.pgw.program.feature).startswith(OUTSIDE) \
-                        and item["result"].get("claim") == "pass" and why[0] != "no change was made":
-                    # cut by a lead, it may call what another piece is still making (a program its owner
-                    # wrote says so in its route): tried again after each that goes in
+                if why and self._led() and item["result"].get("claim") == "pass" and why[0] != "no change was made":
+                    # it may call what another piece is still making: tried again after each that goes in
                     item.update(held=len(self.merged), why=why)
                     continue
                 self.trains.pop(ws)
@@ -307,14 +342,137 @@ class ProgramService:
                     back.append((leg, why))
             self.save()                      # a merge is never forgotten by a crash
         with self._lock:
-            if self.trains and not self._coming():       # nobody to wait for: it is their own
-                for ws, item in self.trains.items():
-                    self.refused[ws] = item["why"]
-                    back.append((self.pgw.legs[ws], item["why"]))
-                self.trains.clear()
+            alone = bool(self.trains) and not self._coming()       # nobody to wait for but one another
+        if alone:
+            back += self._together()
         for leg, why in back:
             self._back(leg, why)
         self.save()
+
+    def _helps(self, ws: str, result: Any) -> None:  # noqa: ANN401
+        said = result.get("help") if isinstance(result, dict) else None
+        self.help.pop(ws, None)
+        if isinstance(said, dict) and said.get("left"):
+            self.help[ws] = {"why": str(said.get("why") or "not said")[:600], "left": str(said["left"])[:1500]}
+
+    def _held(self, ws: str, member: str, digest: str) -> str:
+        """Why a head may not merge now ("": it may): asked before each merge.
+        By the owner's own commands kept here, and by those of the swarm it
+        comes from when that one runs in this process (a member's own gateway
+        keeps back what its swarm holds)."""
+        from axor_core.kernel import swarm as sw
+
+        why, labels = self.swarm_holds(digest)
+        if why:
+            return why
+        now = self.clock()
+        for c in self.commands():
+            labels.update(program=self.pgw.program.id, member=member, workstream=ws)
+            try:
+                body = c["doc"]["body"]
+                if body["not_after"] > now and body["action"] in ("halt_merge_train", "quarantine") \
+                        and sw.matches(body["selector"], labels):
+                    return "the program's owner halted merging" if body["action"] == "halt_merge_train" \
+                        else "the program's owner quarantined its agent"
+            except (KeyError, TypeError, AttributeError):
+                continue
+        return ""
+
+    def _led(self) -> bool:
+        """Cut by a lead, a piece may call what another is still making; a
+        program its owner wrote says so in its route."""
+        from axor_wrap.agents.factory import OUTSIDE
+
+        return str(self.pgw.program.feature).startswith(OUTSIDE)
+
+    def _looks(self) -> list:
+        """The gate's own check of each head that waits for a review, before a
+        reviewer is asked: what does not merge or pass goes back to its author
+        at once, and no agent reads it. Returns those that go back. Not where
+        a piece may wait for another: it says nothing there yet."""
+        from axor_wrap.agents import limits
+
+        with self._lock:
+            todo = [(ws, p, leg) for ws, p in self.pending.items()
+                    if not p.get("looked") and p["task"] is None and (leg := self.pgw.legs.get(ws)) is not None
+                    and leg.status == "done" and leg.member in self.pgw.members]
+        if self.gate is None or not todo:
+            return []
+        if self._led():
+            for _, pend, _ in todo:
+                pend["looked"] = True
+            return []
+
+        def one(at: tuple) -> Any:  # noqa: ANN401
+            c = self._candidate(at[2], at[1]["result"])
+            return [c] if isinstance(c, str) else self.gate.look(c)
+
+        back = []
+        with ThreadPoolExecutor(limits.CHECKS) as at_once:
+            looks = [at_once.submit(one, at) for at in todo]
+        for (ws, pend, leg), look in zip(todo, looks, strict=True):
+            try:
+                out = look.result()
+            except Exception as exc:  # noqa: BLE001 - it is judged in its turn all the same
+                log.warning("%s could not be looked at before its review: %s", ws, exc)
+                pend["looked"] = True
+                continue
+            why = out if isinstance(out, list) else self._why(leg, pend["result"], out) if out.reasons else []
+            with self._lock:
+                pend["looked"] = True
+                if why and self.pending.get(ws) is pend:
+                    self.pending.pop(ws)
+                    self.outside[ws] = _outside(pend["result"])
+                    back.append((leg, why))
+        return back
+
+    def _together(self) -> list:
+        """The heads that did not go in one by one, when nothing else is
+        coming: each may need another of them, so they are tried as one. In
+        together, or each back to its author with the others' heads. Returns
+        those that go back."""
+        from axor_wrap.agents.program_gate import Candidate
+
+        with self._lock:
+            items = [(self.pgw.legs[ws], item) for ws, item in sorted(self.trains.items())]
+        heads = {leg.workstream: _digest(item["result"]).removeprefix("git:") for leg, item in items}
+        held = {leg.workstream: why for leg, item in items
+                if (why := self._held(leg.workstream, leg.member, _digest(item["result"])))}
+        if held:
+            self.on_hold.update(held)
+            return []
+        cs = [self._candidate(leg, item["result"], tuple(item["reviewed_by"])) for leg, item in items]
+        tried = len(items) > 1 and self.gate is not None and all(isinstance(c, Candidate) for c in cs)
+        outs: list = []
+        if tried:
+            try:
+                outs = self.gate.group(cs)
+            except Exception:  # noqa: BLE001 - they go back for what each of them failed on alone
+                log.exception("the heads that wait for one another could not be tried together")
+        if waits := next((o.waits for o in outs if o.waits), ""):
+            self.on_hold.update(dict.fromkeys(heads, waits))
+            return []
+        back = []
+        for (leg, item), out in zip(items, outs or [None] * len(items), strict=True):
+            ws = leg.workstream
+            if out is not None and out.merged:
+                with self._lock:
+                    self.trains.pop(ws, None)
+                self._took(leg, item["result"], out)
+                continue
+            if any(o.merged for o in outs):
+                continue                     # the others are in now: tried again on them
+            why = list(item["why"])
+            if out is not None:
+                self.mates[ws] = {w: h for w, h in heads.items() if w != ws}
+                why += [f"tried together with {', '.join(self.mates[ws])}, which wait as it does: {r}"
+                        for r in out.reasons if r not in why][:3] or [
+                            f"together with {', '.join(self.mates[ws])} it does not pass either"]
+            with self._lock:
+                self.trains.pop(ws, None)
+                self.refused[ws] = why
+            back.append((leg, why))
+        return back
 
     def _coming(self) -> bool:
         """Whether a piece is still worked on or to be again, reviewed, or not yet tried on what is in now."""
@@ -393,7 +551,7 @@ class ProgramService:
             if pend["reviewer"] not in self.pgw.members:
                 pend["reviewer"], pend["task"] = None, None
             if pend["task"] is None:
-                if self.clock() < self.waits.get(ws, 0.0):
+                if self.clock() < self.waits.get(ws, 0.0) or self.gate is not None and not pend.get("looked"):
                     continue
                 slots = self._slots()
                 live = [pc.Slot(m, k, self._family(m, lane)) for k, (m, _, lane) in slots.items()]
@@ -458,8 +616,11 @@ class ProgramService:
                                  "verdict": "approve" if approved else "changes"})
             del self.reviews[:-2000]
             if approved:
-                reviewer = self.pgw.program.members[pend["reviewer"]]
-                done.append((leg, pend["result"], tuple(reviewer.workstreams)))
+                # it speaks for the pieces it holds now, and another agent of the
+                # author's own member for none
+                done.append((leg, pend["result"], () if pend["reviewer"] == leg.member else tuple(
+                    w for w in self.pgw.program.members[pend["reviewer"]].workstreams
+                    if self.pgw.holder(w) in (pend["reviewer"], None))))
             else:
                 asked = f"{pend['reviewer']} asked for changes in review" \
                     if said.get("verdict") != "" else "no reviewer gave a verdict"
@@ -495,9 +656,34 @@ class ProgramService:
         facts = self.facts.get(ws) or {}
         if any(f["verdict"] == "off_course" for f in facts.values()):
             head = ""                        # it lost its task: the next starts clean
+        mates = self.mates.get(ws) or {}
         return {"head": head, "why": [str(w)[:4200] for w in why[:10]],
                 "outside": self.outside.get(ws, True),
+                **({"others": mates} if mates else {}),
                 **({"gates": facts} if facts else {})} if head or why else None
+
+    def _left(self, task: dict) -> dict:
+        """What of the work given up before is this task's to take up. The same
+        piece again starts from it; another one, whose files it changed, is told
+        of it. {} when there is none."""
+        from axor_core.kernel.program_gate import matches
+
+        if not self.left or self.gate is None or task.get("previous"):
+            return {}
+        ws, paths, near = task["workstream"], task["paths"], []
+        for x in self.left:
+            try:
+                files = self.gate.changed(x["head"])
+            except (OSError, subprocess.SubprocessError):
+                continue
+            if not files:                    # gone, or all of it is in by now
+                continue
+            if x["workstream"] == ws and x["paths"] == paths:
+                return {"previous": {"head": x["head"], "why": x["why"], "outside": x["outside"]}}
+            if mine := [f for f in files if matches(f, paths)]:
+                near.append({"workstream": x["workstream"], "head": x["head"], "why": x["why"][:3],
+                             "files": mine[:20], "outside": x["outside"]})
+        return {"left": near[:5], "read_outside": any(x["outside"] for x in near)} if near else {}
 
     def _early(self, ws: str) -> bool:
         """The work before it is not merged yet: each of its gates comes after
@@ -535,6 +721,13 @@ class ProgramService:
                 self.tries[ws] = max(self.tries[ws], self._most(ws))
                 log.warning("%s: %s", ws, "; ".join(why)[:500])
                 return
+            if ws in self.help:
+                # the same again would be too large again: whoever cuts the work gives it out anew
+                why.append(f"stopped after {self.tries[ws]} attempts: its agent says it is too large for one "
+                           f"({self.help[ws]['why']}). Left of it: {self.help[ws]['left']}")
+                self.tries[ws] = max(self.tries[ws], self._most(ws))
+                log.warning("%s: %s", ws, why[-1][:500])
+                return
             if self._spent(ws):
                 why.append(f"stopped after {self.tries[ws]} attempts: press Start in the console and "
                            "sign it to go on")
@@ -550,19 +743,42 @@ class ProgramService:
 
     def _train(self, leg: Any, result: Any, reviewed_by: tuple = ()) -> list[str]:  # noqa: ANN401
         """Train the leg's head; why it did not go in (empty: it went in)."""
-        from axor_wrap.agents.program_gate import Candidate
-
-        digest = str(result.get("digest", "")) if isinstance(result, dict) else ""
+        digest = _digest(result)
         if self.gate is None:
             return []
         if leg.member not in self.pgw.members:
             return [f"{leg.member} left"]
+        if held := self._held(leg.workstream, leg.member, digest):
+            raise OnHold(held)
+        c = self._candidate(leg, result, reviewed_by)
+        if isinstance(c, str):
+            return [c]
+        try:
+            [out] = self.gate.train([c])
+        except Exception as exc:  # noqa: BLE001 - one head never holds the train
+            log.exception("the gate failed on %s", leg.workstream)
+            return [f"the gate failed: {exc}"]
+        if out.waits:
+            raise OnHold(out.waits)
+        self.cases.extend(out.cases)
+        if out.merged:
+            self._took(leg, result, out)
+            return []
+        return self._why(leg, result, out)
+
+    def _candidate(self, leg: Any, result: Any, reviewed_by: tuple = ()) -> Any:  # noqa: ANN401
+        """The head as the gate takes it, or why it is none."""
+        from axor_wrap.agents.program_gate import Candidate
+
+        digest = _digest(result)
+        if leg.member not in self.pgw.members:
+            return f"{leg.member} left"
         if not digest.startswith("git:"):
-            return ["the result names no head (git:<sha>)"]
+            return "the result names no head (git:<sha>)"
         admitted = self.pgw.members[leg.member]
         probe = result.get("probe")
         asked = isinstance(probe, dict) and isinstance(probe.get("workstream"), str)
-        c = Candidate(leg.member, leg.workstream, digest[4:],
+        return Candidate(leg.member, leg.workstream, digest[4:],
                       fetch=self.remotes.get(leg.member, ""), reviewed_by=reviewed_by,
                       spawn_digests=(admitted.spec_digest,),
                       claimed=tuple(self.pgw.program.workstreams[leg.workstream].gates)
@@ -570,22 +786,30 @@ class ProgramService:
                       believes=probe.get("passes") if asked and isinstance(
                           probe.get("passes"), bool) else None,
                       on_course=probe["workstream"] == leg.workstream if asked else None)
-        try:
-            [out] = self.gate.train([c])
-        except Exception as exc:  # noqa: BLE001 - one head never holds the train
-            log.exception("the gate failed on %s", leg.workstream)
-            return [f"the gate failed: {exc}"]
-        self.cases.extend(out.cases)
+
+    def _saw(self, leg: Any, result: Any, out: Any) -> None:  # noqa: ANN401
+        if out.merged or out.wrong:
+            self._learn(leg, result, went_in=out.merged)
         if out.gates:
             self.facts[leg.workstream] = {
                 g: {**f, "misread": self._misread(leg.workstream, result, g)}
                 for g, f in out.gates.items()}
-        if out.merged:
-            self.merged[leg.workstream] = out.head
-            self.refused.pop(leg.workstream, None)
-            for gate in self.pgw.program.workstreams[leg.workstream].gates:
-                self.reached[gate] = out.head
-            return []
+
+    def _took(self, leg: Any, result: Any, out: Any) -> None:  # noqa: ANN401
+        """Its head went in."""
+        self._saw(leg, result, out)
+        self.merged[leg.workstream] = out.head
+        self.unfinished.pop(leg.workstream, None)
+        if result.get("claim") != "pass":
+            self.unfinished[leg.workstream] = str(result.get("why") or "its run failed")[:600]
+        self.refused.pop(leg.workstream, None)
+        self.mates.pop(leg.workstream, None)
+        for gate in self.pgw.program.workstreams[leg.workstream].gates:
+            self.reached[gate] = out.head
+
+    def _why(self, leg: Any, result: Any, out: Any) -> list[str]:  # noqa: ANN401
+        """Why its head did not go in, as its author is told; [] when nothing is against it."""
+        self._saw(leg, result, out)
         why = str(result.get("why") or "")
         failed = result.get("claim") != "pass"
         return [*(out.reasons or ["the gate refused it"]),
@@ -594,6 +818,69 @@ class ProgramService:
                 *([f"its agent said: {why[:1500]}"] if why and not failed
                   and out.reasons == ["no change was made"] else []),
                 *self._misread(leg.workstream, result)]
+
+    # ── what misled its authors (axor-sentinel) ──────────────────────────────
+
+    def _reputation(self) -> Any:  # noqa: ANN401
+        """The repository's reputation book, one with the agents' sidecars here."""
+        if self._book is None:
+            from axor_wrap.observe import ReputationBook, book_path, checkout_of, origin_id
+
+            repo = str(self.gate.repo)
+            self._book = ReputationBook(path=book_path(repo))
+            if top := checkout_of(repo):
+                self._book.path_roots[top] = origin_id(top)
+                self._top = top
+        return self._book
+
+    def _learn(self, leg: Any, result: Any, *, went_in: bool) -> None:  # noqa: ANN401
+        """The gate's word on a head, for the files its author had read."""
+        read = result.get("read") if isinstance(result, dict) else None
+        if self.gate is None or not isinstance(read, list):
+            return
+        try:
+            book = self._reputation()
+            book.judged(f"{self.pgw.program.id}/{leg.workstream}",
+                        [f"{self._top}/{r[5:]}" for r in read[:500] if isinstance(r, str) and r.startswith("file:")
+                         ] if self._top else [], went_in=went_in)
+        except Exception as exc:  # noqa: BLE001 - reputation never stops a program
+            log.warning("the gate's word on %s was not kept for reputation: %s", leg.workstream, exc)
+
+    def _answered(self, leg: Any, result: Any) -> None:  # noqa: ANN401
+        """What its author answered about the task, and what it had read: two
+        that are wrong alike were misled by the same (agents/sources)."""
+        from axor_wrap.agents import sources
+
+        read = result.get("read") if isinstance(result, dict) else None
+        if self.gate is None or not isinstance(read, list):
+            return
+        try:
+            got = [(c.question, said, not off) for _, c, said, off in self._asked(leg.workstream, result) if said]
+            if got:
+                sources.answered(self._repo_name(), f"{leg.member}/{self.pgw.program.id}/{leg.workstream}",
+                                 [str(r)[:400] for r in read[:500]], got)
+        except Exception as exc:  # noqa: BLE001 - as above
+            log.warning("what the author of %s answered was not kept: %s", leg.workstream, exc)
+
+    def _repo_name(self) -> str:
+        from axor_wrap.agents.repo import repo_identity
+
+        return repo_identity(str(self.gate.repo))[1]
+
+    def _misleading(self, feature: str) -> str:
+        """What an agent is told of the files that misled those before it, on
+        whichever machine it works; less what ``feature`` says of them already."""
+        from axor_wrap.agents import sources
+
+        try:
+            told = [w for w in [sources.words(self._repo_name())] if w not in feature]
+            if files := [rid.partition("/")[2] for rid in self._reputation().refused_after()]:
+                told.append("Several agents whose work was refused had read these, and none whose work went in. Check "
+                            "what they say against the code and its tests:\n" + "\n".join(f"- {f}" for f in files[:8]))
+        except Exception as exc:  # noqa: BLE001 - as above
+            log.warning("what misled earlier agents could not be read: %s", exc)
+            return ""
+        return "\n\n".join(told)
 
     # ── PG10 ─────────────────────────────────────────────────────────────────
 
@@ -606,7 +893,8 @@ class ProgramService:
                      "attempt": leg.attempt, "status": leg.status,
                      "lease_until": leg.lease_until, "history": [list(h) for h in leg.history],
                      **({"refused": self.refused[leg.workstream]}
-                        if leg.workstream in self.refused else {})}
+                        if leg.workstream in self.refused else {}),
+                     **({"held": self.on_hold[leg.workstream]} if leg.workstream in self.on_hold else {})}
                     for leg in self.pgw.legs.values()]
             members = {}
             for m in self.pgw.program.members:
@@ -639,9 +927,12 @@ class ProgramService:
                      "tries": dict(self.tries), "seq": self.pgw.program.seq,
                      "feature": self.pgw.program.feature,
                      "reached": dict(self.reached), "reviews": list(self.reviews),
-                     "trains": dict(self.trains),
+                     "trains": dict(self.trains), "mates": dict(self.mates), "left": list(self.left),
+                     "help": dict(self.help), "unfinished": dict(self.unfinished),
+                     "paths": {ws: list(w.paths) for ws, w in self.pgw.program.workstreams.items()},
                      "pending": {ws: {"result": p["result"], "reviewer": p["reviewer"],
                                       "slot": p.get("slot", ""), "asked": p.get("asked", 0),
+                                      "looked": bool(p.get("looked")),
                                       "task": p["task"].as_dict() if p["task"] else None}
                                  for ws, p in self.pending.items()}}
             write_private(self.state_path, state)      # one writer at a time
@@ -657,19 +948,21 @@ class ProgramService:
         self.renewed = state.get("feature", "") != self.pgw.program.feature
         if self.renewed:                     # other work: only who joined, and where
             state = {"gateway": {"requests": (state.get("gateway") or {}).get("requests")},
-                     "endpoints": state.get("endpoints")}
+                     "endpoints": state.get("endpoints"), "left": _not_in(state)}
         with self._lock:
             lost = self.pgw.restore(state.get("gateway") or {}, now=int(self.clock()))
             self.endpoints = {m: e for m, e in (state.get("endpoints") or {}).items()
                               if m in self.pgw.members}
             self.known |= set(state.get("known") or ())
-            for key in ("merged", "refused", "reached", "heads", "facts", "tries", "outside"):
+            for key in ("merged", "refused", "reached", "heads", "facts", "tries", "outside", "mates", "help", "unfinished"):
                 setattr(self, key, dict(state.get(key) or {}))
+            self.left = [x for x in state.get("left") or [] if isinstance(x, dict)]
             # a workstream taken out of the program: put back, it is new work
             self.merged = {ws: h for ws, h in self.merged.items()
                            if ws in self.pgw.program.workstreams}
             if state.get("seq") != self.pgw.program.seq:
                 self.tries = {}              # a new version: its owner said go on
+                self.help = {}
             self.reviews = list(state.get("reviews") or [])
             self.trains = {ws: t for ws, t in (state.get("trains") or {}).items()
                            if ws in self.pgw.legs}
@@ -682,15 +975,60 @@ class ProgramService:
                 self.pending[ws] = {"result": p.get("result"),
                                     "reviewer": p.get("reviewer") if task else None,
                                     "task": task, "slot": p.get("slot", "") if task else "",
-                                    "asked": int(p.get("asked") or 0)}
+                                    "asked": int(p.get("asked") or 0), "looked": p.get("looked") is True}
         return lost
 
     def start(self) -> None:
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        threading.Thread(target=self._stand, daemon=True).start()
+
+    def _stand(self) -> None:
+        """Beside the passes: a gate's checks may take longer than a lease."""
+        from axor_wrap.agents.swarm_gateway import RENEW_S
+
+        while not self._over.wait(RENEW_S):
+            try:
+                self.renew()
+            except Exception:  # noqa: BLE001 - tried again in a minute
+                log.exception("renewing what members work on")
+
+    def renew(self) -> None:
+        """Tell each member that its work is still wanted: past its lease its
+        agents send nothing out."""
+        from axor_core.federation.program_gateway import LIVE
+
+        with self._lock:
+            out = [(leg.member, leg.task) for leg in self.pgw.legs.values() if leg.status == LIVE]
+            out += [(p["reviewer"], p["task"]) for p in self.pending.values() if p.get("task")]
+            asked = [(self._client(self.pgw.members[m].swarm), task) for m, task in out if m in self.pgw.members]
+        for client, task in asked:
+            if hasattr(client, "renew"):         # not of a core from before leases
+                client.renew(task)
 
     def stop(self) -> None:
+        self._over.set()
         self.server.shutdown()
         self.server.server_close()
+
+
+def _digest(result: Any) -> str:  # noqa: ANN401
+    return str(result.get("digest", "")) if isinstance(result, dict) else ""
+
+
+def _not_in(state: dict) -> list[dict]:
+    """The work a kept state holds that was given up: its head, and why it did
+    not go in. What is made next may need it."""
+    out = []
+    for ws, why in (state.get("refused") or {}).items():
+        head = (state.get("heads") or {}).get(ws)
+        lost = any(isinstance(f, dict) and f.get("verdict") == "off_course"
+                   for f in ((state.get("facts") or {}).get(ws) or {}).values())
+        if head and not lost and ws not in (state.get("merged") or {}):
+            out.append({"workstream": ws, "head": str(head), "why": [str(w)[:1500] for w in why[:5]
+                                                                     if not str(w).startswith("stopped after")],
+                        "paths": (state.get("paths") or {}).get(ws) or [],
+                        "outside": (state.get("outside") or {}).get(ws, True) is not False})
+    return out
 
 
 def _outside(result: Any) -> bool:  # noqa: ANN401
@@ -722,12 +1060,12 @@ def gateway_service(keys: dict, program: str, checkout: Path, check: list[str], 
         gate.head()
     except (OSError, subprocess.SubprocessError):
         if not branch_from or subprocess.run(
-                ["git", "-C", str(checkout), "branch", "--", branch, branch_from],
+                ["git", "-C", str(checkout), "branch", "--no-track", "--", branch, branch_from],
                 capture_output=True, check=False).returncode:
             raise ValueError(f"{checkout} has no branch {branch}: create it (git branch "
-                             f"{branch} origin/{branch}, or from main) first") from None
+                             f"{branch} origin/{branch}, or from the branch the work starts at) first") from None
     if branch_from and gate.behind(branch_from):
-        gate.forward(branch_from)            # its earlier work is in main: go on from there
+        gate.forward(branch_from)            # its earlier work is in there: go on from it
     service = ProgramService(pgw, host=host, port=port, gate=gate, remotes=remotes or {})
     service.signed_program = kept_program(program)
     service.commands_path = commands_path(program)
@@ -773,6 +1111,7 @@ def sign_and_keep(keys: dict, body: dict, seq: int) -> dict:
     program = str((body.get("program") or {}).get("id") or "")
     if not program:
         raise ValueError("a program names its id (program.id)")
+    kk.enforced(body, "program")
     gw = dict(body["program"].get("gateway") or {})
     gw["key"] = fo.public_of(federation_key(f"program-{program}"))
     signed = kk.sign_program(keys, {**body, "program": {**body["program"], "gateway": gw}},

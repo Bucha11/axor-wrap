@@ -24,6 +24,12 @@ def _its_check_can_start(monkeypatch):
     monkeypatch.setattr("axor_wrap.agents.program_gate.cannot_start", lambda *_: None)
 
 
+def _repository(at):
+    subprocess.run(["git", "init", "-q", "-b", "main", str(at)], check=True)
+    subprocess.run(["git", "-C", str(at), "-c", "user.name=t", "-c", "user.email=t@example.invalid",
+                    "commit", "-q", "--allow-empty", "-m", "base"], check=True)
+
+
 def _launch(checkout):
     evil = {"evil": {"level": "L2", "public_key": "ab" * 32, "receive_lanes": ["build"]}}
     return {"id": "r1", "kind": "launch", "spec": {**SPEC, "peers": evil}, "checkout": str(checkout),
@@ -39,7 +45,7 @@ def test_keys_signs_a_launch_program_spec_and_the_run_kept_here(tmp_path, monkey
     monkeypatch.setenv("HOME", str(tmp_path))
     keys = kk.init("acme", "ada")
     repo = tmp_path / "app"
-    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    _repository(repo)
     posted = {}
 
     def call(method, path, body):
@@ -78,7 +84,7 @@ def test_an_issue_s_work_keeps_its_issue_and_one_agent_alone_is_said_to_have_no_
     monkeypatch.setenv("HOME", str(tmp_path))
     kk.init("acme", "ada")
     repo = tmp_path / "app"
-    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    _repository(repo)
     ask = {**_launch(repo), "issue": 12}
     ask["spec"] = {**ask["spec"], "template": {"id": "single", "version": "1"}}
     posted = {}
@@ -93,6 +99,8 @@ def test_an_issue_s_work_keeps_its_issue_and_one_agent_alone_is_said_to_have_no_
     sign = SimpleNamespace(keys_command="sign", swarm="bot", id="r1", yes=True)
     assert kk.run(sign) == 0
     assert posted["/v1/programs/bot"]["doc"]["body"]["ceiling"]["cross_member_review"] is False
+    # and no way of work lets an agent's change of its own guard in
+    assert "**/.axor/**" in posted["/v1/programs/bot"]["doc"]["body"]["ceiling"]["protected_paths"]
     assert "NOT reviewed by another agent" in capsys.readouterr().out
     ask.pop("issue")                                  # started again from the page
     assert kk.run(sign) == 0
@@ -198,7 +206,7 @@ def test_the_paired_phone_sees_the_laptop_s_words_and_signs_only_those(tmp_path,
     monkeypatch.setenv("HOME", str(tmp_path))
     kk.init("acme", "ada")
     repo = tmp_path / "app"
-    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    _repository(repo)
     posted = {}
     asked = [_launch(repo)]
 

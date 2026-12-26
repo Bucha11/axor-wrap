@@ -22,6 +22,7 @@ from collections.abc import Iterable, Sequence
 from pathlib import Path
 from typing import Any
 
+from axor_wrap.agents.signed import _locked
 from axor_wrap.windows import write_private
 
 log = logging.getLogger(__name__)
@@ -83,7 +84,8 @@ def answered(repo: str, who: str, read: list[str], answers: Iterable[tuple[str, 
     from axor_sentinel.sentinel.traces import Trace, TraceStore
 
     now, found = time.time(), []
-    with _lock:
+    # agents of several swarms, each in a process of its own, write one book
+    with _lock, _locked(path(repo)):
         book = _book(repo)
         kept, store = list(book.get("answers") or []), TraceStore.from_json(book.get("traces") or {})
         for q, said, right in answers:
@@ -107,25 +109,29 @@ def answered(repo: str, who: str, read: list[str], answers: Iterable[tuple[str, 
                     found.append(rid)
                     log.warning("%s misled agents of %s: %s", rid, repo, trace.note)
         store.prune(now, 30.0)
-        path(repo).parent.mkdir(mode=0o700, exist_ok=True)
         write_private(path(repo), {"answers": kept[-KEPT:], "traces": store.to_json()})
     return found
 
 
-def levels(repo: str) -> list[dict[str, Any]]:
-    """The sources that are not clean, the worst first: {id, level, why}."""
+def verdicts(repo: str) -> dict[str, tuple[Any, list[str]]]:
+    """What rule P5 says of each source that is not clean: its verdict, and
+    what was got wrong from it."""
     try:
         from axor_sentinel.sentinel.predicates import SentinelPolicy
         from axor_sentinel.sentinel.traces import TraceStore, evaluate_traces
     except ImportError:
-        return []
-    store, out = TraceStore.from_json(_book(repo).get("traces") or {}), []
-    for rid in store.resource_ids():
-        traces = store.traces_for(rid)
-        level = evaluate_traces(traces, SentinelPolicy(), time.time()).level.name
-        if level != "CLEAN":
-            out.append({"id": rid, "level": level, "why": "; ".join(t.note for t in traces)[:600]})
-    return sorted(out, key=lambda s: (s["level"] != "FLAGGED", s["id"]))
+        return {}
+    store, now = TraceStore.from_json(_book(repo).get("traces") or {}), time.time()
+    found = {rid: (evaluate_traces(store.traces_for(rid), SentinelPolicy(), now),
+                   [t.note for t in store.traces_for(rid)]) for rid in store.resource_ids()}
+    return {rid: got for rid, got in found.items() if got[0].level.name != "CLEAN"}
+
+
+def levels(repo: str) -> list[dict[str, Any]]:
+    """The sources that are not clean, the worst first: {id, level, why}."""
+    return sorted(({"id": rid, "level": v.level.name, "why": "; ".join(notes)[:600]}
+                   for rid, (v, notes) in verdicts(repo).items()),
+                  key=lambda s: (s["level"] != "FLAGGED", s["id"]))
 
 
 def words(repo: str) -> str:

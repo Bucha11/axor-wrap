@@ -6,8 +6,10 @@ from __future__ import annotations
 import json
 import os
 import shlex
+import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -60,7 +62,9 @@ def best_of_3(check: str = CHECK):
 
 @pytest.fixture
 def repo(tmp_path, monkeypatch, stop_sidecar):
-    sock = str(tmp_path / "side.sock")
+    # a socket's path has room for about a hundred characters, a Mac's tmp_path more
+    short = tempfile.mkdtemp(prefix="axor-", dir=None if os.name == "nt" else "/tmp")
+    sock = os.path.join(short, "side.sock")
     monkeypatch.setenv("AXOR_SIDECAR_SOCKET", sock)
     monkeypatch.setenv("AXOR_SIDECAR_IDLE", "20")
     monkeypatch.setenv("AXOR_PLANE_URL", "")
@@ -70,6 +74,7 @@ def repo(tmp_path, monkeypatch, stop_sidecar):
     yield make_repo(tmp_path / "repo")
     stop_sidecar(sock)
     time.sleep(0.1)
+    shutil.rmtree(short, ignore_errors=True)
 
 
 async def run_best_of_3(repo: Path, check: str = CHECK):

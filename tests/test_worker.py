@@ -229,6 +229,39 @@ def test_a_tree_job_runs_as_tree_run_does(tmp_path: Path, monkeypatch: pytest.Mo
     assert started == [(got, 7)] and got.startswith("tree-")
 
 
+@pytest.mark.parametrize("wrote, pull, mark", [
+    (True, False, ""), (False, False, "peer:github"), (True, True, "peer:github"),
+    (RuntimeError("HTTP 403"), False, "peer:github"), (KeyError("data"), False, "peer:github")])
+def test_a_stranger_s_issue_is_no_word_of_the_owner_in_any_step(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, wrote: object, pull: bool, mark: str) -> None:
+    from axor_wrap import github_writer
+    from axor_wrap.agents import factory, tree
+
+    def text(_self, repo, number):  # noqa: ANN001, ANN202
+        assert (repo, number) == ("acme/api", 7)
+        if isinstance(wrote, Exception):
+            raise wrote
+        return {"ours": wrote}
+
+    seen = []
+
+    async def run_tree(_spec, _workspace, *, tree_run, env=None, **_):  # noqa: ANN001, ANN202
+        seen.append(env)
+        return tree.TreeRun(tree_run, {"nodes": {"plan": [{"status": "ok"}]}}, [])
+
+    monkeypatch.setattr(factory.GitHub, "text", text)
+    monkeypatch.setattr(github_writer, "may_write", lambda *_a: True)
+    monkeypatch.setattr(tree, "_fetch_entitlements", lambda url, key: {"agent_families": None})
+    monkeypatch.setattr(tree, "run_tree", run_tree)
+    monkeypatch.setenv("AXOR_JOB", "job-1")
+    spec = {**TREE_JOB["spec"], "github": {"repo": "acme/api", "number": 7, "login": "ada", "pull": pull}}
+    w.run_tree_job({**TREE_JOB, "created_by": "github:ada", "spec": spec}, tmp_path, "https://plane.test", "k")
+    if mark:
+        assert seen[0]["AXOR_TASK_FROM"] == mark and seen[0]["AXOR_JOB"] == "job-1"
+    else:
+        assert seen == [None]                         # this process's own, unmarked
+
+
 def test_a_tree_the_plan_does_not_cover_never_starts(tmp_path: Path,
                                                     monkeypatch: pytest.MonkeyPatch) -> None:
     from axor_wrap.agents import tree

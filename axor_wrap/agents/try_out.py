@@ -15,7 +15,7 @@ import tempfile
 from pathlib import Path
 from typing import BinaryIO
 
-from axor_wrap.agents import limits
+from axor_wrap.agents import limits, safe_git
 
 TIMEOUT_S = 90.0
 MAX_OUTPUT = 20_000
@@ -83,8 +83,7 @@ def _ends(out: BinaryIO) -> str:
 
 def run_script(script: str) -> tuple[int | None, str]:
     """A shell script on a copy of the worktree this runs in, in the same folder of it."""
-    top = subprocess.run(["git", "rev-parse", "--show-toplevel"], capture_output=True, text=True,
-                         stdin=subprocess.DEVNULL, check=False).stdout.strip()
+    top = safe_git.top_of(".")
     if not top:
         return None, "this runs in a git worktree only"
     here = os.path.relpath(os.path.realpath("."), os.path.realpath(top))

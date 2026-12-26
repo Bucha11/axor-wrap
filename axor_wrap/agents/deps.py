@@ -19,6 +19,8 @@ import time
 from collections.abc import Iterator
 from pathlib import Path
 
+from axor_wrap.agents import safe_git
+
 BETWEEN = "::"
 AT = "/tmp/axor-work"                   # one path in every sandbox: some tools write their own into what they make
 HOME = "/tmp/axor-home"
@@ -102,9 +104,9 @@ def env(home: str) -> dict[str, str]:
 
 
 def _git(repo: Path, *args: str) -> str:
-    return subprocess.run(["git", "-C", str(repo), "-c", "core.hooksPath=/dev/null", *args], capture_output=True,
-                          encoding="utf-8", errors="surrogateescape", check=True, timeout=600,
-                          env={k: v for k, v in os.environ.items() if not k.startswith("GIT_")}).stdout
+    argv, more = safe_git.command(repo, *args)
+    return subprocess.run(argv, capture_output=True, encoding="utf-8", errors="surrogateescape", check=True, timeout=600,
+                          env={**{k: v for k, v in os.environ.items() if not k.startswith("GIT_")}, **more}).stdout
 
 
 def _key(ready: str, repo: Path, rev: str) -> str:
@@ -269,9 +271,8 @@ def lay(said: str, tree: Path) -> str:
     for folder, inner, files in os.walk(ready / "tree"):
         for name in [*inner, *files]:
             rel = Path(folder, name).relative_to(ready / "tree")
-            if not (tree / rel).exists() and subprocess.run(
-                    ["git", "-C", str(tree), "check-ignore", "-q", "--", str(rel) + ("/" if name in inner else "")],
-                    capture_output=True, check=False).returncode == 0:
+            if not (tree / rel).exists() and safe_git.run(
+                    tree, "check-ignore", "-q", "--", str(rel) + ("/" if name in inner else "")).returncode == 0:
                 put |= subprocess.run(["cp", "-a", str(Path(folder, name)), str(tree / rel)], check=False,
                                       capture_output=True).returncode == 0
         # a folder that was put there whole, or is the project's own: only the latter is looked into

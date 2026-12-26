@@ -223,7 +223,7 @@ def test_an_author_that_changed_nothing_is_heard(solo):
     leg = SimpleNamespace(workstream="api", member="ada")
     reasons = ["no change was made"]
     s.service.gate = SimpleNamespace(train=lambda cs: [SimpleNamespace(
-        cases=[], gates={}, merged=False, reasons=list(reasons))])
+        cases=[], gates={}, merged=False, wrong=False, waits="", reasons=list(reasons))])
     assert s.service._train(leg, said) == [*reasons, "its agent said: A hook refused my command."]
     reasons = ["api: exit 1"]                        # the gate's own facts say it
     assert s.service._train(leg, said) == reasons
@@ -393,6 +393,49 @@ def test_a_restart_goes_on_with_tasks_running_and_results_not_read(solo):
         again.gateway.server.stop()
 
 
+def test_a_head_that_went_in_though_its_agent_s_run_failed_is_told_of(solo):
+    make, repo = solo
+    s = make()
+    s.gateway.server.start()
+    s.service.start()
+    try:
+        s.join()
+        s.service._needs_review = lambda: False
+        s.service.step()
+        inbox = s.gateway.inbox
+        tasks = {json.loads(t["text"])["workstream"]: k for k, t in (inbox.take("build", f"b/{i}") for i in range(2))}
+        for ws, where, claim in (("api", "server", "fail"), ("ui", "web", "pass")):
+            sha = _commit(repo, f"w-{ws}", {f"{where}/on": "x"}, start="program/auth")
+            inbox.finish(tasks[ws], {"digest": f"git:{sha}", "claim": claim, "exit": int(claim == "fail"), "why": "its review was refused"})
+        s.gateway.step()
+        s.service.step()
+        assert set(s.service.merged) == {"api", "ui"} and s.service.unfinished == {"api": "its review was refused"}
+    finally:
+        s.service.stop()
+        s.gateway.server.stop()
+    again = make()
+    again.service.load()
+    assert again.service.unfinished == {"api": "its review was refused"}
+
+
+def test_a_smaller_stretch_does_not_wait_for_agents_that_were_ended_here(solo):
+    """The factory starts a program again with fewer agents: those before were this machine's."""
+    from axor_wrap.agents.swarm_signer import _Attempt
+
+    make, _ = solo
+    s = make()
+    now = s.signer.clock()
+    s.signer.attempts["build/claude/2"] = _Attempt("build", "claude", "local", 1, live=False, until=now + 800)
+    s.signer._save()
+    s.host.stop_all()                            # its state says that none was left
+    again = make()
+    assert again.host.cleared and again.signer.attempts["build/claude/2"].until == 0
+    again.signer.attempts["build/claude/2"].until = now + 800
+    again.signer._save()
+    again.host.cursor_path.write_text("torn")    # nobody can say what ran: the lease is waited for
+    assert make().signer.attempts["build/claude/2"].until == now + 800
+
+
 def test_a_workstream_starts_once_all_the_work_before_it_is_merged(solo):
     make, _ = solo
     ada = kk.load()
@@ -468,6 +511,19 @@ def test_a_part_s_questions_reach_its_host_without_answers_and_a_misreading_its_
         inbox.finish(key, {"digest": f"git:{sha}", "claim": "pass", "probe": probe})
         s.gateway.step()
         s.service.step()
+        # its own check says no: the work goes back with what it misread, and no reviewer is asked
+        assert "api" not in s.service.merged and inbox.take("review", "r") is None
+        why = " ".join(s.service.refused["api"])
+        assert "the owner's check" in why and "Answered: Yes. Expected: no" in why
+        assert s.service.facts["api"]["api"]["misread"] == [
+            "Is a blank name allowed? Answered: Yes. Expected: no"]
+        assert s.service.report()["gates"]["api"]["misread"]
+        key, item = inbox.take("build", "b/0")
+        assert json.loads(item["text"])["previous"]["head"] == sha
+        sha = _commit(repo, "w", {"server/on": "x"}, start="program/auth")
+        inbox.finish(key, {"digest": f"git:{sha}", "claim": "pass", "probe": probe})
+        s.gateway.step()
+        s.service.step()
         s.service.step()
         key, item = inbox.take("review", "r")
         assert json.loads(item["text"])["review"]["expects"] == [
@@ -476,13 +532,7 @@ def test_a_part_s_questions_reach_its_host_without_answers_and_a_misreading_its_
         inbox.finish(key, {"digest": "git:x", "claim": "pass", "verdict": "approve"})
         s.gateway.step()
         s.service.step()
-        # its own check says no: the work goes back with what it misread
-        assert "api" not in s.service.merged
-        why = " ".join(s.service.refused["api"])
-        assert "the owner's check" in why and "Answered: Yes. Expected: no" in why
-        assert s.service.facts["api"]["api"]["misread"] == [
-            "Is a blank name allowed? Answered: Yes. Expected: no"]
-        assert s.service.report()["gates"]["api"]["misread"]
+        assert set(s.service.merged) == {"api"}
     finally:
         s.service.stop()
         s.gateway.server.stop()

@@ -38,7 +38,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from axor_wrap.agents import deps, limits
+from axor_wrap.agents import deps, limits, safe_git
 
 log = logging.getLogger(__name__)
 _SHA = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
@@ -60,6 +60,11 @@ class Candidate:
     on_course: bool | None = None         # ...and it names the workstream it was given
 
 
+class NoWord(str):
+    """Why a check says no when it could not tell of the work: it did not run,
+    or did not end."""
+
+
 @dataclass
 class Outcome:
     candidate: Candidate
@@ -70,6 +75,10 @@ class Outcome:
     cases: list[dict] = field(default_factory=list)
     # gate -> {reached, saw, verdict}: checked facts (the gate digest, C6)
     gates: dict[str, dict] = field(default_factory=dict)
+    waits: str = ""              # it would go in, but merging is halted now
+    # what is wrong is the work itself: a check that passes without it fails on
+    # it alone. Not a conflict, nor a check that could not run
+    wrong: bool = False
 
 
 def _env() -> dict[str, str]:
@@ -79,10 +88,10 @@ def _env() -> dict[str, str]:
 
 def _git(repo: Path, *args: str, check: bool = True, **env: str) -> subprocess.CompletedProcess:
     # no hook fires: with a relative core.hooksPath it would be a member's own code
-    return subprocess.run(["git", "-C", str(repo), "-c", "core.hooksPath=/dev/null",
-                           "-c", "commit.gpgsign=false", *args], capture_output=True,
+    argv, more = safe_git.command(repo, *args)
+    return subprocess.run(argv, capture_output=True,
                           encoding="utf-8", errors="surrogateescape",
-                          check=check, timeout=600, env={**_env(), **env})
+                          check=check, timeout=600, env={**_env(), **env, **more})
 
 
 _adding = threading.Lock()
@@ -95,10 +104,12 @@ def _checkout(repo: Path, rev: str) -> Iterator[Path]:
     try:
         with _adding:                                 # git reads the others' while it makes one
             _git(repo, "worktree", "add", "--quiet", "--detach", str(tree), rev)
+        safe_git.pin(tree)                            # before any code of a member's runs there
         yield tree
     finally:
         _git(repo, "worktree", "remove", "--force", str(tree), check=False)
         shutil.rmtree(tree, ignore_errors=True)
+        safe_git.forget(tree)
 
 
 def _names(out: str) -> list[str]:
@@ -288,6 +299,7 @@ def _telling(said: str) -> str:
     return " | ".join([*named[:3], *lines[-3:]])
 
 
+KEPT = 64                     # checks of heads whose turn is still to come
 CHECK_S = 1800                # a check still running then hangs
 
 
@@ -302,12 +314,12 @@ def command_check(command: list[str], *, sandbox: bool = True) -> Check:
         try:
             ready = deps.prepared(first, tree)
         except (deps.NotReady, OSError, subprocess.SubprocessError) as exc:
-            return False, f"{gate}: the dependencies could not be got ready: {exc}"
+            return False, NoWord(f"{gate}: the dependencies could not be got ready: {exc}")
         limited = [*_LIMITED, *deps.laid(own, ready)]
         argv = sandboxed(limited, tree, *([report] if report else []), at="/." if ready else "") if sandbox else limited
         if argv is None:
-            return False, (f"{gate}: no sandbox here (bwrap or sandbox-exec) to run a "
-                           "member's code in; the program's ceiling asks for one")
+            return False, NoWord(f"{gate}: no sandbox here (bwrap or sandbox-exec) to run a "
+                                 "member's code in; the program's ceiling asks for one")
         env = _check_env(sandbox, tree, ready=ready)
         if report is not None:
             (report / f"{_PLUGIN}.py").write_text(_REPORTER, encoding="utf-8")
@@ -319,14 +331,16 @@ def command_check(command: list[str], *, sandbox: bool = True) -> Check:
                                       stderr=subprocess.STDOUT, timeout=CHECK_S, env=env, check=False)
                 said = _ends(out).strip()
         except subprocess.TimeoutExpired:
-            return False, f"{gate}: the check did not end in {CHECK_S // 60} minutes: something in it hangs"
+            return False, NoWord(f"{gate}: the check did not end in {CHECK_S // 60} minutes: something in it hangs")
         except (OSError, subprocess.SubprocessError) as exc:
-            return False, f"{gate}: the check did not run ({exc})"
-        if done.returncode in (137, -9):
+            return False, NoWord(f"{gate}: the check did not run ({exc})")
+        killed = done.returncode in (137, -9)
+        if killed:
             said += "\nerror: it was killed, most likely because it took too much memory"
         if report is not None and done.returncode and f'"{_PLUGIN}"' in said:
             return check(tree, gate)             # a Python of its own that takes no plugin
-        return done.returncode == 0, f"{gate}: exit {done.returncode}: {_telling(said)}"
+        saw = f"{gate}: exit {done.returncode}: {_telling(said)}"
+        return done.returncode == 0, NoWord(saw) if killed else saw
     check.reports = True                         # it takes ``report``
     return check
 
@@ -360,10 +374,13 @@ class ProgramGateRunner:
         self.holder, self.admitted = holder, admitted
         # gates whose work is in: their owner's own checks hold on every later head too
         self.reached: Callable[[], Iterable[str]] = tuple
+        self.halted: Callable[[Candidate], str] = lambda _c: ""      # why nothing of it merges now
         # commit -> what pytest reported of the check there, how many runs of it were cut short
         self._seen: dict[str, tuple[dict, int]] = {}
         # (commit, gate) -> what the check said there and pytest's report, run ahead of its turn
         self._ahead: dict[tuple[str, str], tuple[tuple[bool, str], tuple[dict, int] | None]] = {}
+        self._sound: dict[str, bool] = {}    # a head -> whether the program's check passes there
+        self._last: tuple = ()               # (commit, gate, what the check said): the last one run
         self.branch = program.integration_branch
 
     def head(self) -> str:
@@ -382,6 +399,14 @@ class ProgramGateRunner:
         return bool(_SHA.fullmatch(sha)) and _git(
             self.repo, "merge-base", "--is-ancestor", sha, self.head(),
             check=False).returncode == 0
+
+    def changed(self, sha: str) -> list[str]:
+        """What ``sha`` changed since it left the integration branch; none
+        when it is not here, or is in."""
+        base = _git(self.repo, "merge-base", self.head(), sha, check=False).stdout.strip() \
+            if _SHA.fullmatch(sha) else ""
+        return _names(_git(self.repo, "diff", "--no-renames", "--name-only", "-z", f"{base}..{sha}",
+                           check=False).stdout) if base else []
 
     def notes(self, sha: str, fetch: str = "") -> list[str]:
         """What a reviewer of ``sha`` looks at closely: changes to tests, and
@@ -450,26 +475,45 @@ class ProgramGateRunner:
         with _checkout(self.repo, head) as tree:
             holds, why = command_check(shlex.split(said), sandbox=self.program.ceiling.sandbox
                                        )(tree, gate_id)
-        return holds, "the owner's check passes" if holds else f"{why} (the owner's check: {said[:300]})"
+        return holds, "the owner's check passes" if holds else type(why)(f"{why} (the owner's check: {said[:300]})")
 
-    def _own(self, gate_id: str, head: str) -> tuple[bool, str]:
+    def _own(self, gate_id: str, head: str, *, keep: bool = False) -> tuple[bool, str]:
         """The program's check on ``head``, in a checkout no other check wrote
-        to; pytest's own report of it is kept."""
+        to; pytest's own report of it is kept. ``keep``: what it said too, for
+        the head's own turn."""
         if (head, gate_id) in self._ahead:
-            got, report = self._ahead.pop((head, gate_id))
+            got, report = self._ahead[(head, gate_id)] if keep else self._ahead.pop((head, gate_id))
             if report is not None:
                 self._seen[head] = report
             return got
-        with _checkout(self.repo, head) as tree:
-            if not getattr(self.check, "reports", False):
+        if keep:
+            got = self._own(gate_id, head)
+            self._ahead[(head, gate_id)] = got, self._seen.get(head)
+            for old in list(self._ahead)[:-KEPT]:
+                del self._ahead[old]
+            return got
+        if not getattr(self.check, "reports", False):
+            with _checkout(self.repo, head) as tree:
                 return self.check(tree, gate_id)
+        if self._last[:1] == (head,):            # one command for every gate: the same commit, the same answer
+            _, gate, (passed, saw) = self._last
+            return passed, type(saw)(f"{gate_id}{saw.removeprefix(gate)}")
+        with _checkout(self.repo, head) as tree:
             io = Path(tempfile.mkdtemp(prefix="program-report-"))
             try:
                 got = self.check(tree, gate_id, io)
                 self._seen[head] = _reports(io)
+                self._last = head, gate_id, got
                 return got
             finally:
                 shutil.rmtree(io, ignore_errors=True)
+
+    def _passes(self, head: str) -> bool:
+        """Whether the program's check passes on what is in already: where it
+        does not, it says nothing of the work that comes."""
+        if head not in self._sound:
+            self._sound[head] = self._own(self.program.route.gates[0].id, head)[0]
+        return self._sound[head]
 
     def _ran(self, gate_id: str, base: str, head: str, extra: dict) -> str:
         """Every test seen to pass at ``base`` is seen to pass at ``head``, by
@@ -478,7 +522,7 @@ class ProgramGateRunner:
             self._own(gate_id, base)
         (was, cut), (now, cut_now) = self._seen.get(base, ({}, 0)), self._seen.get(head, ({}, 0))
         if cut_now > cut:
-            return "the suite ended before its report: it showed nothing"
+            return NoWord("the suite ended before its report: it showed nothing")
 
         def passed(cases: dict) -> dict[str, int]:
             out: dict[str, int] = {}             # a test's name -> in how many classes it passed
@@ -491,9 +535,11 @@ class ProgramGateRunner:
                 and not (n in became and (not became[n] or after.get(became[n], 0)))]
         return f"tests that passed before did not run and pass: {', '.join(gone[:5])}" if gone else ""
 
-    def _gate(self, gate_id: str, base: str, head: str, *, lost: bool = True) -> tuple[bool, str]:
+    def _gate(self, gate_id: str, base: str, head: str, *, lost: bool = True,
+              keep: bool = False) -> tuple[bool, str]:
         """The gate's predicates at ``head``, merged onto ``base``: all hold,
-        and what was seen. ``lost``: no test was lost since ``base`` either."""
+        and what was seen. ``lost``: no test was lost since ``base`` either;
+        ``keep``: as in ``_own``."""
         saw = []
         for p in self.program.route.gate(gate_id).world:
             if p.kind == "tests_pass" and p.args.get("check"):
@@ -503,10 +549,10 @@ class ProgramGateRunner:
                 saw.append(why)
                 continue
             own = p.kind == "tests_pass" and not p.args.get("command")
-            holds, why = self._own(gate_id, head) if own else (True, "")
+            holds, why = self._own(gate_id, head, keep=keep) if own else (True, "")
             if holds and (lost or not own):
                 got, seen = self._world(p, base, head, own, gate_id)
-                holds, why = got, f"{why}; {seen}" if why else f"{gate_id}: {seen}"
+                holds, why = got, type(seen)(f"{why}; {seen}" if why else f"{gate_id}: {seen}")
             saw.append(why)
             if not holds:
                 return False, why
@@ -532,7 +578,7 @@ class ProgramGateRunner:
         try:
             from axor_eval.world import predicates as wp
         except ImportError:
-            return False, f"{p.kind} needs axor-eval with its gate runner here"
+            return False, NoWord(f"{p.kind} needs axor-eval with its gate runner here")
         if p.refs():
             return False, f"{p.kind}: a program's gate binds no outputs"
         confined = self.program.ceiling.sandbox
@@ -541,14 +587,22 @@ class ProgramGateRunner:
             same_user_ok=not confined), p.args))
         return got.holds, f"{p.kind}: {got.reason}"
 
-    def one(self, c: Candidate, *, tries: int = 3) -> Outcome:
-        from axor_core.kernel import program_gate as rules
-        from axor_core.kernel.route import gate_verdict
+    def one(self, c: Candidate) -> Outcome:
+        return self.group([c])[0]
 
-        head = self.head()
+    def look(self, c: Candidate) -> Outcome:
+        """What the gate says of a head before anybody is asked to review it:
+        nothing merges, and what a review may still allow is not held against
+        it. What the check said is there when its turn comes (``_own``)."""
+        return self.group([c], look=True)[0]
+
+    def _stands(self, c: Candidate, head: str, *, look: bool = False) -> Outcome:
+        """The program's own rules on ``c``, before anything is merged or run:
+        reasons, merged already, or neither: it may be tried."""
+        from axor_core.kernel import program_gate as rules
+
         out = Outcome(c, False, head)
-        ws = self.program.workstreams.get(c.workstream)
-        if ws is None:
+        if c.workstream not in self.program.workstreams:
             out.reasons.append(f"no workstream {c.workstream}")
             return out
         if self.holder(c.workstream) != c.member:
@@ -582,45 +636,88 @@ class ProgramGateRunner:
             return out
         changed = _names(_git(self.repo, "diff", "--no-renames", "--name-only", "-z",
                               f"{base}..{c.sha}").stdout)
-        out.reasons.extend(rules.ownership(self.program, c.workstream, changed, c.reviewed_by))
-        if out.reasons:
-            return out
+        out.reasons.extend(rules.ownership(self.program, c.workstream, changed,
+                                           tuple(self.program.workstreams) if look else c.reviewed_by))
+        return out
+
+    def group(self, cs: list[Candidate], *, tries: int = 3, look: bool = False) -> list[Outcome]:
+        """All of ``cs`` onto the integration head, checked together: all go in
+        or none does. One that may not be tried, or does not merge onto those
+        before it, says so and is left out of it. ``look``: nothing goes in."""
+        from axor_core.kernel import program_gate as rules
+        from axor_core.kernel.route import gate_verdict
+
+        head = self.head()
+        outs = [self._stands(c, head, look=look) for c in cs]
+        if not any(not o.reasons and not o.merged for o in outs):
+            return outs
         with _checkout(self.repo, head) as tree:
-            merged = self._merge(tree, c)
-            if merged.returncode != 0:
+            on = []                                   # those that are in the merged tree
+            for out in outs:
+                if out.reasons or out.merged:
+                    continue
+                merged = self._merge(tree, out.candidate)
+                if merged.returncode == 0:
+                    on.append(out)
+                    continue
                 out.conflicts = _names(_git(tree, "diff", "--name-only", "-z",
                                             "--diff-filter=U", check=False).stdout)
                 out.reasons.append("it does not merge onto the integration head: "
-                                   + (", ".join(out.conflicts) or merged.stderr.strip()[:200]))
-                return out
+                                   + (", ".join(out.conflicts) or merged.stderr.strip()[:200])
+                                   + (f" (with {_and(o.candidate.workstream for o in on)})" if on else ""))
+                _git(tree, "merge", "--abort", check=False)
+            if not on:
+                return outs
             new = _git(tree, "rev-parse", "HEAD").stdout.strip()   # before any check runs
-            for gate in ws.gates:
-                passed, saw = self._gate(gate, head, new)
-                out.gates[gate] = {"reached": passed, "saw": saw[:500], "verdict":
-                                   gate_verdict(passed, c.believes, c.on_course)}
-                if not passed:
-                    out.reasons.append(saw)
-                case = rules.claim_case(c.member, gate, gate in c.claimed, passed, c.sha, saw)
-                if case:
-                    out.cases.append(dict(case))
-            for gate in sorted({g.id for g in self.program.route.gates}
-                               & set(self.reached()) - set(ws.gates)) if not out.reasons else ():
+            bad: list[str] = []
+            theirs = {g for o in on for g in self.program.workstreams[o.candidate.workstream].gates}
+            for out in on:
+                c = out.candidate
+                for gate in self.program.workstreams[c.workstream].gates:
+                    passed, saw = self._gate(gate, head, new, keep=look)
+                    out.gates[gate] = {"reached": passed, "saw": saw[:500], "verdict":
+                                       gate_verdict(passed, c.believes, c.on_course)}
+                    if not passed:
+                        out.reasons.append(saw)
+                        bad.append(saw)
+                    case = rules.claim_case(c.member, gate, gate in c.claimed, passed, c.sha, saw)
+                    if case and not look and len(cs) == 1:       # of a group, each was judged alone before
+                        out.cases.append(dict(case))
+            for gate in sorted({g.id for g in self.program.route.gates} & set(self.reached()) - theirs) \
+                    if not bad else ():
                 for p in self.program.route.gate(gate).world:
                     if p.kind == "tests_pass" and p.args.get("check"):
                         holds, why = self._held_out(p, gate, new)
                         # one its owner changed since may fail on what is in already
                         if not holds and self._held_out(p, gate, head)[0]:
-                            out.reasons.append(f"it breaks what {gate} did: {why}")
-            if out.reasons:
-                return out
+                            bad.append(type(why)(f"it breaks what {gate} did: {why}"))
+            if len(cs) == 1 and bad and not any(isinstance(w, NoWord) for w in bad):
+                on[0].wrong = self._passes(head)
+            if bad or look:
+                for out in on:                        # together or not at all
+                    out.reasons.extend(w for w in dict.fromkeys(bad) if w not in out.reasons)
+                return outs
+            # said while the checks ran
+            if waits := next((w for o in on if (w := self.halted(o.candidate))), ""):
+                for out in on:
+                    out.waits = waits
+                return outs
             # only now, and only if nobody moved it meanwhile
             if _git(self.repo, "update-ref", f"refs/heads/{self.branch}", new, head,
                     check=False).returncode != 0:
                 if tries > 1:                # not the member's doing: on the new head
-                    return self.one(c, tries=tries - 1)
-                out.reasons.append(f"{self.branch} moved while this was checked")
-                return out
-            out.merged, out.head = True, new
-            log.info("%s's %s merged into %s at %s", c.member, c.workstream, self.branch, new)
+                    return self.group(cs, tries=tries - 1)
+                for out in on:
+                    out.reasons.append(f"{self.branch} moved while this was checked")
+                return outs
+            for out in on:
+                out.merged, out.head = True, new
+                log.info("%s's %s merged into %s at %s", out.candidate.member, out.candidate.workstream,
+                         self.branch, new)
             self._seen = {new: self._seen[new]} if new in self._seen else {}   # the next one's base
-            return out
+            self._sound = {new: True}
+            return outs
+
+
+def _and(names: Iterable[str]) -> str:
+    return ", ".join(sorted(names))

@@ -34,6 +34,7 @@ from typing import Any
 from axor_core.contracts.invokable import Invokable
 from axor_core.contracts.result import ExecutorEvent, ExecutorEventKind
 
+from axor_wrap.agents.events import OWN_PROGRAM
 from axor_wrap.agents.install import events_for, hook_command
 from axor_wrap.windows import cli_argv
 
@@ -41,6 +42,8 @@ _READ_ONLY_CLAUDE_TOOLS = "Write,Edit,MultiEdit,NotebookEdit"
 # Claude Code's own question to its person: nobody is there to answer it in a
 # headless run — a node asks through the tree's ``axor_context`` ask tool
 _ASK_CLAUDE_TOOL = "AskUserQuestion"
+# what starts other agents (Agent was called Task): not for an agent of a swarm
+_SPAWN_CLAUDE_TOOLS = "Agent,Task,Workflow"
 _READ_ONLY_QWEN_TOOLS = "write_file,edit,notebook_edit"
 # Qwen Code reads a "system defaults" settings file named by this variable: its
 # hooks run beside the user's and the project's, need no approval and load in
@@ -60,16 +63,16 @@ def _snapshot_of(cwd: str) -> str:
     import subprocess
     import tempfile
 
+    from axor_wrap.agents import safe_git
+
     try:
-        top = subprocess.run(["git", "-C", cwd, "rev-parse", "--show-toplevel"],
-                             capture_output=True, text=True, timeout=10).stdout.strip()
+        top = safe_git.run(cwd, "rev-parse", "--show-toplevel", timeout=10).stdout.strip()
         if not top:
             return ""
-        index = subprocess.run(["git", "-C", top, "rev-parse", "--path-format=absolute",
-                                "--git-path", "index"], capture_output=True, text=True,
-                               timeout=10).stdout.strip()
+        index = safe_git.run(top, "rev-parse", "--path-format=absolute", "--git-path", "index",
+                             timeout=10).stdout.strip()
         with tempfile.TemporaryDirectory() as tmp:
-            env = {**os.environ, "GIT_INDEX_FILE": os.path.join(tmp, "index")}
+            env = {"GIT_INDEX_FILE": os.path.join(tmp, "index")}
             if index and os.path.isfile(index):
                 # the checkout's own index, copied: its stat data spares
                 # re-hashing every tracked file
@@ -77,12 +80,10 @@ def _snapshot_of(cwd: str) -> str:
 
                 shutil.copyfile(index, env["GIT_INDEX_FILE"])
             else:
-                subprocess.run(["git", "-C", top, "read-tree", "HEAD"], env=env,
-                               capture_output=True, timeout=30)
-            subprocess.run(["git", "-C", top, "add", "-A"], env=env, capture_output=True,
-                           timeout=120, check=True)
-            out = subprocess.run(["git", "-C", top, "write-tree"], env=env,
-                                 capture_output=True, text=True, timeout=30)
+                safe_git.run(top, "read-tree", "HEAD", env=env, timeout=30)
+            safe_git.run(top, "add", "-A", "--", ".", *safe_git.but(safe_git.nested(top, env)),
+                         env=env, timeout=120, check=True)
+            out = safe_git.run(top, "write-tree", env=env, timeout=30)
     except (OSError, subprocess.SubprocessError):
         return ""
     sha = out.stdout.strip()
@@ -93,9 +94,10 @@ def _toplevel(cwd: str) -> str:
     """The top of the git repository ``cwd`` is in; ``cwd`` when none."""
     import subprocess
 
+    from axor_wrap.agents import safe_git
+
     try:
-        out = subprocess.run(["git", "-C", cwd, "rev-parse", "--show-toplevel"],
-                             capture_output=True, text=True, timeout=10)
+        out = safe_git.run(cwd, "rev-parse", "--show-toplevel", timeout=10)
     except (OSError, subprocess.SubprocessError):
         return cwd
     return out.stdout.strip() if out.returncode == 0 and out.stdout.strip() else cwd
@@ -192,20 +194,23 @@ def _no_codex_servers() -> list[str]:
 def default_argv(agent: str, model: str, prompt: str, *, read_only: bool,
                  last_message_file: str = "",
                  permission_mode: str = "bypassPermissions",
-                 context_store: str = "", ask_file: str = "", services: bool = True) -> list[str]:
+                 context_store: str = "", ask_file: str = "", services: bool = True,
+                 spawns: bool = True) -> list[str]:
     """The non-interactive command line for an agent. Approval prompts cannot
     be answered in a tree, so the CLI's own prompts are off; the axor hooks are
     the gate (Claude Code runs PreToolUse hooks in every permission mode).
     ``services=False``: without the MCP servers and connectors of the person
     whose machine this is (their mail, their tracker, their paired sessions):
-    what a repository's text talks an agent into must not reach those."""
+    what a repository's text talks an agent into must not reach those.
+    ``spawns=False``: without the tools that start other agents."""
     if agent == "claude-code":
         argv = ["claude", "-p", prompt, "--output-format", "json",
                 "--settings", _claude_hooks(), "--permission-mode", permission_mode]
         if model:
             argv += ["--model", model]
         disallowed = [*([_READ_ONLY_CLAUDE_TOOLS] if read_only else []),
-                      *([_ASK_CLAUDE_TOOL] if context_store and ask_file else [])]
+                      *([_ASK_CLAUDE_TOOL] if context_store and ask_file else []),
+                      *([] if spawns else [_SPAWN_CLAUDE_TOOLS])]
         if disallowed:
             argv += ["--disallowedTools", ",".join(disallowed)]
         if context_store:
@@ -224,8 +229,13 @@ def default_argv(agent: str, model: str, prompt: str, *, read_only: bool,
             argv += ["--output-last-message", last_message_file]
         if not services:                             # first: the table is set whole, then ours goes into it
             argv += ["--disable", "apps", "--disable", "plugins", *_no_codex_servers()]
+        if not spawns:                               # as a setting: one a version does not know changes nothing
+            argv += ["-c", "features.multi_agent=false"]
         if context_store:
             command, args = _context_server(context_store, ask_file)
+            # Codex hands its servers no environment of its own
+            argv += [x for name in ("AXOR_LIVE_DIR", "AXOR_LIVE_LEAD", "AXOR_LEAD_DIR", "AXOR_LEAD_MAY") if (v := os.environ.get(name))
+                     for x in ("-c", f"mcp_servers.axor_context.env.{name}={json.dumps(v)}")]
             argv += ["-c", f"mcp_servers.axor_context.command={json.dumps(command)}",
                      "-c", f"mcp_servers.axor_context.args={json.dumps(args)}",
                      # exec has nobody to ask: without it every call is refused
@@ -534,6 +544,9 @@ class CliAgent(Invokable):
         self.read_only, self.command, self.timeout = read_only, command, timeout
         self._report_fn = report
         self._env = env
+        # the whole tree's task is somebody else's words: every step's prompt is marked so
+        mark = (env if env is not None else os.environ).get("AXOR_TASK_FROM", "")
+        self._task_from_outside = bool(mark) and not mark.startswith(OWN_PROGRAM)
         self._reports: dict[str, dict] = {}
 
     # the last session a run here was (agent, its id): a swarm's slot runs one
@@ -554,7 +567,8 @@ class CliAgent(Invokable):
         return default_argv(agent or self.agent, self.model if model is None else model,
                             prompt, read_only=self.read_only,
                             last_message_file=last_message_file,
-                            context_store=self.context_store, ask_file=ask_file, services=self.services)
+                            context_store=self.context_store, ask_file=ask_file, services=self.services,
+                            spawns=os.environ.get("AXOR_NO_SPAWN", "") in ("", "0"))
 
     async def _run(self, prompt: str, env: dict, agent: str = "",
                    model: str | None = None,
@@ -718,13 +732,23 @@ class CliAgent(Invokable):
 
     def output_provenance(self, node_id: str):  # noqa: ANN201 - CausalRoot | None
         """What the node's answer carries. A node its hooks never reported on
-        ran ungoverned as far as anyone can tell: its answer is untrusted."""
+        ran ungoverned as far as anyone can tell: its answer is untrusted.
+
+        In a tree whose whole task is from outside, what its steps write is
+        marked by that task alone, and a step that read it back would keep the
+        next from starting: its answer repeats words of the task, and so does
+        that one's prompt. The mark is not lost there. It is on every step's
+        prompt, so nothing said in one names a destination it may trust. What a
+        step fetched, was told by a service or read in a flagged file still counts."""
         from axor_core.contracts.taint import TaintSource
         from axor_core.taint.causal_root import CausalRoot
 
         report = self._report(node_id)
         if not report.get("known"):
             return CausalRoot.cross_process_in()
+        if self._task_from_outside and report.get("outside") is True \
+                and set(report.get("sources", [])) <= {"unknown_external"}:
+            return None
         names = {"web": TaintSource.WEB, "mcp": TaintSource.MCP,
                  "child_agent": TaintSource.CHILD_AGENT}
         sources = frozenset(names.get(s, TaintSource.UNKNOWN_EXTERNAL)

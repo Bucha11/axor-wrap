@@ -28,8 +28,11 @@ KERNEL = "axor-core"
 # draws in the terminal (qrcode): without it, the link alone is printed. Nor
 # what a connected laptop runs for the console (axor-eval: skill evals and
 # Context health; pyte: the phone's terminal view) — the one-command setup
-# installs `axor-wrap[plane]` and must leave nothing to ask for later.
-OPTIONAL_BY_DESIGN = frozenset({"httpx", "cryptography", "qrcode", "axor-eval", "pyte"})
+# installs `axor-wrap[plane]` and must leave nothing to ask for later. The
+# parsers of the code graph (axor_wrap.agents.code_graph) are of the same kind:
+# without them the lines are read by their shape.
+OPTIONAL_BY_DESIGN = frozenset({"httpx", "cryptography", "qrcode", "axor-eval", "pyte",
+                                "tree-sitter", "tree-sitter-python", "tree-sitter-typescript"})
 
 
 def _pyproject() -> dict[str, object]:
