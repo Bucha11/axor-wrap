@@ -2,9 +2,12 @@
 two homes, one remote, and a plane that keeps what is posted."""
 from __future__ import annotations
 
+import os
 import socket
 import subprocess
 import sys
+import threading
+import time
 
 import pytest
 from axor_core.federation.swarm_gateway import SwarmGateway
@@ -128,6 +131,49 @@ def test_two_commands_make_a_trusted_neighbour_and_what_was_read_outside_stays_m
         assert said["result"]["claim"] == "pass" and said["untrusted"] is (outside or not TRUSTS)
     finally:
         service.server.stop()
+
+
+def test_several_leads_here_ask_one_neighbour_at_the_same_time(two):
+    got = two.connect()
+    service = two.served(got["swarm"])
+    service.server.start()
+    said, over = {}, threading.Event()
+
+    def asks(name, gateway, card, to):
+        said[name] = sg.ask(gateway, to["swarm"], to["url"], from_lane=nb.FROM, lane=nb.LANE, text=name, wait_s=20, poll_s=0.02, card=card)
+
+    def works():
+        while not over.is_set():
+            if (taken := service.inbox.take(nb.LANE, "s")) is not None:
+                service.inbox.finish(taken[0], {"claim": "pass", "why": taken[1]["text"], "outside": False})
+            service.step()
+            time.sleep(0.02)
+
+    two.at("ada")
+    threads = [threading.Thread(target=asks, args=(n, *nb.gateway_to("bob", "acme/api"))) for n in ("api", "web", "docs")]
+    host = threading.Thread(target=works)
+    for t in (host, *threads):
+        t.start()
+    for t in threads:
+        t.join(25)
+    over.set()
+    host.join()
+    service.server.stop()
+    assert {k: v["result"]["why"] for k, v in said.items()} == {n: n for n in ("api", "web", "docs")}
+
+
+def test_processes_that_need_a_swarm_s_key_at_once_get_the_same_one(tmp_path):
+    code = ("import sys\nfrom axor_core.federation import org\nfrom axor_wrap.agents.swarm_run import federation_key\n"
+            "print('ready', flush=True)\nsys.stdin.readline()\nprint(org.public_of(federation_key('s')))")
+    env = {**os.environ, "HOME": str(tmp_path), "USERPROFILE": str(tmp_path)}
+    each = [subprocess.Popen([sys.executable, "-c", code], env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) for _ in range(4)]
+    for p in each:
+        assert p.stdout.readline().strip() == "ready"
+    for p in each:                       # all are loaded: they ask together
+        p.stdin.write("go\n")
+        p.stdin.flush()
+    keys = [p.communicate(timeout=60)[0].strip() for p in each]
+    assert keys[0] and len(set(keys)) == 1
 
 
 def test_either_ends_it_alone(two):

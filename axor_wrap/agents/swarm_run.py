@@ -136,12 +136,14 @@ def federation_key(swarm: str) -> str:
     swarms declare in their spec's ``peers``."""
     from axor_core.federation import org as fo
 
+    from axor_wrap.agents.signed import _locked
+
     path = state_dir(swarm) / "federation.json"
-    if path.exists():
-        return str(json.loads(path.read_text(encoding="utf-8"))["sk"])
-    sk, _pub = fo.new_key()
-    write_private(path, {"sk": sk})
-    return sk
+    if not path.exists():
+        with _locked(path):              # processes that need it at once get the same one
+            if not path.exists():
+                write_private(path, {"sk": fo.new_key()[0]})
+    return str(json.loads(path.read_text(encoding="utf-8"))["sk"])
 
 
 def swarm_card(swarm: str, documents: dict, *, endpoint: str = "",

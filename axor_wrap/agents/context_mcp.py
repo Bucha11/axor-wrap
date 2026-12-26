@@ -108,6 +108,8 @@ LEAD_TOOLS = [
          "leads": {"type": "boolean", "description": "it leads agents of its own: only for a piece too large for one"},
          "where": {**_TEXT, "description": "another computer that does it instead, by its name; with leads, a lead there and its agents"},
          "agents": {**_MANY, "description": "for one that leads: agents at once, itself counted; on another computer, of that one's"},
+         "neighbours": {"type": "array", "items": _TEXT, "description": "for one that leads: which other computers it may give pieces to, by "
+                        "name; left out, those you may"},
          "starts": {**_MANY, "description": "for one that leads: agents it may start altogether"},
          "tokens": {**_MANY, "description": "at most; left out, a fair part of yours"},
          "minutes": {**_MANY, "description": "at most"}},
@@ -140,10 +142,14 @@ def _lead_tools() -> list[dict]:
     """What this lead may: of its share only what may come of it is offered."""
     if not os.environ.get("AXOR_LEAD_DIR"):
         return []
-    may = {x for x in ("leads", "where") if x in os.environ.get("AXOR_LEAD_MAY", "").split(",")}
-    hidden = {"leads", "where"} - may | (set() if "leads" in may else {"agents", "starts"})
+    may = set(os.environ.get("AXOR_LEAD_MAY", "").split(","))        # there: a neighbour of it has several agents
+    shown = {"leads": may & {"leads", "there"}, "agents": may & {"leads", "there"}, "starts": "leads" in may, "where": "where" in may,
+             "neighbours": {"leads", "where"} <= may}
     first, *rest = LEAD_TOOLS
-    schema = {**first["inputSchema"], "properties": {k: v for k, v in first["inputSchema"]["properties"].items() if k not in hidden}}
+    schema = {**first["inputSchema"], "properties": {k: v for k, v in first["inputSchema"]["properties"].items() if shown.get(k, True)}}
+    if "leads" not in may and "leads" in schema["properties"]:
+        schema["properties"]["leads"] = {"type": "boolean", "description": "only with where: a lead there does it, with agents of that computer; "
+                                         "only for a piece too large for one"}
     return [{**first, "inputSchema": schema}, *rest]
 
 

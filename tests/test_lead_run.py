@@ -646,7 +646,12 @@ def test_the_lead_s_tools_are_offered_as_far_as_its_share_goes(line, monkeypatch
     assert {"start_agent", "send_context", "stop_agent", "collect", "finish"} <= set(tools())
     assert not {"leads", "where", "agents", "starts"} & set(tools()["start_agent"]["inputSchema"]["properties"])
     monkeypatch.setenv("AXOR_LEAD_MAY", "leads,where")
-    assert {"leads", "where", "agents", "starts"} <= set(tools()["start_agent"]["inputSchema"]["properties"])
+    assert {"leads", "where", "agents", "starts", "neighbours"} <= set(tools()["start_agent"]["inputSchema"]["properties"])
+    monkeypatch.setenv("AXOR_LEAD_MAY", "where")                  # a parent, its neighbours one agent each
+    assert not {"leads", "agents", "starts", "neighbours"} & set(tools()["start_agent"]["inputSchema"]["properties"])
+    monkeypatch.setenv("AXOR_LEAD_MAY", "where,there")            # or several
+    got = tools()["start_agent"]["inputSchema"]["properties"]
+    assert {"leads", "where", "agents"} <= set(got) and "starts" not in got and got["leads"]["description"].startswith("only with where")
 
 
 def test_a_leaf_s_question_waits_for_its_lead_and_a_late_answer_still_comes(line, monkeypatch, tmp_path):

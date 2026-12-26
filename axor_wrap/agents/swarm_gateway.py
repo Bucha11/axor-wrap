@@ -77,13 +77,9 @@ class Inbox:
 
     @contextlib.contextmanager
     def _held(self) -> Iterator[dict]:
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        with open(self.path.with_suffix(".lock"), "a+") as lock:
-            try:
-                import fcntl
-                fcntl.flock(lock, fcntl.LOCK_EX)
-            except ImportError:      # Windows: one gateway and one host, best effort
-                pass
+        from axor_wrap.agents.signed import _locked
+
+        with _locked(self.path.with_suffix("")):      # inbox.lock
             try:
                 items = json.loads(self.path.read_text(encoding="utf-8"))
             except (OSError, ValueError):
