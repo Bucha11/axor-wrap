@@ -291,11 +291,15 @@ def _filed(r: ToolRecord) -> list[tuple[str, dict]]:
     return [(t, a) for t, a in found if t.lower() not in _LOCAL_CALLS]
 
 
+_NO_FILE = r"(?:^|[<>])/dev/(?:null|zero|stdin|stdout|stderr|tty)$"
+
+
 def file_accesses(tool: str, args: dict, cwd: str = "") -> list[tuple[str, dict]]:
     """A call as the files it touches (plan S3): a shell line names no resource,
     so it becomes a ``read`` per file it reads and a ``write`` per file it
     writes; a patch a ``write`` per file. Any other call is itself. Paths are
-    read from ``cwd`` when relative."""
+    read from ``cwd`` when relative. ``/dev/null`` and its like are no files: a
+    refused line that ended in ``2>/dev/null`` would flag it for every other."""
     import posixpath
 
     from axor_core.node.findings import _shell_paths
@@ -335,9 +339,8 @@ def file_accesses(tool: str, args: dict, cwd: str = "") -> list[tuple[str, dict]
             reads.update(at(p, here) for p in set(r) | _plain_reads(chunk))
             writes.update(at(w, here) for w in rules._protected_words(chunk)
                           if isinstance(w, str))
-        out = [("read", {"path": p}) for p in sorted(filter(None, reads))]
-        out += [("write", {"path": p}) for p in sorted(filter(None, writes))]
-        return out
+        return [(kind, {"path": p}) for kind, paths in (("read", reads), ("write", writes))
+                for p in sorted(filter(None, paths)) if not re.search(_NO_FILE, p)]
     if kind == "write" and tool.lower() not in ("write", "edit", "multiedit", "notebookedit",
                                                   "write_file", "notebook_edit"):
         paths = [canon.get("path", "")] + str(canon.get("paths", "")).split("\n")

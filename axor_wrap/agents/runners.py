@@ -34,6 +34,7 @@ from typing import Any
 from axor_core.contracts.invokable import Invokable
 from axor_core.contracts.result import ExecutorEvent, ExecutorEventKind
 
+from axor_wrap.agents.events import OWN_PROGRAM
 from axor_wrap.agents.install import events_for, hook_command
 from axor_wrap.windows import cli_argv
 
@@ -543,6 +544,9 @@ class CliAgent(Invokable):
         self.read_only, self.command, self.timeout = read_only, command, timeout
         self._report_fn = report
         self._env = env
+        # the whole tree's task is somebody else's words: every step's prompt is marked so
+        mark = (env if env is not None else os.environ).get("AXOR_TASK_FROM", "")
+        self._task_from_outside = bool(mark) and not mark.startswith(OWN_PROGRAM)
         self._reports: dict[str, dict] = {}
 
     # the last session a run here was (agent, its id): a swarm's slot runs one
@@ -728,13 +732,23 @@ class CliAgent(Invokable):
 
     def output_provenance(self, node_id: str):  # noqa: ANN201 - CausalRoot | None
         """What the node's answer carries. A node its hooks never reported on
-        ran ungoverned as far as anyone can tell: its answer is untrusted."""
+        ran ungoverned as far as anyone can tell: its answer is untrusted.
+
+        In a tree whose whole task is from outside, what its steps write is
+        marked by that task alone, and a step that read it back would keep the
+        next from starting: its answer repeats words of the task, and so does
+        that one's prompt. The mark is not lost there. It is on every step's
+        prompt, so nothing said in one names a destination it may trust. What a
+        step fetched, was told by a service or read in a flagged file still counts."""
         from axor_core.contracts.taint import TaintSource
         from axor_core.taint.causal_root import CausalRoot
 
         report = self._report(node_id)
         if not report.get("known"):
             return CausalRoot.cross_process_in()
+        if self._task_from_outside and report.get("outside") is True \
+                and set(report.get("sources", [])) <= {"unknown_external"}:
+            return None
         names = {"web": TaintSource.WEB, "mcp": TaintSource.MCP,
                  "child_agent": TaintSource.CHILD_AGENT}
         sources = frozenset(names.get(s, TaintSource.UNKNOWN_EXTERNAL)

@@ -31,6 +31,10 @@ def test_s3_a_shell_line_is_the_files_it_reads_and_writes() -> None:
     patch = "*** Begin Patch\n*** Update File: a.py\n*** Add File: b/c.py\n*** End Patch"
     assert file_accesses("apply_patch", {"input": patch}, "/r") == [
         ("write", {"path": "/r/a.py"}), ("write", {"path": "/r/b/c.py"})]
+    # /dev/null is no file: flagged once, it would mark every line that ends in it
+    for line in ("cat a.py 2>/dev/null", "cat a.py 2> /dev/null", "cat a.py > /dev/null 2>&1", "cat a.py /dev/null"):
+        assert file_accesses("Bash", {"command": line}, "/r") == [("read", {"path": "/r/a.py"})], line
+    assert file_accesses("Bash", {"command": "cat /dev/shm/notes"}, "/r") == [("read", {"path": "/dev/shm/notes"})]
     assert file_accesses("Read", {"file_path": "x.py"}, "/r") == [("Read", {"file_path": "/r/x.py"})]
 
 

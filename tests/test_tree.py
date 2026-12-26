@@ -109,6 +109,25 @@ async def test_a_step_the_kernel_refuses_says_so_in_words(workspace) -> None:
     assert "an earlier step had read text from outside" in run.report["nodes"]["read"][0]["reason"]
 
 
+@pytest.mark.parametrize("mark, sources, outside, goes_on", [
+    ("peer:github", ["unknown_external"], True, True),       # it read back what it wrote for that task
+    ("peer:github", [], True, True),
+    ("peer:github", ["unknown_external", "web"], True, False), ("peer:github", ["mcp"], True, False),
+    ("peer:github", ["file"], True, False),                  # a file marked for having misled agents
+    ("peer:github", ["unknown_external"], False, False),     # the mark did not reach that step
+    ("own:program-p", ["unknown_external"], True, False), ("", ["unknown_external"], True, False)])
+async def test_a_task_from_outside_goes_through_its_steps_and_what_they_read_still_counts(
+        workspace, mark, sources, outside, goes_on) -> None:
+    says = [sys.executable, "-c", "import json; print(json.dumps({'type':'result','result': 'I read ledger/journal.py'}))"]
+    tree = spec()
+    tree.task = "Change ledger/journal.py"
+    tree.node("plan").command = says
+    tree.node("read").count = 1
+    run = await run_tree(tree, workspace, env={**os.environ, "AXOR_TASK_FROM": mark}, report=lambda _n: {
+        "known": True, "calls": [], "sources": sources, "outside": outside})
+    assert (run.report["nodes"]["read"][0]["status"] == "ok") is goes_on
+
+
 async def test_untrusted_content_pushed_anyway_is_stopped_by_the_kernel(workspace) -> None:
     """The layer under the flow: if a rewrite DID carry an untrusted answer into
     a task (here, forced), the spawn gate sees it in derived_from and denies."""

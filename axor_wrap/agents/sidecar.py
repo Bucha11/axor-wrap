@@ -2557,6 +2557,14 @@ class Sidecar:
                 record.sources = sorted(getattr(r, "value", str(r)) for r in roots)
                 session.sources.update(x if x in names else "child_agent"
                                        for x in (sources or ["child_agent"]))
+            elif event.tool.rsplit("__", 1)[-1] in ("get", "search") and self._from_outside(session, event):
+                # of a tree whose task is from outside: what an earlier step made
+                # of it, marked here as the prompt is (runners.output_provenance)
+                from axor_core.contracts.taint import TaintSource
+                from axor_core.taint.causal_root import CausalRoot
+
+                session.taint.register_value(output, CausalRoot(
+                    sources=frozenset({TaintSource.UNKNOWN_EXTERNAL})))
             else:
                 session.governor.register_output(decision, output)
             session.executed.append((tool, args))
@@ -2669,6 +2677,13 @@ class Sidecar:
             self._ship(session, [{"kind": "intent", "payload": {
                 "role": "assistant", "text": t[:_SAID_MAX]}} for t in texts])
 
+    def _marks(self, session: _Session, event: HookEvent) -> set[str]:
+        """Whose words its task is, when not the user's (AXOR_TASK_FROM)."""
+        return {m for m in (self.node_task_from.get(session.node_id), event.task_from) if m}
+
+    def _from_outside(self, session: _Session, event: HookEvent) -> bool:
+        return any(not m.startswith(OWN_PROGRAM) for m in self._marks(session, event))
+
     def _prompt(self, session: _Session, event: HookEvent) -> dict:
         if session.recorder.active:
             self._finish(session, "")
@@ -2678,8 +2693,8 @@ class Sidecar:
             # Claude Code's own turn (a background task finished): not the
             # developer's words — no request, no trusted destination, no name
             return {"allow": True}
-        marks = {m for m in (self.node_task_from.get(session.node_id), event.task_from) if m}
-        outside = any(not m.startswith(OWN_PROGRAM) for m in marks)
+        marks = self._marks(session, event)
+        outside = self._from_outside(session, event)
         if event.prompt and share_conversation() and not marks:
             # the developer's request opens the turn — in the pair feed too
             session.recorder.last_request = event.prompt

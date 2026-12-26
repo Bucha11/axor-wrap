@@ -470,6 +470,25 @@ def asked_by_a_writer(job: dict) -> None:
                    "this runner's GitHub token reaches that repository.")
 
 
+def words_of(job: dict) -> str:
+    """The mark (AXOR_TASK_FROM) of a task that came from GitHub: its text is
+    from outside unless everybody who wrote or edited the issue may write to
+    the repository. A pull request's always is: its text and its code may be a
+    stranger's. When GitHub does not say, it is from outside. "": the owner's own."""
+    github = (job.get("spec") or {}).get("github")
+    if not isinstance(github, dict):
+        return ""
+    if not github.get("pull"):
+        from axor_wrap.agents.factory import GitHub
+
+        try:
+            if GitHub().text(str(github["repo"]), int(github["number"]))["ours"]:
+                return ""
+        except Exception as exc:  # noqa: BLE001 - whatever went wrong, it did not say
+            _say(f"  GitHub did not say who wrote the issue, so its text counts as from outside: {exc}")
+    return "peer:github"
+
+
 def run_tree_job(job: dict, root: Path, plane_url: str, key: str, *,
                  on_start: Callable[[str, int], None] = lambda _id, _total: None,
                  ask: Any = None,  # noqa: ANN401 - async (dict) -> ("continue" | "stop", words)
@@ -494,6 +513,7 @@ def run_tree_job(job: dict, root: Path, plane_url: str, key: str, *,
     from axor_wrap.agents.worktrees import GitError, TreeGit
 
     asked_by_a_writer(job)
+    mark = words_of(job)
     spec = parse_tree(job["spec"])
     if any(n.command for n in spec.nodes):
         # the plane never queues one; a tree from the UI is Claude Code, Codex or Qwen Code
@@ -518,7 +538,8 @@ def run_tree_job(job: dict, root: Path, plane_url: str, key: str, *,
     on_start(tree_run, sum(n.count for n in spec.nodes))
     try:
         run = asyncio.run(run_tree(spec, str(git.workdir), plane_url=plane_url,
-                                   tree_run=tree_run, ask=ask, on_note=on_note, git=git))
+                                   tree_run=tree_run, ask=ask, on_note=on_note, git=git,
+                                   env={**os.environ, "AXOR_TASK_FROM": mark} if mark else None))
         outcomes = run.report["nodes"]
         stopped = any(o.get("status") == "stopped" for outs in outcomes.values() for o in outs)
         line = "" if stopped else failed_steps(outcomes)
