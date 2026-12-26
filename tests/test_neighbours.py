@@ -2,6 +2,7 @@
 two homes, one remote, and a plane that keeps what is posted."""
 from __future__ import annotations
 
+import os
 import socket
 import subprocess
 import sys
@@ -159,6 +160,20 @@ def test_several_leads_here_ask_one_neighbour_at_the_same_time(two):
     host.join()
     service.server.stop()
     assert {k: v["result"]["why"] for k, v in said.items()} == {n: n for n in ("api", "web", "docs")}
+
+
+def test_processes_that_need_a_swarm_s_key_at_once_get_the_same_one(tmp_path):
+    code = ("import sys\nfrom axor_core.federation import org\nfrom axor_wrap.agents.swarm_run import federation_key\n"
+            "print('ready', flush=True)\nsys.stdin.readline()\nprint(org.public_of(federation_key('s')))")
+    env = {**os.environ, "HOME": str(tmp_path), "USERPROFILE": str(tmp_path)}
+    each = [subprocess.Popen([sys.executable, "-c", code], env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) for _ in range(4)]
+    for p in each:
+        assert p.stdout.readline().strip() == "ready"
+    for p in each:                       # all are loaded: they ask together
+        p.stdin.write("go\n")
+        p.stdin.flush()
+    keys = [p.communicate(timeout=60)[0].strip() for p in each]
+    assert keys[0] and len(set(keys)) == 1
 
 
 def test_either_ends_it_alone(two):
