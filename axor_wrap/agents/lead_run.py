@@ -2,7 +2,8 @@
 
 In the factory's mode ``lead`` the one slot of an issue's program runs no
 agent. It runs the **keeper**, this module's ordinary code, and the keeper
-runs a tree of them:
+runs a tree of them. (A large piece that a colleague's lead gives to this
+computer is run the same way, as a program of its own: ``part`` in the job.)
 
 * a **lead** is an agent that only reads. It proposes, with the tools of
   :mod:`axor_wrap.agents.context_mcp`: start an agent, tell it something, stop
@@ -125,7 +126,8 @@ You have {agents} agents at once with yourself, {starts} starts{tokens}, until {
 {text}
 """
 LEADS = " A piece that is itself too large for one agent may lead agents of its own: leads=true, with a share of yours."
-WHERE = (" A piece may go to another computer: where, one of {names}. It begins from your branch as it is at that moment, and hears "
+WHERE = (" A piece may go to another computer: where, one of {names}. With leads=true it gets a lead there, who starts agents of that "
+         "computer: give it a part too large for one, whole and with all its files. It begins from your branch as it is at that moment, and hears "
          "nothing until it is done: what it builds on has to be merged first, and \"does\" has to say all it needs.")
 
 
@@ -164,6 +166,7 @@ class Keeper:
 
         self.job, self.work, self.task, self.program = job, Path(work), dict(task), str(job["program"])
         self.operator, self.spawn, self.clock = operator, spawn, clock
+        self.part = job.get("part") or {}             # of another computer's lead: they look at the whole
         self.check, self.whole = check or command_check(shlex.split(str(job["check"]))), whole or self._look_whole
         self.repo = Path((safe_git.pinned(work) or safe_git.pin(work)).common)
         self.own = os.environ.get("AXOR_TASK_FROM", "").startswith(OWN_PROGRAM)
@@ -275,6 +278,9 @@ class Keeper:
         if self.state["phase"] == "away":             # its host waited, and tries again
             self.state.update(phase="working", why="")
             root.update(aways=0, not_before=0, ended=0)
+        if self.state["phase"] == "handed" and self.part:      # it was not taken in: this computer went down then
+            self.state.update(phase="working", why="")
+            root.update(state="checking", ended=0)
         if self.state["phase"] == "handed":
             # what was handed up did not go in: the lead hears why, and goes on from what is there
             at = safe_git.run(self.work, "rev-parse", "HEAD", agents=True, check=True).stdout.strip()
@@ -416,8 +422,10 @@ class Keeper:
             raise share.Refused('say in "does" what it must do, and in "paths" which files it may change')
         if where and (node != share.ROOT or where not in (self.job.get("neighbours") or {})):
             raise share.Refused(f"no neighbour {where!r} is allowed to you")
-        if where and leads:
-            raise share.Refused("one agent does it at a neighbour: leave leads out")
+        there = int((self.job.get("neighbours") or {})[where].get("agents") or 1) if where and leads else 0
+        if there == 1:
+            raise share.Refused(f"{where} runs one agent at a time: leave leads out")
+        lasts, leads = PARENT_S if leads else LEAF_S, leads and not where      # whom it starts there is counted there
         if self.nodes[node]["state"] == "checking":
             raise share.Refused("your part is being checked: wait for what comes of it")
         child = name if node == share.ROOT else f"{node}{BETWEEN}{name}"
@@ -434,12 +442,13 @@ class Keeper:
         def asked(k: str, fair: int) -> int:
             return n if isinstance(n := args.get(k), int) and not isinstance(n, bool) and n > 0 else max(1, fair)
 
+        there = there and max(2, min(there, asked("agents", there)))
         agents = asked("agents", max(2, free // 2)) if leads else 1
         starts = asked("starts", min(4 * agents, (starts_left - 1) // 2)) if leads else 0
         tokens = asked("tokens", (above.tokens - took.tokens) * agents // max(1, free)) if above.tokens else 0
         key, public = fo.new_key() if leads else ("", "")
         doc = share.cut(above, self.nodes[node]["key"], node=child, to=public, paths=paths, agents=agents, starts=starts, tokens=tokens,
-                        leads=leads, lasts_s=60 * asked("minutes", (PARENT_S if leads else LEAF_S) // 60), taken=took,
+                        leads=leads, lasts_s=60 * asked("minutes", lasts // 60), taken=took,
                         living={self.nodes[k]["name"]: self.nodes[k]["paths"] for k in _kids(self.nodes, node)
                                 if self.nodes[k]["state"] in LIVE}, files=self._files(node), now=now)
         # what was signed is read as whoever checks it later will
@@ -452,7 +461,7 @@ class Keeper:
                 n["again"] = ""
         self.nodes[child] = n
         before = {"starts": _starts(self.nodes, child), "tokens": _used(self.nodes, child)}
-        n.update(grants=n["grants"] + 1, key=key, share=doc, where=where, outside=outside, before=before, head="",
+        n.update(grants=n["grants"] + 1, key=key, share=doc, where=where, there=there, outside=outside, before=before, head="",
                  may={"agents": agents, "starts": starts, "tokens": tokens}, until=doc["body"]["share"]["not_after"])
         if leads:
             self._begin_branch(child, node)
@@ -648,7 +657,9 @@ class Keeper:
             n["start"] = None                         # its process took it away
             sha = str(said.get("digest") or "")
             sha = sha[4:] if re.fullmatch(r"git:([0-9a-f]{40}|[0-9a-f]{64})", sha) else ""
-            if not sha or said.get("claim") != "pass":
+            if said.get("claim") != "pass" and why.startswith("asks you:"):
+                self._ended(node, "asks", why[9:].strip(), outside=outside)
+            elif not sha or said.get("claim") != "pass":
                 self._ended(node, "failed", why or "the neighbour made nothing of it", outside=outside)
             elif sha == n["base"]:
                 self._ended(node, "empty", why or "it said nothing", outside=outside)
@@ -724,7 +735,8 @@ class Keeper:
         """Beside the slot's own, where its tokens are counted and a host that begins again looks."""
         n = self.nodes[node]
         self.state["n"] += 1
-        tree = self.work.parent / f"lead.{node}.{self.state['n']}"
+        # (several pieces for others may be led beside each other)
+        tree = self.work.parent / f"lead.{f'{self.program}.' if self.part else ''}{node}.{self.state['n']}"
         n.update(tree=str(tree), trees=[*n["trees"], str(tree)], base=at if n["kind"] == "leaf" else n["base"])
         self._save()
         made = safe_git.run(self.repo, "worktree", "add", "--quiet", "--force", "--detach", str(tree), at)
@@ -794,13 +806,15 @@ class Keeper:
             at, previous = merged, {"head": merged, "why": why or ["it was stopped before it was done"]}
         start = exchange.start(self.program, at)
         n.update(trees=[], base=at, start=start)
+        # a lead there gives this text on to each of its own, cut to TEXT: its piece must be in it
+        leads = {"leads": True, "agents": n["there"], "lasts_s": round(n["until"] - self.clock())} if n["there"] else {}
         write_private(self._result(node), {
             "name": n["where"], "repo_name": self.job["neighbours"][n["where"]]["repo"],
             "read_outside": not self._from(n["outside"]).startswith(OWN_PROGRAM), "wait_s": max(60, n["until"] - self.clock()), "repo": str(self.repo),
             "start": start, "into": self._kept(node), "text": json.dumps({
                 "program": self.program, "workstream": n["name"], "paths": n["paths"], "check": self.job["check"],
-                "into": self._branch(n["parent"]), "start": start, **({"previous": previous} if previous else {}),
-                "feature": f"{str(self.job['text'])[:TEXT]}\n\nThe lead of this work gives you one piece of it. Others may do the rest "
+                "into": self._branch(n["parent"]), "start": start, **leads, **({"previous": previous} if previous else {}),
+                "feature": f"{str(self.job['text'])[:TEXT - DOES - 500 if leads else TEXT]}\n\nThe lead of this work gives you one piece of it. Others may do the rest "
                 f"on another computer. Your piece:\n{n['does']}"})})
         self._begin(node, _python("axor_wrap.agents.lead_run", "neighbour", str(self._result(node))), self.work, {})
 
@@ -814,22 +828,25 @@ class Keeper:
         left = self._left(node)["left"]
         n.update(sessions=n["sessions"] + 1, acted=False)
         text = LEAD.format(
-            where="" if root else f": one part of a larger work, {n['name']}. Another agent leads the whole, and gave you this part",
-            leads=LEADS if root else "", where_=WHERE.format(names=", ".join(sorted(near))) if root and near else "",
+            where=f": one part of a larger work, {self.part['name']}. Who leads the whole is on another computer, gave you this part, and hears "
+            "from you when you finish, not before" if self.part else "" if root else f": one part of a larger work, {n['name']}. Another agent leads the whole, and gave you this part",
+            leads=LEADS if root and not self.part else "",
+            where_=WHERE.format(names=", ".join(f"{k} (up to {near[k].get('agents') or 1} agents at once)" for k in sorted(near)))
+            if root and near else "",
             outputs=", outputs" if outputs else "", agents=may["agents"], starts=left["starts"],
             tokens=f" and {left['tokens']:,} tokens for all of you" if may["tokens"] else "",
             until=time.strftime("%H:%M on %d %b", time.localtime(n["until"])),
             route="What must be true at the end, looked at by code: " + "; ".join(str(g["goal"]) for g in route)
             + ("".join(f" Name in finish the {o['kind']} \"{o['name']}\"." for o in outputs)) + "\n" if route else "",
             plan=_plan(self.nodes, node, self.state["memory"] if root else [n["again"]] if n["again"] else []),
-            text=str(self.job["text"])[:TEXT] if root else f"The task of the whole work, for your understanding:\n{str(self.job['text'])[:TEXT]}\n\n"
+            text=str(self.job["text"])[:TEXT] + (f"\n\nYour files: {', '.join(self.part['paths'])}" if self.part else "") if root else f"The task of the whole work, for your understanding:\n{str(self.job['text'])[:TEXT]}\n\n"
             f"Your part of it, in the files {', '.join(n['paths'])}:\n{n['does']}")
         log.info("%s: session %d, %d of %d agents free", node, n["sessions"], may["agents"] - took.agents, may["agents"])
         box = self._box(node)
         write_private(self._result(node), {"prompt": text, "name": node, "box": box, "timeout": max(60, n["until"] - self.clock())})
         self._begin(node, _python("axor_wrap.agents.lead_run", "session", str(self._result(node))), tree, {
             **_runtime(self.job["lead"]), "AXOR_WORKTREE": str(tree), "AXOR_LEAD_DIR": box,
-            "AXOR_LEAD_MAY": ",".join(x for x, on in (("leads", root), ("where", root and near)) if on),
+            "AXOR_LEAD_MAY": ",".join(x for x, on in (("leads", root and not self.part), ("where", root and near)) if on),
             "AXOR_TASK_FROM": self._from(n["outside"], bool(self.state["memory"]) and root,
                                          any(self.nodes[k]["marked"] for k in _kids(self.nodes, node)))})
 
@@ -930,6 +947,8 @@ class Keeper:
         swarm's end is looked at: {there: why not, or "", verdict, why}."""
         from axor_wrap.agents.factory_plan import worktree
 
+        if self.part:                                 # what is in the branch passed the check; the rest is theirs to judge
+            return {"verdict": "approve", "why": ""}
         root, route = self.nodes[share.ROOT], self.job.get("route") or []
         job = {"checkout": self.job["checkout"], "program": self.program, "base": self.job["base"], "check": self.job["check"],
                "text": self.job["text"], "reviewer": self.job["reviewer"], "most": max(1, root["may"]["agents"] - 1),
@@ -1080,7 +1099,7 @@ class Keeper:
 
 def _node(name: str, parent: str, kind: str, does: str, paths: list[str], now: float) -> dict[str, Any]:
     return {"name": name, "parent": parent, "kind": kind, "does": does, "paths": paths, "state": "running", "why": "", "summary": "",
-            "share": None, "key": "", "may": {"agents": 1, "starts": 0, "tokens": 0}, "until": 0, "where": "", "start": None, "outside": False,
+            "share": None, "key": "", "may": {"agents": 1, "starts": 0, "tokens": 0}, "until": 0, "where": "", "there": 0, "start": None, "outside": False,
             "before": {"starts": 0, "tokens": 0}, "used": 0, "grants": 0, "base": "", "head": "", "tree": "", "trees": [], "box": "",
             "pid": 0, "began": "", "falls": 0, "aways": 0, "not_before": 0, "sessions": 0, "idle": 0, "acted": False, "barred": False,
             "marked": False, "again": "", "told": [], "events": [], "at": round(now), "ended": 0}
@@ -1111,10 +1130,16 @@ def main(workdir: str, task: Mapping[str, Any], result: str) -> int:
     """The slot's process: the whole tree, then what it came to."""
     from axor_wrap.agents.signed import OrgTrust
 
+    end: Over
+    state: Mapping[str, Any]
+    alone = None
     job = _json(folder(str(task.get("program"))) / "job.json")
-    if not job:
-        end: Over = Over("this computer has no job for a lead of this program: start it from the factory")
-        state: Mapping[str, Any] = {}
+    if job.get("part") and (alone := _alone(job["program"])) is None:
+        end = Over("the one who led this before has not ended", away=True)
+        state = {}
+    elif not job:
+        end = Over("this computer has no job for a lead of this program: start it from the factory")
+        state = {}
     else:
         safe_git.pin(workdir)
         limits.guard()
@@ -1129,7 +1154,18 @@ def main(workdir: str, task: Mapping[str, Any], result: str) -> int:
     if result:
         write_private(Path(result), {"why": end.why[:1500] or "its lead said nothing", "outside": bool(state.get("outside", True)),
                                      "read": list(state.get("read") or []), **({"unavailable": True} if end.away else {})})
+    if alone is not None:
+        alone.close()
     return 0 if end.done else 1
+
+
+def _alone(program: str, wait_s: float = 30.0) -> Any:  # noqa: ANN401
+    """Held while a piece for another computer is led here: one asked for
+    again right away finds the lead before it still putting its work away."""
+    until = time.monotonic() + wait_s
+    while (held := swarm_run.only_one(program)) is None and time.monotonic() < until:
+        time.sleep(0.5)
+    return held
 
 
 # ── a lead's session, and a neighbour's part: processes of their own ──

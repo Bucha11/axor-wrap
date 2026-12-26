@@ -4,6 +4,8 @@ down, and what its owner asks of it on the page.
 """
 from __future__ import annotations
 
+import contextlib
+import hashlib
 import json
 import secrets
 import shutil
@@ -45,13 +47,62 @@ def prepare(keys: Mapping[str, Any], program: str, launch: Mapping[str, Any]) ->
         "grant": grant, "key": key})
 
 
+PART_S = 10 * 3600            # a lead for another computer's, at most
+PART = "far-"                 # begins the program of a piece that a lead here does for another computer's
+KEPT_S = 7 * 86_400           # what is left of one, for when it is asked for again
+
+
+def part_leads(task: Mapping[str, Any]) -> bool:
+    """Whether a colleague's lead asks for a lead of our own on this piece."""
+    return task.get("leads") is True and isinstance(task.get("start"), dict) and bool(task.get("workstream"))
+
+
+def part(keys: Mapping[str, Any], who: Mapping[str, str], checkout: str, peer: str, task: Mapping[str, Any], free: int) -> tuple[str, int]:
+    """The job of a lead here for a piece of a colleague's, and its share, by
+    this computer's owner: their key, their agents, ``free`` at most. The
+    program it is, and how many agents it has. Asked for again, it is the same
+    program: its lead goes on from what the one before left."""
+    from axor_core.federation import org as fo
+
+    now, asked, lasts = int(time.time()), task.get("agents"), task.get("lasts_s")
+    program = PART + hashlib.sha256(json.dumps([peer, task.get("program"), task["workstream"]]).encode()).hexdigest()[:16]
+    had = _json(folder(program) / "job.json")
+    if had.get("mark") == task["start"].get("made") and had["agents"] <= free and had["until"] > now + 60:
+        return program, had["agents"]                 # this computer was begun again under it
+    agents = max(2, min(free, asked if isinstance(asked, int) and not isinstance(asked, bool) else free))
+    until = now + max(60, min(PART_S, int(lasts) if isinstance(lasts, int | float) and not isinstance(lasts, bool) else PART_S))
+    paths = [str(p) for p in task.get("paths") or []]
+    previous = task.get("previous")
+    why = [str(w) for w in (previous.get("why") if isinstance(previous, dict) else None) or []]
+    key, public = fo.new_key()
+    grant = share.root(keys, program, to=public, paths=paths, agents=agents, starts=max(12, 6 * agents), tokens=0, lasts_s=until - now, now=now,
+                       levels=1)
+    write_private(folder(program) / "job.json", {
+        "id": secrets.token_hex(8), "program": program, "checkout": checkout, "check": str(task.get("check") or "true"), "base": "",
+        "namespace": grant["doc"]["body"]["namespace"], "pinned": keys["pinned"], "genesis": keys["genesis"], "grant": grant, "key": key,
+        "agent": dict(who), "lead": dict(who), "route": [], "part": {"name": str(task["workstream"])[:60], "paths": paths},
+        "text": str(task.get("feature") or "") + ("\n\nIt was tried before. What was made then is in your branch, and did not go in:\n"
+                                                  + "\n".join(why)[:4000] if why else ""),
+        "mark": task["start"].get("made"), "agents": agents, "until": until})
+    return program, agents
+
+
+def sweep(now: float | None = None) -> None:
+    """The pieces done for others that nobody asked for again go."""
+    for f in (Path.home() / ".axor" / "leads").glob(f"{PART}*.tree"):
+        with contextlib.suppress(OSError):
+            if (time.time() if now is None else now) - max(p.stat().st_mtime for p in (f, *f.glob("*.json"))) > KEPT_S:
+                forget(str(_json(f / "job.json").get("checkout") or Path.home()), f.name[:-5])
+                shutil.rmtree(f.parent.with_name("swarm") / f"program-{f.name[:-5]}", ignore_errors=True)      # its lock (swarm_run.only_one)
+
+
 # ── the page's side ──
 
 def shown(program: str) -> list[dict[str, Any]]:
     """The tree for the board: who started whom, what each may and took."""
     nodes = _json(folder(program) / "state.json").get("nodes") or {}
     return [{"id": i, "parent": n["parent"], "kind": n["kind"], "name": n["name"], "state": n["state"], "does": n["does"][:200],
-             "paths": n["paths"][:12], "agents": n["may"]["agents"], "starts": n["may"]["starts"], "tokens": n["may"]["tokens"],
+             "paths": n["paths"][:12], "agents": n.get("there") or n["may"]["agents"], "starts": n["may"]["starts"], "tokens": n["may"]["tokens"],
              "used": _used(nodes, i), "at": n["at"], "ended": n["ended"], "why": n["why"][:300]} for i, n in list(nodes.items())[:100]]
 
 

@@ -45,7 +45,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from axor_wrap.agents import base_branch, exchange, live, open_prs, proc_groups, safe_git, usage
+from axor_wrap.agents import base_branch, exchange, lead_files, live, open_prs, proc_groups, safe_git, usage
 from axor_wrap.agents.events import OWN_PROGRAM
 from axor_wrap.agents.factory import OURS, OUTSIDE
 from axor_wrap.windows import read_list, write_private
@@ -332,6 +332,7 @@ class _Agent:
     tokens: int = 0
     run: tuple[int, int] = (0, 0)
     counted: float = 0.0         # when it was looked at last
+    agents: int = 1              # at work in its slot: a lead for another computer's lead has some of its own
     used: Path | None = None     # where a run tells it: one in the host's own checkout, one of a lead's tree
     waits: str = ""              # why it begins nothing new, as said last
 
@@ -346,7 +347,11 @@ class SwarmHost:
                  call: Callable, start: Callable[[dict], Any],
                  clock: Callable[[], float] = time.time,
                  cursor_path: Path | None = None, inbox: Any = None,  # noqa: ANN401
-                 workdir: Path | None = None, own_peer: str = "", owner: str = "") -> None:
+                 workdir: Path | None = None, own_peer: str = "", owner: str = "",
+                 led: Callable[[str, dict, int], tuple[str, int]] | None = None) -> None:
+        # (peer, task, agents free) -> a piece as a lead's own program here, and how many agents
+        # it takes (lead_files.part); None: one agent does whatever is asked
+        self.led = led
         # the operator whose swarm this is, when known; else the first one seen here
         self.owner, self._owner_ns = owner, ""
         # the gateway of the program this machine's owner signed and runs alone
@@ -784,7 +789,11 @@ class SwarmHost:
             return
         env = dict(a.env)
         a.task, a.result, a.run, a.used, a.counted = {}, None, (0, 0), None, self.clock()
-        lane = env["AXOR_LANE"]
+        lane, a.agents, leads = env["AXOR_LANE"], 1, False
+        # a lead here has the agents of slots that stand still meanwhile
+        free = self.slots - sum(x.agents for s, x in self.agents.items() if s != slot and x.proc is not None)
+        if free < 1:
+            return
         peer, skipped = None, frozenset()
         while self.inbox is not None:
             peer = self.inbox.take(lane, slot, skipped)
@@ -792,8 +801,19 @@ class SwarmHost:
             held = self._program_held({**a.base_labels, **labels}) & _NOT_TAKEN
             if peer is not None and not held and (full := self._prs_full(slot, lane, labels.get("program", ""))):
                 held = {full}
-            if peer is None or not held:
+            if peer is None:
                 break
+            if not held:
+                leads = self.led is not None and lead_files.part_leads(task_of(peer[1]["text"]))
+                if not leads or free > 1:
+                    break
+                if self.slots > 1:           # it is next, as soon as two are free
+                    self.inbox.release(peer[0])
+                    return
+                self.inbox.finish(peer[0], {"claim": "fail", "digest": "", "outside": False, "why":
+                                            "this computer runs one agent at a time: nobody can lead here"})
+                peer = None
+                continue
             # the program's owner holds this work: it waits, the next is taken
             log.info("program work %s held (%s)", peer[0], ", ".join(sorted(held)))
             self.inbox.release(peer[0])
@@ -802,7 +822,7 @@ class SwarmHost:
             return
         a.labels = {**a.base_labels, **_program_labels(peer)}
         env["AXOR_FOCUS"] = self.focus.get(lane, "")
-        led = env.get("AXOR_TEMPLATE", "").startswith(LED)       # it runs agents in worktrees of their own
+        led = leads or env.get("AXOR_TEMPLATE", "").startswith(LED)       # it runs agents in worktrees of their own
         if peer is None or led:              # it works where the host's owner may be working too
             a.used = state_dir(self.swarm) / "usage" / (hashlib.sha256(slot.encode()).hexdigest()[:24] + ".json")
             a.used.parent.mkdir(exist_ok=True, mode=0o700)
@@ -869,6 +889,10 @@ class SwarmHost:
                                               env.get("AXOR_RUNTIME", ""))
                 if a.tree is not None:
                     env["AXOR_WORKTREE"] = str(a.tree)
+                if leads:
+                    program, a.agents = self.led(peer[1]["peer"], a.task, free)
+                    log.info("%s is led here, with %d agents", peer[0], a.agents)
+                    env.update({"AXOR_TEMPLATE": f"{LED}1", "AXOR_TASK": json.dumps({**a.task, "program": program}, sort_keys=True)})
             a.proc = self.start(env)
         except CannotRun as exc:
             log.warning("not starting %s: %s", slot, exc)

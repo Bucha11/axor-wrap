@@ -52,7 +52,7 @@ log = logging.getLogger(__name__)
 LANE, FROM, POOL, HOST = "pieces", "leads", "laptop", "local"
 PORT = 8470
 MOST = 1 << 16                # of a code, opened
-PASS_S, AGAIN_S, DAEMON_S = 15.0, 60.0, 40.0
+PASS_S, AGAIN_S, DAEMON_S, SWEEP_S = 15.0, 60.0, 40.0, 3600.0
 PROVIDERS = {"claude-code": "anthropic", "codex": "openai"}
 _HEX = r"[0-9a-f]{64}"
 _OFFER = {"operator": r"[a-z0-9][a-z0-9._-]{0,63}", "swarm": r"[a-z0-9][a-z0-9-]{0,62}", "public_key": _HEX,
@@ -269,6 +269,7 @@ def join(code: str, call: Callable, *, ask: Callable[[list[str]], bool]) -> dict
             f"{asker['operator']}'s leads may give this computer pieces of work in {offered['repo']}",
             f"up to {offered['agents']} agents at once do them, in worktrees of {mine['checkout']}: {runtime} {mine['model']}".rstrip()
             + ", signed in as you, on your limits",
+            *(["a large piece gets a lead here that starts others, all within that number"] if offered["agents"] > 1 else []),
             f"what they made goes back through the repository's origin; it is asked for at {offered['url']}",
             *([f"your keys join the organization {invited.get('org')}"] if keys.get("pending") else []),
             _trust(asker["operator"], trusted),
@@ -331,7 +332,8 @@ def add(code: str, *, name: str = "", ask: Callable[[list[str]], bool]) -> tuple
     trusted = same and (admin or kk.promotion_with(keys, who) is not None)
     if not ask([
             f"leads on this computer may give pieces of {said['repo']} to {who}'s computer, by the name {name}",
-            f"up to {agents} agents there do them, on {who}'s account and limits; it is asked at {said['url']}",
+            f"up to {agents} agents there do them, on {who}'s account and limits"
+            + (", a large piece under a lead of its own" if agents > 1 else "") + f"; it is asked at {said['url']}",
             "a lead's branch goes there through the repository's origin, before any pull request; the work passes the checks here",
             *([f"{who} becomes a member of your organization {keys['org']} for a year: they sign for their own swarms and computers"]
               if request else []),
@@ -425,8 +427,8 @@ def remove(name: str, call: Callable[[], Callable]) -> list[str]:
 def serve(swarm: str) -> int:
     """The swarm's signer, its gateway and its host, in one process: what is
     asked here, done here. Until its keeper (:class:`Serving`) ends it."""
+    from axor_wrap.agents import lead_files, swarm_run
     from axor_wrap.agents import swarm_gateway as sg
-    from axor_wrap.agents import swarm_run
     from axor_wrap.agents.signed import OrgTrust
     from axor_wrap.agents.swarm_signer import HostInfo
 
@@ -448,7 +450,9 @@ def serve(swarm: str) -> int:
     works = swarm_run.SwarmHost(trust, swarm, HOST, POOL, e["agents"], call,
                                 swarm_run.variant_agent((e["runtime"],), Path(e["checkout"])),
                                 cursor_path=swarm_run.state_dir(swarm) / f"host-{HOST}.json", inbox=sg.inbox_for(swarm),
-                                workdir=Path(e["checkout"]), owner=keys["operator"])
+                                workdir=Path(e["checkout"]), owner=keys["operator"],
+                                led=lambda peer, task, free: lead_files.part(
+                                    keys, {"runtime": e["runtime"], "model": e["model"]}, e["checkout"], peer, task, free))
     if works.cleared:
         signer.ended(HOST)
     signer.meter = works.meter
@@ -470,8 +474,14 @@ class Serving:
         self.spawn, self.clock = spawn or _spawn, clock
         self.running: dict[str, tuple[Any, dict]] = {}
         self.started: dict[str, float] = {}
+        self.swept = float("-inf")
 
     def step(self) -> None:
+        from axor_wrap.agents import lead_files
+
+        if self.clock() - self.swept >= SWEEP_S:
+            self.swept = self.clock()
+            lead_files.sweep()
         wanted = _kept()["mine"]
         for swarm, (proc, was) in list(self.running.items()):
             if wanted.get(swarm) != was:
