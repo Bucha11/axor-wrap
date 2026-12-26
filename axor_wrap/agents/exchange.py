@@ -70,6 +70,11 @@ def _net(repo: str | Path, *args: str) -> str:
     return (got.stderr.strip()[-300:] or f"exit {got.returncode}") if got.returncode else ""
 
 
+def cannot_send(repo: str | Path) -> str:
+    """Why nothing could be sent from here ("": it could). Sends nothing."""
+    return _net(repo, "push", "--dry-run", "--quiet", "--no-verify", REMOTE, f"HEAD:refs/axor/share/try/{secrets.token_hex(8)}/made")
+
+
 def put(repo: str | Path, head: str, ref: str) -> None:
     """``head`` at ``ref`` on the remote, where nothing or the same is yet."""
     if why := _net(repo, "push", "--quiet", "--no-verify", f"--force-with-lease={ref}:", REMOTE, f"{head}:{ref}"):

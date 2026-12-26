@@ -822,14 +822,16 @@ class SwarmHost:
                 # carries words of a run that read outside text
                 a.task = task_of(peer[1]["text"])
                 feature = str(a.task.get("feature", ""))
-                own = peer[1]["peer"] == self.own_peer and a.task \
+                clean = peer[1].get("clean") is True
+                own = (peer[1]["peer"] == self.own_peer or clean) and a.task \
                     and not a.task.get("read_outside") \
                     and (feature.startswith(OURS) or not feature.startswith(OUTSIDE)
                          and not a.task.get("context")) and not any(
                     isinstance(a.task.get(k), dict) and a.task[k].get("outside")
                     for k in ("previous", "review"))
-                # or for another swarm of this operator's that says it is their own word
-                own = own or (peer[1].get("clean") is True and not a.task)
+                # or for another swarm of this operator's, or of one an org admin
+                # joined with them, that says it is their own word
+                own = own or (clean and not a.task)
                 env.update({"AXOR_FOCUS": peer[1]["text"],
                             "AXOR_TASK_FROM": (OWN_PROGRAM if own else "peer:")
                             + peer[1]["peer"]})

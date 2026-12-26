@@ -418,10 +418,13 @@ class OrgTrust:
         from axor_core.federation.org_peer import OrgContext
         from axor_core.kernel import org as ko
 
+        from axor_wrap import keys
+
         root = self.root(now)
         if isinstance(root, ko.Refusal):
             return None
-        return OrgContext(root, str(body["namespace"]).partition("/swarm/")[0], _fo_verify, self.state["crl"])
+        return OrgContext(root, str(body["namespace"]).partition("/swarm/")[0], _fo_verify, self.state["crl"],
+                          tuple((p["doc"], p["chain"]) for p in keys.promotions()))
 
     def verified(self, envelope: Any, now: int, *, as_signed: bool = False) -> Any:  # noqa: ANN401
         """``(doc, body, root, authority)`` of a signed ``{doc, chain}`` under

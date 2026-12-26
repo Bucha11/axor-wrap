@@ -165,8 +165,9 @@ def _accept(keys: dict, inv: dict, pinned: str, now: int | None) -> dict:
     from axor_core.federation import org as fo
     from axor_core.kernel import org as ko
 
-    if inv.get("kind") != "operator_invite" or inv.get("org") != keys["org"]:
+    if inv.get("kind") != "operator_invite" or inv.get("org") != (keys["org"] or inv.get("org")):
         raise SystemExit(f"not an invite to org {keys['org']}")
+    keys["org"] = str(inv["org"])               # who was asked in without knowing its name learns it here
     if ko.fingerprint(inv["genesis"]) != pinned:
         raise SystemExit("the invite's org root is not the one you were told")
     now = int(time.time()) if now is None else now
@@ -193,6 +194,58 @@ def _accept(keys: dict, inv: dict, pinned: str, now: int | None) -> dict:
                            "org_fresh": inv["org_fresh"], "fresh": fresh}})
     _save(keys)
     return keys
+
+
+# ── two operators as one federation ──────────────────────────────────────────
+#
+# An org admin signs that two operators of the org take each other's word as
+# their own (axor_core.federation.org_peer). It holds on a machine that keeps
+# it: either of the two ends it by dropping theirs.
+
+def promote(keys: dict, one: str, other: str, *, now: int | None = None) -> dict:
+    """``{doc, chain}``: signed by the org's admin."""
+    if "admin" not in keys.get("sk", {}):
+        raise SystemExit("only the org's admin joins two operators")
+    if one == other or not all(re.fullmatch(r"[a-z0-9][a-z0-9._-]{0,63}", x) for x in (one, other)):
+        raise SystemExit("name two operators of the org")
+    now, pair = int(time.time()) if now is None else now, sorted((one, other))
+    return {"doc": _sign(keys, {
+        "kind": "intra_promotion", "org": keys["org"], "doc_id": f"intra/{'/'.join(pair)}", "seq": 1, "issued_at": now,
+        "not_after": now + YEAR, "namespace": "org", "operators": [f"operator/{x}" for x in pair]}, "admin"),
+        "chain": [keys["certs"]["admin"]]}
+
+
+def _promotions_path() -> Path:
+    return path().with_name("promotions.json")
+
+
+def promotions() -> list[dict]:
+    """Those this machine keeps; whoever uses one checks it under the root."""
+    from axor_wrap.windows import read_list
+
+    return [p for p in read_list(_promotions_path()) if isinstance(p, dict) and isinstance(p.get("doc"), dict)
+            and isinstance(p.get("chain"), list)]
+
+
+def _joins(promotion: dict) -> set[str]:
+    body = promotion["doc"].get("body")
+    said = body.get("operators") if isinstance(body, dict) else None
+    return {str(o).removeprefix("operator/") for o in said} if isinstance(said, list) else set()
+
+
+def promotion_with(keys: dict, other: str) -> dict | None:
+    """The kept one that joins this operator and ``other``, while it is in date."""
+    return next((p for p in promotions() if _joins(p) == {keys["operator"], other}
+                 and p["doc"]["body"].get("org") == keys["org"]
+                 and int(p["doc"]["body"].get("not_after") or 0) > time.time() + 7 * DAY), None)
+
+
+def keep_promotion(promotion: dict) -> None:
+    write_private(_promotions_path(), [*[p for p in promotions() if _joins(p) != _joins(promotion)], promotion])
+
+
+def drop_promotion(keys: dict, other: str) -> None:
+    write_private(_promotions_path(), [p for p in promotions() if _joins(p) != {keys["operator"], other}])
 
 
 def namespace(keys: dict, swarm: str) -> str:
@@ -907,6 +960,27 @@ def _requests(call: Any, swarm: str) -> list[dict]:  # noqa: ANN401
     return call("GET", f"/v1/swarms/{swarm}", None).get("requests") or []
 
 
+def _take_promotion(keys: dict, file: Path) -> int:
+    from axor_core.federation import org as fo
+    from axor_core.kernel import org as ko
+
+    now = int(time.time())
+    try:
+        got = json.loads(file.read_text(encoding="utf-8"))
+        root = ko.root_state([keys["genesis"]], keys["pinned"], now, fo.verify, {})
+        holds = ko.chain_valid(root, got["chain"], got["doc"], now, None, fo.verify)
+        two = _joins(got) if got["doc"]["body"]["kind"] == "intra_promotion" else set()
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+        raise SystemExit(f"{file} holds no signed promotion: {exc}") from None
+    if isinstance(holds, ko.Refusal):
+        raise SystemExit(f"it does not hold: {holds.reason}")
+    if len(two) != 2 or keys["operator"] not in two:
+        raise SystemExit(f"it is not about {keys['operator']}")
+    keep_promotion(got)
+    print(f"{' and '.join(sorted(two))} take each other's word as their own")
+    return 0
+
+
 def run(args: Any) -> int:  # noqa: ANN401
     from axor_wrap.worker import WorkerError
 
@@ -936,6 +1010,12 @@ def run(args: Any) -> int:  # noqa: ANN401
             raise SystemExit(f"{args.file}: {exc}") from None
         print(json.dumps(invite(keys, req), indent=2))
         return 0
+    if args.keys_command == "promote":
+        print(json.dumps(promote(keys, args.one, args.other), indent=2))
+        print("both of them take it: axor-wrap keys promoted <file>", file=sys.stderr)
+        return 0
+    if args.keys_command == "promoted":
+        return _take_promotion(keys, args.file)
     if args.keys_command == "show":
         print(f"org {keys['org']}, operator {keys['operator']}, root {keys['pinned']}")
         return 0

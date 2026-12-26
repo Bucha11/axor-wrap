@@ -1,0 +1,316 @@
+"""A colleague's computer that does pieces for a lead here (axor_wrap.neighbours):
+two homes, one remote, and a plane that keeps what is posted."""
+from __future__ import annotations
+
+import socket
+import subprocess
+import sys
+
+import pytest
+from axor_core.federation.swarm_gateway import SwarmGateway
+
+from axor_wrap import keys as kk
+from axor_wrap import neighbours as nb
+from axor_wrap.agents import factory, programs_here
+from axor_wrap.agents import swarm_gateway as sg
+from axor_wrap.agents.signed import OrgTrust
+from axor_wrap.worker import WorkerError
+
+
+def _git(repo, *args):
+    return subprocess.run(["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@t", *args], capture_output=True, text=True,
+                          check=True).stdout.strip()
+
+
+class Two:
+    """ada, whose lead gives pieces, and bob, whose computer does them."""
+
+    def __init__(self, tmp_path, monkeypatch):
+        self.tmp, self.env, self.docs, self.shown = tmp_path, monkeypatch, {}, []
+        (tmp_path / "acme").mkdir()
+        _git(tmp_path, "init", "-q", "--bare", "-b", "main", "acme/api.git")
+        self.clone = tmp_path / "clone"
+        _git(tmp_path, "clone", "-q", str(tmp_path / "acme/api.git"), str(self.clone))
+        _git(self.clone, "commit", "-q", "--allow-empty", "-m", "base")
+        _git(self.clone, "push", "-q", "origin", "HEAD:main")
+        monkeypatch.setattr(programs_here, "cannot_run_here", lambda _r: "")
+        self.at("ada")
+        self.ada = kk.init("acme", "ada")
+
+    def at(self, who):
+        self.env.setenv("HOME", str(self.tmp / who))
+        self.env.setenv("USERPROFILE", str(self.tmp / who))
+        self.env.setenv("AXOR_HOST_DIR", str(self.tmp / who / "host"))
+
+    def call(self, method, path, body):
+        swarm = path.split("/")[3]
+        if method == "GET":
+            if swarm not in self.docs:
+                raise WorkerError("HTTP 404", status=404)
+            return self.docs[swarm]
+        if path.endswith("/spec"):
+            self.docs[swarm] = {"spec": {k: body[k] for k in ("doc", "chain")}, "org": body["org"], "commands": []}
+        elif path.endswith("/commands"):
+            self.docs[swarm]["commands"].append(body)
+        return {}
+
+    def yes(self, lines):
+        self.shown = lines
+        return True
+
+    def offer(self, **over):
+        self.at("bob")
+        with socket.create_server(("127.0.0.1", 0)) as s:
+            port = s.getsockname()[1]
+        return nb.offer(self.clone, **{"name": "bob", "at": f"127.0.0.1:{port}", "runtime": "claude-code", **over})
+
+    def connect(self, **over):
+        code = nb.pack(self.offer(**over))
+        self.at("ada")
+        _, answer = nb.add(code, ask=self.yes)
+        self.at("bob")
+        return nb.join(nb.pack(answer), self.call, ask=self.yes)
+
+    def served(self, swarm):
+        """bob's gateway as ``serve`` makes it."""
+        self.at("bob")
+        keys, docs = kk.load(), self.docs[swarm]
+        trust = OrgTrust(keys["pinned"])
+        trust.ingest({"root": [keys["genesis"]]})
+        body = trust.spec(swarm, docs, owner="bob")
+        e, home = nb._kept()["mine"][swarm], self.tmp / "bob"
+
+        def card():
+            with pytest.MonkeyPatch.context() as m:           # asked from ada's side of this one process
+                m.setenv("HOME", str(home))
+                m.setenv("USERPROFILE", str(home))
+                return sg.card_of(swarm, docs, endpoint=e["url"])
+
+        host, port = nb._split(e["listen"])
+        return sg.GatewayService(sg.make_gateway(swarm, body, trust.org(body)), sg.Inbox(home / "inbox.json"), host=host, port=port, card=card)
+
+
+@pytest.fixture
+def two(tmp_path, monkeypatch):
+    return Two(tmp_path, monkeypatch)
+
+
+TRUSTS = hasattr(SwarmGateway, "greet")       # an older axor-core does not know who asks: it stays outside text
+
+
+def _root(outside):
+    from axor_core.contracts.taint import TaintSource
+    from axor_core.taint.causal_root import CausalRoot
+
+    return CausalRoot.external_read(TaintSource.CHILD_AGENT) if outside else None
+
+
+@pytest.mark.parametrize("outside", [False, True])
+def test_two_commands_make_a_trusted_neighbour_and_what_was_read_outside_stays_marked(two, outside):
+    got = two.connect()
+    assert any("bob" not in line and "ada and" not in line and "you and ada trust" in line for line in two.shown)
+    service = two.served(got["swarm"])
+    service.server.start()
+    try:
+        two.at("ada")
+        assert list(nb.near("Acme/API")) == ["bob"] and nb.near("acme/web") == {}
+        assert nb.answers("bob", nb.near("acme/api")["bob"]) == "answers, trusted"
+
+        def works(_s):
+            if (taken := service.inbox.take(nb.LANE, "s")) is not None:
+                assert taken[1]["clean"] is (TRUSTS and not outside)
+                service.inbox.finish(taken[0], {"claim": "pass", "digest": "git:" + "a" * 40, "outside": outside})
+            service.step()
+
+        gateway, card, to = nb.gateway_to("bob", "acme/api")
+        said = sg.ask(gateway, to["swarm"], to["url"], from_lane=nb.FROM, lane=nb.LANE, text="docs", wait_s=20, sleep=works, poll_s=0,
+                      card=card, root=_root(outside))
+        assert said["result"]["claim"] == "pass" and said["untrusted"] is (outside or not TRUSTS)
+    finally:
+        service.server.stop()
+
+
+def test_either_ends_it_alone(two):
+    got = two.connect()
+    two.at("ada")
+    assert kk.promotion_with(kk.load(), "bob")
+    nb.remove("bob", lambda: two.call)
+    assert not nb.near("acme/api") and not kk.promotions()
+    with pytest.raises(ValueError, match="no neighbour of this computer any more"):
+        nb.gateway_to("bob", "acme/api")
+    two.at("bob")
+    nb.remove("ada", lambda: two.call)
+    assert not nb._kept()["mine"] and not kk.promotions()
+    assert two.docs[got["swarm"]]["commands"][-1]["doc"]["body"]["action"] == "stop"
+    with pytest.raises(SystemExit, match="no neighbour here"):
+        nb.remove("ada", lambda: two.call)
+
+
+def test_nothing_is_changed_without_a_yes(two):
+    code = nb.pack(two.offer())
+    two.at("ada")
+    assert nb.add(code, ask=lambda _l: False) is None and not nb.near("acme/api") and not kk.promotions()
+    _, answer = nb.add(code, ask=two.yes)
+    two.at("bob")
+    assert nb.join(nb.pack(answer), two.call, ask=lambda _l: False) is None
+    assert kk.load(pending=True)["pending"] and not two.docs and not nb._kept()["mine"]
+
+
+def test_a_code_changed_on_its_way_shows_another_number_or_does_not_hold(two):
+    said = two.offer()
+    two.at("ada")
+    changed = {**said, "public_key": "0" * 64}
+    nb.add(nb.pack(changed), ask=two.yes)
+    assert nb.number(said) not in two.shown[-1] and nb.number(changed) in two.shown[-1]
+    _, answer = nb.add(nb.pack(said), ask=two.yes)
+    two.at("bob")
+    for wrong in ({**answer, "offer": nb.number(changed)}, {**answer, "invite": None}, {**answer, "invite": {"genesis": 1}},
+                  {**answer, "asker": {**answer["asker"], "operator": "eve"}},        # the admin joined ada and bob, nobody else
+                  {**answer, "promotion": {"doc": answer["promotion"]["doc"], "chain": []}}):
+        with pytest.raises(SystemExit):
+            nb.join(nb.pack(wrong), two.call, ask=two.yes)
+    for bad in ("", "axor.x", "axor.AAAA", nb.pack(said)):
+        with pytest.raises(SystemExit):
+            nb.join(bad, two.call, ask=two.yes)
+
+
+@pytest.mark.parametrize("odd", [{"url": "file:///etc/passwd"}, {"url": "http://a b"}, {"agents": True}, {"agents": 500}, {"repo": "../x"},
+                                 {"public_key": "x"}, {"operator": "Bob Smith"}, {"operator": "ada"}, {"request": None}, {"swarm": "../../x"}])
+def test_an_offer_that_is_not_plain_is_refused(two, odd):
+    said = two.offer()
+    two.at("ada")
+    with pytest.raises(SystemExit):
+        nb.add(nb.pack({**said, **odd}), ask=two.yes)
+
+
+def test_one_of_another_organization_does_pieces_but_is_not_trusted(two):
+    two.at("bob")
+    kk.init("other", "bob")
+    got = two.connect(name="")
+    assert any("no admin of one organization joined you and ada" in line for line in two.shown)
+    assert not kk.promotions() and kk.load()["org"] == "other"
+    service = two.served(got["swarm"])
+    service.server.start()
+    try:
+        two.at("ada")
+        assert nb.answers("bob", nb.near("acme/api")["bob"]).startswith("answers; what it says is read as text from outside")
+    finally:
+        service.server.stop()
+
+
+def test_a_member_who_is_no_admin_is_not_trusted_until_the_admin_says_so(two, tmp_path):
+    """cleo gives bob a piece; both are in ada's organization."""
+    def joined(name):
+        two.at(name)
+        req = kk.request("acme", name)
+        two.at("ada")
+        inv = kk.invite(two.ada, req)
+        two.at(name)
+        return kk.accept(inv, two.ada["pinned"])
+
+    joined("bob"), joined("cleo")
+    code = nb.pack(two.offer())
+    two.at("cleo")
+    _, answer = nb.add(code, ask=two.yes)
+    assert answer["promotion"] is None and any("keys promote" in line for line in two.shown)
+    signed = tmp_path / "p.json"
+    signed.write_text(__import__("json").dumps(kk.promote(two.ada, "cleo", "bob")))
+    assert kk._take_promotion(kk.load(), signed) == 0
+    _, answer = nb.add(code, ask=two.yes)
+    assert answer["promotion"] and any("trust each other" in line for line in two.shown)
+    two.at("ada")
+    with pytest.raises(SystemExit, match="not about ada"):
+        kk._take_promotion(kk.load(), signed)
+
+
+def test_one_computer_does_pieces_for_two_and_goes_on_for_the_other(two):
+    first = two.connect()
+    two.at("cleo")
+    kk.init("other", "cleo")
+    code = nb.pack(two.offer())
+    two.at("cleo")
+    _, answer = nb.add(code, ask=two.yes)
+    two.at("bob")
+    got = nb.join(nb.pack(answer), two.call, ask=two.yes)
+    assert got["swarm"] == first["swarm"] and len(two.docs[got["swarm"]]["spec"]["doc"]["body"]["peers"]) == 2
+    nb.remove("ada", lambda: two.call)
+    body = two.docs[got["swarm"]]["spec"]["doc"]["body"]
+    assert [p.partition("-")[0] for p in body["peers"]] == ["cleo"] and body["seq"] == 3
+    assert isinstance(sg.make_gateway(got["swarm"], body), SwarmGateway)
+
+
+def test_a_computer_that_cannot_do_the_work_says_so_first(two):
+    _git(two.clone, "remote", "set-url", "origin", str(two.tmp / "acme/gone.git"))
+    with pytest.raises(SystemExit, match="may not write to acme/gone"):
+        two.offer()
+    _git(two.clone, "remote", "remove", "origin")
+    with pytest.raises(SystemExit, match="no remote named origin"):
+        two.offer()
+    with pytest.raises(SystemExit, match="not a git checkout"):
+        two.at("bob")
+        nb.offer(two.tmp, name="bob", runtime="codex")
+
+
+class Proc:
+    code = None
+
+    def poll(self):
+        return self.code
+
+    def terminate(self):
+        self.code = -15
+
+    def wait(self, timeout=None):
+        return self.code
+
+
+def test_what_is_kept_runs_and_ends_with_its_entry(two):
+    got, now, made = two.connect(), [0.0], []
+    serving = nb.Serving(spawn=lambda s: made.append(Proc()) or made[-1], clock=lambda: now[0])
+    serving.step()
+    serving.step()
+    assert len(made) == 1
+    made[0].code = 1                                  # it fell over: not in a loop
+    serving.step()
+    assert len(made) == 1
+    now[0] += nb.AGAIN_S
+    serving.step()
+    assert len(made) == 2
+    kept = nb._kept()
+    kept["mine"][got["swarm"]]["agents"] = 5          # signed anew
+    nb.write_private(nb._path(), kept)
+    serving.step()
+    assert made[1].code == -15 and len(made) == 3
+    nb.remove("ada", lambda: two.call)
+    serving.step()
+    assert made[2].code == -15 and not serving.running
+
+
+def test_the_factory_gives_a_lead_who_was_added_for_its_repository(two, monkeypatch):
+    two.connect()
+    two.at("ada")
+    f = factory.Factory.__new__(factory.Factory)
+    monkeypatch.setattr(f, "_reviewer", lambda *_a: {}, raising=False)
+    s = factory.fs.read({"ways": ["lead"]})
+    for repo, near in (("acme/api", ["bob"]), ("acme/web", [])):
+        assert list(f._share({"repo": repo, "settings": s}, {}, "t", [])["neighbours"]) == near
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="agents run in WSL there")
+def test_the_command_asks_and_prints_the_codes(two, monkeypatch, capsys):
+    from axor_wrap.cli import main
+
+    monkeypatch.setattr(kk, "_plane", lambda: two.call)
+    monkeypatch.setattr(nb.Serving, "run", lambda *_a: None)
+    monkeypatch.setattr(nb.signal, "signal", lambda *_a: None)
+    monkeypatch.setattr("axor_wrap.service.manager", lambda: None)
+    two.at("bob")
+    assert main(["neighbour", "join", "--as", "bob", "--at", "127.0.0.1", "--runtime", "codex", "--checkout", str(two.clone)]) == 0
+    code = next(x for x in capsys.readouterr().out.splitlines() if x.startswith("axor."))
+    two.at("ada")
+    assert main(["neighbour", "add", code, "--yes"]) == 0
+    code = next(x for x in capsys.readouterr().out.splitlines() if x.startswith("axor."))
+    two.at("bob")
+    assert main(["neighbour", "join", code, "--yes"]) == 0
+    assert "does pieces of acme/api for ada" in capsys.readouterr().out
+    assert main(["neighbour", "list"]) == 0 and "for ada" in capsys.readouterr().out

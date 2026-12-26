@@ -649,11 +649,11 @@ class Keeper:
             sha = str(said.get("digest") or "")
             sha = sha[4:] if re.fullmatch(r"git:([0-9a-f]{40}|[0-9a-f]{64})", sha) else ""
             if not sha or said.get("claim") != "pass":
-                self._ended(node, "failed", why or "the neighbour made nothing of it", outside=True)
+                self._ended(node, "failed", why or "the neighbour made nothing of it", outside=outside)
             elif sha == n["base"]:
-                self._ended(node, "empty", why or "it said nothing", outside=True)
+                self._ended(node, "empty", why or "it said nothing", outside=outside)
             else:
-                n.update(state="checking", head=sha, summary=why)
+                n.update(state="checking", head=sha, summary=why, outside=n["outside"] or outside)
             return
         self._put_away(node)
         kept = self._git("rev-parse", "--verify", "--quiet", self._kept(node))
@@ -795,7 +795,8 @@ class Keeper:
         start = exchange.start(self.program, at)
         n.update(trees=[], base=at, start=start)
         write_private(self._result(node), {
-            **self.job["neighbours"][n["where"]], "wait_s": max(60, n["until"] - self.clock()), "repo": str(self.repo),
+            "name": n["where"], "repo_name": self.job["neighbours"][n["where"]]["repo"],
+            "read_outside": not self._from(n["outside"]).startswith(OWN_PROGRAM), "wait_s": max(60, n["until"] - self.clock()), "repo": str(self.repo),
             "start": start, "into": self._kept(node), "text": json.dumps({
                 "program": self.program, "workstream": n["name"], "paths": n["paths"], "check": self.job["check"],
                 "into": self._branch(n["parent"]), "start": start, **({"previous": previous} if previous else {}),
@@ -898,7 +899,7 @@ class Keeper:
     def _merged(self, lead: str, node: str) -> None:
         n = self.nodes[node]
         self.gates.pop(node, None)
-        self._ended(node, "merged", n["summary"][:SAID], outside=n["outside"] or n["kind"] == "neighbour")
+        self._ended(node, "merged", n["summary"][:SAID], outside=n["outside"])
         above = self.nodes[lead]
         if above["tree"]:                             # the lead reads what is merged
             safe_git.run(above["tree"], "checkout", "-q", "-f", "--detach", self._head(lead), agents=True)
@@ -1182,27 +1183,27 @@ def _new(box: Path, prefix: str, done: set[str]) -> Iterator[Path]:
 
 
 def neighbour(path: Path) -> int:
-    """A piece another computer's swarm does (axor_wrap.agents.swarm_gateway):
-    asked through a swarm of ours that has it as its peer. The code goes there
-    and back through the remote (agents/exchange). When this is told to end, so
-    is the neighbour."""
-    from axor_wrap import connection
+    """A piece another computer does (axor_wrap.neighbours). The code goes
+    there and back through the remote (agents/exchange). What the asker's side
+    read outside goes with the task as such, and so does what comes back. When
+    this is told to end, so is the neighbour."""
+    from axor_core.contracts.taint import TaintSource
+    from axor_core.taint.causal_root import CausalRoot
+
+    from axor_wrap import neighbours
     from axor_wrap.agents import swarm_gateway as sg
-    from axor_wrap.agents.signed import OrgTrust, org_root
-    from axor_wrap.worker import http_client
 
     job, ended = _json(path), threading.Event()
     signal.signal(signal.SIGTERM, lambda *_: ended.set())
     swarm_run.with_keeper()
-    got: dict[str, Any] = {}
+    outside = True
     try:
-        docs = http_client(connection.plane_url(), connection.ingest_key())("GET", f"/v1/swarms/{job['swarm']}/documents", None)
-        trust = OrgTrust(org_root())
-        trust.ingest(docs.get("org"))
-        body = trust.spec(job["swarm"], docs)
+        gateway, card, to = neighbours.gateway_to(job["name"], job["repo_name"])
         exchange.put(job["repo"], job["start"]["head"], job["start"]["from"])
-        got = sg.ask(sg.make_gateway(job["swarm"], body, trust.org(body)), job["peer"], job["url"], from_lane=job["from"], lane=job["lane"],
-                     text=job["text"], wait_s=float(job["wait_s"]), card=sg.card_of(job["swarm"], docs), ended=ended.is_set)
+        got = sg.ask(gateway, to["swarm"], to["url"], from_lane=neighbours.FROM, lane=neighbours.LANE, text=job["text"],
+                     wait_s=float(job["wait_s"]), card=card, ended=ended.is_set,
+                     root=CausalRoot.external_read(TaintSource.CHILD_AGENT) if job["read_outside"] is not False else None)
+        outside = got.get("untrusted") is not False
         said = got.get("result") if isinstance(got.get("result"), dict) else {}
         why = said.get("why") or ("it was not done in time" if got.get("timed_out") else "")
         sha = str(said.get("digest") or "").removeprefix("git:")
@@ -1215,7 +1216,7 @@ def neighbour(path: Path) -> int:
         said, why = {}, f"the neighbour was not reached: {str(exc)[:300]}"
     finally:
         exchange.drop(job["repo"], job["start"])
-    write_private(path, {"digest": str(said.get("digest") or ""), "claim": str(said.get("claim") or ""), "why": str(why)[:SAID], "outside": True})
+    write_private(path, {"digest": str(said.get("digest") or ""), "claim": str(said.get("claim") or ""), "why": str(why)[:SAID], "outside": outside})
     return 0
 
 
