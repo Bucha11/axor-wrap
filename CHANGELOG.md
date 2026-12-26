@@ -4,6 +4,7 @@
 
 ### Added
 
+- **The factory keeps what each issue took**: how long its agents worked (neither a person's time nor the computer's sleep), how many there were, how often work came back, how often you were asked, rounds after the pull request, and whether it ended with commits that are not axor's. The console's list goes back 200 issues instead of 50.
 - **The factory has a fourth way, `lead`, off until you allow it.** One agent stays with the issue and leads: it starts others when it sees what is needed, tells them what it learns, answers their questions, stops them, and may give a large part to an agent that leads others in turn. Allow it in the factory's settings (`ways`), then the label `axor:lead` or the planner chooses it. It is new: which way does better on what is not measured yet, so `tree` stays the usual one.
 - **A lead proposes, code decides.** It only reads and merges nothing. This computer signs a share for each agent (files, agents at once, starts, tokens, time, whether it may lead), cut from the one above, up to yours; more than is left is refused with the reason. What passes the project's check goes into the lead's branch, a part goes up as one commit, another agent reviews the whole, and the program's own gate and last checks come after that as ever.
 - **What falls over goes on.** An agent that ends early starts again from its work, a lead whose session ended gets a successor that knows the plan, and a restart of the computer picks the tree up where it was. Stop one agent on the issue's page and all it started ends with it.

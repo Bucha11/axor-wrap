@@ -2148,6 +2148,14 @@ def test_a_lead_gets_what_is_left_to_the_issue_and_its_tree_is_on_the_page(home,
     assert [(n["id"], n["used"]) for n in issue["tree"]] == [("root", 10), ("api", 5)] and issue["agents"] == 2
     assert [json.loads(f.read_text()) for f in (lead_files.folder(program) / "asked").glob("*.json")] == [{"stop": "api"}]
     assert line.stage == "working"                    # the rest goes on
+    line.f.step()
+    assert line.open[0]["did"]["agents"] == 2
+    line.opened()                                     # another round begins with a tree of its own
+    line.gh.words = [{"id": "c1", "by": "ada", "text": "rename it"}]
+    line.f.step()
+    (lead_files.folder(program) / "state.json").write_text(json.dumps({"nodes": {"root": node}}))
+    line.f.step()
+    assert line.open[0]["did"]["agents"] == 3 and line.open[0]["did"]["fixes"] == 1
 
 
 def test_a_plan_for_a_lead_waits_like_one_for_a_swarm(home, monkeypatch):
@@ -2163,3 +2171,52 @@ def test_a_neighbour_is_said_in_words_and_no_command_hides_in_it(odd):
     assert any("berlin: theirs at https://far.example:8443" in w and "fetched from origin" in w for w in said)
     with pytest.raises(ValueError):
         _settings(ways=["lead"], neighbours={"berlin": {**good, **odd}})
+
+
+def test_what_an_issue_took_is_kept_to_compare_the_ways_by(home, monkeypatch):
+    clock = [1_800_000_000.0]
+    monkeypatch.setattr(factory.time, "time", lambda: clock[0])
+    line = Line(home, monkeypatch, _issue(7))
+
+    def later(seconds):
+        clock[0] += seconds
+        line.f.step()
+
+    line.f.step()
+    line.f.step()
+    later(100)                                        # its agent works
+    line.reports("asked for changes in review: no test", workstreams=[{"id": "work", "gates": ["work"], "legs": [
+        {"refused": ["asked for changes in review: no test"]}]}])
+    line.tokens = 500
+    later(100)
+    later(8 * 3600)                                   # the lid was closed: a look, not a night
+    line.reports(reached="h1")
+    later(20)
+    line.reports(reached="h1", finish={"state": "opened", "head": "h1", "url": PR})
+    later(20)
+    later(86400)                                      # a person's time to look at it is not its agents'
+    line.gh.pr["statusCheckRollup"] = [{"name": "test", "status": "COMPLETED", "conclusion": "FAILURE"}]
+    line.f.step()
+    line.tokens = 900
+    later(50)
+    line.gh.pr["statusCheckRollup"] = []
+    line.opened()
+    line.gh.pr.update(state="MERGED", headRefOid="someone")
+    line.f.step()
+    [e] = factory.entries()
+    [past] = e["past"]
+    assert past["did"] == {"chosen": "you", "rounds": 2, "agents": 2, "back": 2, "fixes": 1, "theirs": True,
+                           "worked": 100 + 100 + factory.AWAKE_S + 20 + 20 + 50, "to_pr": 540, "tokens_pr": 500}
+    assert (past["back"], past["tokens"], past["result"]) == (2, 900, "merged")
+    assert line.board["past"] == [past]
+
+
+def test_what_came_back_is_counted_past_what_the_log_holds(home):
+    it = {"title": "t", "mode": "single", "round": 1, "program": "p"}
+    for _ in range(70):
+        factory._event(it, "returned", "red")
+    factory._event(it, "stuck", "")
+    assert factory._line(7, it)["back"] == 70 and it["did"]["asked"] == 1
+    old = {**it, "log": [{"what": "ci"}, {"what": "word"}]}
+    old.pop("did")                                    # taken before this was counted
+    assert factory._line(7, old)["back"] == 1

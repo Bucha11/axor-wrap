@@ -82,6 +82,7 @@ PASS_S = 60.0
 DECIDING_S = 10.0                     # a way is chosen in half a minute
 WORKING_S = 20.0                      # agents that are done do not wait long for what comes next
 LEAD_H = 24                           # hours a lead and all it started may take for one round
+AWAKE_S = 300                         # two looks at an issue are not farther apart, unless the computer slept
 QUIET = 3600                          # seconds awake without a word from its agents: a person looks
 TRIES = 3                             # of the last checks, when their process went away
 TRUSTED = ("OWNER", "MEMBER", "COLLABORATOR")      # others are never asked about: they are strangers there
@@ -541,6 +542,8 @@ class Factory:
             except (Exception, SystemExit) as exc:  # noqa: BLE001 - the others go on
                 failed.append(f"#{n}: {str(exc) or type(exc).__name__}")
                 return False
+            if it["stage"] in ("deciding", "working"):
+                it.setdefault("looked", time.time())  # its agents' time is counted from here
             if over:
                 taken.pop(n)
             elif it != taken.get(n):
@@ -585,7 +588,7 @@ class Factory:
             time_ = int(times.get(n, 0)) + 1
             it = {"mode": mode, "program": name(repo, issue["number"], time_), "round": 0, "since": _now(),
                   "seen": [], **_text_of(issue),
-                  "at": round(time.time()), "log": [], "tokens": 0, "label": s["label"], "at_gate": 0, "facts": []}
+                  "at": round(time.time()), "log": [], "tokens": 0, "did": {"chosen": "planner" if mode == AUTO else "you"}, "label": s["label"], "at_gate": 0, "facts": []}
 
             def take(it: dict, n: str = n, time_: int = time_, asked: tuple = asked) -> bool | None:
                 who, changed, it["ours"] = self.gh.labelled(repo, int(n), s["label"])
@@ -816,6 +819,10 @@ class Factory:
             "program": {"feature": feature + (f"\n\n{told}" if told else ""), "repo": e["repo"],
                         "workstreams": {p["id"]: p["paths"] for p in parts},
                         **({"asks": asked} if asked else {})}})
+        if mode == "lead":                            # whom it starts is counted as it goes (_working)
+            it["led"] = _did(it).get("agents", 0)
+        else:
+            _add(it, "agents", len(parts))
         log.info("issue %s#%s: round %s (%s), %d agents", e["repo"], n, it["round"], mode, len(parts))
         it.update(stage="working", why="", finishing="", tries=0, quiet=0, back=[], lead=None, pieces=len(parts), read=0,
                   owed=False)
@@ -1046,8 +1053,11 @@ class Factory:
     def _moved(self, e: dict, n: int, it: dict, *, listed: bool) -> bool:
         """One look at an issue that is taken; True: nothing more to do with it."""
         s = e["settings"]
-        if it["stage"] != "done" and it.get("pr") and (state := self.gh.pull(it["pr"])["state"]) != "OPEN":
+        _worked(it)
+        if it["stage"] != "done" and it.get("pr") and (state := (pull := self.gh.pull(it["pr"]))["state"]) != "OPEN":
             self._halt(it)                            # merged or closed: a person's word
+            if pull.get("headRefOid") and it.get("head"):
+                _did(it)["theirs"] = pull["headRefOid"] != it["head"]
             self._tell(it, state.lower(), url=it["pr"])
             _event(it, state.lower(), "")
             it.update(stage="done", why="", result=state.lower(), ended=round(time.time()))
@@ -1173,6 +1183,8 @@ class Factory:
                     _event(it, "review" if "asked for changes in review" in said else "returned",
                            (f"{ws['id']}: " if len(streams) > 1 else "") + said)
         it["agents"] = sum(leg.get("status") == "live" for leg in legs)
+        if it["mode"] == "lead" and (tree := lead_files.shown(it["program"])):
+            _did(it)["agents"] = it.get("led", 0) + len(tree)        # each round has a tree of its own
         if it["mode"] == "swarm" and not it.get("finishing"):
             self._read(e, n, it, sum(bool(g.get("reached")) for g in got.get("gates") or []))
             self._met(e, n, it, run, got, streams)
@@ -1312,7 +1324,7 @@ class Factory:
             got = self.call("POST", f"/v1/factory/{board_id(repo)}/report", _fitting({
                 "repo": repo, "check": e["check"], "settings": e["settings"], "off": bool(e.get("off")),
                 "error": str(e.get("error") or ""), "held": self._held(e), "today": (e.get("days") or {}).get(_day(), 0),
-                "days": e.get("days") or {}, "issues": issues, "past": (e.get("past") or [])[-50:],
+                "days": e.get("days") or {}, "issues": issues, "past": e.get("past") or [],
                 "sources": sources.levels(repo)[:20],
                 "acted": e.get("acted") or []}))
         except (Exception, SystemExit) as exc:  # noqa: BLE001 - an older or absent plane: the work goes on
@@ -1376,7 +1388,7 @@ def board_id(repo: str) -> str:
 def _line(n: Any, it: dict) -> dict:  # noqa: ANN401
     return {"issue": int(n), "title": it["title"], "way": it["mode"], "round": it["round"], "program": it["program"],
             "pr": it.get("pr") or "", "tokens": it.get("tokens", 0), "at": it.get("at", 0),
-            "back": sum(x["what"] in BACK for x in it.get("log", []))}
+            "back": max(_did(it).get("back", 0), sum(x["what"] in BACK for x in it.get("log", []))), "did": _did(it)}
 
 
 WHOLE = {"id": "whole", "goal": "Everything the issue asks is there, and a test shows it.",
@@ -1449,7 +1461,42 @@ def _misread(program: str, asked: dict[str, int], unsure: Sequence[str] = ()) ->
         said.count(w) >= min(ASKED, asked.get(q, ASKED)) for w in said if (q := w.split(" Answered: ")[0]) not in unsure)
 
 
+def _did(it: dict) -> dict:
+    """What an issue took, to compare the ways to work by: ``chosen`` (by you or
+    the planner), ``rounds``, ``agents`` that were given work, times work came
+    ``back`` to them, times a person was ``asked``, ``fixes`` (rounds after its
+    pull request was there), seconds agents ``worked``; ``to_pr`` and ``tokens_pr``
+    are the seconds and tokens up to that pull request, ``theirs``: it was
+    merged or closed with commits that are not axor's. The log forgets; this does not."""
+    return it.setdefault("did", {})
+
+
+def _add(it: dict, what: str, more: int = 1) -> None:
+    _did(it)[what] = _did(it).get(what, 0) + more
+
+
+def _worked(it: dict) -> None:
+    """Time in which its agents worked or its way was chosen: neither a
+    person's time nor the computer's sleep, which is longer than two looks are apart."""
+    now = time.time()
+    if it["stage"] in ("deciding", "working"):
+        _add(it, "worked", round(min(max(now - it.get("looked", now), 0), AWAKE_S)))
+        it["looked"] = now
+    else:
+        it.pop("looked", None)
+
+
 def _event(it: dict, what: str, why: str) -> None:
+    if what in BACK:
+        _add(it, "back")
+    elif what == "round":
+        _add(it, "rounds")
+        if it.get("pr"):
+            _add(it, "fixes")
+    elif what in ("asks", "stuck"):
+        _add(it, "asked")
+    elif what == "pr" and "to_pr" not in _did(it):
+        _did(it).update(to_pr=_did(it).get("worked", 0), tokens_pr=it.get("tokens", 0))
     it["log"] = [*it.get("log", []), {"at": round(time.time()), "what": what, "why": why[:600]}][-60:]
 
 
