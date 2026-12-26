@@ -23,10 +23,12 @@ from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
 
+from axor_wrap.agents import exchange
 from axor_wrap.windows import write_private
 
 log = logging.getLogger(__name__)
 POLL_S = 2.0
+PUT_AGAIN_S, PUTS = 30.0, 5      # work the remote did not take is sent again so often
 RENEW_S = 60.0           # how often a sender says it still stands behind its task (a lease is 15 minutes)
 
 
@@ -257,6 +259,7 @@ class GatewayService:
 
         self.gateway, self.inbox = gateway, inbox
         self.held, self._waits = held, {}        # why a result stays here (held_back), as said last
+        self._puts: dict[str, tuple[int, float]] = {}      # key -> (times its work was not taken, when next)
         self.tasks: dict[str, Any] = {}
         self.org, self._org_at = org, 0.0        # what is held of the org, as the plane last carried it
         # (a core from before leases gives none and is told of none)
@@ -290,6 +293,7 @@ class GatewayService:
         from axor_core.taint.causal_root import CausalRoot
 
         root = task.verdict.root
+        result = {k: v for k, v in result.items() if k != exchange.PUT}      # of this computer alone
         if self._mine(task) and result.get("outside") is not False:
             # one of this operator's swarms takes our marks as they are: what an
             # agent that read outside text says, or nobody knows of, is no clean word
@@ -336,8 +340,30 @@ class GatewayService:
                 # nobody waits for a verdict that does not count: another gives one
                 result = {"claim": "fail", "digest": "", "verdict": "", "unavailable": True, "why": why}
             self._waits.pop(key, None)
+            if exchange.PUT in result and (result := self._sent(key, task, result)) is None:
+                continue
             self._answer(key, task, result)
             self.inbox.reported(key)
+
+
+    def _sent(self, key: str, task: Any, result: dict) -> dict | None:  # noqa: ANN401
+        """``result`` once its commit is on the remote, for a lead on another
+        computer; None: not yet. Nothing goes out for a task whose sender is gone."""
+        tried, again = self._puts.get(key, (0, 0.0))
+        until = self.gateway.lease_until(task) if hasattr(self.gateway, "lease_until") else None
+        if time.monotonic() < again or until is not None and time.time() > until:
+            return None
+        put = result[exchange.PUT]
+        try:
+            exchange.put(put["repo"], put["head"], put["ref"])
+        except exchange.Failed as exc:
+            log.warning("the work of %s does not go out: %s", key, exc)
+            self._puts[key] = tried + 1, time.monotonic() + PUT_AGAIN_S
+            if tried + 1 < PUTS:
+                return None
+            result = {"claim": "fail", "digest": "", "why": f"it was done, but could not be handed over: {exc}"}
+        self._puts.pop(key, None)
+        return result
 
 
 def run_gateway(service: GatewayService, *, poll_s: float = POLL_S) -> None:

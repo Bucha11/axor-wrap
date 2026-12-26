@@ -12,7 +12,7 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
-from axor_wrap.agents import safe_git, share
+from axor_wrap.agents import exchange, safe_git, share
 from axor_wrap.windows import write_private
 
 
@@ -63,6 +63,8 @@ def prune(program: str, node: str) -> None:
 
 def forget(checkout: str, program: str) -> None:
     """The issue is over: its leads' branches and the kept work of their agents go."""
+    nodes = _json(folder(program) / "state.json").get("nodes") or {}
+    exchange.drop(checkout, *(n.get("start") for n in nodes.values()))
     for ref in safe_git.run(checkout, "for-each-ref", "--format=%(refname)", f"refs/heads/lead/{program}/",
                             f"refs/axor/{program}/lead/").stdout.split():
         safe_git.run(checkout, "update-ref", "-d", ref)

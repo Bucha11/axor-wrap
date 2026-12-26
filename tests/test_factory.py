@@ -2241,11 +2241,11 @@ def test_a_plan_for_a_lead_waits_like_one_for_a_swarm(home, monkeypatch):
     assert line.stage == "plan" and not line.started
 
 
-@pytest.mark.parametrize("odd", [{"remote": "ext::sh -c x"}, {"remote": "--upload-pack=x"}, {"url": "file:///etc"}, {"more": "x"}])
+@pytest.mark.parametrize("odd", [{"remote": "ext::sh -c x"}, {"url": "file:///etc"}, {"lane": "-x"}])
 def test_a_neighbour_is_said_in_words_and_no_command_hides_in_it(odd):
-    good = {"swarm": "mine", "peer": "theirs", "url": "https://far.example:8443", "from": "asks", "lane": "build", "remote": "origin"}
+    good = {"swarm": "mine", "peer": "theirs", "url": "https://far.example:8443", "from": "asks", "lane": "build"}
     said = factory_settings.words(_settings(ways=["lead"], neighbours={"berlin": good}))
-    assert any("berlin: theirs at https://far.example:8443" in w and "fetched from origin" in w for w in said)
+    assert any("berlin: theirs at https://far.example:8443" in w and "through this repository's origin" in w for w in said)
     with pytest.raises(ValueError):
         _settings(ways=["lead"], neighbours={"berlin": {**good, **odd}})
 
