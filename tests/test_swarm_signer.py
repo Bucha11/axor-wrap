@@ -367,6 +367,26 @@ def test_a_fenced_agent_counts_until_its_lease_ends(setup):
     assert "beyond replicas" in signer.sign(_spawn("s8", host="h2"))["refused"]      # both run: no wait helps
 
 
+def test_what_a_host_in_this_process_ended_is_not_waited_for(kept):
+    _org, _trust, clock, make, _docs, _path = kept
+    signer = make()
+    _full(signer)
+    signer.fenced("s0", 1)
+    signer = make()                              # started again: h1 ended all it had left, h2 is elsewhere
+    signer.ended("h1")
+    assert "signed" in signer.sign(_spawn("s7"))
+    assert "the slot's attempt 1 is live" in signer.sign(_spawn("s1", attempt=2, host="h2"))["refused"]
+    signer.fenced("s1", 1)
+    assert "wait" in signer.sign(_spawn("s8"))
+    signer = make()                              # kept over a restart
+    signer.fenced("s7", 1)
+    assert "wait" in signer.sign(_spawn("s8"))
+    signer.ended("h1")
+    signer.ended("h2")                           # live or fenced: neither runs
+    assert "signed" in signer.sign(_spawn("s8"))
+    assert "signed" in signer.sign(_spawn("s1", attempt=2, host="h2"))
+
+
 def test_the_same_slot_of_the_same_host_goes_on_at_once(setup):
     """Its host ends the attempt before when it starts the next."""
     _org, _trust, signer, _clock = setup

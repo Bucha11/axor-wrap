@@ -12,6 +12,7 @@ controller to have done so:
   - the spawn stays within ``replicas``, with every attempt that may still run
     counted: a fence is the plane's word, and does not prove that the agent
     stopped. A fenced attempt counts until the lease signed for it is over,
+    or its host, running in this process, ended it (:meth:`ended`),
     unless the new one takes its place in the same slot of the same host,
     which ends the old one first. Such a spawn is not refused: it waits;
   - the host is a known host in one of the spec's pools, never a gate host;
@@ -354,6 +355,19 @@ class SwarmSigner:
             if a is not None and a.attempt == attempt and a.live:
                 a.live = False
                 self._record("fence", True, {"slot": slot, "attempt": attempt})
+                self._save()
+
+    def ended(self, host: str) -> None:
+        """Nothing signed for ``host`` before runs any more: the host itself, in
+        this process, ended it as it began. That is no word of the plane's, so
+        no lease is waited for."""
+        with self._lock:
+            gone = [(s, a) for s, a in (*self.attempts.items(), *self._ending)
+                    if a.host == host and (a.live or a.until + LEASE_SLACK > self.clock())]
+            for _, a in gone:
+                a.live, a.until = False, 0.0
+            if gone:
+                self._record("ended", True, {"host": host, "slots": sorted({s for s, _ in gone})})
                 self._save()
 
     # ── orders ───────────────────────────────────────────────────────────────

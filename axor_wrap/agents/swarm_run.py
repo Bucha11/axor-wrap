@@ -358,6 +358,7 @@ class SwarmHost:
             inbox.release_taken()     # what a host before this one left half done
         self.call, self.start, self.clock = call, start, clock
         self.cursor_path = cursor_path
+        self.cleared = False         # what a host before this one ran is known, and ended
         self.cursor = 0
         self.agents: dict[str, _Agent] = {}
         self.focus: dict[str, str] = {}
@@ -381,6 +382,7 @@ class SwarmHost:
                     if proc_groups.ours(int(pgid), str(when.get(str(pgid)) or ""), swarm):
                         log.info("ending group %s: a host before this one left it", pgid)
                         _killpg(int(pgid), signal.SIGKILL)
+                self.cleared = True
             except (OSError, ValueError, KeyError, TypeError):
                 pass
         if workdir is not None:

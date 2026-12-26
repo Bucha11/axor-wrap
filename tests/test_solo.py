@@ -393,6 +393,24 @@ def test_a_restart_goes_on_with_tasks_running_and_results_not_read(solo):
         again.gateway.server.stop()
 
 
+def test_a_smaller_stretch_does_not_wait_for_agents_that_were_ended_here(solo):
+    """The factory starts a program again with fewer agents: those before were this machine's."""
+    from axor_wrap.agents.swarm_signer import _Attempt
+
+    make, _ = solo
+    s = make()
+    now = s.signer.clock()
+    s.signer.attempts["build/claude/2"] = _Attempt("build", "claude", "local", 1, live=False, until=now + 800)
+    s.signer._save()
+    s.host.stop_all()                            # its state says that none was left
+    again = make()
+    assert again.host.cleared and again.signer.attempts["build/claude/2"].until == 0
+    again.signer.attempts["build/claude/2"].until = now + 800
+    again.signer._save()
+    again.host.cursor_path.write_text("torn")    # nobody can say what ran: the lease is waited for
+    assert make().signer.attempts["build/claude/2"].until == now + 800
+
+
 def test_a_workstream_starts_once_all_the_work_before_it_is_merged(solo):
     make, _ = solo
     ada = kk.load()

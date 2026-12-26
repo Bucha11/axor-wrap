@@ -63,6 +63,8 @@ class Solo:
             trust, swarm, host, spec.pools[0], slots, call, start,
             cursor_path=swarm_run.state_dir(swarm) / f"host-{host}.json",
             inbox=sg.inbox_for(swarm), workdir=checkout, owner=keys["operator"])
+        if self.host.cleared:                        # one program at a time runs here: this is all there was
+            self.signer.ended(host)
         self.signer.meter = self.host.meter          # its limits hold without the plane's word too
         self.service.swarm_holds = self._holds       # the merges are made here: asked before each
         self.peer = spec.peers[f"program-{program}"]
