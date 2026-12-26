@@ -2198,8 +2198,17 @@ class Sidecar:
                 refusal = "only reading the workspace"
             if refusal is not None:
                 return self._deny(session, event, f"{why}: {refusal}", "capability")
-        self._reputation_check(session, event)
         pair = pair_tool(event.tool)
+        if event.lease and pair is None and taxonomy.goes_out(tool, args, event.cwd or self.root):
+            from axor_wrap.agents.swarm_gateway import lease_until
+
+            until = lease_until(event.lease)
+            if until is not None and time.time() >= until:
+                # nobody may be there to take or to stop what it does (spec v2 Ch.4 §4c)
+                return self._deny(session, event, "the one who gave this task was not heard for 15 minutes, so "
+                                  "nothing goes out for it now. Go on with what is here: read, edit, test, commit. "
+                                  "Try this again later, or end and say what is left", "capability", halt=False)
+        self._reputation_check(session, event)
         if pair is not None:
             if pair == "doc_edit" and event.access == "read":
                 # a doc edit is a write (plan B1): a read-only node posts, never edits

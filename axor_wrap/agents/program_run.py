@@ -78,6 +78,7 @@ class ProgramService:
         self.state_path: Any = None                  # kept across a restart, when set
         self.board: Any = None                       # the program's board (PG9), when set
         self._lock = threading.Lock()
+        self._over = threading.Event()
         service = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -974,8 +975,33 @@ class ProgramService:
 
     def start(self) -> None:
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        threading.Thread(target=self._stand, daemon=True).start()
+
+    def _stand(self) -> None:
+        """Beside the passes: a gate's checks may take longer than a lease."""
+        from axor_wrap.agents.swarm_gateway import RENEW_S
+
+        while not self._over.wait(RENEW_S):
+            try:
+                self.renew()
+            except Exception:  # noqa: BLE001 - tried again in a minute
+                log.exception("renewing what members work on")
+
+    def renew(self) -> None:
+        """Tell each member that its work is still wanted: past its lease its
+        agents send nothing out."""
+        from axor_core.federation.program_gateway import LIVE
+
+        with self._lock:
+            out = [(leg.member, leg.task) for leg in self.pgw.legs.values() if leg.status == LIVE]
+            out += [(p["reviewer"], p["task"]) for p in self.pending.values() if p.get("task")]
+            asked = [(self._client(self.pgw.members[m].swarm), task) for m, task in out if m in self.pgw.members]
+        for client, task in asked:
+            if hasattr(client, "renew"):         # not of a core from before leases
+                client.renew(task)
 
     def stop(self) -> None:
+        self._over.set()
         self.server.shutdown()
         self.server.server_close()
 

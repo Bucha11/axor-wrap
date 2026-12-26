@@ -103,6 +103,9 @@ class HookEvent:
     task_from: str = ""
     # an agent of a swarm (AXOR_NO_SPAWN): it starts no agents of its own
     no_spawn: bool = False
+    # where it says how long the one who gave the task stands behind it
+    # (AXOR_LEASE): past that nothing goes out of here for it
+    lease: str = ""
 
     def to_wire(self) -> dict:
         return dict(self.__dict__)
@@ -160,6 +163,7 @@ def parse_event(agent: str, raw: str | dict, env: dict | None = None) -> HookEve
         job_key=_job_key(env),
         task_from=env.get("AXOR_TASK_FROM", "")[:128],
         no_spawn=env.get("AXOR_NO_SPAWN", "") not in ("", "0"),
+        lease=env.get("AXOR_LEASE", ""),
     )
 
 

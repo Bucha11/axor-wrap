@@ -321,6 +321,9 @@ def _build_parser() -> argparse.ArgumentParser:
     s_ask.add_argument("--from-lane", required=True,
                        help="our lane it is sent from (one the spec lets send to the peer)")
     s_ask.add_argument("--wait", type=float, default=3600.0, help="seconds to wait for the result")
+    s_ask.add_argument("--part-of", default="", metavar="TASK",
+                       help="the task from a peer that this is a part of (its key in this swarm's inbox): "
+                            "cancelled with it, and sent only while its sender stands behind it")
     s_join = s_sub.add_parser("join", help="join a program with this swarm (its gateway must "
                                            "be up at --endpoint)")
     s_join.add_argument("swarm")
@@ -393,18 +396,21 @@ def _cmd_swarm(args: argparse.Namespace) -> int:
         limits = sg.InForce(trust, args.swarm, call)
         trust.ingest(docs.get("org"))
         try:
-            gateway = sg.make_gateway(args.swarm, trust.spec(args.swarm, docs))
+            body = trust.spec(args.swarm, docs)
+            gateway = sg.make_gateway(args.swarm, body, trust.org(body))
             if args.swarm_command == "ask":
+                part_of = sg.Part(gateway, sg.inbox_for(args.swarm), args.part_of) if args.part_of else None
                 print(json.dumps(sg.ask(gateway, args.peer, args.url, from_lane=args.from_lane,
-                                        lane=args.lane, text=args.text, wait_s=args.wait),
+                                        lane=args.lane, text=args.text, wait_s=args.wait,
+                                        card=sg.card_of(args.swarm, docs), part_of=part_of),
                                  indent=2))
                 return 0
             host, _, port = args.listen.rpartition(":")
             service = sg.GatewayService(
                 gateway, sg.inbox_for(args.swarm), host=host or "127.0.0.1", port=int(port),
                 # signed afresh for each peer that asks: a card lasts a day
-                card=lambda: swarm_run.swarm_card(args.swarm, docs, endpoint=args.endpoint),
-                held=lambda item: sg.held_back(limits(), item))
+                card=lambda: sg.card_of(args.swarm, docs, endpoint=args.endpoint),
+                held=lambda item: sg.held_back(limits(), item), org=lambda: trust.org(body))
         except (ValueError, PeerRefused) as exc:
             print(f"error: {exc}", file=sys.stderr)
             return 2

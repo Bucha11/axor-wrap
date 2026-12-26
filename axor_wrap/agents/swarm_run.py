@@ -796,9 +796,13 @@ class SwarmHost:
                          and not a.task.get("context")) and not any(
                     isinstance(a.task.get(k), dict) and a.task[k].get("outside")
                     for k in ("previous", "review"))
+                # or for another swarm of this operator's that says it is their own word
+                own = own or (peer[1].get("clean") is True and not a.task)
                 env.update({"AXOR_FOCUS": peer[1]["text"],
                             "AXOR_TASK_FROM": (OWN_PROGRAM if own else "peer:")
                             + peer[1]["peer"]})
+                if (lease := self.inbox.lease(peer[0])).exists():
+                    env["AXOR_LEASE"] = str(lease)
                 if a.task:
                     # beside the swarm's state, out of the agent's own reach
                     a.result = state_dir(self.swarm) / "results" / (

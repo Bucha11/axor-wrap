@@ -217,6 +217,30 @@ def read_only_command(command: str) -> bool:
     return True
 
 
+_GIT_OUT = frozenset({"push", "fetch", "pull", "clone", "ls-remote", "remote", "send-email", "submodule",
+                      "request-pull", "lfs", "svn", "p4"})
+
+
+def goes_out(tool: str, args: dict, cwd: str = "") -> bool:
+    """Whether a call may have an effect past this machine: a page, a service,
+    another agent, a shell line that is not plainly work on what is here."""
+    if tool != "bash":
+        return tool in ("web_fetch", "web_search", "mcp_tool", "delegate")
+    from axor_wrap.agents import rules
+
+    command = args.get("command", "")
+    if read_only_command(command):
+        return False
+    for line in re.split(r"&&|\|\||;|\n", command):
+        words = re.findall(r"[\w.-]+", line)
+        if words and words[0] == "git" and "|" not in line and "$(" not in line and "`" not in line:
+            if _GIT_OUT & set(words):
+                return True
+        elif words and (not rules.local_tool_line(line, set(), [], cwd) or {"gh", "npx", "ci", "sync"} & set(words)):
+            return True
+    return False
+
+
 def read_only_refusal(tool: str, args: dict) -> str | None:
     """Why a canonical call is not allowed on a read-only node, or None."""
     if tool in ("write", "delegate"):

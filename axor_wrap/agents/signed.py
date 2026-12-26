@@ -412,6 +412,17 @@ class OrgTrust:
             write_private(path, {"namespace": ns, "seq": seq})
         return body
 
+    def org(self, body: dict, now: int | None = None) -> Any:  # noqa: ANN401
+        """What this machine holds of the org, as the operator whose spec
+        ``body`` is (:meth:`spec`): its swarms know each other by it. None: no root."""
+        from axor_core.federation.org_peer import OrgContext
+        from axor_core.kernel import org as ko
+
+        root = self.root(now)
+        if isinstance(root, ko.Refusal):
+            return None
+        return OrgContext(root, str(body["namespace"]).partition("/swarm/")[0], _fo_verify, self.state["crl"])
+
     def verified(self, envelope: Any, now: int, *, as_signed: bool = False) -> Any:  # noqa: ANN401
         """``(doc, body, root, authority)`` of a signed ``{doc, chain}`` under
         the org root, or why it does not hold."""
