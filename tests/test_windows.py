@@ -94,6 +94,16 @@ def test_the_endpoint_file_is_made_this_users_alone(tmp_path: Path,
     assert ran == [["icacls", str(tmp_path / "x.json"), "/inheritance:r", "/grant:r", "LAB\\ada:F"]]
 
 
+def test_an_icacls_that_hangs_is_left_after_its_time(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """What it started may hold its output open: with a pipe there, ``run`` waits on after the timeout."""
+    seen: dict = {}
+    monkeypatch.setattr(windows, "IS_WINDOWS", True)
+    monkeypatch.setattr(windows.subprocess, "run", lambda _argv, **kw: seen.update(kw))
+    windows.protect(tmp_path / "x.json")
+    assert seen["timeout"] and not seen.get("capture_output")
+    assert seen["stdout"] == seen["stderr"] == subprocess.DEVNULL
+
+
 @on_windows
 def test_a_real_sidecar_answers_a_hook_on_windows(tmp_path: Path,
                                                   monkeypatch: pytest.MonkeyPatch) -> None:

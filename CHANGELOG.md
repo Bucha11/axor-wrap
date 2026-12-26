@@ -39,6 +39,7 @@
 
 ### Fixed
 
+- **On Windows an `icacls` that hangs no longer holds the worker for good.** Its time limit of 10 seconds did not end the wait, because its output was read through a pipe.
 - **The factory's Stop and its ceiling of tokens work while GitHub is away.** Both waited for GitHub's answer: with none, the agents ran on and spent. What runs now ends on this computer first, a Stop as soon as the page's answer is read, and the reason is written to the issue once GitHub is back.
 - **An older comment no longer undoes a Stop or the ceiling.** An `@axor` comment written while the agents worked started them again within a minute. It now takes a new one, or "Try again" on the page; the older one is heard with it.
 - **A swarm's host that was killed leaves no agents running, on macOS too.** The next host knew them by their environment in `/proc`, which macOS does not have, so there they ran on beside the new ones. It now notes when each started. On every system it also ends what an agent had started when the agent itself is gone, and an agent that was told to end and did not; and it never takes a process that got the same number later for its own.
