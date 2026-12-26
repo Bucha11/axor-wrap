@@ -268,7 +268,7 @@ def test_a_repository_the_agent_left_inside_does_not_keep_its_work_out(repo):
 def test_no_module_runs_git_by_itself_where_an_agent_writes():
     """New code goes through safe_git; what still calls git itself works in the
     owner's checkout, or only asks a question no configuration is run for."""
-    left = {"client.py", "factory.py", "program_context.py", "program_finish.py", "program_run.py", "repo.py",
+    left = {"client.py", "factory.py", "program_finish.py", "program_run.py", "repo.py",
             "sidecar.py", "skills.py", "program_gate.py", "safe_git.py"}
     folder = Path(safe_git.__file__).parent
     found = {f.name for f in folder.glob("*.py")

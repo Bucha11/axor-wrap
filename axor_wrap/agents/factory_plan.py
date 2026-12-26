@@ -16,7 +16,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
-from axor_wrap.agents import checkpoints, safe_git
+from axor_wrap.agents import checkpoints, code_graph, safe_git
 from axor_wrap.agents.recipe_draft import DraftError, ask_once, forget_sessions_in, json_object
 
 _adding = threading.Lock()
@@ -85,11 +85,15 @@ can be read two ways, answer "unsettled".
 
 
 def confirmed(got: dict[str, Any], answer: Callable[[str], str],
-              noted: Callable[[list[tuple[str, Any, bool]]], None] = lambda _a: None) -> dict[str, Any]:
+              noted: Callable[[list[tuple[str, Any, bool]]], None] = lambda _a: None,
+              other: Callable[[], bool] = lambda: False) -> dict[str, Any]:
     """Only questions a second reader, who does not see the answers, answers the
     same: a wrong expectation would send good work the wrong way. The others are
     points the issue leaves open (``unclear``), which its author is told of.
-    ``noted``: what both readers had right (agents/sources)."""
+    ``noted``: what both readers had right (agents/sources). ``other``: whether
+    the second reader was another model than the first, asked once it answered.
+    The same one reads the same thing wrong twice, so its word alone does not
+    hold back work whose code passes (``sure``, agents/checkpoints)."""
     from axor_probe.expectation import ExpectationQuestion, matches, read_answer
 
     gates = got["route"]
@@ -110,15 +114,17 @@ def confirmed(got: dict[str, Any], answer: Callable[[str], str],
             good[text] = q["expected"]
         elif given:
             got["unclear"].append(text)
+    sure = {"sure": True} if good and other() else {}
     for g in gates:
-        g["questions"] = [q for q in g["questions"] if q["text"] in good]
+        g["questions"] = [{**q, **sure} for q in g["questions"] if q["text"] in good]
     noted([(text, a, True) for text, a in good.items()])
     return got
 
 
-def read(answer: str, ways: Sequence[str] = WAYS, most: int = 0) -> dict[str, Any]:
+def read(answer: str, ways: Sequence[str] = WAYS, most: int = 0, files: Sequence[str] = (),
+         known: code_graph.Graph | None = None) -> dict[str, Any]:
     """{way, why, route} from the agent's answer, and a swarm's first ``cut``
-    into ``most`` pieces; one that does not hold is left to the lead."""
+    into ``most`` pieces over ``files`` (``known``: what uses what there); one that does not hold is left to the lead."""
     from axor_wrap.agents import factory_leg
 
     said = json_object(answer, "decision")
@@ -132,7 +138,9 @@ def read(answer: str, ways: Sequence[str] = WAYS, most: int = 0) -> dict[str, An
     got = {"way": said["way"], "why": " ".join(str(said.get("why") or "").split())[:300], "route": route}
     if most and said["way"] == "swarm":
         try:
-            got["cut"] = factory_leg.cut(json.dumps(said.get("cut")), most, [o for g in route for o in g["outputs"]])
+            cut = factory_leg.cut(json.dumps(said.get("cut")), most, [o for g in route for o in g["outputs"]], files)
+            factory_leg.apart(known, cut["parts"])
+            got["cut"] = cut
         except DraftError as exc:
             print(f"the planner's pieces do not hold: {exc}", file=sys.stderr)
     return got
@@ -167,14 +175,29 @@ def heard_outside(work: Path) -> bool:
 
 
 def decide(job: Mapping[str, Any]) -> dict[str, Any]:
-    """``job``: checkout, base, repo, program, agent, model, text, ways, most (a swarm's agents)."""
+    """``job``: checkout, base, repo, program, agent, model, text, ways, most (a
+    swarm's agents), reader (who reads the issue a second time: another model where there is one)."""
     from axor_wrap.agents import client, factory_leg, sources
 
     repo = str(job["repo"])
     with worktree(str(job["checkout"]), str(job["base"]), str(job["program"])) as work:
-        def ask(prompt: str, role: str) -> str:
-            return ask_once(str(job["agent"]), prompt, work, role=role, model=str(job.get("model") or ""),
-                            within=factory_leg.LEAD_S)
+        first = {"runtime": str(job["agent"]), "model": str(job.get("model") or "")}
+        second = {"runtime": str((job.get("reader") or first)["runtime"]), "model": str((job.get("reader") or first).get("model") or "")}
+        by = [second]
+
+        def ask(prompt: str, role: str, who: dict[str, str] = first) -> str:
+            return ask_once(who["runtime"], prompt, work, role=role, model=who["model"], within=factory_leg.LEAD_S)
+
+        def reread(asked: str) -> str:
+            prompt = CONFIRM.format(questions=asked, text=text)
+            try:
+                return ask(prompt, "factory-confirm", second)
+            except (DraftError, OSError, ValueError) as exc:
+                if second == first:
+                    raise
+                print(f"{second['runtime']} could not read the issue ({exc}): {first['runtime']} does", file=sys.stderr)
+                by[0] = first
+                return ask(prompt, "factory-confirm")
 
         def noted(answers: list[tuple[str, Any, bool]]) -> None:
             root = client.workspace_root(str(work))
@@ -185,10 +208,12 @@ def decide(job: Mapping[str, Any]) -> dict[str, Any]:
         ways = [w for w in WAYS if w in job["ways"]]
         text = "\n\n".join(x for x in (str(job["text"]), sources.words(repo)) if x)
         most = int(job["most"])
-        pieces = PIECES.format(rules=factory_leg.RULES.format(most=most)) if "swarm" in ways else ""
+        known = code_graph.seen(work) if "swarm" in ways else None
+        pieces = "\n".join((PIECES.format(rules=factory_leg.RULES.format(most=most)), factory_leg.mapped(known, text))) \
+            if "swarm" in ways else ""
         got = read(ask(PROMPT.format(text=text, cut=pieces, ways=" | ".join(f'"{w}"' for w in ways)), "factory-plan"),
-                   ways, most)
-        got = confirmed(got, lambda asked: ask(CONFIRM.format(questions=asked, text=text), "factory-confirm"), noted)
+                   ways, most, factory_leg.files_of(work), known)
+        got = confirmed(got, reread, noted, lambda: by[0] != first)
         return {**got, "outside": heard_outside(work)}
 
 

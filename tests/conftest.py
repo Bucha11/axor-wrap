@@ -198,7 +198,7 @@ def _no_cli_asked(monkeypatch: pytest.MonkeyPatch) -> None:
 # groups: Linux and macOS (programs_here.entry refuses it on Windows, in words)
 _NOT_ON_WINDOWS = (
     "test_program_gate.py", "test_program_gate_honest.py", "test_program_finish.py",
-    "test_program_run.py", "test_solo.py", "test_swarm_recovery.py", "test_programs_here.py",
+    "test_program_run.py", "test_program_train.py", "test_solo.py", "test_swarm_recovery.py", "test_programs_here.py",
     "test_a_restarted_host_kills_the_agents_it_left_behind",
     "test_a_term_ends_the_daemon_through_its_finally",
     "test_the_gate_refuses_a_head_that_drops_a_test_and_names_the_belief_gap",
@@ -213,5 +213,6 @@ def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
     if os.name != "nt":
         return
     for item in items:
-        if any(name in item.nodeid for name in _NOT_ON_WINDOWS):
+        # by its name, or it runs a program with test_solo's fixture
+        if any(name in item.nodeid for name in _NOT_ON_WINDOWS) or "solo" in getattr(item, "fixturenames", ()):
             item.add_marker(pytest.mark.skip(reason="a swarm's program does not run on Windows"))

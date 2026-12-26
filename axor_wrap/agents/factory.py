@@ -48,7 +48,7 @@ import secrets
 import subprocess
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote
@@ -711,6 +711,7 @@ class Factory:
         self.deciding[it["program"]] = self.decide(
             {"checkout": e["checkout"], "base": base, "repo": e["repo"], "program": it["program"],
              "agent": s["agent"]["runtime"], "model": s["planner"]["model"] or s["agent"].get("model") or "",
+             "reader": self._reviewer(e, it),
              "ways": s["ways"], "most": s["agents"] or limits.agents_fit(),
              "text": task(e["repo"], {"number": n, "title": it["title"], "body": it["body"]})},
             programs_here.path().with_name(f"program-{it['program']}.log"))
@@ -787,7 +788,7 @@ class Factory:
             issue["body"] = _cut(it["body"], min(len(it["body"]), _room(now) - 1000) - more)
             feature = words()
         asked: dict[str, list[dict]] = {}
-        it["asked"] = {}
+        it.update(asked={}, unsure=[q["text"] for q in gate["questions"] if not q.get("sure")] if gate else [])
         for q in gate["questions"] if gate and s["checkpoints"] == "ask" else []:
             whose = _whose(e["checkout"], [f"program/{it['program']}", it["base"]], parts, q["text"])
             it["asked"][q["text"]] = len(whose)
@@ -818,7 +819,7 @@ class Factory:
             self._cut(e, n, it, ready)
             return
         it["base"] = self.gh.branch(e["checkout"], f"program/{it['program']}", s["base"])
-        wrong, misled = _misread(it["program"], it.get("asked") or {}) if ended else ([], False)
+        wrong, misled = _misread(it["program"], it.get("asked") or {}, it.get("unsure") or []) if ended else ([], False)
         facts = [*(it.get("facts") or []), *(f"an agent had this wrong: {w}" for w in wrong),
                  *(it.get("lost") or []), *([since] if since else [])]
         self.deciding[it["program"]] = self._leg(e, n, it, {
@@ -904,7 +905,11 @@ class Factory:
             self._wait(e, n, it, "stuck", f"The checkpoint was not reached in {STRETCHES} goes: {it['facts'][-1]}")
         elif "review" not in got:
             it["ours"] = it.get("ours", False) and got.get("outside") is False
-            self._cut(e, n, it, got, lead["since"])
+            # what the early reviews asked for is in this stretch now: the last review sees whether it was done
+            told, it["found"] = (it.get("found") or [])[:got.get("told", 0)], (it.get("found") or [])[got.get("told", 0):]
+            it["mend"] = "\n\n".join(x for x in (it.get("mend") or "", *(f["why"] for f in told)) if x)[:factory_leg.WHY]
+            alone = [f["why"] for f in told] if got["parts"] == factory_leg.ALONE else []       # nobody cut it into words
+            self._cut(e, n, it, got, "\n\n".join(x for x in (lead["since"], *alone) if x))
             if lead["since"]:                         # said whole now, and kept for the stretches after
                 it["facts"] = [*it["facts"], lead["since"][:1200]][-FACTS:]
         elif got["review"]["verdict"] == "approve":
@@ -1181,8 +1186,8 @@ class Factory:
         if question:
             self._wait(e, n, it, "asks", question, told=True)
             return
-        it["lost"] = [f"piece {ws} did not go in: {'; '.join(x for x in w if not x.startswith('stopped after'))[:900]}"
-                      for ws, w in whys.items()]
+        it["lost"] = [f"piece {ws} did not go in: {'; '.join(x for x in w if not x.startswith('stopped after'))[:600]}"
+                      + _work_of(e["checkout"], it["program"], ws) for ws, w in whys.items()]
         if left and it["at_gate"] >= len(_route(e, it)) and "no change was made" not in next(iter(whys.values())):
             self._wait(e, n, it, "stuck", it["lost"][0], told=True)
         else:
@@ -1349,19 +1354,38 @@ def _whose(checkout: str, refs: list[str], parts: list[dict], question: str) -> 
     return [p["id"] for p in parts]
 
 
-def _misread(program: str, asked: dict[str, int]) -> tuple[list[str], bool]:
-    """What agents had wrong about the task in the stretch that ended, as the
-    program's gate kept it, and whether several of them, or all that were asked, had it the same."""
+def _kept(program: str) -> dict:
+    """What the program's gateway last wrote down; raises when it did not."""
     from axor_wrap.agents import program_run
 
+    return json.loads(program_run.commands_path(program).with_name("state.json").read_text(encoding="utf-8"))
+
+
+def _work_of(checkout: str, program: str, piece: str) -> str:
+    """Where the work of a piece that did not go in is, and what it changed."""
     try:
-        kept = json.loads(program_run.commands_path(program).with_name("state.json").read_text(encoding="utf-8"))
+        head = str((_kept(program).get("heads") or {}).get(piece) or "")
+        if not re.fullmatch(r"[0-9a-f]{40,64}", head):
+            return ""
+        files = _run(["git", "-C", checkout, "diff", "--stat=100", "--stat-count=12", f"program/{program}...{head}"])
+    except (OSError, ValueError, AttributeError, RuntimeError, subprocess.SubprocessError):
+        return ""
+    changed = "; ".join(" ".join(x.split()) for x in files.splitlines())
+    return f"; its work is commit {head}, seen with `git diff program/{program}...{head}`: {changed[:400]}" if changed else ""
+
+
+def _misread(program: str, asked: dict[str, int], unsure: Sequence[str] = ()) -> tuple[list[str], bool]:
+    """What agents had wrong about the task in the stretch that ended, as the
+    program's gate kept it, and whether several of them, or all that were asked, had it the same.
+    ``unsure``: what one model alone read out of the issue holds nobody back."""
+    try:
+        kept = _kept(program)
         said = [w for gates in (kept.get("facts") or {}).values() for f in gates.values() for w in f.get("misread") or []
                 if "Answered: does not know." not in w]      # another's piece: no wrong idea of the task
     except (OSError, ValueError, AttributeError):
         return [], False
     return list(dict.fromkeys(said)), any(
-        said.count(w) >= min(ASKED, asked.get(w.split(" Answered: ")[0], ASKED)) for w in said)
+        said.count(w) >= min(ASKED, asked.get(q, ASKED)) for w in said if (q := w.split(" Answered: ")[0]) not in unsure)
 
 
 def _event(it: dict, what: str, why: str) -> None:

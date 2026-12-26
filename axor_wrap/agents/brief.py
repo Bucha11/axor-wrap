@@ -143,6 +143,14 @@ def brief(task: dict, focus: str = "", runtime: str = "") -> str:
 
         parts.append("How your part meets the others', read from the code by a program. Hold to it. "
                      + marked([str(c) for c in task["context"]]))
+    if left := [x for x in task.get("left") or [] if isinstance(x, dict)]:
+        from axor_wrap.agents.factory_leg import marked
+
+        parts.append("Work done before on files of yours did not go in, and is not in this worktree. Look at it before "
+                     f"you begin (`git diff program/{task['program']}...<commit>`, where this repository has it), "
+                     "take what is right in it, and mind why it was refused. " + marked([
+                         f"{x.get('workstream')}, commit {x.get('head')}, changed {', '.join(map(str, x.get('files') or []))}: "
+                         + "; ".join(map(str, x.get("why") or ["not said"])) for x in left]))
     previous = task.get("previous")
     if isinstance(previous, dict):
         start = "This worktree starts without it."
@@ -158,6 +166,12 @@ def brief(task: dict, focus: str = "", runtime: str = "") -> str:
         if facts:
             parts.append("What the gate itself saw (checked facts, whatever the earlier "
                          "attempt believed):\n" + "\n".join(facts))
+        others = previous.get("others")
+        if isinstance(others, dict) and others:
+            parts.append("It was also tried together with the parts below, which did not go in either: yours may need "
+                         "one of them, or one of them yours. See what they changed, and fit yours to it; the next "
+                         "time they are tried together again, as they are then.\n"
+                         + "\n".join(f"- {w}: `git diff program/{task['program']}...{sha}`" for w, sha in sorted(others.items())))
     return "\n\n".join(parts)
 
 

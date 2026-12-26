@@ -468,6 +468,19 @@ def test_a_part_s_questions_reach_its_host_without_answers_and_a_misreading_its_
         inbox.finish(key, {"digest": f"git:{sha}", "claim": "pass", "probe": probe})
         s.gateway.step()
         s.service.step()
+        # its own check says no: the work goes back with what it misread, and no reviewer is asked
+        assert "api" not in s.service.merged and inbox.take("review", "r") is None
+        why = " ".join(s.service.refused["api"])
+        assert "the owner's check" in why and "Answered: Yes. Expected: no" in why
+        assert s.service.facts["api"]["api"]["misread"] == [
+            "Is a blank name allowed? Answered: Yes. Expected: no"]
+        assert s.service.report()["gates"]["api"]["misread"]
+        key, item = inbox.take("build", "b/0")
+        assert json.loads(item["text"])["previous"]["head"] == sha
+        sha = _commit(repo, "w", {"server/on": "x"}, start="program/auth")
+        inbox.finish(key, {"digest": f"git:{sha}", "claim": "pass", "probe": probe})
+        s.gateway.step()
+        s.service.step()
         s.service.step()
         key, item = inbox.take("review", "r")
         assert json.loads(item["text"])["review"]["expects"] == [
@@ -476,13 +489,7 @@ def test_a_part_s_questions_reach_its_host_without_answers_and_a_misreading_its_
         inbox.finish(key, {"digest": "git:x", "claim": "pass", "verdict": "approve"})
         s.gateway.step()
         s.service.step()
-        # its own check says no: the work goes back with what it misread
-        assert "api" not in s.service.merged
-        why = " ".join(s.service.refused["api"])
-        assert "the owner's check" in why and "Answered: Yes. Expected: no" in why
-        assert s.service.facts["api"]["api"]["misread"] == [
-            "Is a blank name allowed? Answered: Yes. Expected: no"]
-        assert s.service.report()["gates"]["api"]["misread"]
+        assert set(s.service.merged) == {"api"}
     finally:
         s.service.stop()
         s.gateway.server.stop()

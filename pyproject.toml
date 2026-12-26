@@ -70,6 +70,11 @@ plane = [
     "qrcode>=7.4",
     "axor-eval>=0.4.1",
     "pyte>=0.8",
+    # which file uses which, for who cuts a swarm's work into pieces
+    # (axor_wrap.agents.code_graph); without them the lines are read by shape
+    "tree-sitter>=0.25,<1",
+    "tree-sitter-python>=0.23,<1",
+    "tree-sitter-typescript>=0.23,<1",
 ]
 # `axor-wrap worker`: the skill evals queued from the plane's UI run through
 # axor-eval (which itself depends on this package — pip resolves the cycle).
@@ -99,6 +104,10 @@ dev = [
     "pytest-asyncio>=0.23",
     # the plane tests verify ed25519 operator signatures
     "cryptography>=42.0",
+    # the code graph's parsers
+    "tree-sitter>=0.25,<1",
+    "tree-sitter-python>=0.23,<1",
+    "tree-sitter-typescript>=0.23,<1",
 ]
 
 [project.scripts]

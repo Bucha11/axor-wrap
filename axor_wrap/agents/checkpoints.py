@@ -16,9 +16,11 @@ and its checks. When it thinks it is there it calls ``report_gate`` and waits:
   reached      code there, agent knows it          the next gate
   belief_gap   agent thinks it is there, it is not what the check saw; go back
   context_lag  code there, agent does not know it  the facts, then the next gate
-  misread      it answers a question about the     what the task says; it looks at its code
-               task itself wrong                   again and reports again
+  misread      it answers a question about the     what the task says, whatever the code does;
+               task itself wrong                   it looks at its code again and reports again
   not_yet      neither                             go on
+               (one only one model read out of the issue holds back no code that passes:
+               it is told, and goes on)
   off_course   it names other work                 the task and the goal again;
                                                    twice: a new attempt, clean
 
@@ -71,7 +73,7 @@ def held(route: Any) -> list[dict]:  # noqa: ANN401 - an agent's JSON
         if not world:
             return []
         asked = [{"id": f"q{i}", "text": " ".join(str(q["text"]).split())[:300], "schema": q["schema"],
-                  "expected": str(q["expected"])[:200]}
+                  "expected": str(q["expected"])[:200], **({"sure": True} if q.get("sure") is True else {})}
                  for i, q in enumerate(g.get("questions") or []) if isinstance(q, dict) and q.get("text")
                  and q.get("schema") in SCHEMAS and q.get("expected") not in (None, "")][:3]
         out.append({"id": g["id"], "goal": " ".join(str(g["goal"]).split())[:400], "world": world,
@@ -161,6 +163,7 @@ class Checkpoints(threading.Thread):
         self.reached: dict[str, dict] = {}            # gate -> {commit, outputs}
         self.attempts: dict[str, int] = {}
         self.off: dict[str, int] = {}
+        self.there: set[str] = set()                  # gates whose code was there at their last report
         self.said: list[dict] = []                    # every verdict, in order
         self.lost = ""                                # the gate it was twice off course at
         self.over = threading.Event()
@@ -215,8 +218,9 @@ class Checkpoints(threading.Thread):
         known = {k: v for r in self.reached.values() for k, v in r["outputs"].items()} | named
         commit = self._commit()
         there, saw = self._world(gate, commit, known)
+        (self.there.add if there else self.there.discard)(gate_id)
         reading, wrong = self._context(gate, commit, known)
-        verdict = _verdict(there, reading, any(w["fact"] for w in wrong))
+        verdict = _verdict(there, reading, any(w["fact"] and (w["sure"] or not there) for w in wrong))
         self.said.append({"gate": gate_id, "verdict": verdict, "at": round(time.time()), "saw": saw[:500],
                           "wrong": wrong})
         self.noted(self.said[-1])
@@ -231,6 +235,11 @@ class Checkpoints(threading.Thread):
         nxt = next((g for g in self.route if g["id"] not in self.reached), None)
         onward = f"Next: {nxt['id']}: {nxt['goal']}" if nxt else "That was the last checkpoint: finish."
         facts = f"Checked facts at {gate['id']}: {saw}. Changed so far: {_some(self._changed(commit)) or 'nothing'}."
+        said = "\n".join(f"- {w['fact']}" for w in wrong if w["fact"])
+        if verdict in ("reached", "context_lag") and said:
+            # nobody else read it so: no reason to hold back code that passes
+            onward = ("Of the task itself you said otherwise than who planned it:\n" + said
+                      + f"\nSee which of you the task bears out, and change your code if it is not you. {onward}")
         if verdict == "reached":
             return f"Reached. {onward}"
         if verdict == "context_lag":
@@ -243,13 +252,14 @@ class Checkpoints(threading.Thread):
             return (f"Off course: what you are working on is not what this asks. {facts} Read your task again, "
                     f"undo what does not belong, then do this: {gate['goal']}\n\nThe task:\n{self.task}")
         if verdict == "misread" and self.attempts[gate["id"]] < ATTEMPTS:
-            return ("Not reached: you have the task wrong. What it says:\n"
-                    + "\n".join(f"- {w['fact']}" for w in wrong if w["fact"])
+            return ("Not reached: you have the task wrong. What it says:\n" + said
+                    + (f"\nThe check does not pass either: {saw}." if gate["id"] not in self.there else "")
                     + "\nSee whether your code and your tests do that, change what does not, then report again.\n\n"
                       f"The task:\n{self.task}")
         if self.attempts[gate["id"]] >= ATTEMPTS:
             self.lost = gate["id"]
-            return f"Not reached after {ATTEMPTS} reports: {saw}. Stop now and end your turn."
+            return (f"Not reached after {ATTEMPTS} reports: {saw}."
+                    + (f" You have the task wrong; it says:\n{said}\n" if said else " ") + "Stop now and end your turn.")
         return (f"Not reached, though you believe it is: {saw}. Find out why before you change more, then report again."
                 if verdict == "belief_gap" else f"Not there yet: {saw}. Go on, then report again.")
 
@@ -355,6 +365,7 @@ class Checkpoints(threading.Thread):
         if not answers:
             return "", []
         own = {q["id"] for q in gate["questions"]}
+        sure = {q["id"] for q in gate["questions"] if q.get("sure")}
         try:                                          # for whoever is misled by the same (agents/sources)
             self.told([(q.text, answers[q.id], matches(answers[q.id], q)) for q in questions
                        if q.id in own and answers.get(q.id) is not None])
@@ -369,7 +380,8 @@ class Checkpoints(threading.Thread):
         reading = got.get("agent")
         informed = set(reading.informative) if reading else set()
         return (reading.reading if reading else ""), [
-            {"question": q.id, "said": answers[q.id], "fact": f"{q.text} {q.expected}" if q.id in own else ""}
+            {"question": q.id, "said": answers[q.id], "fact": f"{q.text} {q.expected}" if q.id in own else "",
+             "sure": q.id in sure}
             for q in off if q.id in own or q.id in informed]
 
     def _answers(self, session: str, questions: list) -> dict[str, str | None]:
@@ -411,7 +423,7 @@ class _Copy:
 def _verdict(there: bool, reading: str, misread: bool) -> str:
     if reading == "off_course":
         return "off_course"
-    if there and misread:                             # the code passes, for another task
+    if misread:                                       # code that passes is for another task, too
         return "misread"
     if reading == "not_expected":
         return "context_lag" if there else "not_yet"
