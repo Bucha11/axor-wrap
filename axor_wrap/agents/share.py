@@ -28,9 +28,11 @@ VERSION = 1
 LEVELS = 2                    # that may stand below the root: parents, leaves
 NAME = re.compile(r"[a-z][a-z0-9]*(?:-[a-z0-9]+)*")
 ROOT = "root"
-_FIELDS = frozenset({"v", "program", "node", "of", "to", "paths", "agents", "starts", "tokens", "levels", "issued_at", "not_after"})
+_FIELDS = frozenset({"v", "program", "node", "of", "to", "paths", "agents", "starts", "tokens", "levels", "neighbours", "issued_at",
+                     "not_after"})
 _COUNTS = ("agents", "starts", "tokens", "levels", "issued_at", "not_after")
 _KEY = re.compile(r"[0-9a-f]{64}")
+_NEAR = re.compile(r"[a-z][a-z0-9-]{0,29}")
 
 
 class Refused(Exception):
@@ -47,7 +49,8 @@ class Share:
     agents: int                   # at once, a lead itself counted
     starts: int                   # altogether
     tokens: int                   # altogether, without cache reads; 0: the one above has no ceiling either
-    levels: int                   # that may stand below
+    levels: int                   # that may stand below, on this computer
+    neighbours: tuple[str, ...]   # the other computers a piece may go to; of a piece that goes to one, that one
     issued_at: int
     not_after: int
     digest: str = ""
@@ -76,11 +79,14 @@ def _read(body: Any) -> Share:  # noqa: ANN401 - a document's JSON
     paths = body["paths"]
     if not isinstance(paths, list) or not paths or not all(isinstance(p, str) and p for p in paths):
         raise Refused("paths are files or patterns, one at least")
+    near = body["neighbours"]
+    if not isinstance(near, list) or not all(isinstance(x, str) and _NEAR.fullmatch(x) for x in near) or not body["levels"] and len(near) > 1:
+        raise Refused("neighbours are short names, and one at most where nobody stands below")
     if not isinstance(body["to"], str) or not isinstance(body["of"], str) or (body["to"] and not _KEY.fullmatch(body["to"])):
         raise Refused("a share names a key and the share above it")
     if bool(body["to"]) != bool(body["levels"]):
         raise Refused("only a share with levels below names a key, and each of those does")
-    return Share(**{**{k: body[k] for k in _FIELDS - {"v", "paths"}}, "paths": tuple(paths)})
+    return Share(**{**{k: body[k] for k in _FIELDS - {"v", "paths", "neighbours"}}, "paths": tuple(paths), "neighbours": tuple(near)})
 
 
 def _digest(doc: Mapping[str, Any]) -> str:
@@ -101,12 +107,12 @@ def _read_doc(doc: Any) -> Share:  # noqa: ANN401
 
 
 def root(keys: Mapping[str, Any], program: str, *, to: str, paths: Sequence[str], agents: int, starts: int, tokens: int,
-         lasts_s: int, now: int, levels: int = LEVELS) -> dict[str, Any]:
+         lasts_s: int, now: int, levels: int = LEVELS, neighbours: Iterable[str] = ()) -> dict[str, Any]:
     """The operator's grant to a tree: ``{doc, chain}``."""
     from axor_wrap import keys as kk
 
     share = {"v": VERSION, "program": program, "node": ROOT, "of": "", "to": to, "paths": list(paths), "agents": agents,
-             "starts": starts, "tokens": tokens, "levels": levels, "issued_at": now, "not_after": now + lasts_s}
+             "starts": starts, "tokens": tokens, "levels": levels, "neighbours": sorted(neighbours), "issued_at": now, "not_after": now + lasts_s}
     _read(share)
     body = {"kind": "grant", "org": keys["org"], "doc_id": f"grant/{program}", "seq": now, "issued_at": now,
             "not_after": now + lasts_s, "namespace": kk.namespace(dict(keys), program), "share": share}
@@ -179,11 +185,14 @@ def _over(s: Share, above: Share) -> str:
         return "tokens"
     if s.not_after > above.not_after:
         return "time"
+    if far := sorted(set(s.neighbours) - set(above.neighbours)):
+        return f"the neighbours {', '.join(far)}"
     return next((p for p in s.paths if not inside(p, above.paths)), "")
 
 
 def cut(above: Share, key: str, *, node: str, to: str, paths: Sequence[str], agents: int, starts: int, tokens: int, leads: bool,
-        lasts_s: int, taken: Taken, living: Mapping[str, Sequence[str]], files: Iterable[str], now: int) -> dict[str, Any]:
+        lasts_s: int, taken: Taken, living: Mapping[str, Sequence[str]], files: Iterable[str], now: int,
+        neighbours: Iterable[str] = ()) -> dict[str, Any]:
     """A share for a child of ``above``'s holder, signed with its ``key``;
     :class:`Refused` says, for the lead, what is asked too much.
 
@@ -208,10 +217,12 @@ def cut(above: Share, key: str, *, node: str, to: str, paths: Sequence[str], age
             raise Refused(f"{tokens:,} tokens asked, {max(0, left):,} of your {above.tokens:,} are left")
     if now >= above.not_after:
         raise Refused("your time is over")
+    if far := sorted(set(neighbours) - set(above.neighbours)):
+        raise Refused(f"{', '.join(far)}: no neighbour that is allowed to you")
     body = {"kind": "share", "share": {
         "v": VERSION, "program": above.program, "node": node, "of": above.digest, "to": to if leads else "",
         "paths": list(paths), "agents": agents, "starts": starts, "tokens": tokens if above.tokens else 0,
-        "levels": above.levels - 1 if leads else 0, "issued_at": now, "not_after": min(now + math.ceil(lasts_s), above.not_after)}}
+        "levels": above.levels - 1 if leads else 0, "neighbours": sorted(set(neighbours)), "issued_at": now, "not_after": min(now + math.ceil(lasts_s), above.not_after)}}
     if why := _over(_read(body["share"]), above):
         raise Refused(f"more than you have: {why}")
     return fo.sign(body, key)

@@ -40,7 +40,7 @@ def prepare(keys: Mapping[str, Any], program: str, launch: Mapping[str, Any]) ->
     said, now = dict(launch["lead"]), int(time.time())
     key, public = fo.new_key()
     grant = share.root(keys, program, to=public, paths=["**"], agents=said.pop("agents"), starts=said.pop("starts"),
-                       tokens=said.pop("tokens"), lasts_s=int(said.pop("hours") * 3600), now=now)
+                       tokens=said.pop("tokens"), lasts_s=int(said.pop("hours") * 3600), now=now, neighbours=said["neighbours"])
     write_private(folder(program) / "job.json", {
         **said, "id": secrets.token_hex(8), "program": program, "checkout": launch["checkout"], "check": launch["check"],
         "base": launch["base"], "namespace": grant["doc"]["body"]["namespace"], "pinned": keys["pinned"], "genesis": keys["genesis"],
@@ -65,7 +65,7 @@ def part(keys: Mapping[str, Any], who: Mapping[str, str], checkout: str, peer: s
     from axor_core.federation import org as fo
 
     now, asked, lasts = int(time.time()), task.get("agents"), task.get("lasts_s")
-    program = PART + hashlib.sha256(json.dumps([peer, task.get("program"), task["workstream"]]).encode()).hexdigest()[:16]
+    program = PART + hashlib.sha256(json.dumps([peer, task.get("program"), task.get("into"), task["workstream"]]).encode()).hexdigest()[:16]
     had = _json(folder(program) / "job.json")
     if had.get("mark") == task["start"].get("made") and had["agents"] <= free and had["until"] > now + 60:
         return program, had["agents"]                 # this computer was begun again under it

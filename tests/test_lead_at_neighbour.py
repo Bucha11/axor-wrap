@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
 import time
 from pathlib import Path
 
@@ -256,6 +257,57 @@ def test_a_part_too_large_for_one_is_led_at_a_neighbour_and_takes_one_agent_s_pl
     assert line.at("docs", "asks") and "cents or euros?" in line.tell("root")
     line.start("one", ["docs/**"], where="berlin")
     assert "leads" not in json.loads(json.loads(Path(line.k.procs["one"].argv[-1]).read_text())["text"])
+
+
+def test_a_parent_gives_a_part_to_the_neighbours_its_own_share_names(line):
+    assert "eve: no neighbour" in line.ask("root", "start_agent", name="x", does="it", paths=["x/**"], leads=True, agents=2, starts=1,
+                                           neighbours=["eve"])["refused"]
+    line.start("api", ["src/**"], leads=True, agents=2, starts=4, neighbours=["berlin"])
+    line.start("doc", ["docs/**"], leads=True, agents=2, starts=2, neighbours=[])
+    refused = lambda node, **a: line.ask(node, "start_agent", **{"name": "x", "does": "it", **a}).get("refused", "")  # noqa: E731
+    assert "berlin (up to 4 agents at once)" in _prompt(line.k.procs["api"]) and "another computer:" not in _prompt(line.k.procs["doc"])
+    assert line.k.procs["api"].env["AXOR_LEAD_MAY"] == "where,there" and line.k.procs["doc"].env["AXOR_LEAD_MAY"] == ""
+    assert "no neighbour 'oslo'" in refused("api", paths=["src/a.py"], where="oslo")
+    assert "no neighbour 'berlin'" in refused("doc", paths=["docs/x.md"], where="berlin")
+    assert "nobody below you may lead" in refused("api", paths=["src/a.py"], leads=True)       # here; there is that owner's
+    (line.repo / "src/a.py").write_text("mine\n")
+    line.start("a", ["src/a.py"], node="api", where="berlin", leads=True)
+    job = json.loads(Path(line.k.procs["api--a"].argv[-1]).read_text())
+    task = json.loads(job["text"])
+    assert (task["into"], task["leads"], job["name"]) == ("lead/p1/api", True, "berlin")
+    assert task["start"]["head"] == _git(line.repo, "rev-parse", "lead/p1/api")                # from the parent's branch
+    made = _git(line.repo, "commit-tree", f"{_tree_with(line.repo, 'src/a.py', 'afar')}", "-p", task["start"]["head"], "-m", "a")
+    line.k.procs["api--a"].code = 0
+    lead_files.write_private(Path(line.k.procs["api--a"].argv[-1]), {"digest": f"git:{made}", "claim": "pass", "why": "done", "outside": False})
+    assert line.at("api--a", "merged")
+    assert line.file("lead/p1/api", "src/a.py") == "afar" and line.file("lead/p1/root", "src/a.py") == "src/a.py"
+
+
+def test_a_share_that_was_widened_on_disk_sends_nothing_to_a_neighbour(line):
+    """What a piece may is read from what was signed, not from what is written beside it."""
+    line.start("api", ["src/**"], leads=True, agents=2, starts=4, neighbours=[])
+    line.start("a", ["src/a.py"], node="api")
+    started = len(line.started)
+    line.k.procs.pop("api--a")
+    line.node("api--a").update(kind="neighbour", where="berlin")
+    assert line.at("api--a", "failed") and "does not let it go to berlin" in line.node("api--a")["why"]
+    assert not any(p.kind == "neighbour" for p in line.started[started:])
+
+
+def test_two_parents_pieces_of_one_name_are_two_programs_there(far):
+    at = {"head": "a" * 40, "from": f"refs/axor/share/p1/{'4' * 16}/from", "made": f"refs/axor/share/p1/{'4' * 16}/made"}
+    got = {lead_files.part(far.keys, {"runtime": "codex", "model": ""}, str(far.repo), "bob-leads", _task(at, into=into), 4)[0]
+           for into in ("lead/p1/api", "lead/p1/web", "lead/p1/api")}
+    assert len(got) == 2
+
+
+def _tree_with(repo, file, text):
+    env = {**os.environ, "GIT_INDEX_FILE": str(repo / ".git/index.test")}
+    run = lambda *a, **kw: subprocess.run(["git", "-C", str(repo), *a], env=env, check=True, capture_output=True, text=True, **kw).stdout.strip()  # noqa: E731
+    run("read-tree", "HEAD")
+    blob = run("hash-object", "-w", "--stdin", input=text + "\n")
+    run("update-index", "--add", "--cacheinfo", f"100644,{blob},{file}")
+    return run("write-tree")
 
 
 def test_the_piece_s_process_is_the_keeper_of_its_own_program(far, tmp_path, monkeypatch):

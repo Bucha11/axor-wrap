@@ -126,9 +126,10 @@ You have {agents} agents at once with yourself, {starts} starts{tokens}, until {
 {text}
 """
 LEADS = " A piece that is itself too large for one agent may lead agents of its own: leads=true, with a share of yours."
-WHERE = (" A piece may go to another computer: where, one of {names}. With leads=true it gets a lead there, who starts agents of that "
-         "computer: give it a part too large for one, whole and with all its files. It begins from your branch as it is at that moment, and hears "
+WHERE = (" A piece may go to another computer: where, one of {names}.{led} It begins from your branch as it is at that moment, and hears "
          "nothing until it is done: what it builds on has to be merged first, and \"does\" has to say all it needs.")
+LED = (" With leads=true it gets a lead there, who starts agents of that computer: give it a part too large for one, whole and with all "
+       "its files.")
 
 
 def _plan(nodes: Mapping[str, dict], of: str, memory: Sequence[str]) -> str:
@@ -323,6 +324,11 @@ class Keeper:
         """Its share, read again from its signatures; :class:`share.Refused` when it holds no more."""
         return share.holds(self.job["grant"], self._chain(node), program=self.program, now=int(self.clock()), operator=self.operator)
 
+    def _near(self, node: str) -> dict[str, Any]:
+        """The other computers its share lets it give a piece to."""
+        known = self.job.get("neighbours") or {}
+        return {k: known[k] for k in self._share(node).neighbours if k in known}
+
     # ── one pass ──
 
     def step(self) -> None:
@@ -420,11 +426,13 @@ class Keeper:
             raise share.Refused("a name is up to 30 small letters, digits and single dashes between them, like parser-errors")
         if not does or not paths:
             raise share.Refused('say in "does" what it must do, and in "paths" which files it may change')
-        if where and (node != share.ROOT or where not in (self.job.get("neighbours") or {})):
+        near = self._near(node)
+        if where and where not in near:
             raise share.Refused(f"no neighbour {where!r} is allowed to you")
-        there = int((self.job.get("neighbours") or {})[where].get("agents") or 1) if where and leads else 0
+        there = int(near[where].get("agents") or 1) if where and leads else 0
         if there == 1:
             raise share.Refused(f"{where} runs one agent at a time: leave leads out")
+        given = [where] if where else [] if not leads else [str(x) for x in named] if isinstance(named := args.get("neighbours"), list) else near
         lasts, leads = PARENT_S if leads else LEAF_S, leads and not where      # whom it starts there is counted there
         if self.nodes[node]["state"] == "checking":
             raise share.Refused("your part is being checked: wait for what comes of it")
@@ -450,7 +458,7 @@ class Keeper:
         doc = share.cut(above, self.nodes[node]["key"], node=child, to=public, paths=paths, agents=agents, starts=starts, tokens=tokens,
                         leads=leads, lasts_s=60 * asked("minutes", lasts // 60), taken=took,
                         living={self.nodes[k]["name"]: self.nodes[k]["paths"] for k in _kids(self.nodes, node)
-                                if self.nodes[k]["state"] in LIVE}, files=self._files(node), now=now)
+                                if self.nodes[k]["state"] in LIVE}, files=self._files(node), now=now, neighbours=given)
         # what was signed is read as whoever checks it later will
         share.holds(self.job["grant"], [*self._chain(node), doc], program=self.program, now=now, operator=self.operator)
         n = _node(name, node, "parent" if leads else "neighbour" if where else "leaf", does, paths, self.clock())
@@ -799,6 +807,8 @@ class Keeper:
         """It begins from the branch of the lead above as it is now, with what an
         earlier go at the piece left, where that merges."""
         n = self.nodes[node]
+        if n["where"] not in self._near(node):
+            raise share.Refused(f"its share does not let it go to {n['where']}")
         head, had = self._head(n["parent"]), self._git("rev-parse", "--verify", "--quiet", self._kept(node))
         at, why = head, [n["again"]] if n["again"] else []
         previous: dict[str, Any] = {"why": why} if why else {}
@@ -822,7 +832,8 @@ class Keeper:
         n, head = self.nodes[node], self._head(node)
         tree = Path(n["tree"]) if n["tree"] else self._worktree(node, head)
         safe_git.run(tree, "checkout", "-q", "-f", "--detach", head, agents=True)
-        took, may, near = taken(self.nodes, node), n["may"], self.job.get("neighbours") or {}
+        took, may, near = taken(self.nodes, node), n["may"], self._near(node)
+        led = any(int(x.get("agents") or 1) > 1 for x in near.values())
         root, route = node == share.ROOT, (self.job.get("route") or []) if node == share.ROOT else []
         outputs = [o for g in route for o in g.get("outputs") or []]
         left = self._left(node)["left"]
@@ -831,8 +842,8 @@ class Keeper:
             where=f": one part of a larger work, {self.part['name']}. Who leads the whole is on another computer, gave you this part, and hears "
             "from you when you finish, not before" if self.part else "" if root else f": one part of a larger work, {n['name']}. Another agent leads the whole, and gave you this part",
             leads=LEADS if root and not self.part else "",
-            where_=WHERE.format(names=", ".join(f"{k} (up to {near[k].get('agents') or 1} agents at once)" for k in sorted(near)))
-            if root and near else "",
+            where_=WHERE.format(names=", ".join(f"{k} (up to {near[k].get('agents') or 1} agents at once)" for k in sorted(near)),
+                                led=LED if led else "") if near else "",
             outputs=", outputs" if outputs else "", agents=may["agents"], starts=left["starts"],
             tokens=f" and {left['tokens']:,} tokens for all of you" if may["tokens"] else "",
             until=time.strftime("%H:%M on %d %b", time.localtime(n["until"])),
@@ -846,7 +857,7 @@ class Keeper:
         write_private(self._result(node), {"prompt": text, "name": node, "box": box, "timeout": max(60, n["until"] - self.clock())})
         self._begin(node, _python("axor_wrap.agents.lead_run", "session", str(self._result(node))), tree, {
             **_runtime(self.job["lead"]), "AXOR_WORKTREE": str(tree), "AXOR_LEAD_DIR": box,
-            "AXOR_LEAD_MAY": ",".join(x for x, on in (("leads", root and not self.part), ("where", root and near)) if on),
+            "AXOR_LEAD_MAY": ",".join(x for x, on in (("leads", root and not self.part), ("where", near), ("there", led)) if on),
             "AXOR_TASK_FROM": self._from(n["outside"], bool(self.state["memory"]) and root,
                                          any(self.nodes[k]["marked"] for k in _kids(self.nodes, node)))})
 
