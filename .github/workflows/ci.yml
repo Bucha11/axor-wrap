@@ -85,7 +85,7 @@ jobs:
 
       - name: Run tests
         run: >-
-          pytest -v --tb=short tests/test_proc_groups.py tests/test_factory.py tests/test_solo.py
+          pytest -v --tb=short tests/test_proc_groups.py tests/test_base_branch.py tests/test_factory.py tests/test_solo.py
           tests/test_safe_git.py tests/test_tree_worktrees.py
           tests/test_program*.py tests/test_swarm*.py
 

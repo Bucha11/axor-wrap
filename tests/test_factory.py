@@ -30,7 +30,8 @@ def _settings(**more):
 def home(tmp_path, monkeypatch):
     monkeypatch.setattr("pathlib.Path.home", lambda: tmp_path)
     monkeypatch.setattr("axor_wrap.agents.program_gate.cannot_start", lambda *_: None)
-    monkeypatch.setattr(programs_here.shutil, "which", lambda t: t)
+    which = programs_here.shutil.which                 # the sandbox is the one this machine has
+    monkeypatch.setattr(programs_here.shutil, "which", lambda t: which(t) if t in ("bwrap", "sandbox-exec") else t)
     (tmp_path / ".axor").mkdir()
     return tmp_path
 
