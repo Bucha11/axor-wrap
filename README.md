@@ -211,7 +211,9 @@ both away. A session started from the phone opens in WezTerm, or a console
 window of its own. On Windows a hook reaches its workspace's sidecar, and the
 host a wrapped session, on a 127.0.0.1 port with a token from a file only this
 user can read, instead of a unix socket. Agents you run inside WSL: install
-axor-wrap there, as on Linux.
+axor-wrap there, as on Linux. A swarm's agents and checks run in a sandbox,
+which native Windows does not have: `swarm host` and `program run` refuse
+there, run them in WSL.
 
 Pairing a phone is done once per phone, with no command: `axor-wrap connect`
 ends with the pairing QR when it runs in a terminal, and later the plane's

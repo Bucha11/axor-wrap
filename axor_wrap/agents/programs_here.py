@@ -18,7 +18,7 @@ import subprocess
 import sys
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from pathlib import Path
 from typing import Any
 
@@ -229,20 +229,27 @@ def run(programs: Programs, stop: threading.Event) -> None:
         programs.stop_all()
 
 
+def cannot_run_here(runtimes: Collection[str]) -> str:
+    """Why no swarm's agents run on this machine ("": they can), said before one starts."""
+    if sys.platform == "win32":
+        return ("a swarm's agents and checks run in a sandbox, and Windows has none: "
+                "run axor-wrap and the repository in WSL")
+    missing = [t for t in ("bwrap", "socat") if not shutil.which(t)] \
+        if sys.platform == "linux" and "claude-code" in runtimes else []
+    if missing:                        # it would refuse to start, attempt after attempt
+        return ("Claude Code's sandbox needs a tool this machine does not have: "
+                f"install it first (apt install {' '.join(missing)})"
+                .replace("apt install bwrap", "apt install bubblewrap"))
+    return ""
+
+
 def entry(swarm: str, request: dict, *, runtimes: list[str], now: float) -> dict:
     """What ``keys sign`` keeps for a launch it signed."""
     checkout = Path(request["checkout"]).expanduser()
     if not (checkout / ".git").exists():
         raise SystemExit(f"{checkout} is not a git checkout on this machine")
-    if sys.platform == "win32":
-        raise SystemExit("a swarm's checks run in a sandbox, and Windows has none: "
-                         "run axor-wrap and the repository in WSL")
-    missing = [t for t in ("bwrap", "socat") if not shutil.which(t)] \
-        if sys.platform == "linux" and "claude-code" in runtimes else []
-    if missing:                        # it would refuse to start, attempt after attempt
-        raise SystemExit("Claude Code's sandbox needs a tool this machine does not have: "
-                         f"install it first (apt install {' '.join(missing)})"
-                         .replace("apt install bwrap", "apt install bubblewrap"))
+    if why := cannot_run_here(runtimes):
+        raise SystemExit(why)
     return {"program": swarm, "swarm": swarm, "checkout": str(checkout),
             "check": str(request["check"]), "slots": int(request.get("slots", 4)),
             "runtimes": runtimes, "signed_at": now,

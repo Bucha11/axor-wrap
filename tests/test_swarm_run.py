@@ -270,6 +270,43 @@ def test_o2_the_org_ceiling_caps_the_swarm_on_the_signer(world, tmp_path):
     assert again.effective.lanes["answers"].replicas == {"default": 1}
 
 
+HOST = ["swarm", "host", "bot", "--name", "h1", "--pool", "laptops"]
+RUN = ["program", "run", "bot", "--swarm", "bot", "--check", "true"]
+
+
+@pytest.mark.parametrize("argv", [HOST, RUN], ids=["host", "program"])
+@pytest.mark.parametrize("agent", [["--runtimes", "codex"], ["--agent", "true"]], ids=["runtimes", "agent"])
+def test_agents_are_refused_on_windows_before_anything_is_asked(world, monkeypatch, capsys, argv, agent):
+    from axor_wrap import cli, connection
+
+    monkeypatch.setattr("sys.platform", "win32")
+    monkeypatch.setattr(connection, "plane_url", lambda: pytest.fail("it went on"))
+    assert cli.main([*argv, *agent]) == 2
+    assert "Windows has none: run axor-wrap and the repository in WSL" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("argv", [HOST, RUN], ids=["host", "program"])
+def test_a_host_says_at_once_that_the_sandbox_lacks_a_tool(world, monkeypatch, capsys, argv):
+    from axor_wrap import cli, connection
+
+    monkeypatch.setattr("sys.platform", "linux")
+    monkeypatch.setattr("shutil.which", lambda _tool: None)
+    monkeypatch.setattr(connection, "plane_url", lambda: "")
+    assert cli.main([*argv, "--runtimes", "codex,claude-code"]) == 2
+    assert "apt install bubblewrap socat" in capsys.readouterr().err
+    assert cli.main([*argv, "--runtimes", "codex"]) == 2           # it needs neither: it goes on
+    assert "not connected" in capsys.readouterr().err
+
+
+def test_the_other_swarm_commands_still_run_on_windows(world, monkeypatch, capsys):
+    from axor_wrap import cli, connection
+
+    monkeypatch.setattr("sys.platform", "win32")
+    monkeypatch.setattr(connection, "plane_url", lambda: "")
+    assert cli.main(["swarm", "signer", "bot"]) == 2
+    assert "not connected" in capsys.readouterr().err
+
+
 def test_a_locked_signer_is_reset_by_a_person(world, monkeypatch, capsys):
     import json
 

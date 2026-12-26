@@ -351,11 +351,14 @@ def _cmd_swarm(args: argparse.Namespace) -> int:
             stream.reconfigure(line_buffering=True)
 
     from axor_wrap import connection, keys
-    from axor_wrap.agents import swarm_run
+    from axor_wrap.agents import programs_here, swarm_run
     from axor_wrap.agents.swarm_signer import HostInfo
     from axor_wrap.worker import http_client
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s")
+    if args.swarm_command == "host" and (why := programs_here.cannot_run_here(args.runtimes.split(","))):
+        print(f"error: {why}", file=sys.stderr)
+        return 2
     url, key = connection.plane_url(), connection.ingest_key()
     if not url or not key:
         print("not connected: run `axor-wrap connect <url> --key <key>` first", file=sys.stderr)
@@ -612,10 +615,13 @@ def _cmd_program(args: argparse.Namespace) -> int:
 
 def _program_run(args: argparse.Namespace, k: dict) -> int:
     from axor_wrap import connection
-    from axor_wrap.agents import swarm_run
+    from axor_wrap.agents import programs_here, swarm_run
     from axor_wrap.agents.solo import Solo
     from axor_wrap.worker import http_client
 
+    if why := programs_here.cannot_run_here(args.runtimes.split(",")):
+        print(f"error: {why}", file=sys.stderr)
+        return 2
     url, key = connection.plane_url(), connection.ingest_key()
     if not url or not key:
         print("not connected: run `axor-wrap connect <url> --key <key>` first", file=sys.stderr)
