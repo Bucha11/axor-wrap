@@ -901,6 +901,71 @@ def test_off_finishes_what_was_started_and_takes_nothing_new(home, monkeypatch):
     assert len(line.started) == 2
 
 
+def _github_with(monkeypatch, count: int) -> list:
+    """GitHub's search over ``count`` labelled issues, one a day: the newest first unless asked."""
+    asked = []
+
+    def run(argv, **_k):
+        asked.append(argv)
+        given = dict(zip(argv, argv[1:], strict=False))
+        found = [{**_issue(n), "updatedAt": "2026-01-01"} for n in range(1, count + 1)]
+        if "sort:created-asc" not in given["--search"]:
+            found.reverse()
+        return json.dumps(found[:min(int(given["--limit"]), 1000)])
+
+    monkeypatch.setattr(factory, "_run", run)
+    return asked
+
+
+def test_an_old_issue_is_not_lost_behind_a_hundred_newer_ones(monkeypatch):
+    asked = _github_with(monkeypatch, 120)
+    assert [i["number"] for i in factory.GitHub().issues("acme/app", "axor:ready")] == list(range(1, 121))
+    [argv] = asked
+    assert argv[argv.index("--search") + 1].startswith('label:"axor:ready","axor:') and "updatedAt" in argv[-1]
+    _github_with(monkeypatch, 1500)                   # past what one search gives, the oldest are there
+    assert factory.GitHub().issues("acme/app", "axor:ready")[0]["number"] == 1
+
+
+def test_the_oldest_of_many_is_begun_first_and_all_get_their_turn(home, monkeypatch):
+    line = Line(home, monkeypatch, *(_issue(n) for n in range(1, 121)), at_once=1)
+    for n in range(1, 4):
+        line.f.step()
+        assert [b["issue"] for _, b in line.started] == list(range(1, n + 1))
+        line.opened()
+
+
+def test_whose_label_does_not_count_is_asked_once_until_the_issue_changes(home, monkeypatch):
+    line = Line(home, monkeypatch, *({**_issue(n), "updatedAt": "1"} for n in range(1, 121)), who=["bob"])
+    asked, labelled = [], line.gh.labelled
+    line.gh.labelled = lambda repo, n, label: asked.append(n) or labelled(repo, n, label)
+    line.f.step()
+    line.f.step()
+    assert len(asked) == 120 and "whose label does not count" in factory.entries()[0]["error"]
+    line.gh.by = "bob"                                # he puts his own on the last one
+    line.gh.listed[-1] = {**_issue(120), "updatedAt": "2"}
+    line.f.step()
+    assert asked[120:] == [120] and [b["issue"] for _, b in line.started] == [120]
+    factory.keep({**factory.entries()[0], "settings": _settings(who=["bob", "ada"])})
+    line.f.step()                                     # and the owner's choice of whose counts is another one
+    assert [b["issue"] for _, b in line.started] == [120, 1]
+
+
+def test_the_board_of_many_issues_is_one_the_plane_takes(home, monkeypatch):
+    def issue(n, stage):
+        return {"issue": n, "stage": stage, "why": "w" * 600, "gates": [{"part": "p", "gates": [], "said": ["s" * 900]}],
+                "log": [{"at": 1, "what": "waits", "why": str(i) * 500} for i in range(20)]}
+
+    many = [issue(n, "working" if n in (1, 150) else "stuck") for n in range(1, 151)]
+    got = factory._fitting({"issues": [dict(i) for i in many], "past": []})
+    assert len(json.dumps(got)) < 1_000_000 and [i["issue"] for i in got["issues"]] == list(range(1, 151))
+    assert got["issues"][0] == many[0] and got["issues"][149] == many[149]        # what agents work on is whole
+    assert len(got["issues"][1]["log"]) == 1 and got["issues"][1]["why"]
+    few = factory._fitting({"issues": [dict(i) for i in many[:20]], "past": []})
+    assert few["issues"] == many[:20]
+    most = factory._fitting({"issues": [issue(n, "working" if n == 250 else "stuck") for n in range(1, 251)]})
+    assert len(most["issues"]) == 200 and most["issues"][0]["issue"] == 250
+
+
 def test_what_fails_is_said_and_the_other_issues_go_on(home, monkeypatch):
     line = Line(home, monkeypatch, _issue(1), _issue(2))
     line.f.step()

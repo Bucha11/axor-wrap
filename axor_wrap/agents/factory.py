@@ -73,6 +73,7 @@ AUTO = "auto"
 MODES = {"single": "one agent, no reviewer", "tree": "one agent plans, builds, reviews and mends",
          "swarm": "agents side by side from checkpoint to checkpoint, another reviews the whole"}
 LABELS = {f"axor:{m}": m for m in reversed(MODES)}      # of several, the most careful
+BOARD_CHARS, BOARD_ISSUES = 950_000, 200               # the plane takes a million characters, and shows 200
 PASS_S = 60.0
 DECIDING_S = 10.0                     # a way is chosen in half a minute
 WORKING_S = 20.0                      # agents that are done do not wait long for what comes next
@@ -343,15 +344,17 @@ class GitHub:
         return ok
 
     def issues(self, repo: str, label: str) -> list[dict]:
-        got = json.loads(_run(["gh", "issue", "list", "--repo", repo, "--state", "open", "--limit", "50",
-                               "--search", "label:" + ",".join(f'"{x}"' for x in (label, *LABELS)),
-                               "--json", "number,title,body,url,labels"]))
+        """The open ones with a label of ours, the oldest first: none waits for
+        ever behind newer ones. A search of GitHub's ends at a thousand."""
+        got = json.loads(_run(["gh", "issue", "list", "--repo", repo, "--state", "open", "--limit", "1000",
+                               "--search", "label:" + ",".join(f'"{x}"' for x in (label, *LABELS)) + " sort:created-asc",
+                               "--json", "number,title,body,url,labels,updatedAt"]))
         return [i for i in got if isinstance(i, dict) and isinstance(i.get("number"), int)]
 
     def labels(self, repo: str, ready: str) -> None:
         """The labels, in a repository that has not got them yet."""
         have = {x["name"].lower() for x in json.loads(_run(
-            ["gh", "label", "list", "--repo", repo, "--limit", "500", "--json", "name"]))}
+            ["gh", "label", "list", "--repo", repo, "--limit", "5000", "--json", "name"]))}
         for label, words in ((ready, "axor: lead this to a pull request"),
                              *((f"axor:{m}", f"axor: {w}") for m, w in MODES.items())):
             if label.lower() not in have:
@@ -497,6 +500,8 @@ class Factory:
         self.finding: dict[str, Any] = {}            # repository -> the search for its check
         self.later: dict[str, tuple[float, str]] = {}    # repository -> when it is searched again, and why
         self.checking: dict[str, Any] = {}           # program -> the process of its last checks
+        # (repository, issue) -> (the issue and settings it was asked about, why its label does not count)
+        self.passed: dict[tuple[str, str], tuple[tuple, str]] = {}
 
     def step(self) -> None:
         for e in entries():
@@ -561,18 +566,25 @@ class Factory:
             tried(n, lambda it, n=n: self._moved(e, int(n), it, listed=n in found), copy.deepcopy(was))
         ceilings()
         held = self._held(e)
+        self.passed = {k: v for k, v in self.passed.items() if k[0] != repo or k[1] in found}
         for n, (issue, mode) in found.items():
             if held or n in taken or sum(x["stage"] in ("deciding", "working") for x in taken.values()) >= s["at_once"]:
+                continue
+            asked, (was, why) = (issue.get("updatedAt"), s["label"], *s["who"]), self.passed.get((repo, n), ((), ""))
+            if was == asked and asked[0]:             # nothing changed since: GitHub is not asked again
+                failed.append(why)
                 continue
             time_ = int(times.get(n, 0)) + 1
             it = {"mode": mode, "program": name(repo, issue["number"], time_), "round": 0, "since": _now(),
                   "seen": [], **_text_of(issue),
                   "at": round(time.time()), "log": [], "tokens": 0, "label": s["label"], "at_gate": 0, "facts": []}
 
-            def take(it: dict, n: str = n, time_: int = time_) -> bool | None:
+            def take(it: dict, n: str = n, time_: int = time_, asked: tuple = asked) -> bool | None:
                 who, changed, it["ours"] = self.gh.labelled(repo, int(n), s["label"])
                 if s["who"] and who.lower() not in {w.lower() for w in s["who"]}:
-                    raise RuntimeError(f"its label was put on by {who or 'someone'}, whose label does not count")
+                    why = f"its label was put on by {who or 'someone'}, whose label does not count"
+                    self.passed[repo, n] = asked, f"#{n}: {why}"
+                    raise RuntimeError(why)
                 _event(it, "taken", f"labelled by {who}" if who else "")
                 if changed:
                     self._wait(e, int(n), it, "stuck", f"{CHANGED}it was labelled. {READ_AGAIN}")
@@ -1242,12 +1254,12 @@ class Factory:
                                {k: str(w.get(k) or "")[:300] for k in ("gate", "verdict", "saw")} | {"at": w.get("at")}
                                for w in walk.get(ws, [])][-12:]} for ws, gates in (it.get("gates") or {}).items()]})
         try:
-            got = self.call("POST", f"/v1/factory/{board_id(repo)}/report", {
+            got = self.call("POST", f"/v1/factory/{board_id(repo)}/report", _fitting({
                 "repo": repo, "check": e["check"], "settings": e["settings"], "off": bool(e.get("off")),
                 "error": str(e.get("error") or ""), "held": self._held(e), "today": (e.get("days") or {}).get(_day(), 0),
                 "days": e.get("days") or {}, "issues": issues, "past": (e.get("past") or [])[-50:],
                 "sources": sources.levels(repo)[:20],
-                "acted": e.get("acted") or []})
+                "acted": e.get("acted") or []}))
         except (Exception, SystemExit) as exc:  # noqa: BLE001 - an older or absent plane: the work goes on
             log.warning("the board of %s was not taken: %s", repo, exc)
             return False
@@ -1256,6 +1268,22 @@ class Factory:
         if bool(got.get("paused")) != bool(e.get("paused")):
             _note(repo, paused=bool(got.get("paused")))      # it holds over a restart of this daemon
         return True
+
+
+def _fitting(board: dict) -> dict:
+    """The board in the size the plane takes. It refuses a larger one whole, and
+    then no Stop is heard either: what waits longest gives up its log and its
+    checkpoints first, what agents work on last."""
+    if len(board["issues"]) > BOARD_ISSUES:
+        board["issues"] = sorted(board["issues"], key=lambda i: i["stage"] not in ("deciding", "working"))[:BOARD_ISSUES]
+    size = len(json.dumps(board, ensure_ascii=False))
+    for it in sorted(board["issues"], key=lambda i: i["stage"] in ("deciding", "working")):
+        if size <= BOARD_CHARS:
+            break
+        was = len(json.dumps(it, ensure_ascii=False))
+        it.update(log=it["log"][-1:], gates=[])
+        size -= was - len(json.dumps(it, ensure_ascii=False))
+    return board
 
 
 def plain(text: Any) -> str:  # noqa: ANN401
