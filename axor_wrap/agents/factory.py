@@ -51,7 +51,6 @@ import time
 from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
-from urllib.parse import quote
 
 from axor_wrap.agents import (
     base_branch,
@@ -68,6 +67,7 @@ from axor_wrap.agents import (
     sources,
 )
 from axor_wrap.agents import factory_settings as fs
+from axor_wrap.github_writer import may_write
 from axor_wrap.windows import read_list, write_private
 
 log = logging.getLogger(__name__)
@@ -339,13 +339,7 @@ class GitHub:
         key, now = (repo.lower(), login.lower()), time.monotonic()
         ok, at = self._writes.get(key, (False, float("-inf")))
         if now - at > WRITES_S:
-            try:
-                ok = json.loads(_run(["gh", "api", f"repos/{repo}/collaborators/{quote(login, safe='')}/permission"])
-                                )["permission"] in ("admin", "write")
-            except RuntimeError as exc:
-                if "HTTP 404" not in str(exc):         # 404: no such person
-                    raise RuntimeError(f"GitHub did not say whether {login} may write to {repo}: {exc}") from None
-                ok = False
+            ok = may_write(repo, login, _run)
             self._writes[key] = (ok, now)
         return ok
 
@@ -724,7 +718,8 @@ class Factory:
              "agent": s["agent"]["runtime"], "model": s["planner"]["model"] or s["agent"].get("model") or "",
              "reader": self._reviewer(e, it),
              "ways": s["ways"], "most": s["agents"] or limits.agents_fit(),
-             "text": task(e["repo"], {"number": n, "title": it["title"], "body": it["body"]})},
+             "text": task(e["repo"], {"number": n, "title": it["title"], "body": it["body"]}),
+             "outside": not it.get("ours", False)},
             programs_here.path().with_name(f"program-{it['program']}.log"))
         it["stage"] = "deciding"
 
@@ -810,7 +805,8 @@ class Factory:
         # who answers for the pieces while they are worked on (agents/live)
         live.keep(it["program"], {
             "agent": s["agent"]["runtime"], "model": s["planner"]["model"] or s["agent"].get("model") or "",
-            "checkout": e["checkout"], "text": feature, "parts": parts, "memory": it.get("memory") or []} if swarm else {})
+            "checkout": e["checkout"], "text": feature, "parts": parts, "memory": it.get("memory") or [],
+            "outside": not ours} if swarm else {})
         self.start(self.call, it["program"], {
             "kind": "launch", "spec": spec(mode, s, len(parts)), "checkout": e["checkout"],
             "check": e["check"], "issue": n, "title": it["title"], "base": it["base"],
@@ -892,6 +888,8 @@ class Factory:
             {"checkout": e["checkout"], "branch": f"program/{it['program']}", "base": it["base"], "repo": e["repo"],
              "program": it["program"], "check": e["check"], "reviewer": self._reviewer(e, it),
              "reviewed": it.get("reviewed") or "",
+             # as in _launch: what a job's log, a reviewer or an agent said may be a page's words
+             "outside": not it.get("ours", False) or any(more.get(k) for k in ("facts", "memory", "found", "mend", "left")),
              "text": task(e["repo"], {"number": n, "title": it["title"], "body": it["body"]}, unclear=it.get("unclear")), **more},
             programs_here.path().with_name(f"program-{it['program']}.log"), "factory_leg")
 

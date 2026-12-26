@@ -193,7 +193,8 @@ def decide(job: Mapping[str, Any]) -> dict[str, Any]:
         by = [second]
 
         def ask(prompt: str, role: str, who: dict[str, str] = first) -> str:
-            return ask_once(who["runtime"], prompt, work, role=role, model=who["model"], within=factory_leg.LEAD_S)
+            return ask_once(who["runtime"], prompt, work, role=role, model=who["model"], within=factory_leg.LEAD_S,
+                            task_from=factory_leg.whose(job))
 
         def reread(asked: str) -> str:
             prompt = CONFIRM.format(questions=asked, text=text)

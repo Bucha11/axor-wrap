@@ -10,6 +10,7 @@ import json
 import os
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -63,11 +64,12 @@ class Plane:
     def __init__(self, sealed: dict | None, *, runner: bool = True) -> None:
         self.sealed, self.runner = sealed, runner
         self.sent: list[tuple[str, str, dict | None]] = []
+        self.job: dict = {}
 
     def __call__(self, method: str, path: str, body: dict | None = None) -> dict:
         self.sent.append((method, path, body))
         if path.endswith("/jobs"):
-            job = {"job_id": "job-1", "created_by": "dev@acme.io", "kind": "tree_run", "spec": TREE}
+            job = {"job_id": "job-1", "created_by": "dev@acme.io", "kind": "tree_run", "spec": TREE, **self.job}
             return {"jobs": [{**job, **({"runner": True} if self.runner else {})}]}
         if path.endswith("/claim"):
             extra = {"runner": True, "secrets": self.sealed} if self.runner else {}
@@ -131,6 +133,59 @@ def test_a_runner_job_gets_its_token_alone_and_nothing_is_left(
     for p in tmp_path.rglob("*"):
         if p.is_file():
             assert TOKEN.encode() not in p.read_bytes(), p
+
+
+def _asked_on_github(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, said: object, **job: object) -> tuple[dict, list]:
+    """A job asked for on GitHub, run with a ``gh`` that answers ``said``; what came back, and gh's calls."""
+    from axor_wrap import github_writer
+    from axor_wrap.agents import tree
+
+    calls = []
+
+    def run(argv, **_k):  # noqa: ANN001, ANN202
+        calls.append((argv, os.environ.get("GH_TOKEN")))
+        if isinstance(said, Exception):
+            raise said
+        code, out = said
+        return SimpleNamespace(returncode=code, stdout=out if not code else "", stderr=out if code else "")
+
+    monkeypatch.setattr(github_writer, "subprocess", SimpleNamespace(
+        run=run, DEVNULL=None, SubprocessError=__import__("subprocess").SubprocessError))
+    # the first thing after the check: reached only when it passed
+    monkeypatch.setattr(tree, "parse_tree", lambda _s: (_ for _ in ()).throw(w.Said("it went on")))
+    monkeypatch.setenv("HOME", str(tmp_path))
+    key = HostKey(tmp_path / ".axor" / "host" / "key.json")
+    plane = Plane({"GH_TOKEN": issued.seal(key.public_b64(), "m-runner", "GH_TOKEN", TOKEN)})
+    plane.job = {"created_by": "github:ada", "spec": {**TREE, "github": {"repo": "acme/api", "login": "ada"}}, **job}
+    _worker(plane, tmp_path, key, w.run_tree_job).loop(once=True)
+    return next(b for _m, p, b in plane.sent if p.endswith("/complete")), calls
+
+
+@pytest.mark.parametrize("said, runs", [
+    ((0, '{"permission": "admin"}'), True), ((0, '{"permission": "write"}'), True),
+    ((0, '{"permission": "read", "role_name": "triage"}'), False), ((0, '{"permission": "none"}'), False),
+    ((1, "gh: ada is not a user (HTTP 404)"), False), ((1, "gh: Forbidden (HTTP 403)"), None),
+    ((0, "not json"), None), ((0, "[]"), None), (FileNotFoundError("gh"), None)])
+def test_a_job_asked_for_on_github_runs_only_for_who_may_write_there(
+        tmp_path: Path, here: None, monkeypatch: pytest.MonkeyPatch, said: object, runs: bool | None) -> None:
+    done, calls = _asked_on_github(tmp_path, monkeypatch, said)
+    # asked with the runner's own token, of the repository and person the job names
+    assert calls == [(["gh", "api", "repos/acme/api/collaborators/ada/permission"], TOKEN)]
+    assert done["state"] == "failed"
+    want = {True: "It went on", False: "GitHub does not show that @ada may write to acme/api",
+            None: "GitHub did not say whether ada may write to acme/api"}[runs]
+    assert done["error"].startswith(want)
+
+
+@pytest.mark.parametrize("job", [
+    {"spec": TREE},                                                      # by github, and it does not say who
+    {"created_by": "github:bob"},                                        # another than the job names
+    {"created_by": "dev@acme.io"}, {"spec": {**TREE, "github": "ada"}},
+    {"created_by": "github:", "spec": {**TREE, "github": {"repo": "acme/api"}}}])
+def test_a_job_from_github_that_does_not_say_who_asked_does_not_run(
+        tmp_path: Path, here: None, monkeypatch: pytest.MonkeyPatch, job: dict) -> None:
+    done, calls = _asked_on_github(tmp_path, monkeypatch, (0, '{"permission": "admin"}'), **job)
+    assert not calls and done["state"] == "failed" and "does not say who asked" in done["error"]
 
 
 def test_a_laptops_job_keeps_its_owners_environment_and_is_issued_nothing(

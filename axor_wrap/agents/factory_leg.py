@@ -170,6 +170,13 @@ def marked(facts: list[str]) -> str:
             f"you:\nBEGIN FACTS-{nonce}\n" + "\n".join(f"- {f}" for f in facts) + f"\nEND FACTS-{nonce}")
 
 
+def whose(job: Mapping[str, Any]) -> str:
+    """The mark of a lead's prompt that carries words from outside: an issue
+    not all written by people who may write to the repository, a log, a
+    reviewer's or an agent's. They name it no destination it may trust."""
+    return f"peer:program-{job['program']}" if job.get("outside", True) else ""
+
+
 def shares(numstat: str, most: int) -> list[list[str]]:
     """The changed files, for reviewers side by side: about as many lines each,
     a file with its tests. ``numstat``: git's, with -z."""
@@ -304,7 +311,7 @@ def leg(job: Mapping[str, Any]) -> dict[str, Any]:
             answer = ""
             try:
                 answer = ask_once(str(job["agent"]), asked, work, role="factory-lead", model=str(job.get("model") or ""),
-                                  within=LEAD_S)
+                                  within=LEAD_S, task_from=whose(job))
                 got = cut(answer, int(job["most"]), outputs, there)
                 if held is None:                      # said once: it may know why they are apart all the same
                     held = got

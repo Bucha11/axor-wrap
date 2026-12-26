@@ -76,7 +76,7 @@ def path(program: str) -> Path:
 
 def keep(program: str, lead: Mapping[str, Any]) -> None:
     """Who answers for the pieces of this stretch, and from what: {agent, model,
-    checkout, text, parts, memory}; {}: nobody does."""
+    checkout, text, parts, memory, outside: not all of it is the team's}; {}: nobody does."""
     path(program).parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     write_private(path(program), dict(lead))
     write_private(_said(program), [])
@@ -294,7 +294,7 @@ class Live(threading.Thread):
                         return {"answer": "The lead answered enough in this stretch: go on by your task."}
                     marks = set(self.labels())
                     got = self.ask({**self.lead, "program": self.program, "who": self.piece, "question": question,
-                                    "said": before, "outside": bool(marks)})
+                                    "said": before, "outside": bool(marks or self.lead.get("outside"))})
                     marks |= set(got.get("sources") or []) | {s for x in before for s in x.get("sources") or []}
                     answer = str(got.get("answer") or "")[:LONGEST]
                     if not answer:

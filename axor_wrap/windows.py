@@ -93,11 +93,12 @@ def ensure_wsl_interop(run_dir: str = "/run/WSL") -> str:
 def machine_traits() -> dict[str, Any]:
     """What a machine's heartbeat says of it: its system, and what it offers
     beyond jobs — remote sessions, worktrees, a tree step on an account of
-    its own — on every system."""
+    its own, a job asked for on GitHub only for who may write there — on every system."""
     import platform
 
     return {"platform": platform.system().lower() or "unknown",
-            "capabilities": ["remote_sessions", "tree_worktrees", "step_accounts"]}
+            "capabilities": ["remote_sessions", "tree_worktrees", "step_accounts",
+                             "github_writers"]}
 
 
 def runtime_dir() -> str:

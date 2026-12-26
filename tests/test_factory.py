@@ -1225,6 +1225,38 @@ def test_our_issue_is_from_outside_when_who_planned_or_cut_it_read_a_page(home, 
     assert line.started[0][1]["program"]["feature"].startswith(factory.OURS) is ours
 
 
+@pytest.mark.parametrize("ours", [True, False])
+def test_who_plans_and_who_leads_are_told_when_the_words_are_not_the_team_s(home, monkeypatch, tmp_path, ours):
+    from contextlib import nullcontext
+
+    from axor_wrap.agents import live
+
+    line = Line(home, monkeypatch, _issue(7), mode="auto")
+    jobs, decide = [], line.f.decide
+    line.f.decide = lambda job, *a: jobs.append(job) or decide(job, *a)
+    line.gh.ours = ours
+    line.way = {"way": "swarm", "why": "Big.", "route": GATES, "outside": False}
+    line.led = [{"at": 0, "parts": PIECES, "outputs": {}, "outside": False}]
+    for _ in range(4):
+        line.f.step()
+    planned, led = jobs[:2]
+    assert planned["outside"] is led["outside"] is not ours
+    assert json.loads(live.path(line.started[0][0]).read_text())["outside"] is not ours
+    # a check's output or an agent's word is not the team's either
+    [e] = factory.entries()
+    it = {**e["open"]["7"], "facts": ["checkpoint base: 2 failed"]}
+    line.f._leg(e, 7, it, {"at": 0, "facts": it["facts"]})
+    assert jobs[-1]["outside"] is True
+
+    marks = []
+    monkeypatch.setattr(factory_plan, "worktree", lambda *_a: nullcontext(tmp_path))
+    monkeypatch.setattr(factory_plan, "heard_outside", lambda _w: False)
+    monkeypatch.setattr(factory_plan, "ask_once", lambda *_a, task_from="", **_k: marks.append(task_from) or json.dumps(
+        {"way": "tree", "why": "w"}))
+    factory_plan.decide(planned)
+    assert set(marks) == {"" if ours else f"peer:program-{planned['program']}"}
+
+
 def test_who_plans_a_swarm_cuts_its_first_stretch_and_no_lead_reads_it_all_again(home, monkeypatch):
     cut = {"parts": PIECES, "outputs": {}, "left": ""}
     for more, fit, legs in (({"cut": cut}, 9, 0), ({}, 9, 1), ({"cut": cut}, 1, 1)):       # less room by now: cut anew
@@ -1245,7 +1277,8 @@ def test_the_issue_is_read_again_by_another_model_where_there_is_one(monkeypatch
               "questions": [{"text": "Is it per line?", "schema": "yesno", "expected": "yes"}]}]
     plan, asked, away = json.dumps({"way": "tree", "why": "w", "route": route}), [], []
 
-    def ask(agent, _prompt, _work, *, role, model="", within=0):
+    def ask(agent, _prompt, _work, *, role, model="", within=0, task_from=""):
+        assert task_from == "peer:program-p"          # not said whose the text is: from outside
         asked.append((agent, model, role))
         if role == "factory-plan":
             return plan

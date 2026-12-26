@@ -445,6 +445,31 @@ def drop_paid_fallbacks(spec: Any, plane_url: str, key: str) -> str:  # noqa: AN
             "the free plan")
 
 
+def asked_by_a_writer(job: dict) -> None:
+    """A job asked for on GitHub (a label, an ``@axor`` comment) runs only when
+    who asked may write to that repository now. The plane has no access to
+    GitHub and goes by the role shown beside a comment; this runner's ``gh``
+    can ask. Refused when GitHub does not say."""
+    from axor_wrap.github_writer import may_write
+
+    by, github = str(job.get("created_by") or ""), (job.get("spec") or {}).get("github")
+    if github is None and not by.startswith("github:"):
+        return
+    github = github if isinstance(github, dict) else {}
+    login, repo = str(github.get("login") or ""), str(github.get("repo") or "")
+    if by != f"github:{login}" or not login:
+        raise Said("This job does not say who asked for it on GitHub, so it does not run.")
+    try:
+        ok = may_write(repo, login)
+    except RuntimeError as exc:
+        raise Said(f"{exc}. The job did not run: see that this runner's GitHub token holds "
+                   f"for {repo}, then ask again there.") from None
+    if not ok:
+        raise Said(f"GitHub does not show that @{login} may write to {repo}, so the job did not "
+                   "run. Someone with write access can ask for it there. If they have it, see that "
+                   "this runner's GitHub token reaches that repository.")
+
+
 def run_tree_job(job: dict, root: Path, plane_url: str, key: str, *,
                  on_start: Callable[[str, int], None] = lambda _id, _total: None,
                  ask: Any = None,  # noqa: ANN401 - async (dict) -> ("continue" | "stop", words)
@@ -468,6 +493,7 @@ def run_tree_job(job: dict, root: Path, plane_url: str, key: str, *,
     from axor_wrap.agents.tree import TreeSpecError, parse_tree, plan_check, run_tree
     from axor_wrap.agents.worktrees import GitError, TreeGit
 
+    asked_by_a_writer(job)
     spec = parse_tree(job["spec"])
     if any(n.command for n in spec.nodes):
         # the plane never queues one; a tree from the UI is Claude Code, Codex or Qwen Code

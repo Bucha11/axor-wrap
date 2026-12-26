@@ -229,10 +229,10 @@ def test_an_agent_exe_is_run_by_its_full_path_and_elsewhere_nothing_changes(
 def test_the_heartbeat_says_the_system_and_sessions_on_every_system(
         monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(windows, "IS_WINDOWS", False)
-    assert windows.machine_traits()["capabilities"] == ["remote_sessions", "tree_worktrees", "step_accounts"]
+    assert windows.machine_traits()["capabilities"] == ["remote_sessions", "tree_worktrees", "step_accounts", "github_writers"]
     monkeypatch.setattr(windows, "IS_WINDOWS", True)
     monkeypatch.setattr("platform.system", lambda: "Windows")
-    assert windows.machine_traits() == {"platform": "windows", "capabilities": ["remote_sessions", "tree_worktrees", "step_accounts"]}
+    assert windows.machine_traits() == {"platform": "windows", "capabilities": ["remote_sessions", "tree_worktrees", "step_accounts", "github_writers"]}
 
 
 # ── the rules read Windows paths ─────────────────────────────────────────────

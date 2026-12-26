@@ -128,6 +128,13 @@ def test_code_answers_first_and_then_the_lead_whose_answer_keeps_the_question_s_
     assert live.answered(live.said("p"))[0] == "ui asked: What does `save` take? You answered: Name it ttl_s."
 
 
+def test_the_lead_of_somebody_else_s_issue_answers_with_that_mark(beside, home):
+    asked: list[dict] = []
+    b = beside(lead={**LEAD, "outside": True}, ask=lambda job: asked.append(job) or {"answer": "a", "sources": []})
+    b.live.call({"question": "Why is it cut so?"})
+    assert asked[0]["outside"] is True                # though who asks read nothing itself
+
+
 def test_questions_have_an_end_and_an_answer_none_gave_is_not_counted(beside, home):
     answers = [{}, *[{"answer": "so", "settled": False}] * 9]
     b = beside(lead=LEAD, ask=lambda _job: answers.pop(0))
