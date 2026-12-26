@@ -30,6 +30,10 @@ ASKS = "its agent's run failed: asks you: "
 REVIEW_ASKS = 2               # times more a review is asked for when none came
 
 
+class OnHold(Exception):  # noqa: N818 - no failure: the head waits
+    """Merging is halted, or the agent whose head it is is quarantined."""
+
+
 class ProgramService:
     def __init__(self, pgw: Any, *, host: str = "127.0.0.1", port: int = 0,  # noqa: ANN401
                  gate: Any = None, remotes: dict[str, str] | None = None,  # noqa: ANN401
@@ -45,6 +49,7 @@ class ProgramService:
         self.reached: dict[str, str] = {}            # gate -> the head it last passed at
         if gate is not None:
             gate.reached = lambda: list(self.reached)
+            gate.halted = lambda c: self._held(c.workstream, c.member, f"git:{c.sha}")
         self.reviews: list[dict] = []                # who reviewed whom (PG6)
         self.pending: dict[str, dict] = {}           # workstream -> its head waiting for review
         # workstream -> its head on its way into the train (kept: a restart trains it)
@@ -57,6 +62,9 @@ class ProgramService:
         self.known: set[str] = set(pgw.program.members)   # who this feature's work was shared with
         self.tries: dict[str, int] = {}              # workstream -> heads refused, this version
         self.waits: dict[str, float] = {}            # workstream -> not asked again before
+        self.on_hold: dict[str, str] = {}            # workstream -> why its head does not merge now
+        # (head) -> why the swarm holds it back, and its agent's labels: of a swarm that runs in this process
+        self.swarm_holds: Callable[[str], tuple[str, dict]] = lambda _digest: ("", {})
         self.renewed = False                         # load() found another feature's state
         self.state_path: Any = None                  # kept across a restart, when set
         self.board: Any = None                       # the program's board (PG9), when set
@@ -283,15 +291,21 @@ class ProgramService:
         from axor_wrap.agents import limits
         from axor_wrap.agents.factory import OUTSIDE
 
+        self.on_hold = {ws: why for ws, item in sorted(self.trains.items())
+                        if (why := self._held(ws, self.pgw.legs[ws].member, _digest(item["result"])))}
         todo = [(ws, item) for ws, item in sorted(self.trains.items())
-                if item.get("held") != len(self.merged)]
+                if item.get("held") != len(self.merged) and ws not in self.on_hold]
         ready = 0                            # how many of the next are checked ahead
         for i, (ws, item) in enumerate(todo):
             if ready == 0 and self.gate is not None and len(todo) - i > 1:
                 self._ahead(todo[i:i + limits.CHECKS])
                 ready = limits.CHECKS
             leg = self.pgw.legs[ws]
-            why = self._train(leg, item["result"], tuple(item["reviewed_by"]))
+            try:
+                why = self._train(leg, item["result"], tuple(item["reviewed_by"]))
+            except OnHold as exc:            # it came while others were checked
+                self.on_hold[ws] = str(exc)
+                continue
             # one that did not go in was under all those checked ahead after it
             ready = 0 if why else max(0, ready - 1)
             with self._lock:
@@ -315,6 +329,29 @@ class ProgramService:
         for leg, why in back:
             self._back(leg, why)
         self.save()
+
+    def _held(self, ws: str, member: str, digest: str) -> str:
+        """Why a head may not merge now ("": it may): asked before each merge.
+        By the owner's own commands kept here, and by those of the swarm it
+        comes from when that one runs in this process (a member's own gateway
+        keeps back what its swarm holds)."""
+        from axor_core.kernel import swarm as sw
+
+        why, labels = self.swarm_holds(digest)
+        if why:
+            return why
+        now = self.clock()
+        for c in self.commands():
+            labels.update(program=self.pgw.program.id, member=member, workstream=ws)
+            try:
+                body = c["doc"]["body"]
+                if body["not_after"] > now and body["action"] in ("halt_merge_train", "quarantine") \
+                        and sw.matches(body["selector"], labels):
+                    return "the program's owner halted merging" if body["action"] == "halt_merge_train" \
+                        else "the program's owner quarantined its agent"
+            except (KeyError, TypeError, AttributeError):
+                continue
+        return ""
 
     def _coming(self) -> bool:
         """Whether a piece is still worked on or to be again, reviewed, or not yet tried on what is in now."""
@@ -552,11 +589,13 @@ class ProgramService:
         """Train the leg's head; why it did not go in (empty: it went in)."""
         from axor_wrap.agents.program_gate import Candidate
 
-        digest = str(result.get("digest", "")) if isinstance(result, dict) else ""
+        digest = _digest(result)
         if self.gate is None:
             return []
         if leg.member not in self.pgw.members:
             return [f"{leg.member} left"]
+        if held := self._held(leg.workstream, leg.member, digest):
+            raise OnHold(held)
         if not digest.startswith("git:"):
             return ["the result names no head (git:<sha>)"]
         admitted = self.pgw.members[leg.member]
@@ -575,6 +614,8 @@ class ProgramService:
         except Exception as exc:  # noqa: BLE001 - one head never holds the train
             log.exception("the gate failed on %s", leg.workstream)
             return [f"the gate failed: {exc}"]
+        if out.waits:
+            raise OnHold(out.waits)
         self.cases.extend(out.cases)
         if out.gates:
             self.facts[leg.workstream] = {
@@ -606,7 +647,8 @@ class ProgramService:
                      "attempt": leg.attempt, "status": leg.status,
                      "lease_until": leg.lease_until, "history": [list(h) for h in leg.history],
                      **({"refused": self.refused[leg.workstream]}
-                        if leg.workstream in self.refused else {})}
+                        if leg.workstream in self.refused else {}),
+                     **({"held": self.on_hold[leg.workstream]} if leg.workstream in self.on_hold else {})}
                     for leg in self.pgw.legs.values()]
             members = {}
             for m in self.pgw.program.members:
@@ -693,6 +735,10 @@ class ProgramService:
         self.server.server_close()
 
 
+def _digest(result: Any) -> str:  # noqa: ANN401
+    return str(result.get("digest", "")) if isinstance(result, dict) else ""
+
+
 def _outside(result: Any) -> bool:  # noqa: ANN401
     """Whether a run's words may be somebody else's: it read outside text, or
     does not say it did not."""
@@ -773,6 +819,7 @@ def sign_and_keep(keys: dict, body: dict, seq: int) -> dict:
     program = str((body.get("program") or {}).get("id") or "")
     if not program:
         raise ValueError("a program names its id (program.id)")
+    kk.enforced(body, "program")
     gw = dict(body["program"].get("gateway") or {})
     gw["key"] = fo.public_of(federation_key(f"program-{program}"))
     signed = kk.sign_program(keys, {**body, "program": {**body["program"], "gateway": gw}},

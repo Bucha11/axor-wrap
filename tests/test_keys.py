@@ -9,6 +9,7 @@ import time
 
 import pytest
 from axor_core.federation import org as fo
+from axor_core.kernel import swarm as sw
 
 from axor_wrap import keys
 from axor_wrap.agents.signed import OrgTrust
@@ -80,18 +81,23 @@ def test_a_spec_without_the_org_s_word_naming_it_is_not_taken(owner, tmp_path):
     assert signer.effective is None
 
 
+# what a lane that names neither has: an axor-core before 0.14 read them as 0 and 1
+NO_LIMIT = "open_prs no limit, open_prs_per_agent no limit" if hasattr(sw, "not_enforced") \
+    else "open_prs 0, open_prs_per_agent 1"
+
+
 def test_changes_in_words():
     old = {"swarm": "bot", **SPEC}
     new = {"swarm": "bot", **SPEC, "lanes": {"answers": {"replicas": 3},
                                             "review": {"replicas": 1}}, "pools": ["ci"]}
     assert keys.describe_spec(old, new) == [
         "answers: 2 → 3 agents",
-        "lane review added: 1 agent (default 1), open_prs 0, open_prs_per_agent 1",
+        f"lane review added: 1 agent (default 1), {NO_LIMIT}",
         'pools: ["laptops"] → ["ci"]']
     # a new swarm: everything it signs is shown
     assert keys.describe_spec(None, {**old, "budgets": {"usd_total": 5}}) == [
         "a new swarm",
-        "lane answers: 2 agents (default 2), open_prs 0, open_prs_per_agent 1",
+        f"lane answers: 2 agents (default 2), {NO_LIMIT}",
         'budgets: {"usd_total": 5}', 'pools: ["laptops"]',
         'template: {"id": "worker", "version": "7"}']
     # a lane's task, and the commands a new version ends

@@ -46,6 +46,7 @@ class Solo:
         spec = sw.parse_signed_spec(body)
         if isinstance(spec, sw.Refusal):
             raise ValueError(f"swarm {swarm} has no spec in force: {spec.reason}")
+        self._began = trust.in_force(swarm, docs, body, now=int(time.time()))
         if not (spec.peers.get(f"program-{program}") or {}).get("receive_lanes"):
             raise ValueError(f"swarm {swarm}'s spec does not take program {program}'s tasks: "
                              f"sign it with the peer program-{program} and its lanes")
@@ -53,7 +54,8 @@ class Solo:
         self.service = pr.gateway_service(keys, program, checkout, check, branch_from=base)
         self.gateway = sg.GatewayService(
             sg.make_gateway(swarm, body), sg.inbox_for(swarm), host="127.0.0.1", port=0,
-            card=lambda: swarm_run.swarm_card(swarm, docs, endpoint=self.gateway.server.url))
+            card=lambda: swarm_run.swarm_card(swarm, docs, endpoint=self.gateway.server.url),
+            held=lambda item: sg.held_back(self.in_force(), item, merges=False))
         self.signer = swarm_run.make_signer(
             keys, swarm, {host: HostInfo(spec.pools[0])},
             repo=self.service.pgw.program.repo, main_sha=swarm_run.git_main(checkout, base))
@@ -61,8 +63,23 @@ class Solo:
             trust, swarm, host, spec.pools[0], slots, call, start,
             cursor_path=swarm_run.state_dir(swarm) / f"host-{host}.json",
             inbox=sg.inbox_for(swarm), workdir=checkout, owner=keys["operator"])
+        self.signer.meter = self.host.meter          # its limits hold without the plane's word too
+        self.service.swarm_holds = self._holds       # the merges are made here: asked before each
         self.peer = spec.peers[f"program-{program}"]
         self.docs = docs
+
+    def in_force(self) -> Any:  # noqa: ANN401
+        """The spec with its commands, as the signer holds it; until it has
+        taken one, as it was when this began."""
+        return self.signer.effective or self._began
+
+    def _holds(self, digest: str) -> tuple[str, dict]:
+        """Why the swarm keeps a head out of the program now, and its agent's labels."""
+        from axor_wrap.agents.swarm_gateway import held_back
+
+        labels = self.gateway.inbox.labels(digest)
+        why = held_back(self.in_force(), {"labels": labels, "peer": f"program-{self.program}"})
+        return why, labels
 
     def own(self) -> None:
         """The program's tasks are the owner's own when nobody else ever was a

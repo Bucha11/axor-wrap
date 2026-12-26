@@ -213,6 +213,38 @@ def _locked(path: Path) -> Iterator[None]:
         os.close(fd)
 
 
+def narrowed(trust: OrgTrust, raw: Any, envelope: Any, swarm: str, namespace: str, now: int, *,  # noqa: ANN401
+             as_signed: bool = False) -> Any:  # noqa: ANN401
+    """What is in force with a signed command on it, or why the command does
+    not hold: it is the swarm's own namespace's or the org's brake, and one of
+    a constrained signer commands only what its scope selects."""
+    from axor_core.kernel import org as ko
+    from axor_core.kernel import swarm as sw
+
+    got = trust.verified(envelope, now, as_signed=as_signed)
+    if isinstance(got, str):
+        return got
+    body = got[1]
+    if body.get("kind") != "command":
+        return "not a command"
+    ns = str(body.get("namespace", ""))
+    if not (_within(ns, namespace) or _within(ns, "org")):
+        return "outside the swarm's namespace"
+    scope = body.get("scope") or {}
+    selector = body.get("selector")
+    if isinstance(scope, dict) and isinstance(selector, dict):
+        if scope.get("swarm", swarm) != swarm:
+            return "its signer is bound to another swarm"
+        for k, v in scope.items():
+            if k in sw.SELECTOR_KEYS and selector.get(k) != v:
+                return f"outside its signer's {k}"
+        if set(scope) & sw.SELECTOR_KEYS and body.get("action") == "halt_merge_train":
+            return ("the merge train is the whole swarm's: "
+                    "a signer bound to a selector cannot halt it")
+    out = sw.apply_command(raw, body)
+    return out.reason if isinstance(out, ko.Refusal) else out
+
+
 class OrgTrust:
     """One pinned root and what this machine has seen under it, kept on disk
     so that a restart, a second process or a fresh session never goes back.
@@ -379,6 +411,50 @@ class OrgTrust:
         if (ns, seq) != (was, last):
             write_private(path, {"namespace": ns, "seq": seq})
         return body
+
+    def verified(self, envelope: Any, now: int, *, as_signed: bool = False) -> Any:  # noqa: ANN401
+        """``(doc, body, root, authority)`` of a signed ``{doc, chain}`` under
+        the org root, or why it does not hold."""
+        from axor_core.kernel import org as ko
+
+        try:
+            doc, chain = envelope["doc"], envelope["chain"]
+            body = doc["body"]
+        except (TypeError, KeyError):
+            return "not a signed document"
+        root = self.root(now)
+        if isinstance(root, ko.Refusal):
+            return f"no root: {root.reason}"
+        got = ko.chain_valid(root, chain, doc, now, self.state["crl"], _fo_verify,
+                             as_signed=as_signed)
+        return got.reason if isinstance(got, ko.Refusal) else (doc, body, root, got)
+
+    def in_force(self, swarm: str, documents: dict, body: dict, *, now: int) -> Any:  # noqa: ANN401
+        """The spec ``body`` (what :meth:`spec` returned) as the commands since
+        and the org ceiling leave it (``kernel.swarm.Effective``), each held to
+        its signature here: a host and a gateway keep to them as the signer
+        does. Raises ValueError when the ceiling its admin signed cannot be
+        read: it may be lower than what runs."""
+        from axor_core.kernel import org as ko
+        from axor_core.kernel import swarm as sw
+
+        spec = sw.parse_signed_spec(body)
+        if isinstance(spec, ko.Refusal):
+            raise ValueError(f"swarm {swarm}'s spec does not hold: {spec.reason}")
+        eff = sw.effective(spec)
+        for env in documents.get("commands") or []:
+            # as signed: the signer keeps one it took past its date too
+            got = narrowed(self, eff, env, swarm, str(body["namespace"]), now, as_signed=True)
+            if not isinstance(got, str):
+                eff = got
+        ceiling = documents.get("ceiling")
+        got = self.verified(ceiling, now, as_signed=True) if ceiling else ""
+        if isinstance(got, str) or got[3].role != "org_admin" or got[1].get("kind") != "org_ceiling":
+            return eff                       # none, or nobody's word
+        cap = sw.parse_ceiling(got[1].get("ceiling"))
+        if isinstance(cap, ko.Refusal):
+            raise ValueError(f"the org ceiling does not hold: {cap.reason}")
+        return sw.cap(eff, cap)
 
     def root(self, now: int | None = None):  # noqa: ANN201 - RootState | Refusal
         from axor_core.kernel import org as ko

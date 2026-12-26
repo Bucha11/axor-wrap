@@ -70,6 +70,7 @@ class Outcome:
     cases: list[dict] = field(default_factory=list)
     # gate -> {reached, saw, verdict}: checked facts (the gate digest, C6)
     gates: dict[str, dict] = field(default_factory=dict)
+    waits: str = ""              # it would go in, but merging is halted now
 
 
 def _env() -> dict[str, str]:
@@ -362,6 +363,7 @@ class ProgramGateRunner:
         self.holder, self.admitted = holder, admitted
         # gates whose work is in: their owner's own checks hold on every later head too
         self.reached: Callable[[], Iterable[str]] = tuple
+        self.halted: Callable[[Candidate], str] = lambda _c: ""      # why nothing of it merges now
         # commit -> what pytest reported of the check there, how many runs of it were cut short
         self._seen: dict[str, tuple[dict, int]] = {}
         # (commit, gate) -> what the check said there and pytest's report, run ahead of its turn
@@ -614,6 +616,9 @@ class ProgramGateRunner:
                         if not holds and self._held_out(p, gate, head)[0]:
                             out.reasons.append(f"it breaks what {gate} did: {why}")
             if out.reasons:
+                return out
+            out.waits = self.halted(c)       # said while the checks ran
+            if out.waits:
                 return out
             # only now, and only if nobody moved it meanwhile
             if _git(self.repo, "update-ref", f"refs/heads/{self.branch}", new, head,

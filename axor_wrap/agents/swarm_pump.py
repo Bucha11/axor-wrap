@@ -72,7 +72,8 @@ def pump(signer: SwarmSigner, get: Get, post: Post) -> int:
     to repeat (a spawn asked again gets the same signature)."""
     base = f"/v1/swarms/{signer.swarm}"
     take_documents(signer, get(f"{base}/documents"))
-    orders = get(f"{base}/orders")["orders"]
+    got = get(f"{base}/orders")
+    orders, signer.spent = got["orders"], got.get("spent")
     signer.plane_seen()
     answered = 0
     for item in orders:

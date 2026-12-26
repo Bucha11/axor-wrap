@@ -201,7 +201,7 @@ def _build_parser() -> argparse.ArgumentParser:
     k_spec.add_argument("file", type=Path)
     k_spec.add_argument("--yes", action="store_true", help="sign without asking")
     k_ceil = k_sub.add_parser("ceiling", help="sign the org ceiling (JSON: max_replicas_per_lane, "
-                                              "max_replicas_total, usd_per_hour, usd_total, "
+                                              "max_replicas_total, tokens_per_hour, tokens_total, "
                                               "runtimes, providers, account_classes) over "
                                               "every swarm")
     k_ceil.add_argument("file", type=Path)
@@ -215,7 +215,7 @@ def _build_parser() -> argparse.ArgumentParser:
                             "swarm")
     k_cmd.add_argument("--param", action="append", default=[], metavar="KEY=VALUE",
                        help="scale_down replicas=N; throttle open_prs=N, "
-                            "open_prs_per_agent=N or usd_per_hour=X")
+                            "open_prs_per_agent=N or tokens_per_hour=N")
     k_cmd.add_argument("--yes", action="store_true", help="sign without asking")
     k_req = k_sub.add_parser("requests", help="what the console asked you to sign")
     k_req.add_argument("swarm", nargs="?", default="")
@@ -235,9 +235,10 @@ def _build_parser() -> argparse.ArgumentParser:
     pr_post.add_argument("text")
     pr_post.add_argument("--url", required=True, help="the program gateway, http://host:port")
     pr_cmd = pr_sub.add_parser("command", help="hold members' program work (pause, drain, "
-                                               "stop, quarantine); --lift takes it back")
+                                               "stop, quarantine) or what merges of it "
+                                               "(halt_merge_train); --lift takes it back")
     pr_cmd.add_argument("program")
-    pr_cmd.add_argument("action", choices=["pause", "drain", "stop", "quarantine"])
+    pr_cmd.add_argument("action", choices=["pause", "drain", "stop", "quarantine", "halt_merge_train"])
     pr_cmd.add_argument("--select", action="append", default=[], metavar="KEY=VALUE",
                         help="member, workstream, lane, variant, ...; none: all program work")
     pr_cmd.add_argument("--lift", action="store_true", help="take back the commands over "
@@ -386,6 +387,7 @@ def _cmd_swarm(args: argparse.Namespace) -> int:
             return 2
         docs = call("GET", f"/v1/swarms/{args.swarm}/documents", None)
         trust = OrgTrust(pinned)
+        limits = sg.InForce(trust, args.swarm, call)
         trust.ingest(docs.get("org"))
         try:
             gateway = sg.make_gateway(args.swarm, trust.spec(args.swarm, docs))
@@ -398,7 +400,8 @@ def _cmd_swarm(args: argparse.Namespace) -> int:
             service = sg.GatewayService(
                 gateway, sg.inbox_for(args.swarm), host=host or "127.0.0.1", port=int(port),
                 # signed afresh for each peer that asks: a card lasts a day
-                card=lambda: swarm_run.swarm_card(args.swarm, docs, endpoint=args.endpoint))
+                card=lambda: swarm_run.swarm_card(args.swarm, docs, endpoint=args.endpoint),
+                held=lambda item: sg.held_back(limits(), item))
         except (ValueError, PeerRefused) as exc:
             print(f"error: {exc}", file=sys.stderr)
             return 2

@@ -100,7 +100,7 @@ def test_a_signed_spawn_runs_an_agent_until_its_lease_lapses(world):
     assert [p.env["AXOR_SLOT"] for p in started] == ["answers/default/0"]
     assert started[0].env["AXOR_FOCUS"] == "fix the flaky test"
     assert plane["reports"][-1]["free"] == 1
-    assert plane["reports"][-1]["slots"] == {"answers/default/0": {"attempt": 1}}
+    assert plane["reports"][-1]["slots"] == {"answers/default/0": {"attempt": 1, "turns": 0, "tokens": 0}}
     host.step()                                     # the same order is not run twice
     assert len(started) == 1
 
@@ -397,8 +397,8 @@ def test_a_task_lane_runs_an_agent_per_task_each_in_its_own_worktree(world, tmp_
                        for i in range(2)]
     host.step()
     assert started == [] and len(host.agents) == 2     # no task: the slots wait, run nothing
-    assert plane["reports"][-1]["slots"] == {"answers/default/0": {"attempt": 1},
-                                             "answers/default/1": {"attempt": 1}}
+    assert {s: x["attempt"] for s, x in plane["reports"][-1]["slots"].items()} == {
+        "answers/default/0": 1, "answers/default/1": 1}
     for k in ("k1", "k2", "k3"):
         host.inbox.add(k, "program-auth", "answers", '{"program": "auth", "n": "%s"}' % k)
     plane["orders"] = []

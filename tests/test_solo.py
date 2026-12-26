@@ -223,7 +223,7 @@ def test_an_author_that_changed_nothing_is_heard(solo):
     leg = SimpleNamespace(workstream="api", member="ada")
     reasons = ["no change was made"]
     s.service.gate = SimpleNamespace(train=lambda cs: [SimpleNamespace(
-        cases=[], gates={}, merged=False, reasons=list(reasons))])
+        cases=[], gates={}, merged=False, waits="", reasons=list(reasons))])
     assert s.service._train(leg, said) == [*reasons, "its agent said: A hook refused my command."]
     reasons = ["api: exit 1"]                        # the gate's own facts say it
     assert s.service._train(leg, said) == reasons

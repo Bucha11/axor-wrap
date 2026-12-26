@@ -332,7 +332,8 @@ def _sign_with(body: dict, sk: str) -> dict:
 def describe_ceiling(old: dict | None, new: dict) -> list[str]:
     """The org ceiling in words: every cap, and what changed."""
     names = {"max_replicas_per_lane": "agents per lane", "max_replicas_total": "agents in all",
-             "usd_per_hour": "$ per hour", "usd_total": "$ in all", "runtimes": "runtimes",
+             "usd_per_hour": "$ per hour", "usd_total": "$ in all",
+             "tokens_per_hour": "tokens per hour", "tokens_total": "tokens in all", "runtimes": "runtimes",
              "providers": "providers", "account_classes": "account classes"}
     out = []
     for key, name in names.items():
@@ -344,6 +345,23 @@ def describe_ceiling(old: dict | None, new: dict) -> list[str]:
         out.append(f"  {name}: {show(now)}" + (f" (was {show(was)})" if old and was != now
                                                  else ""))
     return out or ["  no caps"]
+
+
+def enforced(body: Any, what: str) -> None:  # noqa: ANN401
+    """Raises SystemExit when a spec, an org ceiling, a command's params or a
+    program about to be signed names a limit nothing would enforce: a
+    signature would say that it holds."""
+    from axor_core.kernel import program as pg
+    from axor_core.kernel import swarm as sw
+
+    # an axor-core from before it could tell signs them as it did
+    ask = getattr(pg if what == "program" else sw, "not_enforced", None)
+    if ask is not None and (why := ask(body)):
+        raise SystemExit(f"not signed: {why}")
+
+
+def _limit(n: int | None) -> str:
+    return "no limit" if n is None else str(n)
 
 
 def _effective(body: dict | None, seq: int) -> Any:  # noqa: ANN401
@@ -388,8 +406,8 @@ def describe_spec(old: dict | None, new: dict, dropped: list[dict] | None = None
         if b is None:
             mix = ", ".join(f"{v} {n}" for v, n in sorted(a.replicas.items()))
             lines.append(f"lane {name}{'' if before is None else ' added'}: "
-                         f"{_agents(sum(a.replicas.values()))} ({mix}), open_prs {a.open_prs}, "
-                         f"open_prs_per_agent {a.open_prs_per_agent}")
+                         f"{_agents(sum(a.replicas.values()))} ({mix}), open_prs {_limit(a.open_prs)}, "
+                         f"open_prs_per_agent {_limit(a.open_prs_per_agent)}")
             if spec_a.focus:
                 lines.append(f"lane {name} focus: {_focus(spec_a.focus)}")
             continue
@@ -400,7 +418,7 @@ def describe_spec(old: dict | None, new: dict, dropped: list[dict] | None = None
                 lines.append(f"{label}: {was} → {_agents(now)}")
         for key in ("open_prs", "open_prs_per_agent"):
             if getattr(b, key) != getattr(a, key):
-                lines.append(f"{name} {key}: {getattr(b, key)} → {getattr(a, key)}")
+                lines.append(f"{name} {key}: {_limit(getattr(b, key))} → {_limit(getattr(a, key))}")
         if spec_b.focus != spec_a.focus:
             lines.append(f"lane {name} focus: {_focus(spec_b.focus)} → {_focus(spec_a.focus)}")
     for key in sorted(sw._SPEC_KEYS - {"swarm", "lanes"}):
@@ -517,6 +535,7 @@ def _post_spec(call: Any, keys: dict, swarm: str, new: dict, yes: bool | Ask) ->
     """Show a spec version against the one in force, ask, sign, post."""
     from axor_core.kernel import swarm as sw
 
+    enforced(new, "spec")
     old, commands = _in_force(call, keys, swarm)
     new = {**{k: v for k, v in new.items() if k in sw._SPEC_KEYS}, "swarm": swarm}
     if not _confirm([f"swarm {swarm}:", *describe_spec(old, new, commands), _mark(new)], yes):
@@ -545,6 +564,7 @@ def _post_command(call: Any, keys: dict, swarm: str, action: str, selector: Any,
         raise SystemExit(f"swarm {swarm} has no spec in force: nothing to command")
     if not isinstance(selector, dict) or not isinstance(params or {}, dict):
         raise SystemExit("a command's selector and params are maps")
+    enforced(params, "command")
     slots = call("GET", f"/v1/swarms/{swarm}", None).get("slots") or []
     line = describe_command(action, selector, params or None, slots)
     if not _confirm([f"swarm {swarm}, spec version {old['seq']}:", line], yes):
@@ -565,6 +585,7 @@ def _post_ceiling(call: Any, keys: dict, new: dict, yes: bool | Ask) -> bool:  #
 
     if isinstance(sw.parse_ceiling(new), ko.Refusal):
         raise SystemExit(sw.parse_ceiling(new).reason)
+    enforced(new, "ceiling")
     held = keys.get("ceiling")
     old = held["doc"]["body"]["ceiling"] if held else None
     if not _confirm(["org ceiling, over every swarm:", *describe_ceiling(old, new)], yes):
@@ -601,6 +622,7 @@ def _post_launch(call: Any, keys: dict, swarm: str, r: dict,  # noqa: ANN401
     from axor_wrap.agents import program_run as pr
     from axor_wrap.agents.swarm_run import RUNTIMES, federation_key
 
+    enforced(r.get("spec"), "spec")
     task = r.get("program") or {}
     spec = {k: v for k, v in (r.get("spec") or {}).items() if k in sw._SPEC_KEYS}
     work = {"feature": str(task.get("feature", "")), "repo": str(task.get("repo", "")),

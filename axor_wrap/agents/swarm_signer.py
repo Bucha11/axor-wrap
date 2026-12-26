@@ -48,6 +48,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
+from axor_wrap.agents import usage
 from axor_wrap.windows import write_private
 
 log = logging.getLogger("axor.signer")
@@ -131,6 +132,8 @@ class SwarmSigner:
         self._spec_env: dict | None = None
         self._spawned: dict[str, tuple[tuple, dict]] = {}
         self._commands: list[dict] = []
+        self.meter: Any = None         # what this machine's host counted, when it runs in this process
+        self.spent: Any = None         # the plane's word on the tokens of all its computers
         self._broken = False           # its state could not be read
         self._why = ""                 # why what it kept does not stand
         self._quiet_until = 0.0        # after a reset: agents it forgot may still run
@@ -216,35 +219,10 @@ class SwarmSigner:
 
     def _narrowed(self, raw: Any, envelope: Any, *, as_signed: bool = False) -> Any:  # noqa: ANN401
         """What is in force with the command on it, or why it does not hold."""
-        from axor_core.kernel import org as ko
-        from axor_core.kernel import swarm as sw
+        from axor_wrap.agents.signed import narrowed
 
-        from axor_wrap.agents.signed import _within
-
-        got = self._verified(envelope, int(self.clock()), as_signed=as_signed)
-        if isinstance(got, str):
-            return got
-        body = got[1]
-        if body.get("kind") != "command":
-            return "not a command"
-        ns = str(body.get("namespace", ""))
-        if not (_within(ns, self.spec_namespace) or _within(ns, "org")):
-            return "outside the swarm's namespace"
-        # a constrained signer (its scope, checked against its chain's
-        # constraints) commands only what its scope selects
-        scope = body.get("scope") or {}
-        selector = body.get("selector")
-        if isinstance(scope, dict) and isinstance(selector, dict):
-            if scope.get("swarm", self.swarm) != self.swarm:
-                return "its signer is bound to another swarm"
-            for k, v in scope.items():
-                if k in sw.SELECTOR_KEYS and selector.get(k) != v:
-                    return f"outside its signer's {k}"
-            if set(scope) & sw.SELECTOR_KEYS and body.get("action") == "halt_merge_train":
-                return ("the merge train is the whole swarm's: "
-                        "a signer bound to a selector cannot halt it")
-        out = sw.apply_command(raw, body)
-        return out.reason if isinstance(out, ko.Refusal) else out
+        return narrowed(self.trust, raw, envelope, self.swarm, self.spec_namespace,
+                        int(self.clock()), as_signed=as_signed)
 
     def _set(self, raw: Any) -> None:  # noqa: ANN401
         from axor_core.kernel import swarm as sw
@@ -488,6 +466,9 @@ class SwarmSigner:
         held_by = sw.holds(self.effective, labels) & _NOT_RUNNING
         if held_by:
             return f"held: {sorted(held_by)}"
+        full = usage.spent(self.effective, self.meter or usage.Meter(), self.spent, self.clock())
+        if full:
+            raise _Later(full, self.clock() + usage.SLICE_S)
         held = self.attempts.get(slot)
         if held is not None:
             if (held.lane, held.variant) != (lane, variant):
@@ -554,7 +535,7 @@ class SwarmSigner:
                 "lane": a.lane}
 
     def _merge(self, order: dict) -> dict | str:
-
+        from axor_core.kernel import swarm as sw
 
         if self.effective is None:
             return "no spec in force"
@@ -568,6 +549,9 @@ class SwarmSigner:
         owner = self.attempts.get(slot)
         if owner is None:
             return "no slot this signer spawned"
+        if "quarantine" in sw.holds(self.effective, self._labels(
+                slot, owner.lane, owner.variant, owner.host, owner.attempt)):
+            return "its agent is quarantined"
         got = self._verified(order.get("gate"), int(self.clock()))
         if isinstance(got, str):
             return f"the gate result does not hold: {got}"
@@ -665,23 +649,7 @@ class SwarmSigner:
         return aside
 
     def _verified(self, envelope: Any, now: int, *, as_signed: bool = False) -> Any:  # noqa: ANN401
-        """``(doc, body, root, authority)`` of a signed ``{doc, chain}`` under
-        the org root, or why it does not hold."""
-        from axor_core.kernel import org as ko
-
-        from axor_wrap.agents.signed import _fo_verify
-
-        try:
-            doc, chain = envelope["doc"], envelope["chain"]
-            body = doc["body"]
-        except (TypeError, KeyError):
-            return "not a signed document"
-        root = self.trust.root(now)
-        if isinstance(root, ko.Refusal):
-            return f"no root: {root.reason}"
-        got = ko.chain_valid(root, chain, doc, now, self.trust.state["crl"], _fo_verify,
-                             as_signed=as_signed)
-        return got.reason if isinstance(got, ko.Refusal) else (doc, body, root, got)
+        return self.trust.verified(envelope, now, as_signed=as_signed)
 
     def _refuse(self, kind: str, why: str, order: dict | None = None) -> str:
         self._record(kind, False, order or {}, why)
