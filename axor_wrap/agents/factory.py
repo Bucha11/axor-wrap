@@ -31,7 +31,9 @@ pass tells the plane where each issue is, what came back to its agent and why
 another try.
 
 Merging is a person's. What is written on GitHub goes into the task quoted as
-data, and only an owner's, member's or collaborator's comment counts.
+data, and only the word of a person who may write to the repository counts:
+GitHub is asked for that right itself (``GitHub.writes``), for a member of the
+organization or a collaborator may have none.
 """
 from __future__ import annotations
 
@@ -48,6 +50,7 @@ import time
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 
 from axor_wrap.agents import (
     checkpoints,
@@ -73,7 +76,8 @@ DECIDING_S = 10.0                     # a way is chosen in half a minute
 WORKING_S = 20.0                      # agents that are done do not wait long for what comes next
 QUIET = 3600                          # seconds awake without a word from its agents: a person looks
 TRIES = 3                             # of the last checks, when their process went away
-TRUSTED = ("OWNER", "MEMBER", "COLLABORATOR")
+TRUSTED = ("OWNER", "MEMBER", "COLLABORATOR")      # others are never asked about: they are strangers there
+WRITES_S = 60                         # how long GitHub's word on a person's right to write holds
 BAD = ("FAILURE", "ERROR", "TIMED_OUT", "STARTUP_FAILURE")      # a cancelled one is a person's
 MAX_TEXT = 14_000                    # a program takes 24000: the rest is its plan and what came since
 MAX_STRETCH = 13_000
@@ -184,6 +188,7 @@ def name(repo: str, number: int, time: int = 1) -> str:
 
 
 OUTSIDE = "GitHub issue "
+ONLY = " Only a person who may write to this repository is heard."
 OURS = f"{OUTSIDE}of ours, "        # written by who may change the repository: no outside text
 
 
@@ -313,6 +318,28 @@ def _run(argv: list[str], cwd: str | None = None) -> str:
 class GitHub:
     """What the factory asks of GitHub, with this machine's ``gh``."""
 
+    def __init__(self) -> None:
+        self._writes: dict[tuple[str, str], tuple[bool, float]] = {}
+
+    def writes(self, repo: str, login: str) -> bool:
+        """Whether this person may write to the repository now, by GitHub's own
+        word: triage and read are not enough, whatever they are called there.
+        Raises when GitHub does not say, so nobody is let in or passed over."""
+        if not login:
+            return False
+        key, now = (repo.lower(), login.lower()), time.monotonic()
+        ok, at = self._writes.get(key, (False, float("-inf")))
+        if now - at > WRITES_S:
+            try:
+                ok = json.loads(_run(["gh", "api", f"repos/{repo}/collaborators/{quote(login, safe='')}/permission"])
+                                )["permission"] in ("admin", "write")
+            except RuntimeError as exc:
+                if "HTTP 404" not in str(exc):         # 404: no such person
+                    raise RuntimeError(f"GitHub did not say whether {login} may write to {repo}: {exc}") from None
+                ok = False
+            self._writes[key] = (ok, now)
+        return ok
+
     def issues(self, repo: str, label: str) -> list[dict]:
         got = json.loads(_run(["gh", "issue", "list", "--repo", repo, "--state", "open", "--limit", "50",
                                "--search", "label:" + ",".join(f'"{x}"' for x in (label, *LABELS)),
@@ -339,8 +366,8 @@ class GitHub:
 
     def labelled(self, repo: str, number: int, label: str) -> tuple[str, bool, bool]:
         """(who put the label on, whether an outsider's text was changed after
-        it: then it is not what the person who labelled it read, whether its
-        author is a person who may change the repository, and no bot edited it)."""
+        it: then it is not what the person who labelled it read, whether all who
+        wrote it are people who may write to the repository)."""
         nodes, now = self._read(repo, number)
         ours = [x for x in nodes if (x.get("label") or {}).get("name", "").lower() in (label.lower(), *LABELS)]
         last = max(ours, key=lambda x: x["createdAt"], default={})
@@ -349,29 +376,33 @@ class GitHub:
 
     def text(self, repo: str, number: int) -> dict:
         """The issue as it is now, in one look: {title, body, edited (when last,
-        "" never), outside (its author may not change the repository), ours}."""
+        "" never), outside (a person who wrote it may not write to the
+        repository), ours (all who wrote it are people who may)}."""
         return self._read(repo, number)[1]
 
     def _read(self, repo: str, number: int) -> tuple[list[dict], dict]:
         owner, _, short = repo.partition("/")
         got = json.loads(_run(["gh", "api", "graphql", "-f", f"o={owner}", "-f", f"r={short}", "-F", f"n={number}",
                                "-f", "query=query($o:String!,$r:String!,$n:Int!){repository(owner:$o,name:$r)"
-                               "{issue(number:$n){number title body authorAssociation author{__typename} lastEditedAt"
-                               " userContentEdits(last:100){nodes{editor{__typename}}} timelineItems(last:100,itemTypes:"
+                               "{issue(number:$n){number title body authorAssociation author{__typename login} lastEditedAt"
+                               " userContentEdits(last:100){nodes{editor{__typename login}}} timelineItems(last:100,itemTypes:"
                                "[LABELED_EVENT,RENAMED_TITLE_EVENT]){nodes{... on LabeledEvent{createdAt actor{login}"
-                               " label{name}} ... on RenamedTitleEvent{renamed:createdAt by:actor{__typename}}}}}}}"]))[
+                               " label{name}} ... on RenamedTitleEvent{renamed:createdAt by:actor{__typename login}}}}}}}"]))[
                                    "data"]["repository"]["issue"]
         nodes = got["timelineItems"]["nodes"]
-        ours = got["authorAssociation"] in TRUSTED
+        wrote = [by or {} for by in (
+            got.get("author"), *(x.get("editor") for x in (got.get("userContentEdits") or {}).get("nodes") or []),
+            *(x["by"] for x in nodes if x.get("renamed")))]
+        ours = got["authorAssociation"] in TRUSTED and all(
+            self.writes(repo, str(by.get("login") or "")) for by in wrote if by.get("__typename") == "User")
         return nodes, {
             **_text_of(got), "outside": not ours,
             "edited": max([got["lastEditedAt"] or "", *(x["renamed"] for x in nodes if x.get("renamed"))]),
-            "ours": ours and all((by or {}).get("__typename") == "User" for by in (
-                got.get("author"), *(x.get("editor") for x in (got.get("userContentEdits") or {}).get("nodes") or []),
-                *(x["by"] for x in nodes if x.get("renamed"))))}
+            "ours": ours and all(by.get("__typename") == "User" for by in wrote)}
 
     def said(self, repo: str, number: int, pull: str, since: str) -> list[dict]:
-        """What people who may said since: [{id, by, text, at}], oldest first."""
+        """What people who may write to the repository said since: [{id, by,
+        text, at}], oldest first."""
         def read(path: str) -> list[dict]:
             lines = _run(["gh", "api", "--paginate", f"repos/{repo}/{path}", "--jq", ".[]|tojson"]).splitlines()
             return [x for x in map(json.loads, filter(None, lines))
@@ -389,7 +420,8 @@ class GitHub:
             out += [(x["submitted_at"], f"r{x['id']}", x, x.get("body") or "changes requested") for x in
                     read(f"pulls/{n}/reviews?per_page=100") if x.get("state") == "CHANGES_REQUESTED"]
         return [{"id": key, "by": (x.get("user") or {}).get("login", ""), "text": text, "at": ts}
-                for ts, key, x, text in sorted(out, key=lambda t: t[:2]) if ts >= since]
+                for ts, key, x, text in sorted(out, key=lambda t: t[:2])
+                if ts >= since and self.writes(repo, (x.get("user") or {}).get("login", ""))]
 
     def log(self, repo: str, url: str) -> str:
         """The end of a failed job's log, when it is one of GitHub Actions."""
@@ -920,7 +952,7 @@ class Factory:
         head = head or {"asks": "An agent asks:", "plan": "axor would work on this so."}.get(stage, "This needs a person:")
         self.gh.comment(e["repo"], n, f"{head}\n\n{why[:3000]}\n\n" + (ends or (
             "Say `@axor go`, or what to do otherwise after `@axor`." if stage == "plan" else
-            "Answer in a comment that starts with `@axor`, and it goes on.")))
+            "Answer in a comment that starts with `@axor`, and it goes on.")) + ONLY)
         it.update(stage=stage, why=why[:1500])
         _event(it, stage, why)
         if not told:

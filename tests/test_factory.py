@@ -914,22 +914,83 @@ def test_what_fails_is_said_and_the_other_issues_go_on(home, monkeypatch):
     assert len([u for u in seen if "programs" in u]) == 2 and factory.of(str(line.repo))["error"] == "#1: no route; #2: no route"
 
 
-@pytest.mark.parametrize("association, kind, ours", [
-    ("OWNER", "User", True), ("COLLABORATOR", "User", True), ("NONE", "User", False),
-    ("CONTRIBUTOR", "User", False), ("MEMBER", "Bot", False), ("OWNER", None, False),
-    ("OWNER", "edited by Bot", False), ("OWNER", "renamed by Bot", False)])
-def test_an_issue_is_ours_when_a_person_who_may_change_the_repository_wrote_it(monkeypatch, association, kind, ours):
+def _people(argv: list[str]) -> str:
+    """GitHub's word on who may write: ada and max may, tria and rea may not."""
+    login = argv[2].split("/")[-2]
+    if login == "ghost":
+        raise RuntimeError("gh: ghost is not a user (HTTP 404)")
+    return json.dumps({"permission": {"ada": "admin", "max": "write"}.get(login, "read"),
+                       "role_name": "triage" if login == "tria" else ""})
+
+
+@pytest.mark.parametrize("association, kind, ours, outside", [
+    ("OWNER", "User", True, False), ("COLLABORATOR", "User", True, False), ("NONE", "User", False, True),
+    ("CONTRIBUTOR", "User", False, True), ("MEMBER", "Bot", False, False), ("OWNER", None, False, False),
+    ("OWNER", "edited by Bot", False, False), ("OWNER", "renamed by Bot", False, False),
+    # a role is not the right to write: an invited reader, a member who may only triage
+    ("COLLABORATOR", "rea", False, True), ("MEMBER", "tria", False, True), ("MEMBER", "ghost", False, True),
+    ("OWNER", "edited by rea", False, True), ("OWNER", "renamed by tria", False, True),
+    ("OWNER", "edited by max", True, False)])
+def test_an_issue_is_ours_when_people_who_may_write_to_the_repository_wrote_it(
+        monkeypatch, association, kind, ours, outside):
+    def by(who):
+        return who and ({"__typename": "Bot", "login": "robot"} if who == "Bot" else
+                        {"__typename": "User", "login": "ada" if who == "User" else who})
+
     how, _, who = (kind or "").partition(" by ")
     kind = "User" if who else kind
-    monkeypatch.setattr(factory, "_run", lambda _argv: json.dumps({"data": {"repository": {"issue": {
-        "number": 1, "title": "Fix login", "body": "Now\r\n", "authorAssociation": association, "author": kind and {"__typename": kind}, "lastEditedAt": None,
-        "userContentEdits": {"nodes": [{"editor": {"__typename": who if how == "edited" else "User"}}]},
+    issue = json.dumps({"data": {"repository": {"issue": {
+        "number": 1, "title": "Fix login", "body": "Now\r\n", "authorAssociation": association, "author": by(kind), "lastEditedAt": None,
+        "userContentEdits": {"nodes": [{"editor": by(who if how == "edited" else "User")}]},
         "timelineItems": {"nodes": [{"createdAt": "2026-01-01", "actor": {"login": "ada"}, "label": {"name": "go"}},
-                                    {"renamed": "2025-12-01", "by": {"__typename": who if how == "renamed" else "User"}}]}}}}}))
+                                    {"renamed": "2025-12-01", "by": by(who if how == "renamed" else "User")}]}}}}})
+    monkeypatch.setattr(factory, "_run", lambda argv: issue if argv[2] == "graphql" else _people(argv))
     assert factory.GitHub().labelled("acme/app", 1, "go") == ("ada", False, ours)
     now = factory.GitHub().text("acme/app", 1)
     assert (now["title"], now["body"], now["ours"]) == ("Fix login", "Now", ours)
-    assert now["outside"] is (association not in factory.TRUSTED)
+    assert now["outside"] is outside
+
+
+def test_only_who_may_write_is_heard(monkeypatch):
+    def comment(n, login, association="COLLABORATOR", body="@axor go", kind="User"):
+        return json.dumps({"id": n, "created_at": f"2026-01-02T00:00:0{n}Z", "body": body, "author_association": association,
+                           "user": {"login": login, "type": kind}})
+
+    asked, comments = [], [comment(1, "ada", "OWNER"), comment(2, "rea"), comment(3, "tria", "MEMBER", "@axor allow"),
+                           comment(4, "eve", "NONE"), comment(5, "max"), comment(6, "bob", body="not to axor"),
+                           comment(7, "robot", kind="Bot"), comment(8, "MAX", body="@axor and this")]
+    reviews = [json.dumps({"id": 9, "submitted_at": "2026-01-02T00:00:09Z", "state": "CHANGES_REQUESTED", "body": "no",
+                           "author_association": "MEMBER", "user": {"login": who, "type": "User"}}) for who in ("rea", "ada")]
+
+    def run(argv):
+        path = argv[2] if argv[2] != "--paginate" else argv[3]
+        if path.endswith("/permission"):
+            asked.append(path)
+            return _people(argv)
+        return "\n".join(comments if "issues/1/" in path else reviews if "/reviews" in path else [])
+
+    monkeypatch.setattr(factory, "_run", run)
+    gh, now = factory.GitHub(), [1000.0]
+    monkeypatch.setattr(factory.time, "monotonic", lambda: now[0])
+    got = gh.said("acme/app", 1, "https://github.com/acme/app/pull/2", "2026-01-01")
+    assert [(x["by"], x["text"]) for x in got] == [("ada", "go"), ("max", "go"), ("MAX", "and this"), ("ada", "no")]
+    # strangers and words that are not for axor are not asked about; nobody twice in a minute
+    assert sorted(x.split("/")[-2] for x in asked) == ["ada", "max", "rea", "tria"]
+    now[0] += factory.WRITES_S + 1                    # the right may have been taken away since
+    monkeypatch.setattr(sys.modules[__name__], "_people", lambda _argv: '{"permission": "read"}')
+    assert gh.said("acme/app", 1, "", "2026-01-01") == []
+
+
+def test_github_that_does_not_say_who_may_write_stops_the_issue(monkeypatch):
+    def run(_argv):
+        raise RuntimeError("gh: Must have push access to view collaborator permission. (HTTP 403)")
+
+    monkeypatch.setattr(factory, "_run", run)
+    gh = factory.GitHub()
+    for _ in range(2):                                # not remembered as a no
+        with pytest.raises(RuntimeError, match="did not say whether ada may write to acme/app: gh: Must have push"):
+            gh.writes("acme/app", "ada")
+    assert gh.writes("acme/app", "") is False
 
 
 @pytest.mark.parametrize("planner, lead, ours", [(False, False, True), (True, False, False), (False, True, False),
