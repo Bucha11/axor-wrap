@@ -166,8 +166,8 @@ def test_an_agent_that_exited_has_its_group_ended_and_one_ignoring_sigterm_is_ki
 def test_a_restarted_host_kills_the_agents_it_left_behind(world, tmp_path, monkeypatch):
     killed = []
     monkeypatch.setattr(swarm_run, "_killpg", lambda pgid, sig: killed.append((pgid, sig)))
-    monkeypatch.setattr(swarm_run, "_ours", lambda pgid: pgid == 4242)
-    (tmp_path / "left.json").write_text('{"after": 7, "groups": [4242, 1]}')
+    monkeypatch.setattr(swarm_run.proc_groups, "ours", lambda *said: said == (4242, "then", "bot"))
+    (tmp_path / "left.json").write_text('{"after": 7, "groups": [4242, 1], "started": {"4242": "then"}}')
     host = swarm_run.SwarmHost(None, "bot", "h1", "laptops", 1, None, None,
                                cursor_path=tmp_path / "left.json")
     assert host.cursor == 7 and killed == [(4242, 9)]

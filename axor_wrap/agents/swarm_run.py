@@ -44,7 +44,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from axor_wrap.agents import safe_git
+from axor_wrap.agents import proc_groups, safe_git
 from axor_wrap.agents.events import OWN_PROGRAM
 from axor_wrap.agents.factory import OURS, OUTSIDE
 from axor_wrap.windows import read_list, write_private
@@ -313,8 +313,10 @@ class SwarmHost:
                 self.cursor = int(held["after"])
                 # agents a host that died left behind: their leases are not
                 # kept by anyone, and the plane will respawn their slots
+                when = held.get("started") or {}
                 for pgid in held.get("groups", []):
-                    if _ours(int(pgid)):
+                    if proc_groups.ours(int(pgid), str(when.get(str(pgid)) or ""), swarm):
+                        log.info("ending group %s: a host before this one left it", pgid)
                         _killpg(int(pgid), signal.SIGKILL)
             except (OSError, ValueError, KeyError, TypeError):
                 pass
@@ -539,9 +541,11 @@ class SwarmHost:
 
     def _save(self) -> None:
         if self.cursor_path is not None:
-            groups = [a.proc.pid for a in self.agents.values()
-                      if a.proc is not None and getattr(a.proc, "pid", None)]
-            write_private(self.cursor_path, {"after": self.cursor, "groups": groups})
+            # those told to end too: one may not listen, and is killed only later
+            procs = {p.pid: getattr(p, "started", "") for p in (
+                *(a.proc for a in self.agents.values()), *(p for p, _at in self._dying)) if getattr(p, "pid", None)}
+            write_private(self.cursor_path, {"after": self.cursor, "groups": list(procs),
+                                             "started": {str(pid): at for pid, at in procs.items() if at}})
 
     def _documents(self) -> None:
         docs = self.call("GET", f"/v1/swarms/{self.swarm}/documents", None)
@@ -758,21 +762,13 @@ def _killpg(pgid: int, sig: int) -> None:
         pass
 
 
-def _ours(pgid: int) -> bool:
-    """Still an agent this host started, not a process that reused its id
-    since (a reboot): its environment names a swarm slot."""
-    try:
-        return b"AXOR_SLOT=" in Path(f"/proc/{pgid}/environ").read_bytes()
-    except OSError:
-        return False
-
-
 class _Group:
     """An agent's shell and everything it started: stopped together."""
 
     def __init__(self, proc: subprocess.Popen) -> None:
         self.proc = proc
         self.pid = proc.pid           # its own session: the group's id
+        self.started = proc_groups.started(proc.pid)     # by it a later host knows the group
 
     def poll(self) -> int | None:
         return self.proc.poll()
