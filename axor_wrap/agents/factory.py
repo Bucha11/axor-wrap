@@ -28,7 +28,8 @@ Once a minute, with the machine's own ``gh``, an issue moves on:
 What it does with each choice of its owner is agents/factory_settings. Every
 pass tells the plane where each issue is, what came back to its agent and why
 (``_board``), and takes from it only what narrows or repeats: a pause, a stop,
-another try.
+another try. A stop and the ceiling of tokens need no GitHub: what runs ends
+here first, and the issue is told when GitHub can be reached.
 
 Merging is a person's. What is written on GitHub goes into the task quoted as
 data, and only the word of a person who may write to the repository counts:
@@ -499,7 +500,6 @@ class Factory:
         self.finding: dict[str, Any] = {}            # repository -> the search for its check
         self.later: dict[str, tuple[float, str]] = {}    # repository -> when it is searched again, and why
         self.checking: dict[str, Any] = {}           # program -> the process of its last checks
-        self.do: dict[str, list[dict]] = {}          # repository -> what its page asked: [{issue, act, id}]
 
     def step(self) -> None:
         for e in entries():
@@ -524,16 +524,6 @@ class Factory:
         repo, s = e["repo"], e["settings"]
         times, taken = dict(e.get("times") or {}), dict(e.get("open") or {})
         failed: list[str] = []
-        if e.get("labels") != s["label"]:
-            self.gh.labels(repo, s["label"])
-            _note(repo, labels=s["label"])
-        if not e["check"] and not e.get("off"):
-            return self._find(e)
-        if (job := self.finding.pop(repo, None)) is not None:                    # given meanwhile, or off
-            job.kill()
-        found = {str(i["number"]): (i, m) for i in ([] if e.get("off") else self.gh.issues(repo, s["label"]))
-                 if (m := mode_of(i, s))}
-        acts = {str(d["issue"]): d for d in self.do.pop(repo, [])}
 
         def tried(n: str, do: Callable[[dict], bool | None], it: dict) -> bool:
             try:
@@ -550,15 +540,29 @@ class Factory:
             _note(repo, open=taken, times=times)
             return True
 
+        def ceilings() -> None:
+            self._count(e, taken)
+            for n, was in list(taken.items()):
+                tried(n, lambda it, n=n: self._over(e, int(n), it), copy.deepcopy(was))
+
+        try:
+            if e.get("labels") != s["label"]:
+                self.gh.labels(repo, s["label"])
+                _note(repo, labels=s["label"])
+            if not e["check"] and not e.get("off"):
+                failed += self._find(e)
+                ceilings()
+                return failed
+            if (job := self.finding.pop(repo, None)) is not None:                # given meanwhile, or off
+                job.kill()
+            listed = [] if e.get("off") else self.gh.issues(repo, s["label"])
+        except (Exception, SystemExit) as exc:  # noqa: BLE001 - said on the page; tried again
+            ceilings()                                # GitHub is away: what runs is still counted, and stopped
+            return [str(exc) or type(exc).__name__, *failed]
+        found = {str(i["number"]): (i, m) for i in listed if (m := mode_of(i, s))}
         for n, was in list(taken.items()):
-            act = acts.get(n) or {}
-            if tried(n, lambda it, n=n, act=act: self._moved(e, int(n), it, listed=n in found, act=act.get("act", "")),
-                     copy.deepcopy(was)) and act:
-                e["acted"] = [*(e.get("acted") or []), act["id"]][-100:]
-                _note(repo, acted=e["acted"])         # the plane says it again until it hears this
-        self._count(e, taken)
-        for n, was in list(taken.items()):
-            tried(n, lambda it, n=n: self._over(e, int(n), it), copy.deepcopy(was))
+            tried(n, lambda it, n=n: self._moved(e, int(n), it, listed=n in found), copy.deepcopy(was))
+        ceilings()
         held = self._held(e)
         for n, (issue, mode) in found.items():
             if held or n in taken or sum(x["stage"] in ("deciding", "working") for x in taken.values()) >= s["at_once"]:
@@ -649,7 +653,7 @@ class Factory:
         """Over its ceiling an issue waits; a person's word gives it as much again."""
         most, took = e["settings"]["tokens_issue"], it.get("tokens", 0)
         if most and took - it.get("free", 0) >= most and it["stage"] in ("deciding", "working"):
-            self._wait(e, n, it, "stuck", f"It took {took:,} tokens, over the ceiling of {most:,}.")
+            self._wait(e, n, it, "stuck", f"It took {took:,} tokens, over the ceiling of {most:,}.", anew=True)
 
     def _halt(self, it: dict) -> None:
         """Nothing of an issue runs any more: its agents, who decides, the last checks."""
@@ -865,6 +869,7 @@ class Factory:
                 self._halt(it)
                 it.update(stage="stuck", why="stopped by its owner", stopped=seq)
                 _event(it, "stopped", "by its owner")
+                self._from_now(e, n, it)
                 return
         got = job.result()
         if got is None or "review" in got and not got["review"]["verdict"]:
@@ -938,7 +943,7 @@ class Factory:
         if not files:
             return False
         # what was said before it was shown lets nothing through
-        before = [x["id"] for x in self.gh.said(e["repo"], n, it.get("pr", "") if e["settings"]["comments"] else "", it["since"])]
+        before = [x["id"] for x in self._heard(e, n, it)]
         self._wait(e, n, it, "asks", _shown(files, program_finish.changes(at, since, it["finishing"], list(files))),
                    head="The work is done, but it changes what CI runs, or what guards the agents. Nothing is pushed yet:",
                    ends="Say `@axor allow` and exactly this goes, or what to do otherwise after `@axor`.")
@@ -946,18 +951,40 @@ class Factory:
         return True
 
     def _wait(self, e: dict, n: int, it: dict, stage: str, why: str, *, told: bool = False, head: str = "",
-              ends: str = "") -> None:
-        """A person is needed: said on the issue, once, and on their phone
-        (``told``: the plane saw it in the report and said so already)."""
-        head = head or {"asks": "An agent asks:", "plan": "axor would work on this so."}.get(stage, "This needs a person:")
-        self.gh.comment(e["repo"], n, f"{head}\n\n{why[:3000]}\n\n" + (ends or (
-            "Say `@axor go`, or what to do otherwise after `@axor`." if stage == "plan" else
-            "Answer in a comment that starts with `@axor`, and it goes on.")) + ONLY)
+              ends: str = "", anew: bool = False) -> None:
+        """A person is needed: nothing runs from here on, and it is said on the
+        issue, once (later, when GitHub is away: ``unsaid``), and on their phone
+        (``told``: the plane saw it in the report and said so already).
+        ``anew``: only what is said from now on starts it again."""
+        self._halt(it)
         it.update(stage=stage, why=why[:1500])
         _event(it, stage, why)
+        head = head or {"asks": "An agent asks:", "plan": "axor would work on this so."}.get(stage, "This needs a person:")
+        text = f"{head}\n\n{why[:3000]}\n\n" + (ends or (
+            "Say `@axor go`, or what to do otherwise after `@axor`." if stage == "plan" else
+            "Answer in a comment that starts with `@axor`, and it goes on.")) + ONLY
+        for of_ in ("unsaid", "before"):              # of an earlier wait
+            it.pop(of_, None)
+        if anew:
+            self._from_now(e, n, it)
+        try:
+            self.gh.comment(e["repo"], n, text)
+        except (RuntimeError, OSError, subprocess.SubprocessError) as exc:
+            it["unsaid"] = text
+            log.warning("issue %s#%s: why it waits is written there later: %s", e["repo"], n, exc)
         if not told:
             self._tell(it, "waits", why=why[:1500])
-        self._halt(it)                                # nothing runs while a person thinks
+
+    def _from_now(self, e: dict, n: int, it: dict) -> None:
+        """What was said of it so far, while it worked, does not start it
+        again: ``before``. None: GitHub was away, and the next look says it."""
+        try:
+            it["before"] = [x["id"] for x in self._heard(e, n, it)]
+        except (RuntimeError, OSError, subprocess.SubprocessError):
+            it["before"] = None
+
+    def _heard(self, e: dict, n: int, it: dict) -> list[dict]:
+        return self.gh.said(e["repo"], n, it.get("pr", "") if e["settings"]["comments"] else "", it["since"])
 
     def _tell(self, it: dict, state: str, **more: str) -> None:
         """The program's page and its owner's phone; a plane that is away misses it."""
@@ -968,7 +995,7 @@ class Factory:
         except Exception:  # noqa: BLE001 - it is on GitHub in any case
             log.warning("%s: the plane was not told (%s)", it["program"], state)
 
-    def _moved(self, e: dict, n: int, it: dict, *, listed: bool, act: str = "") -> bool:
+    def _moved(self, e: dict, n: int, it: dict, *, listed: bool) -> bool:
         """One look at an issue that is taken; True: nothing more to do with it."""
         s = e["settings"]
         if it["stage"] != "done" and it.get("pr") and (state := self.gh.pull(it["pr"])["state"]) != "OPEN":
@@ -986,15 +1013,12 @@ class Factory:
             return True
         if it["stage"] == "done":
             return False
-        if act == "stop" and it["stage"] in ("deciding", "working"):
-            self._halt(it)
-            it.update(stage="stuck", why="stopped from the page")
-            _event(it, "stopped", "from the page")
-            return False
         if it["stage"] in GO and (signed := _gone_for(e["repo"], n, it)) and not self._held(e):
             why = f"It had stopped here: {it['why']}" if it["stage"] == "stuck" and it["round"] else ""
             said = "The plan is approved" if it["stage"] == "plan" else "It goes on"
             it.update(round=0, free=it.get("tokens", 0))
+            for of_ in ("unsaid", "before"):          # it waits no more
+                it.pop(of_, None)
             _event(it, "again", f"signed by {signed['by']} on this computer")
             if it["mode"] == AUTO:
                 self._decide(e, n, it)
@@ -1012,8 +1036,15 @@ class Factory:
         if it["stage"] == "working":
             self._working(e, n, it)
             return False
-        said = [x for x in self.gh.said(e["repo"], n, it.get("pr", "") if s["comments"] else "", it["since"])
-                if x["id"] not in it["seen"]]
+        heard = self._heard(e, n, it)
+        if "before" in it and (it["before"] is None or it.get("unsaid")):
+            it["before"] = [x["id"] for x in heard]   # said before they were told why it waits
+        if it.get("unsaid") and it["stage"] != "pr":
+            self.gh.comment(e["repo"], n, it["unsaid"])
+        it.pop("unsaid", None)
+        said = [x for x in heard if x["id"] not in it["seen"]]
+        if "before" in it and not it.get("held") and all(x["id"] in it["before"] for x in said):
+            return False                              # said while it worked: heard with the next word
         if self._held(e):
             return False                              # heard when it may work again
         if said:
@@ -1071,6 +1102,7 @@ class Factory:
             it.update(stage="stuck", why="stopped by its owner", stopped=(got.get("program") or {}).get("seq"))
             _event(it, "stopped", "by its owner")
             programs_here.end(self.reading.pop(it["program"], None))
+            self._from_now(e, n, it)
             return
         streams = got.get("workstreams") or []
         legs = [leg for ws in streams for leg in ws.get("legs") or []]
@@ -1172,6 +1204,27 @@ class Factory:
 
     # ── the page ─────────────────────────────────────────────────────────────
 
+    def _acts(self, repo: str, asked: list[dict]) -> None:
+        """What the page asked, done as soon as it is heard, each once."""
+        e = next((x for x in entries() if x["repo"] == repo), {})
+        taken, acted, ended = e.get("open") or {}, list(e.get("acted") or []), []
+        for d in asked:
+            it = taken.get(str(d["issue"]))
+            if it is None or d["id"] in acted:
+                continue
+            if d["act"] == "stop" and it["stage"] in ("deciding", "working"):
+                self._halt(it)
+                it.update(stage="stuck", why="stopped from the page")
+                _event(it, "stopped", "from the page")
+                it["before"] = None
+                ended.append((int(d["issue"]), it))
+            acted.append(d["id"])
+        if acted != (e.get("acted") or []):
+            _note(repo, open=taken, acted=acted[-100:])     # the plane says it again until it hears this
+        for n, it in ended:                           # GitHub after all has ended
+            self._from_now(e, n, it)
+            _note(repo, open=taken)
+
     def _board(self, repo: str) -> bool:
         """Where everything is, for the page. The answer is what it asks: a pause,
         and to stop an issue, said until it is ``acted``. Both only narrow. What
@@ -1202,8 +1255,7 @@ class Factory:
             log.warning("the board of %s was not taken: %s", repo, exc)
             return False
         got = got if isinstance(got, dict) else {}
-        self.do[repo] = [d for d in got.get("do") or [] if d.get("act") in ("stop", "again") and d.get("issue")
-                         and d.get("id") and d["id"] not in (e.get("acted") or [])]
+        self._acts(repo, [d for d in got.get("do") or [] if d.get("act") in ("stop", "again") and d.get("issue") and d.get("id")])
         if bool(got.get("paused")) != bool(e.get("paused")):
             _note(repo, paused=bool(got.get("paused")))      # it holds over a restart of this daemon
         return True

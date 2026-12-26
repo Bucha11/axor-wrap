@@ -1277,7 +1277,7 @@ def _waits_with_a_plan(home, monkeypatch, issue=None, **settings):
 
 def test_a_plan_is_approved_by_a_signature_and_not_by_the_plane(home, monkeypatch):
     line = _waits_with_a_plan(home, monkeypatch, _issue(7, "Fix login", "One\n\u202etwo\n" + "x\n" * 100), tokens_issue=500_000)
-    line.f.do["acme/app"] = [{"issue": 7, "act": "again", "id": "a1"}]       # a plane says it by itself
+    line.plane.asks = {"do": [{"issue": 7, "act": "again", "id": "a1"}]}       # a plane says it by itself
     line.f.step()
     assert line.stage == "plan" and not line.legs and not line.started
     assert factory.entries()[0]["acted"] == ["a1"]    # and is not asked for ever
@@ -1529,14 +1529,130 @@ def test_a_stop_is_done_though_github_was_away_and_only_once(home, monkeypatch):
 
     line.gh.issues = away
     line.f.step()
-    assert line.stage == "working"
+    assert line.stage == "stuck" and line.board["acted"] == ["s1"]
     line.gh.issues = listed
     line.f.step()
-    assert line.stage == "stuck" and line.board["acted"] == ["s1"]
+    assert line.stage == "stuck" and [x["what"] for x in line.open[0]["log"]].count("stopped") == 1
     line.gh.words = [{"id": "c1", "by": "ada", "text": "go on"}]
     line.f.step()                                     # the plane had not heard: said again, not done again
     line.f.step()
     assert line.stage == "working"
+
+
+def _away(line, *what):
+    """GitHub cannot be reached for ``what``; the answer puts it back."""
+    were = {w: getattr(line.gh, w) for w in what}
+
+    def away(*_a):
+        raise RuntimeError("gh: no network")
+
+    for w in what:
+        setattr(line.gh, w, away)
+    return lambda: [setattr(line.gh, w, f) for w, f in were.items()]
+
+
+GITHUB = ("issues", "still", "pull", "said", "comment", "branch", "text", "labelled", "labels")
+
+
+def test_the_ceiling_of_tokens_holds_while_github_is_away_and_is_said_once_it_is_back(home, monkeypatch):
+    line = Line(home, monkeypatch, _issue(7), tokens_issue=1000)
+    line.f.step()
+    assert programs_here.entries()
+    back, line.tokens = _away(line, *GITHUB), 1200
+    line.f.step()
+    assert line.stage == "stuck" and not programs_here.entries() and line.gh.comments == []
+    assert line.board["error"] == "gh: no network" and line.board["issues"][0]["tokens"] == 1200
+    line.f.step()
+    back()
+    for _ in range(3):
+        line.f.step()
+    [(n, said)] = line.gh.comments
+    assert n == 7 and "over the ceiling of 1,000" in said and line.stage == "stuck" and not line.board["error"]
+
+
+def test_the_ceiling_holds_when_only_the_comment_or_one_issue_cannot_be_had(home, monkeypatch):
+    for what in (("comment",), ("still", "pull")):
+        factory.path().unlink(missing_ok=True)
+        programs_here.path().unlink(missing_ok=True)
+        line = Line(home, monkeypatch, _issue(7), tokens_issue=1000)
+        line.f.step()
+        _away(line, *what)
+        line.gh.listed, line.tokens = [] if "still" in what else line.gh.listed, 1200
+        line.f.step()
+        assert line.stage == "stuck" and not programs_here.entries()
+
+
+def test_a_stop_is_done_the_moment_the_page_s_answer_is_read(home, monkeypatch):
+    line = Line(home, monkeypatch, _issue(7))
+    line.f.step()
+    _away(line, *GITHUB)
+    line.plane.asks = {"do": [{"issue": 7, "act": "stop", "id": "s1"}, {"issue": 9, "act": "stop", "id": "s2"}]}
+    line.f.step()                                     # one pass, and GitHub was never there
+    assert line.stage == "stuck" and not programs_here.entries()
+    [e] = factory.entries()
+    assert e["acted"] == ["s1"]
+
+
+@pytest.mark.parametrize("what", ["stop", "owner", "ceiling"])
+@pytest.mark.parametrize("away", [False, True])
+def test_what_was_said_while_it_worked_does_not_undo_a_stop_or_the_ceiling(home, monkeypatch, what, away):
+    line = Line(home, monkeypatch, _issue(7), tokens_issue=1000)
+    line.f.step()
+    line.gh.words = [{"id": "c0", "by": "ada", "text": "also rename it"}]
+    line.f.step()
+    back = _away(line, *(("said",) if what == "owner" else GITHUB)) if away else lambda: None
+    if what == "stop":
+        line.plane.asks = {"do": [{"issue": 7, "act": "stop", "id": "s1"}]}
+    elif what == "owner":
+        line.plane.view = {**line.plane.view, "stopped_at": 1.0}
+    else:
+        line.tokens = 1200
+    line.f.step()
+    back()
+    for _ in range(3):
+        line.f.step()
+    assert line.stage == "stuck" and len(line.started) == 1
+    line.gh.words.append({"id": "c1", "by": "ada", "text": "go on"})
+    line.f.step()
+    line.f.step()
+    feature = line.started[-1][1]["program"]["feature"]
+    assert line.stage == "working" and len(line.started) == 2 and "also rename it" in feature and "go on" in feature
+
+
+def test_a_go_before_the_reason_was_written_leaves_nothing_to_write(home, monkeypatch):
+    line = Line(home, monkeypatch, _issue(7), tokens_issue=1000)
+    line.f.step()
+    back, line.tokens = _away(line, "comment"), 1200
+    line.f.step()
+    assert _go()[0]
+    back()
+    line.f.step()
+    assert line.stage == "working" and len(line.started) == 2
+    line.plane.asks = {"do": [{"issue": 7, "act": "stop", "id": "s1"}]}
+    line.f.step()
+    line.f.step()
+    assert line.stage == "stuck" and not any("ceiling" in said for _, said in line.gh.comments)
+
+
+def test_a_yes_said_before_the_held_change_was_shown_pushes_nothing(home, monkeypatch):
+    class Mute(GH):
+        def comment(self, *_a):
+            raise RuntimeError("gh: no network")
+
+    with monkeypatch.context() as m:
+        m.setattr(sys.modules[__name__], "GH", Mute)
+        line = _touches_ci(home, monkeypatch)
+    line.f.step()
+    assert line.stage == "asks" and line.gh.comments == []
+    line.gh.words = [{"id": "c1", "by": "ada", "text": "allow"}]      # to something else: it was not shown yet
+    line.gh.comment = lambda _r, n, text: line.gh.comments.append((n, text))
+    pushed = len(line.runs)
+    line.f.step()
+    line.f.step()
+    assert len(line.gh.comments) == 1 and line.stage == "asks" and len(line.runs) == pushed
+    line.gh.words.append({"id": "c2", "by": "ada", "text": "allow"})
+    line.f.step()
+    assert len(line.runs) == pushed + 1
 
 
 def test_a_stop_ends_who_decides_and_the_last_checks(home, monkeypatch):
@@ -1548,7 +1664,7 @@ def test_a_stop_ends_who_decides_and_the_last_checks(home, monkeypatch):
     line.f.checking["issue-7"] = None
     [program] = line.f.deciding
     line.f.checking[program] = "checks"
-    line.f.do["acme/app"] = [{"issue": 7, "act": "stop", "id": "s1"}]
+    line.plane.asks = {"do": [{"issue": 7, "act": "stop", "id": "s1"}]}
     line.f.step()
     assert len(ended) == 2 and "checks" in ended and line.stage == "stuck"
 

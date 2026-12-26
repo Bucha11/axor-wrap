@@ -22,6 +22,8 @@
 
 ### Fixed
 
+- **The factory's Stop and its ceiling of tokens work while GitHub is away.** Both waited for GitHub's answer: with none, the agents ran on and spent. What runs now ends on this computer first, a Stop as soon as the page's answer is read, and the reason is written to the issue once GitHub is back.
+- **An older comment no longer undoes a Stop or the ceiling.** An `@axor` comment written while the agents worked started them again within a minute. It now takes a new one, or "Try again" on the page; the older one is heard with it.
 - `axor-wrap keys requests` stopped with an error when a factory waited to be turned on or off.
 - An empty repository an agent left in its work made the whole stage's commit fail.
 
