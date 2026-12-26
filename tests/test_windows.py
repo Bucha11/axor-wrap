@@ -23,6 +23,7 @@ from axor_wrap import windows
 from axor_wrap.agents import client, install, rules, sidecar
 
 on_windows = pytest.mark.skipif(not windows.IS_WINDOWS, reason="needs native Windows")
+SLOW = 180      # seconds: the first start of a program on a CI runner took 43 once, and over 60 twice
 
 
 # ── the sidecar on 127.0.0.1, behind a token ─────────────────────────────────
@@ -147,7 +148,7 @@ def test_the_installed_hook_command_runs_in_windows_shells(shell: list[str], tmp
     env = {**os.environ, "USERPROFILE": str(tmp_path), "HOME": str(tmp_path),
            "AXOR_REMOTE": "0"}
     out = subprocess.run([*shell, command], input="not json", capture_output=True, text=True,
-                         timeout=60, env=env, check=False)
+                         timeout=SLOW, env=env, check=False)
     assert out.returncode == 0, out.stderr
     assert "axor: unreadable hook event" in out.stderr
 

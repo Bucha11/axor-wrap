@@ -61,6 +61,34 @@ jobs:
       - name: Run tests
         run: pytest tests/ -v --tb=short
 
+  # A swarm's agents run on Macs too, where processes, their groups and the
+  # sandbox are not Linux's. Only what depends on that runs here.
+  test-macos:
+    name: Swarms (macos-latest, Python 3.12)
+    runs-on: macos-latest
+    timeout-minutes: 20
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install
+        run: |
+          pip install "axor-core @ git+https://github.com/Bucha11/axor-core@main"
+          pip install --no-deps "axor-eval @ git+https://github.com/Bucha11/axor-eval@main"
+          pip install -e ".[dev]"
+          pip install "httpx>=0.27" "cryptography>=42.0"
+
+      - name: Run tests
+        run: >-
+          pytest -v --tb=short tests/test_proc_groups.py tests/test_base_branch.py tests/test_factory.py tests/test_solo.py
+          tests/test_safe_git.py tests/test_tree_worktrees.py
+          tests/test_program*.py tests/test_swarm*.py
+
   publish:
     name: Publish to PyPI
     needs: test

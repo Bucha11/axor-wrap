@@ -104,10 +104,17 @@ class Inbox:
                 if item["status"] == "taken":
                     item["status"], item["slot"] = "pending", ""
 
-    def finish(self, key: str, result: dict) -> None:
+    def finish(self, key: str, result: dict, labels: dict | None = None) -> None:
+        """``labels``: of the agent whose result it is, as it was spawned."""
         with self._held() as items:
             if key in items and items[key]["status"] == "taken":
-                items[key]["status"], items[key]["result"] = "done", result
+                items[key].update(status="done", result=result, labels=dict(labels or {}))
+
+    def labels(self, digest: str) -> dict:
+        """Of the agent whose result is this head; {} when it is none of here."""
+        with self._held() as items:
+            return next((dict(v.get("labels") or {}) for v in items.values() if not _is_review(v)
+                         and digest and (v.get("result") or {}).get("digest") == digest), {})
 
     def done(self) -> list[tuple[str, dict]]:
         with self._held() as items:
@@ -143,6 +150,45 @@ def _is_review(item: dict) -> bool:
         return False
 
 
+def held_back(eff: Any, item: dict, *, merges: bool = True) -> str:  # noqa: ANN401
+    """Why an agent's result does not leave this swarm yet ("": it may): the
+    agent is quarantined, or, with ``merges``, the swarm's merges are halted
+    and it is work for a program. ``eff``: the spec in force."""
+    from axor_core.kernel import swarm as sw
+
+    if eff is None:
+        return "the swarm's spec has not been read yet"
+    if "quarantine" in sw.holds(eff, item.get("labels") or {}):
+        return "its agent is quarantined"
+    if merges and eff.merge_halted and str(item.get("peer", "")).startswith("program-") and not _is_review(item):
+        return "the swarm's merges are halted"
+    return ""
+
+
+class InForce:
+    """The spec in force with its commands, read again every ``READ_S``; the
+    last one read stands while the plane is away, None before the first."""
+    READ_S = 10.0
+
+    def __init__(self, trust: Any, swarm: str, call: Callable) -> None:  # noqa: ANN401
+        self.trust, self.swarm, self.call = trust, swarm, call
+        self._eff: Any = None
+        self._next = 0.0
+
+    def __call__(self) -> Any:  # noqa: ANN401
+        if time.monotonic() >= self._next:
+            self._next = time.monotonic() + self.READ_S
+            try:
+                docs = self.call("GET", f"/v1/swarms/{self.swarm}/documents", None)
+                if isinstance(docs.get("org"), dict):
+                    self.trust.ingest(docs["org"])
+                self._eff = self.trust.in_force(self.swarm, docs, self.trust.spec(self.swarm, docs),
+                                                now=int(time.time()))
+            except Exception as exc:  # noqa: BLE001 - the plane away, or words nobody signed
+                log.warning("what is in force for %s could not be read: %s", self.swarm, exc)
+        return self._eff
+
+
 def inbox_for(swarm: str) -> Inbox:
     from axor_wrap.agents.swarm_run import state_dir
 
@@ -157,9 +203,10 @@ def checkout_result(workdir: Path, code: int | None) -> dict:
     """What an agent's run comes to: the commit its checkout is at."""
     import subprocess
 
+    from axor_wrap.agents import safe_git
+
     try:
-        sha = subprocess.run(["git", "-C", str(workdir), "rev-parse", "HEAD"],
-                             capture_output=True, text=True, timeout=10).stdout.strip()
+        sha = safe_git.run(workdir, "rev-parse", "HEAD", timeout=10).stdout.strip()
     except (OSError, subprocess.SubprocessError):
         sha = ""
     return {"digest": f"git:{sha}" if sha else "", "claim": "pass" if code == 0 else "fail",
@@ -170,10 +217,11 @@ def checkout_result(workdir: Path, code: int | None) -> dict:
 
 class GatewayService:
     def __init__(self, gateway: Any, inbox: Inbox, *, host: str, port: int,  # noqa: ANN401
-                 card: dict | None = None) -> None:
+                 card: dict | None = None, held: Callable[[dict], str] | None = None) -> None:
         from axor_core.federation.peer_http import PeerTaskServer
 
         self.gateway, self.inbox = gateway, inbox
+        self.held, self._waits = held, {}        # why a result stays here (held_back), as said last
         self.tasks: dict[str, Any] = {}
         self.server = PeerTaskServer(gateway, self._take, host=host, port=port, card=card)
         self._resume()
@@ -224,7 +272,17 @@ class GatewayService:
             if self.server.cancelled(task):
                 self.inbox.reported(key)
                 continue
-            self._answer(key, task, item["result"])
+            result = item["result"]
+            if why := self.held(item) if self.held is not None else "":
+                if not _is_review(item):
+                    if self._waits.get(key) != why:
+                        self._waits[key] = why
+                        log.info("the result of %s waits: %s", key, why)
+                    continue
+                # nobody waits for a verdict that does not count: another gives one
+                result = {"claim": "fail", "digest": "", "verdict": "", "unavailable": True, "why": why}
+            self._waits.pop(key, None)
+            self._answer(key, task, result)
             self.inbox.reported(key)
 
 

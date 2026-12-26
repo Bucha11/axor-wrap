@@ -32,15 +32,17 @@ def take_documents(signer: SwarmSigner, docs: dict) -> None:
             signer.trust.ingest(docs["org"])
         except Exception:  # noqa: BLE001 - the plane's input never stops a pass
             log.exception("the org's word from the plane could not be taken")
+    signer.stand_again()
     ceiling = docs.get("ceiling")
     if isinstance(ceiling, dict):
-        held = (signer._ceiling_env or {}).get("doc", {}).get("body", {}).get("seq", 0)
         seq = ceiling.get("doc", {}).get("body", {}).get("seq") \
             if isinstance(ceiling.get("doc"), dict) else None
-        if isinstance(seq, int) and seq > held:
+        if isinstance(seq, int) and seq > signer.ceiling_seq:
             why = signer.take_ceiling(ceiling)
             if why:
                 log.warning("org ceiling %s not taken: %s", seq, why)
+    if signer.locked:                  # nothing is put in force without the ceiling it had
+        return
     spec = docs.get("spec")
     try:
         seq = spec["doc"]["body"]["seq"]
@@ -64,13 +66,16 @@ def take_documents(signer: SwarmSigner, docs: dict) -> None:
 
 
 def pump(signer: SwarmSigner, get: Get, post: Post) -> int:
-    """One pass. Returns how many orders it answered. ``get`` and ``post``
-    raise on a failure; a pass that fails part-way is safe to repeat (a
-    spawn asked again gets the same signature)."""
+    """One pass. Returns how many orders it answered: one that waits for an
+    agent's lease to end is left pending, and asked again on the next pass.
+    ``get`` and ``post`` raise on a failure; a pass that fails part-way is safe
+    to repeat (a spawn asked again gets the same signature)."""
     base = f"/v1/swarms/{signer.swarm}"
     take_documents(signer, get(f"{base}/documents"))
-    orders = get(f"{base}/orders")["orders"]
+    got = get(f"{base}/orders")
+    orders, signer.spent = got["orders"], got.get("spent")
     signer.plane_seen()
+    answered = 0
     for item in orders:
         order = item["order"]
         if order.get("kind") == "fence":
@@ -78,5 +83,8 @@ def pump(signer: SwarmSigner, get: Get, post: Post) -> int:
             answer: dict = {"seen": True}
         else:
             answer = signer.sign(order)
+            if "wait" in answer:
+                continue
         post(f"{base}/orders/{item['n']}/answer", answer)
-    return len(orders)
+        answered += 1
+    return answered

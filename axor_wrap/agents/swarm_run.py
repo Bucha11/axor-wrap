@@ -34,15 +34,18 @@ import json
 import logging
 import os
 import re
+import shutil
 import signal
 import subprocess
 import sys
+import threading
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from axor_wrap.agents import base_branch, open_prs, proc_groups, safe_git, usage
 from axor_wrap.agents.events import OWN_PROGRAM
 from axor_wrap.agents.factory import OURS, OUTSIDE
 from axor_wrap.windows import read_list, write_private
@@ -188,6 +191,9 @@ def signer_identity(keys: dict, swarm: str, *, now: int | None = None) -> tuple[
     return sk, chain
 
 
+SIGNER_STATE = "signer-state.json"
+
+
 def make_signer(keys: dict, swarm: str, hosts: dict, *, repo: str,
                 main_sha: Callable[[], str]) -> Any:  # noqa: ANN401
     from axor_wrap.agents.signed import OrgTrust
@@ -199,23 +205,25 @@ def make_signer(keys: dict, swarm: str, hosts: dict, *, repo: str,
                                                          keys["certs"]["operator"]]]})
     sk, chain = signer_identity(keys, swarm)
     d = state_dir(swarm)
-    signer = SwarmSigner(trust, swarm, namespace(keys, swarm), signer_sk=sk,
-                         signer_chain=chain, repo=repo, hosts=hosts, main_sha=main_sha,
-                         log_path=d / "signer.log", state_path=d / "signer-state.json")
-    held = (signer._ceiling_env or {}).get("doc", {}).get("body", {}).get("seq", 0)
-    if keys.get("ceiling") and keys["ceiling"]["doc"]["body"]["seq"] > held:
-        # the admin's own laptop: its ceiling holds without the plane serving it
-        signer.take_ceiling(keys["ceiling"])
-    return signer
+    return SwarmSigner(trust, swarm, namespace(keys, swarm), signer_sk=sk,
+                       signer_chain=chain, repo=repo, hosts=hosts, main_sha=main_sha,
+                       log_path=d / "signer.log", state_path=d / SIGNER_STATE,
+                       # the admin's own laptop: its ceiling holds without the plane serving it
+                       own_ceiling=keys.get("ceiling"))
 
 
-def git_main(checkout: Path | None) -> Callable[[], str]:
+def git_main(checkout: Path | None, base: str = "") -> Callable[[], str]:
+    """Where the branch merges go onto is now (``base``; "": the default one).
+    "" when the remote does not say: what it said before may be long past."""
     def main_sha() -> str:
         if checkout is None:
             return ""
-        out = subprocess.run(["git", "-C", str(checkout), "rev-parse", "refs/heads/main"],
-                             capture_output=True, text=True, check=False)
-        return out.stdout.strip()
+        try:
+            got = base_branch.look(checkout, base)
+        except ValueError as exc:
+            log.warning("%s", exc)
+            return ""
+        return safe_git.run(checkout, "rev-parse", f"{got.ref}^{{commit}}").stdout.strip() if got.now else ""
     return main_sha
 
 
@@ -277,6 +285,13 @@ class _Agent:
     base_sha: str = ""           # where its worktree started
     task: dict = field(default_factory=dict)         # the program's task it works on
     result: Path | None = None   # where its run says more than its exit code
+    # what the runs of this attempt took so far, and what the one at work did of it
+    turns: int = 0
+    tokens: int = 0
+    run: tuple[int, int] = (0, 0)
+    counted: float = 0.0         # when it was looked at last
+    used: Path | None = None     # where a run in the host's own checkout tells it
+    waits: str = ""              # why it begins nothing new, as said last
 
 
 class SwarmHost:
@@ -307,14 +322,22 @@ class SwarmHost:
         self.task_lanes: set[str] = set()
         self._dying: list[tuple[Any, float]] = []
         self._fresh = True           # until the plane heard that this host started
+        self.effective: Any = None   # the spec with its commands, under the org ceiling
+        self.programs: dict[str, set[str]] = {}     # lane -> the programs that give it tasks
+        self.meter = usage.Meter()   # the tokens its agents took
+        self.spent: Any = None       # the plane's word on the tokens of all the swarm's hosts
+        self.open_prs = open_prs.OpenPrs(workdir) if workdir is not None else None
         if cursor_path is not None:
             try:
                 held = json.loads(cursor_path.read_text())
                 self.cursor = int(held["after"])
+                self.meter = usage.Meter(held.get("spent"))
                 # agents a host that died left behind: their leases are not
                 # kept by anyone, and the plane will respawn their slots
+                when = held.get("started") or {}
                 for pgid in held.get("groups", []):
-                    if _ours(int(pgid)):
+                    if proc_groups.ours(int(pgid), str(when.get(str(pgid)) or ""), swarm):
+                        log.info("ending group %s: a host before this one left it", pgid)
                         _killpg(int(pgid), signal.SIGKILL)
             except (OSError, ValueError, KeyError, TypeError):
                 pass
@@ -325,10 +348,15 @@ class SwarmHost:
         """Worktrees a host that was killed left: what their agents committed
         is kept for the next attempt (refs/axor/...), the trees go."""
         for tree in sorted(self._trees().glob("*")):
-            head = self._in(tree, "rev-parse", "HEAD").stdout.strip()
+            try:
+                safe_git.adopt(self.workdir, tree)
+                head = self._in(tree, "rev-parse", "HEAD").stdout.strip()
+            except safe_git.NotPinned as exc:
+                log.warning("%s", exc)
+                head = ""
             if head and self._git("rev-list", "-1", head, "--not", "--branches").stdout.strip():
                 self._git("update-ref", f"refs/axor/{self.swarm}/{tree.name}", head)
-            self._git("worktree", "remove", "--force", str(tree))
+            self._gone(tree)
         self._git("worktree", "prune")
 
     def _trees(self) -> Path:
@@ -387,6 +415,7 @@ class SwarmHost:
             log.info("stopping %s (attempt %d): %s", slot, a.attempt, why)
             if a.proc is not None:
                 self._end(a.proc)
+            self._count(a)
             try:
                 self._commit(a)                     # the next slot on it goes on from here
             except (OSError, ValueError, subprocess.SubprocessError) as exc:
@@ -398,9 +427,14 @@ class SwarmHost:
     # ── each agent works in its own worktree: what it commits is its own ──
 
     def _git(self, *args: str) -> subprocess.CompletedProcess:
-        return subprocess.run(["git", "-C", str(self.workdir), "-c", "core.hooksPath=/dev/null",
-                               *args], capture_output=True, encoding="utf-8",
-                              errors="surrogateescape", timeout=600, check=False)
+        return safe_git.run(self.workdir, *args)
+
+    def _gone(self, tree: Path) -> None:
+        """The worktree taken away, one whose ``.git`` its agent changed too."""
+        if self._git("worktree", "remove", "--force", str(tree)).returncode:
+            shutil.rmtree(tree, ignore_errors=True)
+            self._git("worktree", "prune")
+        safe_git.forget(tree)
 
     def _tree(self, a: _Agent, slot: str, key: str, task: dict) -> Path | None:
         """A detached worktree for one task: at the head a review names, at
@@ -429,10 +463,11 @@ class SwarmHost:
         name = f"{slot.replace('/', '_')}.{a.attempt}.{mark}"
         tree = self._trees() / name
         if tree.exists():
-            self._git("worktree", "remove", "--force", str(tree))
+            self._gone(tree)
         if not sha or self._git("worktree", "add", "--force", "--detach", str(tree),
                                 sha).returncode:
             return None
+        safe_git.pin(tree)                            # nobody was in it yet
         a.base_sha = sha
         if merged and sha in (left, named) and not isinstance(review, dict) and \
                 self._git("rev-parse", "--verify", "--quiet", merged).returncode == 0 and \
@@ -444,18 +479,14 @@ class SwarmHost:
         return tree
 
     def _in(self, tree: Path, *args: str, **kw: Any) -> subprocess.CompletedProcess:  # noqa: ANN401
-        """git in an agent's worktree, as its owner: no hook fires."""
+        """git in an agent's worktree, as its owner (agents/safe_git)."""
         who = [] if self._ident(tree) else \
             ["-c", "user.name=axor swarm", "-c", "user.email=swarm@axor.invalid"]
-        return subprocess.run(["git", "-C", str(tree), "-c", "core.hooksPath=/dev/null",
-                               "-c", "commit.gpgsign=false", *who, *args], capture_output=True,
-                              encoding="utf-8", errors="surrogateescape",      # any file name
-                              timeout=600, check=False, **kw)
+        return safe_git.run(tree, *who, *args, agents=True, **kw)
 
     @staticmethod
     def _ident(tree: Path) -> bool:
-        return subprocess.run(["git", "-C", str(tree), "var", "GIT_AUTHOR_IDENT"],
-                              capture_output=True, check=False).returncode == 0
+        return safe_git.run(tree, "var", "GIT_AUTHOR_IDENT", agents=True).returncode == 0
 
     def _commit(self, a: _Agent) -> None:
         """What the agent left uncommitted in its workstream's paths becomes a
@@ -478,8 +509,9 @@ class SwarmHost:
                           "HEAD").stdout.split("\0")) if since else set()
         listed = git("ls-files", "-z", "-m", "-o", "-d", "--exclude-standard",
                      *(f"--exclude={x}" for x in _LEAVINGS)).stdout
+        inside = safe_git.nested(a.tree)     # a repository in it is no work of its own
         mine = sorted({f for f in listed.split("\0")
-                       if f and (f in touched or matches(f, [str(p) for p in paths]))})
+                       if f and f.rstrip("/") not in inside and (f in touched or matches(f, [str(p) for p in paths]))})
         if mine:
             git("--literal-pathspecs", "add", "-A", "--pathspec-from-file=-",
                 "--pathspec-file-nul", input="\0".join(mine))
@@ -511,11 +543,10 @@ class SwarmHost:
         """Its commit stays reachable (refs/axor/...), its worktree goes."""
         if a.tree is None:
             return
-        head = subprocess.run(["git", "-C", str(a.tree), "rev-parse", "HEAD"],
-                              capture_output=True, text=True, check=False).stdout.strip()
+        head = self._in(a.tree, "rev-parse", "HEAD").stdout.strip()
         if head and head != a.base_sha:      # it committed: kept, else nothing to keep
             self._git("update-ref", f"refs/axor/{self.swarm}/{a.tree.name}", head)
-        self._git("worktree", "remove", "--force", str(a.tree))
+        self._gone(a.tree)
         a.tree = None
 
     def _end(self, proc: Any) -> None:  # noqa: ANN401
@@ -532,9 +563,11 @@ class SwarmHost:
 
     def _save(self) -> None:
         if self.cursor_path is not None:
-            groups = [a.proc.pid for a in self.agents.values()
-                      if a.proc is not None and getattr(a.proc, "pid", None)]
-            write_private(self.cursor_path, {"after": self.cursor, "groups": groups})
+            # those told to end too: one may not listen, and is killed only later
+            procs = {p.pid: getattr(p, "started", "") for p in (
+                *(a.proc for a in self.agents.values()), *(p for p, _at in self._dying)) if getattr(p, "pid", None)}
+            write_private(self.cursor_path, {"after": self.cursor, "groups": list(procs), "spent": self.meter.kept(),
+                                             "started": {str(pid): at for pid, at in procs.items() if at}})
 
     def _documents(self) -> None:
         docs = self.call("GET", f"/v1/swarms/{self.swarm}/documents", None)
@@ -545,16 +578,66 @@ class SwarmHost:
                 log.exception("the org's word from the plane could not be taken")
         # one that does not hold ends the pass: no order runs on words nobody signed
         body = self.trust.spec(self.swarm, docs, owner=self.owner, now=int(self.clock()))
+        self.effective = self.trust.in_force(self.swarm, docs, body, now=int(self.clock()))
         self._owner_ns = "/".join(body["namespace"].split("/")[:2])
         self.focus = {k: str(v.get("focus", "")) for k, v in body["lanes"].items()}
         # lanes a peer (a program's gateway) gives tasks to: an agent per task
         self.task_lanes = {str(lane) for p in (body.get("peers") or {}).values()
                            for lane in (p.get("receive_lanes") or [])}
+        self.programs = {lane: {name[len("program-"):] for name, p in (body.get("peers") or {}).items()
+                                if name.startswith("program-") and lane in (p.get("receive_lanes") or [])}
+                         for lane in self.task_lanes}
+
+    # ── what the swarm's own limits and commands hold here ──
+
+    def _count(self, a: _Agent) -> None:
+        """What its run took since it was looked at last."""
+        if a.tree is None and a.used is None:
+            return
+        a.counted = self.clock()
+        try:
+            now = usage.of_folder(a.tree) if a.tree is not None else usage.told(a.used)
+        except OSError as exc:
+            log.warning("what an agent took could not be read: %s", exc)
+            return
+        turns, tokens = (max(0, x - was) for x, was in zip(now, a.run, strict=True))
+        a.turns, a.tokens = a.turns + turns, a.tokens + tokens
+        a.run = max(now[0], a.run[0]), max(now[1], a.run[1])
+        self.meter.add(tokens, self.clock())
+
+    def _begins_nothing(self, slot: str, a: _Agent) -> str:
+        """Why the slot's next agent does not start yet ("": it may): the
+        controller and the signer hold back new orders, this what a slot
+        goes on to under the order it has."""
+        from axor_core.kernel import swarm as sw
+
+        if self.effective is None:
+            return ""
+        lane = a.env["AXOR_LANE"]
+        held = sw.holds(self.effective, a.base_labels) & (
+            {"stop", "pause", "drain", "quarantine"} if lane in self.task_lanes else {"stop", "pause", "drain"})
+        if held:                             # a quarantined slot leaves the program's work to the others
+            return f"the swarm's owner: {', '.join(sorted(held))}"
+        if why := usage.spent(self.effective, self.meter, self.spent, self.clock()):
+            return why
+        return "" if lane in self.task_lanes else self._prs_full(slot, lane, "")
+
+    def _prs_full(self, slot: str, lane: str, program: str) -> str:
+        """Why the pull requests its lane has open hold new work back. Work for
+        ``program`` adds to the one that program has: only the others count."""
+        from axor_core.kernel import swarm as sw
+
+        state = self.effective.lanes.get(lane) if self.effective is not None else None
+        if state is None or self.open_prs is None or not hasattr(sw, "not_enforced"):
+            return ""                        # an older axor-core reads a limit nobody set as 0
+        return self.open_prs.full(self.swarm, slot, state.open_prs, state.open_prs_per_agent,
+                                  self.programs.get(lane, set()) - {program})
 
     def step(self) -> None:
         base = f"/v1/swarms/{self.swarm}"
         self._documents()
         got = self.call("GET", f"{base}/hosts/{self.name}/orders?after={self.cursor}", None)
+        self.spent = got.get("spent")
         for item in got.get("orders") or []:
             self.cursor = max(self.cursor, int(item.get("pub", 0)))
             if item.get("kind") == "fence":
@@ -618,7 +701,9 @@ class SwarmHost:
         self.call("POST", f"{base}/hosts/{self.name}/report", {
             "pool": self.pool, "free": max(0, self.slots - len(self.agents)), "gate": False,
             **({"fresh": True} if self._fresh else {}),
-            "slots": {s: {"attempt": a.attempt} for s, a in self.agents.items()}})
+            "spent": self.meter.total,       # since this host began: the plane adds up what is new
+            "slots": {s: {"attempt": a.attempt, "turns": a.turns, "tokens": a.tokens}
+                      for s, a in self.agents.items()}})
         self._fresh = False
 
     def _pass(self, slot: str, a: _Agent, now: float) -> None:
@@ -629,6 +714,8 @@ class SwarmHost:
                 self._run(slot, a)
             return
         held = self._program_held(a.labels) & _STOPS
+        if a.proc.poll() is None and now - a.counted >= usage.COUNT_S:
+            self._count(a)
         if a.proc.poll() is None and held:
             self._stop(slot, f"the program's owner: {', '.join(sorted(held))}")
         elif a.proc.poll() is None and now > a.until:
@@ -637,8 +724,9 @@ class SwarmHost:
             code = a.proc.poll()
             log.info("%s exited (%s)", slot, code)
             self._end(a.proc)              # what it started goes with it
+            self._count(a)
             if a.peer_task and self.inbox is not None:
-                self.inbox.finish(a.peer_task, self._finished(a, code))
+                self.inbox.finish(a.peer_task, self._finished(a, code), a.labels)
                 if a.result is not None:       # read again until it is kept
                     a.result.unlink(missing_ok=True)
             self._drop_tree(a)
@@ -658,13 +746,22 @@ class SwarmHost:
         its focus, in the host's checkout."""
         from axor_wrap.agents.brief import brief, task_of
 
+        why = self._begins_nothing(slot, a)
+        if why != a.waits:
+            a.waits = why
+            log.info("%s %s", slot, f"waits: {why}" if why else "goes on")
+        if why:
+            return
         env = dict(a.env)
-        a.task, a.result = {}, None
+        a.task, a.result, a.run, a.used, a.counted = {}, None, (0, 0), None, self.clock()
         lane = env["AXOR_LANE"]
         peer, skipped = None, frozenset()
         while self.inbox is not None:
             peer = self.inbox.take(lane, slot, skipped)
-            held = self._program_held({**a.base_labels, **_program_labels(peer)}) & _NOT_TAKEN
+            labels = _program_labels(peer)
+            held = self._program_held({**a.base_labels, **labels}) & _NOT_TAKEN
+            if peer is not None and not held and (full := self._prs_full(slot, lane, labels.get("program", ""))):
+                held = {full}
             if peer is None or not held:
                 break
             # the program's owner holds this work: it waits, the next is taken
@@ -675,6 +772,17 @@ class SwarmHost:
             return
         a.labels = {**a.base_labels, **_program_labels(peer)}
         env["AXOR_FOCUS"] = self.focus.get(lane, "")
+        if peer is None:                     # it works where the host's owner may be working too
+            a.used = state_dir(self.swarm) / "usage" / (hashlib.sha256(slot.encode()).hexdigest()[:24] + ".json")
+            a.used.parent.mkdir(exist_ok=True, mode=0o700)
+            a.used.unlink(missing_ok=True)
+            env["AXOR_USAGE"] = str(a.used)
+            state = self.effective.lanes.get(lane) if self.effective is not None else None
+            if state is not None and (state.open_prs or state.open_prs_per_agent) and self.open_prs is not None:
+                env["AXOR_FOCUS"] += (
+                    f"\n\nWhen you open a pull request, do it from a branch whose name begins with "
+                    f"{open_prs.prefix(self.swarm, slot)} (then a few words of your own): how many are open "
+                    "at once is limited, and yours are counted by that name.")
         try:
             if peer is not None:
                 # a peer's task: its text is the focus, and it is from outside —
@@ -683,7 +791,8 @@ class SwarmHost:
                 a.task = task_of(peer[1]["text"])
                 feature = str(a.task.get("feature", ""))
                 own = peer[1]["peer"] == self.own_peer and a.task \
-                    and (feature.startswith(OURS) and not a.task.get("read_outside") or not feature.startswith(OUTSIDE)
+                    and not a.task.get("read_outside") \
+                    and (feature.startswith(OURS) or not feature.startswith(OUTSIDE)
                          and not a.task.get("context")) and not any(
                     isinstance(a.task.get(k), dict) and a.task[k].get("outside")
                     for k in ("previous", "review"))
@@ -751,21 +860,13 @@ def _killpg(pgid: int, sig: int) -> None:
         pass
 
 
-def _ours(pgid: int) -> bool:
-    """Still an agent this host started, not a process that reused its id
-    since (a reboot): its environment names a swarm slot."""
-    try:
-        return b"AXOR_SLOT=" in Path(f"/proc/{pgid}/environ").read_bytes()
-    except OSError:
-        return False
-
-
 class _Group:
     """An agent's shell and everything it started: stopped together."""
 
     def __init__(self, proc: subprocess.Popen) -> None:
         self.proc = proc
         self.pid = proc.pid           # its own session: the group's id
+        self.started = proc_groups.started(proc.pid)     # by it a later host knows the group
 
     def poll(self) -> int | None:
         return self.proc.poll()
@@ -842,6 +943,8 @@ def _agent_main(workdir: str) -> int:
     runtime = os.environ["AXOR_RUNTIME"]
     if runtime not in RUNTIMES:
         return 2
+    with contextlib.suppress(OSError):               # off git; its agent has not begun yet
+        safe_git.pin(workdir)
     laid = deps.lay(str(task["check"]), Path(workdir)) if task.get("check") else ""
     if laid:
         log.info("%s", laid)
@@ -854,6 +957,11 @@ def _agent_main(workdir: str) -> int:
     spec = TreeSpec(task="\n\n".join(filter(None, [os.environ.get("AXOR_FOCUS") or "Work on the lane's focus.", laid])),
                     nodes=_tree_nodes(node) if not review and
                     os.environ.get("AXOR_TEMPLATE", "").startswith("tree@") else [node])
+    used, over = os.environ.pop("AXOR_USAGE", ""), threading.Event()
+    telling = threading.Thread(target=usage.tell, args=(Path(used), lambda: _sessions(workdir), over)) if used else None
+    if telling is not None:
+        telling.daemon = True
+        telling.start()
     watch = None if review or runtime != "claude-code" else _checkpoints(workdir, task)
     if watch is not None:
         os.environ.update(AXOR_GATE_DIR=watch.folder, MCP_TOOL_TIMEOUT="1900000")
@@ -865,6 +973,9 @@ def _agent_main(workdir: str) -> int:
         return reports[-1]
 
     run = asyncio.run(run_tree(spec, workdir, report=report, services=False))
+    if telling is not None:
+        over.set()
+        telling.join(10.0)
     print(json.dumps(run.report, ensure_ascii=False))
     runs = [r for node in run.report["nodes"].values() for r in node]
     done = bool(runs) and all(r.get("status") == "ok" for r in runs)
@@ -893,6 +1004,16 @@ def _agent_main(workdir: str) -> int:
             said["probe"] = _probe(asks)
         write_private(Path(result), said)
     return 0 if done else 1
+
+
+def _sessions(workdir: str) -> set[str]:
+    """Of the agents this process ran so far, by its sidecar's word and the CLIs'."""
+    from axor_wrap.agents import client
+    from axor_wrap.agents.runners import CliAgent
+
+    root = client.workspace_root(workdir)
+    return {s for s in (CliAgent.last_session[1], *(
+        client.node_report(root, node).get("session") for node in list(client._TOKENS))) if s}
 
 
 def _checkpoints(workdir: str, task: dict) -> Any:  # noqa: ANN401

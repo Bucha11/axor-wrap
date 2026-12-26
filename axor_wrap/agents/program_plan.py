@@ -5,8 +5,8 @@ repository and proposes them; the console shows them in the form, where the
 owner changes them and signs them with the Start. The author never sees them
 before its work (:mod:`axor_core.contracts.route`, ``context``).
 
-The agent runs read-only, in a worktree of its own at ``main``, where the
-swarm's agents start too. Its checks are run there once, and it is shown what
+The agent runs read-only, in a worktree of its own at the branch the swarm's
+agents start at (:mod:`axor_wrap.agents.base_branch`). Its checks are run there once, and it is shown what
 they said and asked again: a check with a wrong name fails as one of work not
 done yet, and only what it said tells them apart.
 """
@@ -16,12 +16,11 @@ import json
 import logging
 import shlex
 import shutil
-import subprocess
 import tempfile
 from pathlib import Path
 from typing import Any
 
-from axor_wrap.agents import try_out
+from axor_wrap.agents import base_branch, safe_git, try_out
 from axor_wrap.agents.recipe_draft import DraftError, ask_once, forget_sessions_in, json_object
 
 MAX_EACH = 3
@@ -118,13 +117,16 @@ def draft_plan(spec: dict[str, Any], root: Path, *, agent: str = "claude-code") 
     listed = "\n".join(f"- {ws}: {', '.join(paths)}"
                        + (f" (after {', '.join(after[ws])})" if after.get(ws) else "")
                        for ws, paths in parts.items())
-    work = Path(tempfile.mkdtemp(prefix="axor-plan-"))
-    git = ["git", "-c", "core.hooksPath=/dev/null", "-C", str(root), "worktree"]
     try:
-        made = subprocess.run([*git, "add", "--quiet", "--detach", str(work), "refs/heads/main"],
-                              capture_output=True, text=True, check=False)
+        base = base_branch.look(root).ref
+    except ValueError as exc:
+        raise DraftError(str(exc)) from None
+    work = Path(tempfile.mkdtemp(prefix="axor-plan-"))
+    try:
+        made = safe_git.run(root, "worktree", "add", "--quiet", "--detach", str(work), base)
         if made.returncode:
-            raise DraftError(f"{root} has no branch main to read: {made.stderr.strip()[:200]}")
+            raise DraftError(f"{base} of {root} cannot be read: {made.stderr.strip()[:200]}")
+        safe_git.pin(work)                            # before an agent is in it
         prompt = PROMPT.format(each=MAX_EACH, longest=MAX_CHECK, check=spec["check"], parts=listed,
                                feature=spec["feature"])
         plan = read_plan(ask_once(agent, prompt, work, role="program-plan"), parts)
@@ -137,8 +139,9 @@ def draft_plan(spec: dict[str, Any], root: Path, *, agent: str = "claude-code") 
             except (DraftError, OSError) as exc:
                 log.warning("the checks stay as first proposed: %s", exc)
     finally:
-        subprocess.run([*git, "remove", "--force", str(work)], capture_output=True, check=False)
+        safe_git.run(root, "worktree", "remove", "--force", str(work))
         shutil.rmtree(work, ignore_errors=True)
+        safe_git.forget(work)
         forget_sessions_in(work)
     return {**plan, "agent": agent}
 

@@ -5,6 +5,7 @@ from __future__ import annotations
 import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 import pytest
@@ -187,6 +188,9 @@ def test_pg4_a_member_s_check_never_sees_the_owner_s_keys(tmp_path, monkeypatch)
     (home / ".gitconfig").write_text("[credential]")
     monkeypatch.setenv("HOME", str(home))
     monkeypatch.setenv("AXOR_SECRET_TOKEN", "x")
+    # the scratch folder a check may write in: nobody's home is inside it
+    (tmp_path / "scratch").mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path / "scratch"))
     tree = tmp_path / "tree"
     tree.mkdir()
     probe = ("import os, pathlib, sys\n"

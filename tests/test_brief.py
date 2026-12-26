@@ -11,7 +11,7 @@ from pathlib import Path
 import pytest
 from axor_core.kernel import program as pg
 
-from axor_wrap.agents import swarm_run, try_out
+from axor_wrap.agents import safe_git, swarm_run, try_out
 from axor_wrap.agents.brief import brief, probe, probe_answer, same_answer, task_of, verdict_of
 from axor_wrap.agents.program_gate import Candidate, ProgramGateRunner, command_check
 from axor_wrap.agents.runners import ask_again_argv, session_of
@@ -107,6 +107,7 @@ def test_a_slot_s_agent_works_from_the_brief_is_asked_after_and_its_work_committ
              "AXOR_RESULT": str(result)})
     assert ran.returncode == 0, ran.stdout + ran.stderr
     host = swarm_run.SwarmHost.__new__(swarm_run.SwarmHost)
+    safe_git.pin(repo)                           # as the host does of the worktree it makes
     a = swarm_run._Agent(1, 0.0, None, tree=repo, task=task, result=result)
     got = host._finished(a, 0)
     assert got["claim"] == "pass"

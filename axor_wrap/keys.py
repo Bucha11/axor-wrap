@@ -313,6 +313,14 @@ def sign_program(keys: dict, body: dict, seq: int, *, now: int | None = None) ->
             "chain": [keys["certs"]["admin"], owner["cert"]]}
 
 
+def post_program(call: Any, keys: dict, signed: dict) -> None:  # noqa: ANN401
+    """The program to the plane, with the org's root: the plane checks the
+    signature before it keeps a version, and a program may have no swarm
+    there that brought the root already."""
+    program = signed["doc"]["body"]["program"]["id"]
+    call("POST", f"/v1/programs/{program}", {**signed, "org": {"root": [keys["genesis"]]}})
+
+
 def _sign_with(body: dict, sk: str) -> dict:
     from axor_core.federation import org as fo
 
@@ -324,7 +332,8 @@ def _sign_with(body: dict, sk: str) -> dict:
 def describe_ceiling(old: dict | None, new: dict) -> list[str]:
     """The org ceiling in words: every cap, and what changed."""
     names = {"max_replicas_per_lane": "agents per lane", "max_replicas_total": "agents in all",
-             "usd_per_hour": "$ per hour", "usd_total": "$ in all", "runtimes": "runtimes",
+             "usd_per_hour": "$ per hour", "usd_total": "$ in all",
+             "tokens_per_hour": "tokens per hour", "tokens_total": "tokens in all", "runtimes": "runtimes",
              "providers": "providers", "account_classes": "account classes"}
     out = []
     for key, name in names.items():
@@ -336,6 +345,23 @@ def describe_ceiling(old: dict | None, new: dict) -> list[str]:
         out.append(f"  {name}: {show(now)}" + (f" (was {show(was)})" if old and was != now
                                                  else ""))
     return out or ["  no caps"]
+
+
+def enforced(body: Any, what: str) -> None:  # noqa: ANN401
+    """Raises SystemExit when a spec, an org ceiling, a command's params or a
+    program about to be signed names a limit nothing would enforce: a
+    signature would say that it holds."""
+    from axor_core.kernel import program as pg
+    from axor_core.kernel import swarm as sw
+
+    # an axor-core from before it could tell signs them as it did
+    ask = getattr(pg if what == "program" else sw, "not_enforced", None)
+    if ask is not None and (why := ask(body)):
+        raise SystemExit(f"not signed: {why}")
+
+
+def _limit(n: int | None) -> str:
+    return "no limit" if n is None else str(n)
 
 
 def _effective(body: dict | None, seq: int) -> Any:  # noqa: ANN401
@@ -380,8 +406,8 @@ def describe_spec(old: dict | None, new: dict, dropped: list[dict] | None = None
         if b is None:
             mix = ", ".join(f"{v} {n}" for v, n in sorted(a.replicas.items()))
             lines.append(f"lane {name}{'' if before is None else ' added'}: "
-                         f"{_agents(sum(a.replicas.values()))} ({mix}), open_prs {a.open_prs}, "
-                         f"open_prs_per_agent {a.open_prs_per_agent}")
+                         f"{_agents(sum(a.replicas.values()))} ({mix}), open_prs {_limit(a.open_prs)}, "
+                         f"open_prs_per_agent {_limit(a.open_prs_per_agent)}")
             if spec_a.focus:
                 lines.append(f"lane {name} focus: {_focus(spec_a.focus)}")
             continue
@@ -392,7 +418,7 @@ def describe_spec(old: dict | None, new: dict, dropped: list[dict] | None = None
                 lines.append(f"{label}: {was} → {_agents(now)}")
         for key in ("open_prs", "open_prs_per_agent"):
             if getattr(b, key) != getattr(a, key):
-                lines.append(f"{name} {key}: {getattr(b, key)} → {getattr(a, key)}")
+                lines.append(f"{name} {key}: {_limit(getattr(b, key))} → {_limit(getattr(a, key))}")
         if spec_b.focus != spec_a.focus:
             lines.append(f"lane {name} focus: {_focus(spec_b.focus)} → {_focus(spec_a.focus)}")
     for key in sorted(sw._SPEC_KEYS - {"swarm", "lanes"}):
@@ -509,6 +535,7 @@ def _post_spec(call: Any, keys: dict, swarm: str, new: dict, yes: bool | Ask) ->
     """Show a spec version against the one in force, ask, sign, post."""
     from axor_core.kernel import swarm as sw
 
+    enforced(new, "spec")
     old, commands = _in_force(call, keys, swarm)
     new = {**{k: v for k, v in new.items() if k in sw._SPEC_KEYS}, "swarm": swarm}
     if not _confirm([f"swarm {swarm}:", *describe_spec(old, new, commands), _mark(new)], yes):
@@ -537,6 +564,7 @@ def _post_command(call: Any, keys: dict, swarm: str, action: str, selector: Any,
         raise SystemExit(f"swarm {swarm} has no spec in force: nothing to command")
     if not isinstance(selector, dict) or not isinstance(params or {}, dict):
         raise SystemExit("a command's selector and params are maps")
+    enforced(params, "command")
     slots = call("GET", f"/v1/swarms/{swarm}", None).get("slots") or []
     line = describe_command(action, selector, params or None, slots)
     if not _confirm([f"swarm {swarm}, spec version {old['seq']}:", line], yes):
@@ -553,8 +581,11 @@ def _post_ceiling(call: Any, keys: dict, new: dict, yes: bool | Ask) -> bool:  #
     from axor_core.kernel import org as ko
     from axor_core.kernel import swarm as sw
 
+    from axor_wrap.worker import WorkerError
+
     if isinstance(sw.parse_ceiling(new), ko.Refusal):
         raise SystemExit(sw.parse_ceiling(new).reason)
+    enforced(new, "ceiling")
     held = keys.get("ceiling")
     old = held["doc"]["body"]["ceiling"] if held else None
     if not _confirm(["org ceiling, over every swarm:", *describe_ceiling(old, new)], yes):
@@ -565,7 +596,13 @@ def _post_ceiling(call: Any, keys: dict, new: dict, yes: bool | Ask) -> bool:  #
     keys["ceiling"], last["issued_at"] = env, now
     _save(keys)
     for swarm in call("GET", "/v1/swarms", None)["swarms"]:
-        call("POST", f"/v1/swarms/{swarm}/ceiling", env)
+        try:
+            call("POST", f"/v1/swarms/{swarm}/ceiling", env)
+        except WorkerError as exc:
+            if exc.status != 409:
+                raise
+            # another org's swarm in the same workspace: this ceiling is not over it
+            print(f"swarm {swarm} did not take it: {exc}")
     print(f"signed and posted: org ceiling version {env['doc']['body']['seq']}")
     return True
 
@@ -581,10 +618,11 @@ def _post_launch(call: Any, keys: dict, swarm: str, r: dict,  # noqa: ANN401
     from axor_core.kernel import program as pg
     from axor_core.kernel import swarm as sw
 
-    from axor_wrap.agents import program_gate, programs_here
+    from axor_wrap.agents import base_branch, program_finish, program_gate, programs_here
     from axor_wrap.agents import program_run as pr
     from axor_wrap.agents.swarm_run import RUNTIMES, federation_key
 
+    enforced(r.get("spec"), "spec")
     task = r.get("program") or {}
     spec = {k: v for k, v in (r.get("spec") or {}).items() if k in sw._SPEC_KEYS}
     work = {"feature": str(task.get("feature", "")), "repo": str(task.get("repo", "")),
@@ -596,6 +634,7 @@ def _post_launch(call: Any, keys: dict, swarm: str, r: dict,  # noqa: ANN401
     alone = (spec.get("template") or {}).get("id") in ("single", "tree", "legs")
     if alone:                                # nobody of it reviews: the factory has a swarm's whole change reviewed
         body["ceiling"] = {**body["ceiling"], "cross_member_review": False}
+    body["ceiling"] = {**body["ceiling"], "protected_paths": list(program_finish.AGENT_GUARD)}
     merged = pr.merged_here(swarm, work["feature"])
     runtimes = sorted({str(v.get("runtime")) for v in (spec.get("variants") or {}).values()
                        if isinstance(v, dict)} & set(RUNTIMES))
@@ -604,8 +643,14 @@ def _post_launch(call: Any, keys: dict, swarm: str, r: dict,  # noqa: ANN401
                          f"({', '.join(RUNTIMES)}): give its variants a runtime")
     if not r.get("issue"):                   # started again from the page: still that issue's work
         held = next((e for e in programs_here.entries() if e["program"] == swarm), {})
-        r = {**r, "issue": held.get("issue")}
+        r = {**r, "issue": held.get("issue"),
+             **({"base": held["base"]} if held.get("issue") and held.get("base") else {})}
     run = programs_here.entry(swarm, r, runtimes=runtimes, now=time.time())
+    try:
+        base = base_branch.look(run["checkout"], run.get("base", ""))
+    except ValueError as exc:
+        raise SystemExit(f"refused: {exc}") from None
+    run["base"] = base.ref
     why = program_gate.cannot_start(shlex.split(run["check"]), Path(run["checkout"]))
     if why:
         raise SystemExit(f"refused: {why}")
@@ -630,7 +675,8 @@ def _post_launch(call: Any, keys: dict, swarm: str, r: dict,  # noqa: ANN401
                    for q in work["asks"].get(ws, [])))],
              f"  in {run['checkout']}, each head checked by `{run['check']}` (sandboxed), "
              + ("NOT reviewed by another agent, " if alone else "reviewed by another agent, ")
-             + f"merged into program/{swarm}; main only by your PR",
+             + f"merged into program/{swarm}; {base.name} only by your PR",
+             f"  it starts at {base.ref}" + (f" ({base.note})" if base.note else ""),
              f"  agents: {', '.join(runtimes)} (these CLIs, signed in on this machine), "
              f"{run['slots']} at once",
              f"swarm {swarm}:", *describe_spec(old, {**spec, "swarm": swarm}, commands),
@@ -639,7 +685,7 @@ def _post_launch(call: Any, keys: dict, swarm: str, r: dict,  # noqa: ANN401
     if not _confirm(lines, yes) or not _post_spec(call, keys, swarm, spec, True):
         return False
     run["seq"] = seq = max(_program_seq(call, swarm), _kept_seq(swarm)) + 1
-    call("POST", f"/v1/programs/{swarm}", pr.sign_and_keep(keys, body, seq))
+    post_program(call, keys, pr.sign_and_keep(keys, body, seq))
     programs_here.keep(run)
     print(f"started: this machine's daemon runs program {swarm} "
           "(stop it from the console)")
@@ -675,20 +721,51 @@ def _post_factory(r: dict, yes: bool | Ask) -> bool:
                      f"  each change is checked by {checked} (sandboxed; only what stands before :: has a network)",
                      "  this computer looks once a minute with its gh, signs each issue's work, pushes its branch,",
                      "  opens its pull request and writes to the issue by itself; merging stays yours",
+                     "  a change of what CI runs is not pushed before a person allows it on the issue",
                      _mark(entry)], yes):
         return False
     factory.keep(entry)
     return True
 
 
+def _post_go(keys: dict, r: dict, yes: bool | Ask) -> bool:
+    """An issue that waits for a person goes on: its plan is approved, or what
+    stopped is tried again (agents/factory). The yes is for exactly the plan
+    and the text shown; the factory's next look takes it."""
+    from axor_wrap.agents import factory
+
+    repo, n = str(r.get("repo") or ""), r.get("issue")
+    if not isinstance(n, int) or isinstance(n, bool):
+        raise SystemExit("refused: a go names an issue by its number")
+    try:
+        e, it = factory.asked_go(repo, n)
+    except ValueError as exc:
+        raise SystemExit(f"refused: {exc}") from None
+    wanted, most = factory.mark(it), e["settings"]["tokens_issue"]
+    why, text = (factory.plain(x).splitlines() for x in (it.get("why"), it["body"]))
+    if not _confirm([(f"approve the plan of {repo}#{n}" if it["stage"] == "plan" else f"let {repo}#{n} go on")
+                     + f": {factory.plain(it['title'])}",
+                     "  the plan:" if it["stage"] == "plan" else "  it had stopped:", *(f"    {line}" for line in why),
+                     f"  it took {it.get('tokens', 0):,} tokens; it may take "
+                     + (f"{most:,} more" if most else "as many more as it needs")
+                     + f", in {e['settings']['rounds']} more rounds",
+                     "  the text it works on:", *(f"    {line}" for line in text[:GO_LINES]),
+                     *([f"    ... {len(text) - GO_LINES} more lines: read them on the issue"] if len(text) > GO_LINES else []),
+                     _mark({"repo": repo, "issue": n, "go": wanted, "tokens": most})], yes):
+        return False
+    factory.go(e["repo"], n, wanted, keys["operator"])
+    print(f"{repo}#{n} goes on within a minute")
+    return True
+
+
 def _post_finish(keys: dict, program: str, yes: bool | Ask) -> bool:
-    """The program's work goes to main: shown here, then a process of its own
+    """The program's work goes to its base branch: shown here, then a process of its own
     runs every check again at exactly the head shown and opens the PR; the
     program's page says how it went."""
     import subprocess
 
+    from axor_wrap.agents import base_branch, program_finish, programs_here
     from axor_wrap.agents import program_run as pr
-    from axor_wrap.agents import programs_here
 
     entry = next((e for e in programs_here.entries() if e["program"] == program), None)
     if entry is None:
@@ -703,17 +780,23 @@ def _post_finish(keys: dict, program: str, yes: bool | Ask) -> bool:
         return got.stdout.strip()
 
     head = git("rev-parse", f"refs/heads/{p.integration_branch}")
-    stat = git("diff", "--stat", f"main...{head}").splitlines()
-    if not _confirm([f"program {program} to main: {p.feature}",
+    try:
+        base = base_branch.look(entry["checkout"], entry.get("base") or "")
+    except ValueError as exc:
+        raise SystemExit(f"refused: {exc}") from None
+    guarded, _ = program_finish.guarded(Path(entry["checkout"]), base.ref, head, p.integration_branch)
+    stat = git("diff", "--stat", f"{base.ref}...{head}").splitlines()
+    if not _confirm([f"program {program} to {base.name}: {p.feature}",
                      f"  {p.repo}: {p.integration_branch} at {head}",
                      f"  every check runs again, then this computer pushes {p.integration_branch} "
                      "to origin and opens a pull request; merging it stays yours",
+                     *(f"  it changes what CI runs, or what guards the agents: {path}" for path in guarded),
                      *(f"  {line.strip()}" for line in (stat if len(stat) <= 40 else
                                                         [*stat[:39], "...", stat[-1]])),
                      _mark({"program": program, "seq": p.seq, "head": head,
                             "check": entry["check"]})], yes):
         return False
-    programs_here.finish(entry, head)
+    programs_here.finish({**entry, "base": base.ref, "allow": guarded}, head)
     print(f"checking program {program} at {head[:12]}; its page says how it went")
     return True
 
@@ -727,6 +810,9 @@ def _program_seq(call: Any, program: str) -> int:  # noqa: ANN401
     except WorkerError:
         return 0
     return int(got.get("seq") or 0)
+
+
+GO_LINES = 60                    # of an issue's text, on a phone; the fingerprint is of all of it
 
 
 def _kept_seq(program: str) -> int:
@@ -780,6 +866,8 @@ def sign_request(call: Any, keys: dict, swarm: str, rid: str,  # noqa: ANN401
               if r["kind"] == "factory" else
               _post_finish(keys, swarm, yes)
               if r["kind"] == "finish" else
+              _post_go(keys, r, yes)
+              if r["kind"] == "go" else
               _post_command(call, keys, swarm, str(r.get("action")),
                             r.get("selector"), r.get("params"), yes))
     except Unanswered:
@@ -862,6 +950,9 @@ def run(args: Any) -> int:  # noqa: ANN401
                     what = ("spec version" if r["kind"] == "spec" else
                             "start on this machine" if r["kind"] == "launch" else
                             "check the work, open its PR" if r["kind"] == "finish" else
+                            f"let {r.get('repo')}#{r.get('issue')} go on" if r["kind"] == "go" else
+                            f"{'take' if r.get('on') else 'stop taking'} the issues of {r.get('repo')}"
+                            if r["kind"] == "factory" else
                             f"{r['action']} {json.dumps(r.get('selector'))}")
                     print(f"{swarm} {r['id']}: {what}  → axor-wrap keys sign {swarm} {r['id']}")
             if not n:

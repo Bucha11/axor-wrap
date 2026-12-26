@@ -3,6 +3,7 @@ agent only on an order the swarm's signer signed for it, for as long as its
 lease lasts."""
 from __future__ import annotations
 
+import os
 import subprocess
 import time
 from pathlib import Path
@@ -99,7 +100,7 @@ def test_a_signed_spawn_runs_an_agent_until_its_lease_lapses(world):
     assert [p.env["AXOR_SLOT"] for p in started] == ["answers/default/0"]
     assert started[0].env["AXOR_FOCUS"] == "fix the flaky test"
     assert plane["reports"][-1]["free"] == 1
-    assert plane["reports"][-1]["slots"] == {"answers/default/0": {"attempt": 1}}
+    assert plane["reports"][-1]["slots"] == {"answers/default/0": {"attempt": 1, "turns": 0, "tokens": 0}}
     host.step()                                     # the same order is not run twice
     assert len(started) == 1
 
@@ -166,8 +167,8 @@ def test_an_agent_that_exited_has_its_group_ended_and_one_ignoring_sigterm_is_ki
 def test_a_restarted_host_kills_the_agents_it_left_behind(world, tmp_path, monkeypatch):
     killed = []
     monkeypatch.setattr(swarm_run, "_killpg", lambda pgid, sig: killed.append((pgid, sig)))
-    monkeypatch.setattr(swarm_run, "_ours", lambda pgid: pgid == 4242)
-    (tmp_path / "left.json").write_text('{"after": 7, "groups": [4242, 1]}')
+    monkeypatch.setattr(swarm_run.proc_groups, "ours", lambda *said: said == (4242, "then", "bot"))
+    (tmp_path / "left.json").write_text('{"after": 7, "groups": [4242, 1], "started": {"4242": "then"}}')
     host = swarm_run.SwarmHost(None, "bot", "h1", "laptops", 1, None, None,
                                cursor_path=tmp_path / "left.json")
     assert host.cursor == 7 and killed == [(4242, 9)]
@@ -196,10 +197,18 @@ def test_h1_a_variant_s_labels_reach_the_agent_and_one_it_cannot_run_is_skipped(
                                            "subscription")
 
 
+@pytest.mark.skipif(os.name != "nt", reason="Windows")
+def test_windows_has_no_groups_to_know_and_is_asked_nothing(monkeypatch):
+    monkeypatch.setattr(swarm_run.subprocess, "run", None)
+    assert swarm_run.proc_groups.started(os.getpid()) == ""
+    assert not swarm_run.proc_groups.ours(os.getpid(), "then", "bot")
+
+
 def test_h3_the_host_runs_only_a_signed_in_cli_never_an_api_variant(tmp_path, monkeypatch):
     runs = []
     monkeypatch.setattr(swarm_run.subprocess, "Popen",
                         lambda argv, **kw: runs.append((argv, kw)) or Proc(kw["env"]))
+    monkeypatch.setattr(swarm_run.proc_groups, "started", lambda pid: "then")     # no process to ask ps about
     start = swarm_run.variant_agent(("claude-code",), tmp_path)
     for env in ({}, {"AXOR_RUNTIME": "codex"},
                 {"AXOR_RUNTIME": "claude-code", "AXOR_ACCOUNT_CLASS": "api"}):
@@ -259,6 +268,61 @@ def test_o2_the_org_ceiling_caps_the_swarm_on_the_signer(world, tmp_path):
     again = swarm_run.make_signer(owner, "bot", {"h1": HostInfo("laptops")}, repo="acme/bot",
                                   main_sha=lambda: "a" * 40)
     assert again.effective.lanes["answers"].replicas == {"default": 1}
+
+
+HOST = ["swarm", "host", "bot", "--name", "h1", "--pool", "laptops"]
+RUN = ["program", "run", "bot", "--swarm", "bot", "--check", "true"]
+
+
+@pytest.mark.parametrize("argv", [HOST, RUN], ids=["host", "program"])
+@pytest.mark.parametrize("agent", [["--runtimes", "codex"], ["--agent", "true"]], ids=["runtimes", "agent"])
+def test_agents_are_refused_on_windows_before_anything_is_asked(world, monkeypatch, capsys, argv, agent):
+    from axor_wrap import cli, connection
+
+    monkeypatch.setattr("sys.platform", "win32")
+    monkeypatch.setattr(connection, "plane_url", lambda: pytest.fail("it went on"))
+    assert cli.main([*argv, *agent]) == 2
+    assert "Windows has none: run axor-wrap and the repository in WSL" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("argv", [HOST, RUN], ids=["host", "program"])
+def test_a_host_says_at_once_that_the_sandbox_lacks_a_tool(world, monkeypatch, capsys, argv):
+    from axor_wrap import cli, connection
+
+    monkeypatch.setattr("sys.platform", "linux")
+    monkeypatch.setattr("shutil.which", lambda _tool: None)
+    monkeypatch.setattr(connection, "plane_url", lambda: "")
+    assert cli.main([*argv, "--runtimes", "codex,claude-code"]) == 2
+    assert "apt install bubblewrap socat" in capsys.readouterr().err
+    assert cli.main([*argv, "--runtimes", "codex"]) == 2           # it needs neither: it goes on
+    assert "not connected" in capsys.readouterr().err
+
+
+def test_the_other_swarm_commands_still_run_on_windows(world, monkeypatch, capsys):
+    from axor_wrap import cli, connection
+
+    monkeypatch.setattr("sys.platform", "win32")
+    monkeypatch.setattr(connection, "plane_url", lambda: "")
+    assert cli.main(["swarm", "signer", "bot"]) == 2
+    assert "not connected" in capsys.readouterr().err
+
+
+def test_a_locked_signer_is_reset_by_a_person(world, monkeypatch, capsys):
+    import json
+
+    from axor_wrap import cli, connection
+
+    monkeypatch.setattr(connection, "plane_url", lambda: "http://127.0.0.1:9")
+    monkeypatch.setattr(connection, "ingest_key", lambda: "k")
+    path = swarm_run.state_dir("bot") / swarm_run.SIGNER_STATE
+    path.write_text("{")
+    monkeypatch.setattr("builtins.input", lambda _q: "")
+    assert cli.main(["swarm", "reset-signer", "bot"]) == 1 and path.read_text() == "{"
+    monkeypatch.setattr("builtins.input", lambda _q: "y")
+    assert cli.main(["swarm", "reset-signer", "bot"]) == 0
+    assert "forgets which agents it started" in capsys.readouterr().out
+    assert json.loads(path.read_text())["attempts"] == {}
+    assert cli.main(["swarm", "reset-signer", "other"]) == 2
 
 
 def test_o2_keys_shows_the_ceiling_in_words():
@@ -333,8 +397,8 @@ def test_a_task_lane_runs_an_agent_per_task_each_in_its_own_worktree(world, tmp_
                        for i in range(2)]
     host.step()
     assert started == [] and len(host.agents) == 2     # no task: the slots wait, run nothing
-    assert plane["reports"][-1]["slots"] == {"answers/default/0": {"attempt": 1},
-                                             "answers/default/1": {"attempt": 1}}
+    assert {s: x["attempt"] for s, x in plane["reports"][-1]["slots"].items()} == {
+        "answers/default/0": 1, "answers/default/1": 1}
     for k in ("k1", "k2", "k3"):
         host.inbox.add(k, "program-auth", "answers", '{"program": "auth", "n": "%s"}' % k)
     plane["orders"] = []
