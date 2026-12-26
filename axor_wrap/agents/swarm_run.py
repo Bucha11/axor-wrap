@@ -931,7 +931,7 @@ def _agent_main(workdir: str) -> int:
     workspace sidecar and the hooks govern it as any tree node."""
     import asyncio
 
-    from axor_wrap.agents import client, deps
+    from axor_wrap.agents import client, deps, sources
     from axor_wrap.agents.brief import task_of, verdict_of
     from axor_wrap.agents.runners import UNAVAILABLE_WORDS
     from axor_wrap.agents.tree import NodeSpec, TreeSpec, run_tree
@@ -1002,6 +1002,8 @@ def _agent_main(workdir: str) -> int:
                 said["why"], done = f"checkpoint {watch.lost}: {last['verdict']}: {last['saw']}", False
         elif done and asks:                  # its owner's own questions, asked when it is done
             said["probe"] = _probe(asks)
+        if not review:                       # for whoever is misled by the same (agents/sources)
+            said["read"] = sources.reads([c for r in reports for c in r.get("calls") or []], workdir)
         write_private(Path(result), said)
     return 0 if done else 1
 

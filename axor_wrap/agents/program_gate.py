@@ -60,6 +60,11 @@ class Candidate:
     on_course: bool | None = None         # ...and it names the workstream it was given
 
 
+class NoWord(str):
+    """Why a check says no when it could not tell of the work: it did not run,
+    or did not end."""
+
+
 @dataclass
 class Outcome:
     candidate: Candidate
@@ -71,6 +76,9 @@ class Outcome:
     # gate -> {reached, saw, verdict}: checked facts (the gate digest, C6)
     gates: dict[str, dict] = field(default_factory=dict)
     waits: str = ""              # it would go in, but merging is halted now
+    # what is wrong is the work itself: a check that passes without it fails on
+    # it alone. Not a conflict, nor a check that could not run
+    wrong: bool = False
 
 
 def _env() -> dict[str, str]:
@@ -306,12 +314,12 @@ def command_check(command: list[str], *, sandbox: bool = True) -> Check:
         try:
             ready = deps.prepared(first, tree)
         except (deps.NotReady, OSError, subprocess.SubprocessError) as exc:
-            return False, f"{gate}: the dependencies could not be got ready: {exc}"
+            return False, NoWord(f"{gate}: the dependencies could not be got ready: {exc}")
         limited = [*_LIMITED, *deps.laid(own, ready)]
         argv = sandboxed(limited, tree, *([report] if report else []), at="/." if ready else "") if sandbox else limited
         if argv is None:
-            return False, (f"{gate}: no sandbox here (bwrap or sandbox-exec) to run a "
-                           "member's code in; the program's ceiling asks for one")
+            return False, NoWord(f"{gate}: no sandbox here (bwrap or sandbox-exec) to run a "
+                                 "member's code in; the program's ceiling asks for one")
         env = _check_env(sandbox, tree, ready=ready)
         if report is not None:
             (report / f"{_PLUGIN}.py").write_text(_REPORTER, encoding="utf-8")
@@ -323,14 +331,16 @@ def command_check(command: list[str], *, sandbox: bool = True) -> Check:
                                       stderr=subprocess.STDOUT, timeout=CHECK_S, env=env, check=False)
                 said = _ends(out).strip()
         except subprocess.TimeoutExpired:
-            return False, f"{gate}: the check did not end in {CHECK_S // 60} minutes: something in it hangs"
+            return False, NoWord(f"{gate}: the check did not end in {CHECK_S // 60} minutes: something in it hangs")
         except (OSError, subprocess.SubprocessError) as exc:
-            return False, f"{gate}: the check did not run ({exc})"
-        if done.returncode in (137, -9):
+            return False, NoWord(f"{gate}: the check did not run ({exc})")
+        killed = done.returncode in (137, -9)
+        if killed:
             said += "\nerror: it was killed, most likely because it took too much memory"
         if report is not None and done.returncode and f'"{_PLUGIN}"' in said:
             return check(tree, gate)             # a Python of its own that takes no plugin
-        return done.returncode == 0, f"{gate}: exit {done.returncode}: {_telling(said)}"
+        saw = f"{gate}: exit {done.returncode}: {_telling(said)}"
+        return done.returncode == 0, NoWord(saw) if killed else saw
     check.reports = True                         # it takes ``report``
     return check
 
@@ -369,6 +379,7 @@ class ProgramGateRunner:
         self._seen: dict[str, tuple[dict, int]] = {}
         # (commit, gate) -> what the check said there and pytest's report, run ahead of its turn
         self._ahead: dict[tuple[str, str], tuple[tuple[bool, str], tuple[dict, int] | None]] = {}
+        self._sound: dict[str, bool] = {}    # a head -> whether the program's check passes there
         self._last: tuple = ()               # (commit, gate, what the check said): the last one run
         self.branch = program.integration_branch
 
@@ -464,7 +475,7 @@ class ProgramGateRunner:
         with _checkout(self.repo, head) as tree:
             holds, why = command_check(shlex.split(said), sandbox=self.program.ceiling.sandbox
                                        )(tree, gate_id)
-        return holds, "the owner's check passes" if holds else f"{why} (the owner's check: {said[:300]})"
+        return holds, "the owner's check passes" if holds else type(why)(f"{why} (the owner's check: {said[:300]})")
 
     def _own(self, gate_id: str, head: str, *, keep: bool = False) -> tuple[bool, str]:
         """The program's check on ``head``, in a checkout no other check wrote
@@ -486,7 +497,7 @@ class ProgramGateRunner:
                 return self.check(tree, gate_id)
         if self._last[:1] == (head,):            # one command for every gate: the same commit, the same answer
             _, gate, (passed, saw) = self._last
-            return passed, f"{gate_id}{saw.removeprefix(gate)}"
+            return passed, type(saw)(f"{gate_id}{saw.removeprefix(gate)}")
         with _checkout(self.repo, head) as tree:
             io = Path(tempfile.mkdtemp(prefix="program-report-"))
             try:
@@ -497,6 +508,13 @@ class ProgramGateRunner:
             finally:
                 shutil.rmtree(io, ignore_errors=True)
 
+    def _passes(self, head: str) -> bool:
+        """Whether the program's check passes on what is in already: where it
+        does not, it says nothing of the work that comes."""
+        if head not in self._sound:
+            self._sound[head] = self._own(self.program.route.gates[0].id, head)[0]
+        return self._sound[head]
+
     def _ran(self, gate_id: str, base: str, head: str, extra: dict) -> str:
         """Every test seen to pass at ``base`` is seen to pass at ``head``, by
         the runner's own report, not its exit code alone; else why not."""
@@ -504,7 +522,7 @@ class ProgramGateRunner:
             self._own(gate_id, base)
         (was, cut), (now, cut_now) = self._seen.get(base, ({}, 0)), self._seen.get(head, ({}, 0))
         if cut_now > cut:
-            return "the suite ended before its report: it showed nothing"
+            return NoWord("the suite ended before its report: it showed nothing")
 
         def passed(cases: dict) -> dict[str, int]:
             out: dict[str, int] = {}             # a test's name -> in how many classes it passed
@@ -534,7 +552,7 @@ class ProgramGateRunner:
             holds, why = self._own(gate_id, head, keep=keep) if own else (True, "")
             if holds and (lost or not own):
                 got, seen = self._world(p, base, head, own, gate_id)
-                holds, why = got, f"{why}; {seen}" if why else f"{gate_id}: {seen}"
+                holds, why = got, type(seen)(f"{why}; {seen}" if why else f"{gate_id}: {seen}")
             saw.append(why)
             if not holds:
                 return False, why
@@ -560,7 +578,7 @@ class ProgramGateRunner:
         try:
             from axor_eval.world import predicates as wp
         except ImportError:
-            return False, f"{p.kind} needs axor-eval with its gate runner here"
+            return False, NoWord(f"{p.kind} needs axor-eval with its gate runner here")
         if p.refs():
             return False, f"{p.kind}: a program's gate binds no outputs"
         confined = self.program.ceiling.sandbox
@@ -672,7 +690,9 @@ class ProgramGateRunner:
                         holds, why = self._held_out(p, gate, new)
                         # one its owner changed since may fail on what is in already
                         if not holds and self._held_out(p, gate, head)[0]:
-                            bad.append(f"it breaks what {gate} did: {why}")
+                            bad.append(type(why)(f"it breaks what {gate} did: {why}"))
+            if len(cs) == 1 and bad and not any(isinstance(w, NoWord) for w in bad):
+                on[0].wrong = self._passes(head)
             if bad or look:
                 for out in on:                        # together or not at all
                     out.reasons.extend(w for w in dict.fromkeys(bad) if w not in out.reasons)
@@ -695,6 +715,7 @@ class ProgramGateRunner:
                 log.info("%s's %s merged into %s at %s", out.candidate.member, out.candidate.workstream,
                          self.branch, new)
             self._seen = {new: self._seen[new]} if new in self._seen else {}   # the next one's base
+            self._sound = {new: True}
             return outs
 
 

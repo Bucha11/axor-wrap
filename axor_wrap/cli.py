@@ -109,6 +109,9 @@ def _build_parser() -> argparse.ArgumentParser:
                              "admin signs, and only the org's brake commands it) or "
                              "'operator/<id>' (that operator's policy, and its commands — "
                              "a resume needs one)")
+    p_conn.add_argument("--file-names", choices=["on", "off"], default=None,
+                        help="whether the plane learns the names of the files Sentinel marks, "
+                             "or only their levels and how many there are (default: off)")
     p_conn.add_argument("--no-service", action="store_true",
                         help="do not install the background service (axor-wrap daemon)")
     sub.add_parser("disconnect", help="forget this machine's Control Plane")
@@ -747,6 +750,13 @@ def _cmd_connect(args: argparse.Namespace) -> int:
         if not url:
             print(f"not connected — {NOT_CONNECTED}")
             return EXIT_EMPTY
+        if args.file_names:
+            if connection.load().get("url") != url.rstrip("/"):
+                print("the plane's address comes from the environment here: connect this machine first")
+                return EXIT_EMPTY
+            connection.set_file_names(args.file_names == "on")
+            print("Sentinel tells it the names of the files it marks" if args.file_names == "on" else
+                  "Sentinel tells it only the levels and how many files it marks")
         try:
             connection.check(url, connection.ingest_key())
         except connection.ConnectError as exc:
@@ -809,6 +819,8 @@ def _cmd_connect(args: argparse.Namespace) -> int:
     # git says C:/… on Windows: kept as the system writes it
     where = connection.save(url, key, operator_keys=keys or None, org_root=root or None, policy_namespace=ns,
                             repo=os.path.normpath(top) if top else None)
+    if args.file_names:
+        connection.set_file_names(args.file_names == "on")
     # the id this machine reports as, settled before the service starts the
     # daemon: a new team runner's is its own (axor_wrap.machine)
     from axor_wrap import machine

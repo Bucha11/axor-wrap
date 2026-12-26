@@ -588,7 +588,7 @@ def test_an_agent_is_told_how_its_neighbours_declare_what_its_files_use(home, tm
 
     # it goes out in the signed task of the factory's program, and of no other
     sent = []
-    service = Ns(_left=lambda _t: {}, gate=Ns(repo=repo, head=lambda: "HEAD"), merged={"store": "h"}, outside={},
+    service = Ns(_left=lambda _t: {}, _misleading=lambda _f: "", gate=Ns(repo=repo, head=lambda: "HEAD"), merged={"store": "h"}, outside={},
                  pgw=Ns(program=Ns(id="p", workstreams={w: Ns(paths=p) for w, p in pieces.items()})),
                  _client=lambda _s: Ns(submit=lambda _p, _l, text, _r: sent.append(json.loads(text))))
     for feature in ("GitHub issue a/b#1", "Mine"):

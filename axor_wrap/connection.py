@@ -93,8 +93,26 @@ def save(url: str, key: str | None, *, operator_keys: dict[str, str] | None = No
                               if old.get("url") == url.rstrip("/") else None)
     if ns:
         data["policy_namespace"] = ns
+    if old.get("file_names") is True and old.get("url") == url.rstrip("/"):
+        data["file_names"] = True            # said to this plane, not to another
     if repo or old.get("repo"):
         data["repo"] = repo or old["repo"]
+    return _write(p, data)
+
+
+def file_names() -> bool:
+    """Whether this plane may learn the names of the files that misled agents,
+    or only how many there are: off until the person this machine is of turns
+    it on (``axor-wrap connect --file-names on``)."""
+    data = load()
+    return data.get("file_names") is True and str(data.get("url") or "") == (plane_url() or "").rstrip("/")
+
+
+def set_file_names(on: bool) -> None:
+    _write(path(), {**{k: v for k, v in load().items() if k != "file_names"}, **({"file_names": True} if on else {})})
+
+
+def _write(p: Path, data: dict) -> Path:
     tmp = p.with_suffix(".tmp")
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "w", encoding="utf-8") as f:

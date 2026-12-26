@@ -51,6 +51,8 @@ class ProgramService:
         if gate is not None:
             gate.reached = lambda: list(self.reached)
             gate.halted = lambda c: self._held(c.workstream, c.member, f"git:{c.sha}")
+        self._book: Any = None                       # the repository's reputation (_reputation)
+        self._top = ""                               # its checkout, as that book names it
         self.reviews: list[dict] = []                # who reviewed whom (PG6)
         self.pending: dict[str, dict] = {}           # workstream -> its head waiting for review
         # workstream -> its head on its way into the train (kept: a restart trains it)
@@ -201,6 +203,10 @@ class ProgramService:
         if "review" not in task and (left := self._left(task)):
             task = {**task, **left}
             text = json.dumps(task, sort_keys=True)
+        if "review" not in task and self.gate is not None \
+                and (words := self._misleading(str(task.get("feature")))):
+            task = {**task, "misleading": words}
+            text = json.dumps(task, sort_keys=True)
         # the factory's: of a task its owner wrote, the code's words would make one from outside
         if "review" not in task and self.gate is not None and str(task.get("feature")).startswith(OUTSIDE):
             try:
@@ -260,6 +266,7 @@ class ProgramService:
                     continue
                 if self.pgw.finished(leg.workstream, leg.task):
                     self._claim(leg, got[0])
+                    self._answered(leg, got[0])
                     self.facts.pop(leg.workstream, None)     # an earlier head's
                     self.mates.pop(leg.workstream, None)
                     digest = str(got[0].get("digest", "")) if isinstance(got[0], dict) else ""
@@ -762,6 +769,8 @@ class ProgramService:
                       on_course=probe["workstream"] == leg.workstream if asked else None)
 
     def _saw(self, leg: Any, result: Any, out: Any) -> None:  # noqa: ANN401
+        if out.merged or out.wrong:
+            self._learn(leg, result, went_in=out.merged)
         if out.gates:
             self.facts[leg.workstream] = {
                 g: {**f, "misread": self._misread(leg.workstream, result, g)}
@@ -787,6 +796,69 @@ class ProgramService:
                 *([f"its agent said: {why[:1500]}"] if why and not failed
                   and out.reasons == ["no change was made"] else []),
                 *self._misread(leg.workstream, result)]
+
+    # ── what misled its authors (axor-sentinel) ──────────────────────────────
+
+    def _reputation(self) -> Any:  # noqa: ANN401
+        """The repository's reputation book, one with the agents' sidecars here."""
+        if self._book is None:
+            from axor_wrap.observe import ReputationBook, book_path, checkout_of, origin_id
+
+            repo = str(self.gate.repo)
+            self._book = ReputationBook(path=book_path(repo))
+            if top := checkout_of(repo):
+                self._book.path_roots[top] = origin_id(top)
+                self._top = top
+        return self._book
+
+    def _learn(self, leg: Any, result: Any, *, went_in: bool) -> None:  # noqa: ANN401
+        """The gate's word on a head, for the files its author had read."""
+        read = result.get("read") if isinstance(result, dict) else None
+        if self.gate is None or not isinstance(read, list):
+            return
+        try:
+            book = self._reputation()
+            book.judged(f"{self.pgw.program.id}/{leg.workstream}",
+                        [f"{self._top}/{r[5:]}" for r in read[:500] if isinstance(r, str) and r.startswith("file:")
+                         ] if self._top else [], went_in=went_in)
+        except Exception as exc:  # noqa: BLE001 - reputation never stops a program
+            log.warning("the gate's word on %s was not kept for reputation: %s", leg.workstream, exc)
+
+    def _answered(self, leg: Any, result: Any) -> None:  # noqa: ANN401
+        """What its author answered about the task, and what it had read: two
+        that are wrong alike were misled by the same (agents/sources)."""
+        from axor_wrap.agents import sources
+
+        read = result.get("read") if isinstance(result, dict) else None
+        if self.gate is None or not isinstance(read, list):
+            return
+        try:
+            got = [(c.question, said, not off) for _, c, said, off in self._asked(leg.workstream, result) if said]
+            if got:
+                sources.answered(self._repo_name(), f"{leg.member}/{self.pgw.program.id}/{leg.workstream}",
+                                 [str(r)[:400] for r in read[:500]], got)
+        except Exception as exc:  # noqa: BLE001 - as above
+            log.warning("what the author of %s answered was not kept: %s", leg.workstream, exc)
+
+    def _repo_name(self) -> str:
+        from axor_wrap.agents.repo import repo_identity
+
+        return repo_identity(str(self.gate.repo))[1]
+
+    def _misleading(self, feature: str) -> str:
+        """What an agent is told of the files that misled those before it, on
+        whichever machine it works; less what ``feature`` says of them already."""
+        from axor_wrap.agents import sources
+
+        try:
+            told = [w for w in [sources.words(self._repo_name())] if w not in feature]
+            if files := [rid.partition("/")[2] for rid in self._reputation().refused_after()]:
+                told.append("Several agents whose work was refused had read these, and none whose work went in. Check "
+                            "what they say against the code and its tests:\n" + "\n".join(f"- {f}" for f in files[:8]))
+        except Exception as exc:  # noqa: BLE001 - as above
+            log.warning("what misled earlier agents could not be read: %s", exc)
+            return ""
+        return "\n\n".join(told)
 
     # ── PG10 ─────────────────────────────────────────────────────────────────
 

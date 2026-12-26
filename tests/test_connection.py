@@ -71,6 +71,19 @@ def test_connect_checks_the_key_before_saving(plane: str, capsys: pytest.Capture
     assert connection.plane_url() is None
 
 
+def test_file_names_are_told_only_where_it_was_said(
+        plane: str, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch) -> None:
+    assert main(["connect", "--file-names", "on"]) != 0          # connected to none
+    assert main(["connect", plane, "--key", "good"]) == 0 and not connection.file_names()
+    assert main(["connect", "--file-names", "on"]) == 0 and connection.file_names()
+    assert main(["connect", plane]) == 0 and connection.file_names()
+    monkeypatch.setenv("AXOR_PLANE_URL", "https://other.example")
+    assert not connection.file_names() and main(["connect", "--file-names", "on"]) != 0
+    monkeypatch.delenv("AXOR_PLANE_URL")
+    assert main(["connect", "--file-names", "off"]) == 0 and not connection.file_names()
+    assert main(["connect", plane, "--file-names", "on"]) == 0 and connection.file_names()
+
+
 def test_an_unreachable_plane_is_said_so(capsys: pytest.CaptureFixture[str]) -> None:
     assert main(["connect", "http://127.0.0.1:9", "--key", "x"]) != 0
     assert "cannot reach" in capsys.readouterr().err

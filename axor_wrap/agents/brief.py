@@ -143,6 +143,8 @@ def brief(task: dict, focus: str = "", runtime: str = "") -> str:
 
         parts.append("How your part meets the others', read from the code by a program. Hold to it. "
                      + marked([str(c) for c in task["context"]]))
+    if task.get("misleading"):
+        parts.append(str(task["misleading"]))
     if left := [x for x in task.get("left") or [] if isinstance(x, dict)]:
         from axor_wrap.agents.factory_leg import marked
 

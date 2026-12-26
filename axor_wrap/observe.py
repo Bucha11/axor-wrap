@@ -28,6 +28,8 @@ import asyncio
 import contextlib
 import hashlib
 import logging
+import re
+import secrets
 import threading
 import time
 import uuid
@@ -449,8 +451,25 @@ def checkout_of(cwd: str) -> str:
     return out.stdout.strip() if out.returncode == 0 else ""
 
 
-# reads kept for a gate's verdict, at most this many sessions
-_KEPT_SESSIONS = 2000
+def book_path(root: str) -> Any:  # noqa: ANN401
+    """Where the reputation of the repository ``root`` is a checkout of is
+    kept: one book a repository, whichever worktree or clone is asked about.
+    A folder without git has one of its own."""
+    import os
+
+    from axor_wrap.agents.sidecar import state_dir
+
+    folder, top = state_dir() / "reputation", checkout_of(root)
+    was = folder / (hashlib.sha256(os.path.abspath(root).encode()).hexdigest()[:16] + ".json")
+    path = folder / f"{origin_id(top)}.json" if top else was
+    if path != was and was.exists() and not path.exists():
+        with contextlib.suppress(OSError):       # kept by the folder's path before
+            os.replace(was, path)
+    return path
+
+
+# the session a gate's refusal is filed as: this, then the work refused
+_GATE = "gate:"
 
 
 class ReputationBook:
@@ -470,15 +489,19 @@ class ReputationBook:
         self._policy = SentinelPolicy()
         self._evidence: dict[str, dict[tuple, Any]] = {}
         self._containers: dict[str, set[str]] = {}
-        # session -> (origin, started_at, tainted, [(resource, container,
-        # confidence)] it read): what a gate's refusal of its work files (S6),
-        # until a verdict takes it
-        self._reads: dict[str, tuple[str, float, bool, list]] = {}
+        # resource -> when work that had read it last went in: a gate's
+        # refusals say nothing against it (S6)
+        self._passed: dict[str, float] = {}
         self._levels: dict[str, str] | None = None
         self._version = 0
+        self._salt = secrets.token_hex(16)       # of the ids that stand for names
         # the book is changed by the sidecar's hooks and written by a timer
         self._mutex = threading.RLock()
         self._path = path   # plan S4: kept across sidecar restarts
+        self._dirty, self._saved_at = False, float("-inf")
+        self._timer: threading.Timer | None = None
+        self._writer: threading.Thread | None = None
+        self._stamp, self._looked_at = (), time.monotonic()    # of the file, as last taken in
         if path is not None:
             self._load()
 
@@ -499,15 +522,7 @@ class ReputationBook:
                 # whoever tries it, and P1 flags it
                 accesses = [a for a in accesses
                             if a.signal_type is SignalType.READ_EXPORT_FAILED]
-            reads = [(a.resource_id, a.container_id, a.canonical_confidence)
-                     for a in summary.accessed_resources
-                     if a.resource_id and a.signal_type < SignalType.WRITE_LOCAL]
-            if reads:
-                self._reads[summary.session_id] = (summary.mitigation_origin,
-                                                   summary.started_at, summary.had_taint, reads)
-                while len(self._reads) > _KEPT_SESSIONS:
-                    self._reads.pop(next(iter(self._reads)))
-            if not reads and not accesses:
+            if not accesses:
                 continue
             self._file(summary.mitigation_origin, summary.session_id, summary.started_at,
                        summary.had_taint, accesses)
@@ -525,8 +540,7 @@ class ReputationBook:
                 self._evidence[rid] = kept
             else:
                 del self._evidence[rid]
-        for sid in [s for s, v in self._reads.items() if v[1] < horizon]:
-            del self._reads[sid]
+        self._passed = {rid: at for rid, at in self._passed.items() if at >= horizon}
         for cid in list(self._containers):
             members = {m for m in self._containers[cid] if m in self._evidence}
             if members:
@@ -553,37 +567,47 @@ class ReputationBook:
             self._evidence.setdefault(rid, {})[(ev.session_id, ev.rank)] = ev
         self._levels = None
 
-    def gate_rejected(self, agent: str) -> int:
-        """A gate refused the work of ``agent`` (plan S6, E3/C2): every file its
-        runs read since its last verdict — its subagents' (``agent.*``) too —
-        is evidence, staged by it, as ONE session per agent: a file that three
-        agents read before their work failed is FLAGGED (P3), by the declared
-        predicates and not by a model; one agent's many turns are still one.
-        How many runs were taken."""
-        with self._mutex:
-            return self._gate_rejected(agent)
-
-    def _gate_rejected(self, agent: str) -> int:
+    def judged(self, work: str, files: list[str], *, went_in: bool) -> None:
+        """A gate's word on ``work``, whose agent had read ``files`` (plan S6,
+        E3/C2). Refused: each is evidence, all of it as ONE session per piece
+        of work, however often it was tried: a file read for three pieces that
+        failed is FLAGGED (P3), by the declared predicates and not by a model.
+        Went in: what its agent read did not mislead it, so refusals say
+        nothing against those files while that is in the window: a README
+        everybody reads is not what the failed ones have in common."""
+        from axor_sentinel.graph.derive import derive_identity
         from axor_sentinel.graph.model import SignalType
         from axor_sentinel.sentinel.cycle import ResourceAccess
 
-        runs = [sid for sid, v in self._reads.items()
-                if v[0] == agent or v[0].startswith(agent + ".")]
-        if not agent or not runs:
-            return 0
-        merged: dict[str, tuple[str, float]] = {}
-        tainted, started = False, 0.0
-        for sid in runs:
-            _origin, at, was_tainted, reads = self._reads.pop(sid)
-            tainted, started = tainted or was_tainted, max(started, at)
-            for rid, cid, conf in reads:
-                merged[rid] = (cid, conf)
-        self._file(agent, f"gate:{agent}", started, tainted, [
-            ResourceAccess(resource_id=rid, container_id=cid, canonical_confidence=conf,
-                           signal_type=SignalType.READ_SUMMARIZE)
-            for rid, (cid, conf) in merged.items()])
-        self._save()
-        return len(runs)
+        with self._mutex:
+            found = {x.resource_id: x for f in files
+                     if (x := derive_identity("read", {"path": f}, self.path_roots)) is not None}
+            if not found:
+                return
+            now = time.time()
+            if went_in:
+                self._passed.update(dict.fromkeys(found, now))
+                self._levels = None
+            else:
+                self._file(work, _GATE + work, now, True, [
+                    ResourceAccess(resource_id=x.resource_id, container_id=x.container_id,
+                                   canonical_confidence=x.confidence,
+                                   signal_type=SignalType.READ_SUMMARIZE)
+                    for x in found.values()])
+            self._save()
+
+    def _against(self, rid: str) -> list:
+        """The evidence that counts against a resource."""
+        return [e for e in self._evidence.get(rid, {}).values()
+                if rid not in self._passed or not e.session_id.startswith(_GATE)]
+
+    def refused_after(self) -> list[str]:
+        """The files read for enough refused pieces of work, and for none that
+        went in, to be FLAGGED by that alone."""
+        levels = self.levels()
+        with self._mutex:
+            return sorted(rid for rid in self._evidence if levels.get(rid) == "FLAGGED" and sum(
+                e.session_id.startswith(_GATE) for e in self._against(rid)) >= self._policy.staging_sessions)
 
     def level_of(self, tool: str, args: dict) -> str:
         """The level of the resource a call touches: CLEAN, WATCH or FLAGGED
@@ -598,93 +622,88 @@ class ReputationBook:
     def levels(self, now: float | None = None) -> dict[str, str]:
         from axor_sentinel.sentinel.predicates import evaluate_resource
 
-        if self._levels is None or now is not None:
-            at = time.time() if now is None else now
-            self._levels = {rid: evaluate_resource(list(ev.values()), self._policy, at).level.name
-                            for rid, ev in self._evidence.items()}
-        return self._levels
+        with self._mutex:
+            self._look()
+            if self._levels is None or now is not None:
+                at = time.time() if now is None else now
+                self._levels = {rid: evaluate_resource(self._against(rid), self._policy, at).level.name
+                                for rid in self._evidence}
+            return self._levels
 
     # ── kept on disk (plan S4) ───────────────────────────────────────────────
 
+    # Every agent of a swarm has a sidecar of its own, and all of them keep one
+    # book: what is written is what this process holds together with what is on
+    # disk, one writer at a time. Nothing in it is ever taken back, only aged
+    # out, so the order of the writers does not matter.
+
     # a run's evidence is written at most this often; a verdict at once
     SAVE_EVERY = 60.0
+    # what others wrote is looked for at most this often
+    LOOK_EVERY = 2.0
 
     def _save(self, soon: bool = False) -> None:
         """Written off the caller's thread (the sidecar holds its lock around a
-        hook): the body is copied here, serialised and replaced in the
-        background. ``soon``: at most every SAVE_EVERY seconds; what is not
-        yet written goes with the next one (or :meth:`flush`)."""
+        hook). ``soon``: at most every SAVE_EVERY seconds; what is not yet
+        written goes with the next one (or :meth:`flush`)."""
         if self._path is None:
             return
-        import threading
-
         now = time.monotonic()
-        if soon and now - getattr(self, "_saved_at", 0.0) < self.SAVE_EVERY:
-            self._dirty = True
-            if getattr(self, "_timer", None) is None:
+        self._dirty = True
+        if soon and now - self._saved_at < self.SAVE_EVERY:
+            if self._timer is None:
                 # written within SAVE_EVERY whatever comes next: a sidecar
                 # killed before the next run must not lose this one
                 self._timer = threading.Timer(self.SAVE_EVERY, self._timed)
                 self._timer.daemon = True
                 self._timer.start()
             return
-        self._saved_at, self._dirty = now, False
-        body = self._body()
-        self._seq = body["seq"] = getattr(self, "_seq", 0) + 1
-        lock = self.__dict__.setdefault("_write_lock", threading.Lock())
-        writer = threading.Thread(target=self._write, args=(body, lock), daemon=True)
+        self._saved_at = now
+        writer = threading.Thread(target=self._write, daemon=True)
         writer.start()
         self._writer = writer                    # once started: another thread may join it
 
     def _timed(self) -> None:
         with self._mutex:
             self._timer = None
-            if getattr(self, "_dirty", False):
+            if self._dirty:
                 self._save()
 
     def flush(self) -> None:
         """Write what is not yet on disk, now, on this thread."""
-        import threading
-
-        writer = getattr(self, "_writer", None)
-        if writer is not None:
-            writer.join(timeout=30)
-        if self._path is not None and getattr(self, "_dirty", False):
-            self._dirty = False
-            body = self._body()
-            self._seq = body["seq"] = getattr(self, "_seq", 0) + 1
-            self._write(body, self.__dict__.setdefault("_write_lock", threading.Lock()))
+        if self._writer is not None:
+            self._writer.join(timeout=30)
+        if self._path is not None and self._dirty:
+            self._write()
 
     def _body(self) -> dict:
-        with self._mutex:
-            return self._body_now()
-
-    def _body_now(self) -> dict:
         return {
             "evidence": {rid: [e.to_json() for e in ev.values()]
                          for rid, ev in self._evidence.items()},
             "containers": {cid: sorted(m) for cid, m in self._containers.items()},
-            "reads": {sid: [o, s, t, [list(r) for r in reads]]
-                      for sid, (o, s, t, reads) in self._reads.items()},
+            "passed": dict(self._passed),
+            "salt": self._salt,
             "roots": dict(self.path_roots),
             "version": self._version,
         }
 
-    def _write(self, body: dict, lock: Any) -> None:  # noqa: ANN401
+    def _write(self) -> None:
         import json
         import os
         import tempfile
         from pathlib import Path
 
+        from axor_wrap.agents.signed import _locked
+
         path = Path(self._path)
         try:
             path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-            with lock:
-                # writers finish in any order: an older body never replaces a newer
-                seq = body.pop("seq", 0)
-                if seq and seq <= getattr(self, "_written", 0):
-                    return
-                self._written = seq
+            with _locked(path):
+                with self._mutex:
+                    self._load()
+                    self._prune()
+                    self._dirty = False
+                    body = self._body()
                 # a fresh name, created exclusively: never a link planted beside it
                 fd, tmp = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
                 try:
@@ -695,36 +714,65 @@ class ReputationBook:
                     with contextlib.suppress(OSError):
                         os.unlink(tmp)
                     raise
+                self._stamp = self._stamped()    # its own: nothing new to look at
         except (OSError, TypeError, ValueError, RuntimeError) as exc:
+            self._dirty = True
             _log.warning("axor: reputation not saved: %s", exc)
 
+    def _stamped(self) -> tuple:
+        import os
+
+        try:
+            at = os.stat(self._path)
+        except OSError:
+            return ()
+        return at.st_mtime_ns, at.st_size, at.st_ino
+
+    def _look(self) -> None:
+        """Take in what other processes wrote since."""
+        now = time.monotonic()
+        if self._path is None or now - self._looked_at < self.LOOK_EVERY:
+            return
+        self._looked_at = now
+        if self._stamped() != self._stamp:
+            self._load()
+
     def _load(self) -> None:
+        """Take in what is on disk, beside what is held."""
         import json
         from pathlib import Path
 
         from axor_sentinel.sentinel.evidence import Evidence
 
+        stamp = self._stamped()
         try:
             body = json.loads(Path(self._path).read_text())
-            evidence = {rid: {(e.session_id, e.rank): e
-                              for e in (Evidence.from_json(x) for x in items)}
+            evidence = {rid: [Evidence.from_json(x) for x in items]
                         for rid, items in body.get("evidence", {}).items()}
             containers = {cid: set(m) for cid, m in body.get("containers", {}).items()}
-            reads = {sid: (str(o), float(s), bool(t), [(str(r), str(c), float(f))
-                                                     for r, c, f in rs])
-                     for sid, (o, s, t, rs) in body.get("reads", {}).items()}
+            passed = {str(rid): float(at) for rid, at in body.get("passed", {}).items()}
             version = int(body.get("version", 0))
+            salt = str(body.get("salt") or self._salt)
             roots = {str(k): str(v) for k, v in body.get("roots", {}).items()}
         except FileNotFoundError:
             return
         except (OSError, ValueError, TypeError, KeyError, AttributeError) as exc:
-            _log.warning("axor: reputation on disk unreadable, starting empty: %s", exc)
+            _log.warning("axor: reputation on disk unreadable, not taken in: %s", exc)
             return
-        self._evidence, self._containers, self._reads = evidence, containers, reads
-        self._version = version
+        for rid, items in evidence.items():
+            held = self._evidence.setdefault(rid, {})
+            for e in items:
+                key = (e.session_id, e.rank)
+                if key not in held or held[key].ingested_at < e.ingested_at:
+                    held[key] = e
+        for cid, members in containers.items():
+            self._containers.setdefault(cid, set()).update(members)
+        for rid, at in passed.items():
+            self._passed[rid] = max(at, self._passed.get(rid, 0.0))
+        self._version, self._salt = max(self._version, version), salt
         for top, origin in roots.items():
             self.path_roots.setdefault(top, origin)
-        self._levels = None
+        self._levels, self._stamp = None, stamp
 
     @property
     def empty(self) -> bool:
@@ -741,8 +789,10 @@ class ReputationBook:
 
         now = time.time() if now is None else now
         levels, suspicion, facts = {}, {}, {}
-        for rid, evidence in self._evidence.items():
-            verdict = evaluate_resource(list(evidence.values()), self._policy, now)
+        with self._mutex:
+            self._look()
+        for rid in list(self._evidence):
+            verdict = evaluate_resource(self._against(rid), self._policy, now)
             levels[rid] = verdict.level.name
             suspicion[rid] = LEVEL_SUSPICION[verdict.level]
             if verdict.facts:
@@ -765,6 +815,53 @@ class ReputationBook:
             resource_reputation=suspicion, container_reputation=c_suspicion,
             resource_level=levels, container_level=c_levels, verdict_facts=facts,
         ).with_checksum())
+
+    # what of it is told, the worst first
+    TOLD = 200
+
+    def told(self, *, names: bool = False, traced: dict[str, Any] | None = None) -> dict:
+        """What the plane is told of the book: what is not clean, and ``traced``,
+        the verdicts of rule P5 by the same ids. Unless ``names``, only levels
+        and counts: a file is a salted hash, the same each time and only here,
+        and a reason says how many and not who."""
+        import hmac
+
+        from axor_sentinel.sentinel.predicates import (
+            LEVEL_SUSPICION,
+            ReputationLevel,
+            evaluate_resource,
+        )
+        from axor_sentinel.sentinel.snapshot import ReputationSnapshot, snapshot_payload
+        from axor_sentinel.sentinel.traces import strongest
+
+        now = time.time()
+        with self._mutex:
+            self._look()
+            verdicts = {rid: evaluate_resource(self._against(rid), self._policy, now)
+                        for rid in self._evidence}
+            self._version = version = max(self._version + 1, int(now * 1000))
+        for rid, v in (traced or {}).items():
+            verdicts[rid] = strongest(verdicts[rid], v) if rid in verdicts else v
+        found = sorted(((rid, v) for rid, v in verdicts.items() if v.level != ReputationLevel.CLEAN),
+                       key=lambda x: (-x[1].level, x[0]))[:self.TOLD]
+        if not names:
+            found = [(f"{'page' if rid.startswith('url:') else 'file'} " + hmac.new(
+                self._salt.encode(), rid.encode(), hashlib.sha256).hexdigest()[:8],
+                type(v)(v.level, tuple(map(_counted, v.facts)))) for rid, v in found]
+        return snapshot_payload(ReputationSnapshot(
+            version=version, generated_at=now,
+            resource_reputation={rid: LEVEL_SUSPICION[v.level] for rid, v in found},
+            resource_level={rid: v.level.name for rid, v in found},
+            verdict_facts={rid: list(v.facts) for rid, v in found if v.facts},
+        ).with_checksum())
+
+
+def _counted(fact: str) -> str:
+    """A reason without names: its rule, and how many it counted."""
+    rule = re.match(r"(?:heuristic_ceiling:)?\w+", fact)
+    who = re.findall(r"'([^']*)'", fact)
+    what = "refused_work" if who and all(w.startswith(_GATE) for w in who) else "count"
+    return f"{rule.group() if rule else 'other'}:{what}={len(who) or 1}"
 
 
 # ── health check (axor-probe) ─────────────────────────────────────────────────

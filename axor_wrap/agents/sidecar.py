@@ -530,6 +530,8 @@ class _Session:
     # own; the calls that read one, whose results are outside text
     reputation_floor: int | None = None
     flagged_calls: set = field(default_factory=set)
+    # what of the repository's reputation the plane was told by this session
+    reputation_told: list = field(default_factory=lambda: [{}, {}])
     run_base: str = ""             # plan W1: the commit its run started from
     # it was given somebody else's words under the label W1 puts on a file its
     # own script changed: a task, a note, the team's memory
@@ -1807,20 +1809,19 @@ class Sidecar:
     # ── reputation across sessions (plan S4–S6) ──────────────────────────────
 
     def reputation(self) -> Any:  # noqa: ANN401
-        """The workspace's ReputationBook, kept in the axor state dir across
-        restarts; None when axor-sentinel is not installed."""
+        """The repository's ReputationBook, one with every other sidecar's in
+        a worktree of it, kept in the axor state dir across restarts; None when
+        axor-sentinel is not installed."""
         if not self._reputation_tried:
             self._reputation_tried = True
             try:
                 import axor_sentinel  # noqa: F401
             except ImportError:
                 return None
-            from axor_wrap.observe import ReputationBook
+            from axor_wrap.observe import ReputationBook, book_path
 
-            name = hashlib.sha256(os.path.abspath(self.root).encode()).hexdigest()[:16]
             try:
-                self._reputation = ReputationBook(
-                    path=state_dir() / "reputation" / f"{name}.json")
+                self._reputation = ReputationBook(path=book_path(self.root))
             except Exception as exc:  # noqa: BLE001 - reputation never stops an agent
                 _log.warning("axor: no reputation book: %s", exc)
         return self._reputation
@@ -1864,24 +1865,31 @@ class Sidecar:
         except Exception as exc:  # noqa: BLE001 - reputation never stops an agent
             _log.warning("axor: run %s not filed for reputation: %s", rec.run_id, exc)
 
-    def gate_rejected(self, node_id: str) -> int:
-        """A gate refused the work of ``node_id`` (plan S6): the files it and
-        its subagents read since its last verdict are evidence of a shared
-        wrong picture, as one agent. How many runs were taken."""
-        book = self.reputation()
-        if book is None:
-            return 0
-        with self._lock:
-            # a subagent's work is its session's: one agent, one session (P3)
-            found = self.by_node.get(node_id)
-            while found is not None and found.parent is not None:
-                found = found.parent
-            agent = found.node_id if found is not None else node_id
-            try:
-                return book.gate_rejected(agent)
-            except Exception as exc:  # noqa: BLE001 - reputation never stops an agent
-                _log.warning("axor: gate verdict not filed for reputation: %s", exc)
-                return 0
+    def _reputation_told(self, session: _Session) -> None:
+        """Tell the plane what is not clean in this repository, when that
+        changed since this session last did: levels and counts, and names only
+        where the person this machine is of said so (plan S7)."""
+        book, post = self.reputation(), getattr(
+            getattr(session.link, "connector", None), "post_reputation", None)
+        if book is None or post is None or session.parent is not None:
+            return
+        from axor_wrap import connection
+        from axor_wrap.agents import sources
+        from axor_wrap.observe import checkout_of, origin_id
+
+        try:
+            top = checkout_of(self.root)
+            at = f"repo:{origin_id(top)}/" if top else "file:"
+            snap = book.told(names=connection.file_names(), traced={
+                at + rid[5:] if rid.startswith("file:") else rid: verdict
+                for rid, (verdict, _) in sources.verdicts(self.repo_label).items()})
+        except Exception as exc:  # noqa: BLE001 - reputation never stops an agent
+            _log.warning("axor: the plane was not told of the repository's reputation: %s", exc)
+            return
+        said = [snap["resource_level"], snap["verdict_facts"]]
+        if said != session.reputation_told:
+            session.reputation_told = said
+            session.link.submit(lambda: post(snap))
 
     def _reputation_check(self, session: _Session, event: HookEvent) -> None:
         """Plan S5: a call touching a WATCH file is noted; one touching a
@@ -2776,6 +2784,7 @@ class Sidecar:
                                        claims=reconstruct_claim(called, answer))
         self._ship(session, claim)
         self._reputation_add(session)
+        self._reputation_told(session)
         session.flagged_calls.clear()
         session.pending.clear()
         session.recorder.reset()
