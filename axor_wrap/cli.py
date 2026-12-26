@@ -64,6 +64,7 @@ def main(argv: list[str] | None = None) -> int:
         "keys": _cmd_keys,
         "swarm": _cmd_swarm,
         "program": _cmd_program,
+        "neighbour": _cmd_neighbour,
     }[args.command]
     return handler(args)
 
@@ -199,6 +200,11 @@ def _build_parser() -> argparse.ArgumentParser:
     k_acc.add_argument("file", type=Path)
     k_acc.add_argument("--org-root", required=True,
                        help="the org root's fingerprint, as the admin told you")
+    k_two = k_sub.add_parser("promote", help="(admin) two operators take each other's word as their own")
+    k_two.add_argument("one")
+    k_two.add_argument("other")
+    k_took = k_sub.add_parser("promoted", help="take what the admin signed about you and a colleague")
+    k_took.add_argument("file", type=Path)
     k_spec = k_sub.add_parser("spec", help="sign a swarm's spec (JSON) and post it")
     k_spec.add_argument("swarm")
     k_spec.add_argument("file", type=Path)
@@ -227,6 +233,28 @@ def _build_parser() -> argparse.ArgumentParser:
     k_sign.add_argument("swarm")
     k_sign.add_argument("id")
     k_sign.add_argument("--yes", action="store_true", help="sign without asking")
+    p_near = sub.add_parser("neighbour", help="a colleague's computer does pieces for a lead of yours, or yours for theirs")
+    n_sub = p_near.add_subparsers(dest="neighbour_command", required=True)
+    n_join = n_sub.add_parser("join", help="in your clone: this computer does pieces for a colleague's lead")
+    n_join.add_argument("code", nargs="?", default="", help="the code they sent back (none: begin, and be asked for it)")
+    n_join.add_argument("--as", dest="name", default="", help="your name, where no keys are here yet")
+    n_join.add_argument("--agents", type=int, choices=range(1, 21), default=2, metavar="N", help="at once, at most (default: 2)")
+    n_join.add_argument("--runtime", choices=["claude-code", "codex"], default="", help="none: the one installed here")
+    n_join.add_argument("--model", default="")
+    n_join.add_argument("--at", default="", metavar="HOST[:PORT]", help="where they reach this computer, or the URL of what "
+                        "leads to it (none: its address on the network, port 8470)")
+    n_join.add_argument("--listen", default="", metavar="HOST:PORT", help="where it is taken here, when that is another place")
+    n_join.add_argument("--checkout", type=Path, default=Path.cwd())
+    n_join.add_argument("--yes", action="store_true", help="do not ask")
+    n_add = n_sub.add_parser("add", help="a colleague's computer may do pieces for leads here")
+    n_add.add_argument("code", nargs="?", default="", help="the code they sent (none: be asked for it)")
+    n_add.add_argument("--name", default="", help="what leads call it (none: the colleague's name)")
+    n_add.add_argument("--yes", action="store_true", help="do not ask")
+    n_sub.add_parser("list", help="who does pieces for whom, and whether they answer")
+    n_rm = n_sub.add_parser("remove", help="end it, with a neighbour or with whom you do pieces for")
+    n_rm.add_argument("name")
+    n_serve = n_sub.add_parser("serve", help="(internal) what the background service runs")
+    n_serve.add_argument("swarm")
     p_prog = sub.add_parser("program", help="a program across members' swarms (you its owner)")
     pr_sub = p_prog.add_subparsers(dest="program_command", required=True)
     pr_sign = pr_sub.add_parser("sign", help="sign the program (JSON) and post it to the plane")
@@ -665,6 +693,16 @@ def _cmd_keys(args: argparse.Namespace) -> int:
     from axor_wrap import keys
 
     return keys.run(args)
+
+
+def _cmd_neighbour(args: argparse.Namespace) -> int:
+    import logging
+
+    from axor_wrap import neighbours
+
+    logging.basicConfig(level=logging.INFO if args.neighbour_command == "serve" else logging.WARNING,
+                        format="%(asctime)s %(name)s %(message)s")
+    return neighbours.run(args)
 
 
 def _cmd_hook(args: argparse.Namespace) -> int:

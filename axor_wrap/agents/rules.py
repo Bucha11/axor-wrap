@@ -48,6 +48,9 @@ SECRET_PATH = re.compile(
     # this machine's own: its host key (what a team runner's secrets are
     # sealed to, what the phone pairs with) and its key to the plane
     r"|\.axor/host(?:/|\b)|\bhost/key\.json\b|\.axor/connection\.json\b"
+    # its owner's keys, those of their swarms and of their leads: who reads one
+    # signs as them, here and at every colleague's computer that trusts them
+    r"|\.axor/keys(?:/|\b)|\.axor/swarm/[^/\s]+/(?:signer|federation)\.json\b|\.axor/leads/[^/\s]+\.tree(?:/|\b)"
     # the workspace's reputation book (plan S4): an agent that edits it
     # clears a poisoned file, or flags one to tighten the others
     r"|\.axor/reputation(?:/|\b)"

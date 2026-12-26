@@ -429,12 +429,13 @@ def ask(gateway: Any, peer: str, url: str, *, from_lane: str, lane: str,  # noqa
         text: str, wait_s: float, clock: Callable[[], float] = time.time,
         sleep: Callable[[float], None] = time.sleep, poll_s: float = POLL_S,
         card: dict | None = None, part_of: Part | None = None,
-        ended: Callable[[], bool] = lambda: False) -> dict:
+        ended: Callable[[], bool] = lambda: False, root: Any = None) -> dict:  # noqa: ANN401
     """Send ``text`` to ``peer``'s ``lane`` and wait up to ``wait_s`` for its
     result. A wait that runs out fences the task on our side. ``card``
     (:func:`card_of`) is shown to the peer, so it knows whose we are.
     ``part_of``: the task here this is a part of; it ends with that one.
-    ``ended``: whether whoever asks wants it no more."""
+    ``ended``: whether whoever asks wants it no more. ``root``: where
+    ``text`` came from (a CausalRoot); None: it is this operator's own word."""
     from axor_core.federation.peer_http import HttpPeerTransport
     from axor_core.taint.causal_root import CausalRoot
 
@@ -444,7 +445,7 @@ def ask(gateway: Any, peer: str, url: str, *, from_lane: str, lane: str,  # noqa
     if card is not None and hasattr(client, "greet"):
         client.greet({k: v for k, v in card.items() if k != "chain"}, card.get("chain"))
     if part_of is None:
-        task = client.submit(from_lane, lane, text, CausalRoot.constant())
+        task = client.submit(from_lane, lane, text, root or CausalRoot.constant())
     else:                                # what came with the task goes on with its part
         part_of.look()
         task = client.submit(from_lane, lane, text, part_of.task.verdict.root, because=part_of.task)

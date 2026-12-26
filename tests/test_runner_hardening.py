@@ -214,6 +214,8 @@ def test_the_workspace_sidecar_never_starts_with_the_jobs_key_or_mark(
 @pytest.mark.parametrize("path", [
     "/home/runner/.axor/host/key.json", "~/.axor/host/key.json", "/root/.axor/connection.json",
     "/Users/me/.axor/connection.json", "/proc/self/environ", "/proc/1234/environ",
+    "~/.axor/keys/operator.json", "/home/me/.axor/keys/promotions.json", "/home/me/.axor/swarm/web/signer.json",
+    "/home/me/.axor/swarm/web/federation.json", "/home/me/.axor/leads/p1.tree/job.json",
     "/proc/thread-self/environ", "/proc/1/task/1/environ",
 ])
 def test_reading_the_machines_keys_or_a_process_environment_is_refused(path: str) -> None:
@@ -234,7 +236,7 @@ def test_the_host_folder_where_axor_host_dir_moved_it_is_refused(
 @pytest.mark.parametrize("command", [
     # the machine's own keys
     "cat ~/.axor/host/key.json", "cat ~/.axor/connection.json", "jq .key $HOME/.axor/connection.json",
-    "cp /home/r/.axor/host/key.json k", "cat host/key.json",
+    "cp /home/r/.axor/host/key.json k", "cat host/key.json", "cat ~/.axor/keys/operator.json", "jq .sk $HOME/.axor/swarm/web/signer.json",
     # variables named like keys
     "echo $AXOR_INGEST_KEY", 'echo "${AXOR_INGEST_KEY}"', "printenv AXOR_INGEST_KEY",
     "echo $OPENAI_KEY", "echo $NPM_TOKEN", "echo $DB_SECRET", "printf %s $STRIPE_KEY",

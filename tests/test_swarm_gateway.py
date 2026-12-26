@@ -142,6 +142,20 @@ def test_the_host_marks_only_its_owner_s_program_as_its_own(world, tmp_path, own
     assert started[0].env["AXOR_TASK_FROM"] == mark + "program-p"
 
 
+@pytest.mark.parametrize("clean, more, mark", [
+    (True, {}, "own:"), (False, {}, "peer:"), (True, {"previous": {"outside": True}}, "peer:"),
+    (True, {"feature": "GitHub issue a/b#1"}, "peer:")])
+def test_a_trusted_colleague_s_own_word_is_read_so(world, tmp_path, clean, more, mark):
+    _owner, signer, host, plane, started, _clock = world
+    host.inbox = sg.Inbox(tmp_path / "inbox.json")
+    host._tree = lambda *a: tmp_path
+    host.inbox.add("ada-leads/t1/1", "ada-leads", "answers", json.dumps(
+        {"program": "p", "feature": "f", "workstream": "w", **more}), clean=clean)
+    plane["orders"] = [{"pub": 1, "kind": "spawn_order", "signed": signer.sign(_spawn())["signed"]}]
+    host.step()
+    assert started[0].env["AXOR_TASK_FROM"] == mark + "ada-leads"
+
+
 @pytest.mark.parametrize("mark, command, outside", [
     ("own:", "curl -s https://a.example/p", True), ("own:", "python3 edit.py", False),
     ("own:", "cat a.py", False), ("own:", f"{sys.executable} -m pytest -q", False),

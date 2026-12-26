@@ -52,6 +52,7 @@ from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
 
+from axor_wrap import neighbours
 from axor_wrap.agents import (
     base_branch,
     checkpoints,
@@ -827,7 +828,7 @@ class Factory:
         """What the lead of an issue may use (agents/lead_files.prepare): what is left to the issue."""
         s = e["settings"]
         agents, most = max(2, s["agents"] or limits.agents_fit()), s["tokens_issue"]
-        return {"agent": s["agent"], "reviewer": self._reviewer(e, it), "route": route, "text": text, "neighbours": s["neighbours"],
+        return {"agent": s["agent"], "reviewer": self._reviewer(e, it), "route": route, "text": text, "neighbours": neighbours.near(e["repo"]),
                 "lead": {"runtime": s["agent"]["runtime"], "model": s["planner"]["model"] or s["agent"]["model"]},
                 "agents": agents, "starts": max(12, 6 * agents), "hours": LEAD_H,
                 "tokens": max(1, most - (it.get("tokens", 0) - it.get("free", 0))) if most else 0}

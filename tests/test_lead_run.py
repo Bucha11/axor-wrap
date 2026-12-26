@@ -471,7 +471,7 @@ def test_the_slot_tells_its_host_what_the_whole_tree_took(line, monkeypatch, tmp
     assert json.loads((tmp_path / "used.json").read_text()) == {"turns": 6, "tokens": 160}
 
 
-BERLIN = {"berlin": {"swarm": "mine", "peer": "theirs", "url": "https://x", "from": "a", "lane": "b"}}
+BERLIN = {"berlin": {"swarm": "theirs", "url": "https://x", "repo": "acme/api"}}
 
 
 def test_a_neighbour_begins_from_the_lead_s_branch_and_its_commit_takes_the_same_gate(line):
@@ -483,7 +483,7 @@ def test_a_neighbour_begins_from_the_lead_s_branch_and_its_commit_takes_the_same
     line.start("docs", ["docs/**"], where="berlin")
     said = json.loads(Path(line.k.procs["docs"].argv[-1]).read_text())
     task = json.loads(said["text"])
-    assert said["peer"] == "theirs" and task["paths"] == ["docs/**"] and task["start"] == said["start"]
+    assert said["name"] == "berlin" and said["read_outside"] and task["paths"] == ["docs/**"] and task["start"] == said["start"]
     assert said["start"]["head"] == _git(line.repo, "rev-parse", "lead/p1/root") and line.file(said["start"]["head"], "src/api.py")
     _git(line.repo, "checkout", "-q", "--detach", said["start"]["head"])       # as its process fetched it
     (line.repo / "docs/x.md").write_text("from afar\n")
@@ -519,6 +519,19 @@ def test_a_neighbour_goes_on_from_what_did_not_go_in_and_one_that_did_nothing_sa
     assert line.file(task["start"]["head"], "docs/bad.md") == "x" and "red: docs/bad.md" in task["previous"]["why"][0]
     ends(task["start"]["head"])
     assert line.at("docs", "empty")
+
+
+def test_a_neighbour_hears_what_the_lead_read_outside_and_is_heard_the_same(line, monkeypatch):
+    monkeypatch.setenv("AXOR_TASK_FROM", "own:program-p1")
+    line.launch(neighbours=BERLIN)
+    line.keeper()
+    for name, marks, back in (("one", [], False), ("two", ["web"], False), ("three", [], True)):
+        line.start(name, [f"docs/{name}.md"], where="berlin", marks=marks)
+        said = json.loads(Path(line.k.procs[name].argv[-1]).read_text())
+        assert said["read_outside"] is bool(marks)
+        line.k.procs[name].code = 0
+        write_private(Path(line.k.procs[name].argv[-1]), {"digest": "", "claim": "fail", "why": "no", "outside": back})
+        assert line.at(name, "failed") and line.node(name)["marked"] is back
 
 
 def test_the_page_sees_the_tree_and_an_issue_that_is_over_leaves_nothing(line):

@@ -9,8 +9,8 @@ import time
 import pytest
 from axor_core.federation import org as fo
 
-from axor_wrap import connection, worker
-from axor_wrap.agents import exchange, lead_run, signed, swarm_run
+from axor_wrap import neighbours
+from axor_wrap.agents import exchange, lead_run, swarm_run
 from axor_wrap.agents import swarm_gateway as sg
 from tests import test_swarm_run as tsr
 from tests.test_swarm_run import _spawn
@@ -63,7 +63,7 @@ def _agent(task):
 
 def _docs(swarm, peer, **lanes):
     return {"swarm": swarm, "seq": 1, "template": {"id": "worker", "version": "7"}, "pools": ["laptops"],
-            "lanes": {"build": {"replicas": 1}, "asks": {"replicas": 1}},
+            "lanes": {neighbours.LANE: {"replicas": 1}, neighbours.FROM: {"replicas": 1}},
             "peers": {peer: {"level": "L1", "public_key": fo.public_of(swarm_run.federation_key(peer)), **lanes}}}
 
 
@@ -73,22 +73,13 @@ def test_a_piece_goes_to_another_computer_and_back_through_the_remote(two, tmp_p
     near, far, origin = two
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
     monkeypatch.setattr(sg, "PUT_AGAIN_S", 0.0)
-    theirs = _docs("theirs", "ours", receive_lanes=["build"])
+    theirs = _docs("theirs", "ours", receive_lanes=[neighbours.LANE])
     service = sg.GatewayService(sg.make_gateway("theirs", theirs), sg.inbox_for("theirs"), host="127.0.0.1", port=0,
                                 card=swarm_run.swarm_card("theirs", {"spec": {"doc": {"body": theirs}, "seq": 1}}))
     service.server.start()
 
-    class Trust:
-        def __init__(self, *_a): ...
-        def ingest(self, _org): ...
-        def org(self, _body): ...
-        def spec(self, _swarm, _docs_): return _docs("ours", "theirs", send_lanes=["asks"])
-
-    monkeypatch.setattr(signed, "OrgTrust", Trust)
-    monkeypatch.setattr(sg, "card_of", lambda *_a, **_k: None)
-    monkeypatch.setattr(worker, "http_client", lambda *_a: lambda *_b: {})
-    monkeypatch.setattr(connection, "plane_url", lambda: "")
-    monkeypatch.setattr(connection, "ingest_key", lambda: "")
+    monkeypatch.setattr(neighbours, "gateway_to", lambda *_a: (
+        sg.make_gateway("ours", _docs("ours", "theirs", send_lanes=[neighbours.FROM])), None, {"swarm": "theirs", "url": service.server.url}))
     monkeypatch.setattr(lead_run.signal, "signal", lambda *_a: None)
     monkeypatch.setattr(swarm_run, "with_keeper", lambda: None)
     monkeypatch.setattr(sg, "POLL_S", 0.02)
@@ -96,14 +87,14 @@ def test_a_piece_goes_to_another_computer_and_back_through_the_remote(two, tmp_p
     begun = _git(near, "rev-parse", "HEAD")
     start, job = exchange.start("p1", begun), tmp_path / "job.json"
     job.write_text(json.dumps({
-        "swarm": "ours", "peer": "theirs", "url": service.server.url, "from": "asks", "lane": "build", "wait_s": 30, "repo": str(near),
+        "name": "berlin", "repo_name": "acme/api", "read_outside": False, "wait_s": 30, "repo": str(near),
         "start": start, "into": "refs/axor/p1/lead/docs", "text": json.dumps({
             "program": "p1", "workstream": "docs", "paths": ["docs/**"], "check": "true", "into": "lead/p1/root", "start": start, "feature": "f"})}))
     asks = threading.Thread(target=lead_run.neighbour, args=(job,))
     asks.start()
     try:
         inbox, got = sg.inbox_for("theirs"), []
-        assert _until(lambda: got.append(inbox.take("build", "build/default/0")) or got[-1])
+        assert _until(lambda: got.append(inbox.take(neighbours.LANE, "s")) or got[-1])
         key, item = got[-1]
         host = swarm_run.SwarmHost(None, "theirs", "h", "laptops", 1, lambda *_a: {}, None)
         host.inbox, host.workdir = inbox, far
@@ -138,6 +129,28 @@ def test_a_piece_goes_to_another_computer_and_back_through_the_remote(two, tmp_p
         assert _git(near, "rev-list", "--parents", "-1", made).split()[1:] == [begun]    # one commit, on what was given
         assert "word of the agent" not in _git(near, "log", "--format=%B", f"{begun}..{made}")
     assert _until(lambda: _refs(origin) == ["refs/heads/main"])                          # and nothing stays there
+
+
+@pytest.mark.parametrize("read, back", [(True, False), (False, True), (False, False), ("", None)])
+def test_a_colleague_hears_whether_the_task_holds_outside_words_and_so_do_we(two, tmp_path, monkeypatch, read, back):
+    """The gateways go by it alone: a task sent as this owner's own word is worked on as such there."""
+    near, _far, _origin = two
+    sent = []
+
+    def ask(*_a, root=None, **_k):
+        sent.append(root is not None and root.is_tainted)
+        return {"result": {"claim": "fail", "why": "no"}, **({} if back is None else {"untrusted": back})}
+
+    monkeypatch.setattr(neighbours, "gateway_to", lambda *_a: (None, None, {"swarm": "theirs", "url": "http://x"}))
+    monkeypatch.setattr(lead_run.signal, "signal", lambda *_a: None)
+    monkeypatch.setattr(swarm_run, "with_keeper", lambda: None)
+    monkeypatch.setattr(sg, "ask", ask)
+    job, begun = tmp_path / "job.json", _git(near, "rev-parse", "HEAD")
+    job.write_text(json.dumps({"name": "berlin", "repo_name": "acme/api", "read_outside": read, "wait_s": 5, "repo": str(near),
+                               "start": exchange.start("p1", begun), "into": "refs/axor/p1/lead/docs", "text": "{}"}))
+    lead_run.neighbour(job)
+    assert sent == [read is not False]                                  # what is not said plainly counts as outside
+    assert json.loads(job.read_text())["outside"] is (back is not False)
 
 
 def test_a_task_begins_only_from_what_the_remote_has_under_that_name(two, world, tmp_path):

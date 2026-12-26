@@ -16,7 +16,6 @@ DEFAULTS: dict[str, Any] = {
     "mode": "auto",            # auto: an agent decides; or always one of WAYS
     "ways": ["single", "tree", "swarm"],                     # what auto may choose; "lead" only where its owner says so
     "agents": 0,               # of a swarm or a lead on one issue, at once; 0: as many as fit this machine
-    "neighbours": {},          # swarms on other computers a lead may give a piece to (agents/lead_run), by a short name
     "agent": {"runtime": "claude-code", "model": ""},        # writes
     "reviewer": {"runtime": "claude-code", "model": ""},     # reviews in a swarm
     "planner": {"model": ""},  # reads the issue and decides
@@ -38,8 +37,6 @@ _RANGE = {"agents": (0, 20), "at_once": (1, 5), "rounds": (1, 10), "tokens_issue
 _LABEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9 :._/-]{0,48}")
 _LOGIN = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})")
 _MODEL = re.compile(r"[A-Za-z0-9._:/\[\]-]{0,80}")
-_NEIGHBOUR = {"swarm": r"[a-z0-9][a-z0-9-]{0,62}", "peer": r"[A-Za-z0-9][A-Za-z0-9._-]{0,62}", "url": r"https?://[A-Za-z0-9._:/\[\]-]{1,200}",
-              "from": r"[a-z0-9][a-z0-9_-]{0,62}", "lane": r"[a-z0-9][a-z0-9_-]{0,62}"}
 _BRANCH = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/-]{0,100}")
 
 
@@ -77,11 +74,6 @@ def read(said: Any) -> dict[str, Any]:  # noqa: ANN401 - a console's JSON
         out[k] = {"runtime": got["runtime"], "model": str(got.get("model") or "")}
     _that(isinstance(out["base"], str) and (not out["base"] or (
         _BRANCH.fullmatch(out["base"]) and ".." not in out["base"])), "base is a branch")
-    near = out["neighbours"]
-    _that(isinstance(near, Mapping) and len(near) <= 10 and all(
-        isinstance(k, str) and re.fullmatch(r"[a-z][a-z0-9-]{0,29}", k) and isinstance(v, Mapping) and set(v) == set(_NEIGHBOUR)
-        and all(isinstance(v[f], str) and re.fullmatch(shape, v[f]) for f, shape in _NEIGHBOUR.items()) for k, v in near.items()),
-        f"a neighbour is a short name with {', '.join(_NEIGHBOUR)}")
     _that(isinstance(out["notes"], str) and len(out["notes"]) <= 2000, "notes are at most 2000 characters")
     h = out["hours"]
     _that(h is None or (isinstance(h, Mapping) and set(h) == {"from", "to", "days"}
@@ -143,8 +135,7 @@ def words(s: Mapping) -> list[str]:
         out.append("waits for `@axor go` on the plan of " + ("every issue" if s["approve"] == "always" else "a swarm" + " or a lead" * leads(s)))
     if leads(s):
         out.append("a lead: an agent that starts others, tells and stops them, each within a share of its own that this computer signs")
-        out += [f"  it may give a piece to {k}: {v['peer']} at {v['url']}, asked by swarm {v['swarm']} ({v['from']} to its lane {v['lane']}); the "
-                "code goes there and back through this repository's origin, beside its branches and before any pull request" for k, v in s["neighbours"].items()]
+        out.append("  it may give a piece to a colleague's computer that you added here (axor-wrap neighbour list)")
     if s["hours"]:
         h = s["hours"]
         out.append(f"new work from {h['from']}:00 to {h['to']}:00, on "
