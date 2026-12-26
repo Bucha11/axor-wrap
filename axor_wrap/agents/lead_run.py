@@ -50,7 +50,7 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
-from axor_wrap.agents import checkpoints, limits, proc_groups, safe_git, share, swarm_run, usage
+from axor_wrap.agents import checkpoints, exchange, limits, proc_groups, safe_git, share, swarm_run, usage
 from axor_wrap.agents.events import OWN_PROGRAM
 from axor_wrap.agents.lead_files import _below, _json, _kids, _used, folder, forget
 from axor_wrap.agents.factory_leg import WHY, marked, review
@@ -125,7 +125,8 @@ You have {agents} agents at once with yourself, {starts} starts{tokens}, until {
 {text}
 """
 LEADS = " A piece that is itself too large for one agent may lead agents of its own: leads=true, with a share of yours."
-WHERE = " A piece that stands alone, and needs nothing that is only on your branch, may go to another computer: where, one of {names}."
+WHERE = (" A piece may go to another computer: where, one of {names}. It begins from your branch as it is at that moment, and hears "
+         "nothing until it is done: what it builds on has to be merged first, and \"does\" has to say all it needs.")
 
 
 def _plan(nodes: Mapping[str, dict], of: str, memory: Sequence[str]) -> str:
@@ -251,6 +252,8 @@ class Keeper:
             if n["pid"] and proc_groups.ours(n["pid"], n["began"], self.swarm):
                 log.info("ending %s: a keeper before this one left it", i)
                 swarm_run._killpg(n["pid"], signal.SIGKILL)
+            exchange.drop(self.repo, n.get("start"))
+            n["start"] = None
             if n["tree"]:
                 tree = Path(n["tree"])
                 try:
@@ -414,7 +417,7 @@ class Keeper:
         if where and (node != share.ROOT or where not in (self.job.get("neighbours") or {})):
             raise share.Refused(f"no neighbour {where!r} is allowed to you")
         if where and leads:
-            raise share.Refused("a neighbour leads its own agents: leave leads out")
+            raise share.Refused("one agent does it at a neighbour: leave leads out")
         if self.nodes[node]["state"] == "checking":
             raise share.Refused("your part is being checked: wait for what comes of it")
         child = name if node == share.ROOT else f"{node}{BETWEEN}{name}"
@@ -614,7 +617,8 @@ class Keeper:
             self._gone(Path(n["tree"]))
         if n["box"]:
             shutil.rmtree(n["box"], ignore_errors=True)
-        n.update(pid=0, began="", tree="", box="")
+        exchange.drop(self.repo, n.get("start"))          # killed before it did so itself
+        n.update(pid=0, began="", tree="", box="", start=None)
         self._save()
         return head
 
@@ -641,10 +645,13 @@ class Keeper:
         n, said = self.nodes[node], self._said(node)
         why, outside = " ".join(str(said.get("why") or "").split())[:SAID], said.get("outside") is not False
         if n["kind"] == "neighbour":
+            n["start"] = None                         # its process took it away
             sha = str(said.get("digest") or "")
             sha = sha[4:] if re.fullmatch(r"git:([0-9a-f]{40}|[0-9a-f]{64})", sha) else ""
             if not sha or said.get("claim") != "pass":
                 self._ended(node, "failed", why or "the neighbour made nothing of it", outside=True)
+            elif sha == n["base"]:
+                self._ended(node, "empty", why or "it said nothing", outside=True)
             else:
                 n.update(state="checking", head=sha, summary=why)
             return
@@ -777,12 +784,23 @@ class Keeper:
             "AXOR_TASK_FROM": self._from(n["outside"], *(x["outside"] for x in n["told"]))})
 
     def _ask_neighbour(self, node: str) -> None:
+        """It begins from the branch of the lead above as it is now, with what an
+        earlier go at the piece left, where that merges."""
         n = self.nodes[node]
-        n["trees"] = []
+        head, had = self._head(n["parent"]), self._git("rev-parse", "--verify", "--quiet", self._kept(node))
+        at, why = head, [n["again"]] if n["again"] else []
+        previous: dict[str, Any] = {"why": why} if why else {}
+        if had and self._ahead(had, head) and (merged := self._merge(had, head)):
+            at, previous = merged, {"head": merged, "why": why or ["it was stopped before it was done"]}
+        start = exchange.start(self.program, at)
+        n.update(trees=[], base=at, start=start)
         write_private(self._result(node), {
-            **self.job["neighbours"][n["where"]], "wait_s": max(60, n["until"] - self.clock()), "text": json.dumps({
+            **self.job["neighbours"][n["where"]], "wait_s": max(60, n["until"] - self.clock()), "repo": str(self.repo),
+            "start": start, "into": self._kept(node), "text": json.dumps({
                 "program": self.program, "workstream": n["name"], "paths": n["paths"], "check": self.job["check"],
-                "feature": f"{str(self.job['text'])[:TEXT]}\n\nYou do one piece of it:\n{n['does']}"})})
+                "into": self._branch(n["parent"]), "start": start, **({"previous": previous} if previous else {}),
+                "feature": f"{str(self.job['text'])[:TEXT]}\n\nThe lead of this work gives you one piece of it. Others may do the rest "
+                f"on another computer. Your piece:\n{n['does']}"})})
         self._begin(node, _python("axor_wrap.agents.lead_run", "neighbour", str(self._result(node))), self.work, {})
 
     def _session(self, node: str) -> None:
@@ -849,8 +867,7 @@ class Keeper:
         from axor_wrap.agents.program_gate import Candidate, Outcome, ProgramGateRunner
 
         n = self.nodes[node]
-        fetch = str(self.job["neighbours"][n["where"]]["remote"]) if n["kind"] == "neighbour" else ""
-        who = Candidate(n["name"], n["name"], n["head"], fetch=fetch)
+        who = Candidate(n["name"], n["name"], n["head"])
         try:
             digest = self._share(node).digest
         except share.Refused as exc:
@@ -868,7 +885,7 @@ class Keeper:
         gate.program, gate.admitted = program, lambda _m: digest
         # it may be stopped, or its share end, while the check runs
         gate.halted = lambda _c: self._may_go_in(node)
-        return gate.one(Candidate(n["name"], n["name"], n["head"], fetch=fetch, spawn_digests=(digest,)))
+        return gate.one(Candidate(n["name"], n["name"], n["head"], spawn_digests=(digest,)))
 
     def _may_go_in(self, node: str) -> str:
         """Why the work of ``node`` does not merge now, asked once its check has run."""
@@ -1062,7 +1079,7 @@ class Keeper:
 
 def _node(name: str, parent: str, kind: str, does: str, paths: list[str], now: float) -> dict[str, Any]:
     return {"name": name, "parent": parent, "kind": kind, "does": does, "paths": paths, "state": "running", "why": "", "summary": "",
-            "share": None, "key": "", "may": {"agents": 1, "starts": 0, "tokens": 0}, "until": 0, "where": "", "outside": False,
+            "share": None, "key": "", "may": {"agents": 1, "starts": 0, "tokens": 0}, "until": 0, "where": "", "start": None, "outside": False,
             "before": {"starts": 0, "tokens": 0}, "used": 0, "grants": 0, "base": "", "head": "", "tree": "", "trees": [], "box": "",
             "pid": 0, "began": "", "falls": 0, "aways": 0, "not_before": 0, "sessions": 0, "idle": 0, "acted": False, "barred": False,
             "marked": False, "again": "", "told": [], "events": [], "at": round(now), "ended": 0}
@@ -1166,8 +1183,9 @@ def _new(box: Path, prefix: str, done: set[str]) -> Iterator[Path]:
 
 def neighbour(path: Path) -> int:
     """A piece another computer's swarm does (axor_wrap.agents.swarm_gateway):
-    asked through a swarm of ours that has it as its peer. When this is told to
-    end, so is the neighbour."""
+    asked through a swarm of ours that has it as its peer. The code goes there
+    and back through the remote (agents/exchange). When this is told to end, so
+    is the neighbour."""
     from axor_wrap import connection
     from axor_wrap.agents import swarm_gateway as sg
     from axor_wrap.agents.signed import OrgTrust, org_root
@@ -1182,13 +1200,21 @@ def neighbour(path: Path) -> int:
         trust = OrgTrust(org_root())
         trust.ingest(docs.get("org"))
         body = trust.spec(job["swarm"], docs)
+        exchange.put(job["repo"], job["start"]["head"], job["start"]["from"])
         got = sg.ask(sg.make_gateway(job["swarm"], body, trust.org(body)), job["peer"], job["url"], from_lane=job["from"], lane=job["lane"],
                      text=job["text"], wait_s=float(job["wait_s"]), card=sg.card_of(job["swarm"], docs), ended=ended.is_set)
         said = got.get("result") if isinstance(got.get("result"), dict) else {}
         why = said.get("why") or ("it was not done in time" if got.get("timed_out") else "")
+        sha = str(said.get("digest") or "").removeprefix("git:")
+        if said.get("claim") == "pass" and sha != job["start"]["head"]:
+            exchange.take(job["repo"], job["start"]["made"], sha, job["into"])
+    except exchange.Failed as exc:
+        said, why = {}, f"the code between the two computers: {exc}"
     except Exception as exc:  # noqa: BLE001 - its lead is told, and decides
         log.exception("the neighbour was not reached")
         said, why = {}, f"the neighbour was not reached: {str(exc)[:300]}"
+    finally:
+        exchange.drop(job["repo"], job["start"])
     write_private(path, {"digest": str(said.get("digest") or ""), "claim": str(said.get("claim") or ""), "why": str(why)[:SAID], "outside": True})
     return 0
 

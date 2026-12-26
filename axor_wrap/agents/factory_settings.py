@@ -39,9 +39,7 @@ _LABEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9 :._/-]{0,48}")
 _LOGIN = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})")
 _MODEL = re.compile(r"[A-Za-z0-9._:/\[\]-]{0,80}")
 _NEIGHBOUR = {"swarm": r"[a-z0-9][a-z0-9-]{0,62}", "peer": r"[A-Za-z0-9][A-Za-z0-9._-]{0,62}", "url": r"https?://[A-Za-z0-9._:/\[\]-]{1,200}",
-              "from": r"[a-z0-9][a-z0-9_-]{0,62}", "lane": r"[a-z0-9][a-z0-9_-]{0,62}",
-              # a git remote's name or address, never one that runs a command
-              "remote": r"(?!.*::)[A-Za-z0-9/][A-Za-z0-9._:/@~+-]{0,200}"}
+              "from": r"[a-z0-9][a-z0-9_-]{0,62}", "lane": r"[a-z0-9][a-z0-9_-]{0,62}"}
 _BRANCH = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/-]{0,100}")
 
 
@@ -145,8 +143,8 @@ def words(s: Mapping) -> list[str]:
         out.append("waits for `@axor go` on the plan of " + ("every issue" if s["approve"] == "always" else "a swarm" + " or a lead" * leads(s)))
     if leads(s):
         out.append("a lead: an agent that starts others, tells and stops them, each within a share of its own that this computer signs")
-        out += [f"  it may give a piece to {k}: {v['peer']} at {v['url']}, asked by swarm {v['swarm']} ({v['from']} to its lane {v['lane']}); its "
-                f"work is fetched from {v['remote']}" for k, v in s["neighbours"].items()]
+        out += [f"  it may give a piece to {k}: {v['peer']} at {v['url']}, asked by swarm {v['swarm']} ({v['from']} to its lane {v['lane']}); the "
+                "code goes there and back through this repository's origin, beside its branches and before any pull request" for k, v in s["neighbours"].items()]
     if s["hours"]:
         h = s["hours"]
         out.append(f"new work from {h['from']}:00 to {h['to']}:00, on "

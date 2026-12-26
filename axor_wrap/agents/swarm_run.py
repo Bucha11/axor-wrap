@@ -45,7 +45,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from axor_wrap.agents import base_branch, live, open_prs, proc_groups, safe_git, usage
+from axor_wrap.agents import base_branch, exchange, live, open_prs, proc_groups, safe_git, usage
 from axor_wrap.agents.events import OWN_PROGRAM
 from axor_wrap.agents.factory import OURS, OUTSIDE
 from axor_wrap.windows import read_list, write_private
@@ -482,11 +482,15 @@ class SwarmHost:
 
     def _tree(self, a: _Agent, slot: str, key: str, task: dict) -> Path | None:
         """A detached worktree for one task: at the head a review names, at
-        what a slot stopped on this task left, or at the head a next attempt
-        starts from; else its program's integration head, else the checkout's
+        what a slot stopped on this task left, where the task of another
+        computer's lead says it begins (agents/exchange, which fails when that
+        is not to be had), or at the head a next attempt starts from; else its program's integration head, else the checkout's
         HEAD. An attempt's own head has the others' merged work brought in.
         None off git, or when a review's head is not here."""
+        start = exchange.of(task)
         if self.workdir is None:
+            if start:
+                raise exchange.Failed("this host works in no repository")
             return None
         review, previous = task.get("review"), task.get("previous")
         named = review.get("head") if isinstance(review, dict) else \
@@ -497,8 +501,10 @@ class SwarmHost:
         left = None if isinstance(review, dict) else self._git(
             "for-each-ref", "--sort=-committerdate", "--count=1", "--format=%(objectname)",
             f"refs/axor/{self.swarm}/*.{mark}").stdout.strip()
+        if start and not left:
+            exchange.take(self.workdir, start["from"], start["head"], f"refs/axor/{self.swarm}/{mark}.given")
         sha = ""
-        for want in (named,) if isinstance(review, dict) else (left, named, merged, "HEAD"):
+        for want in (named,) if isinstance(review, dict) else (left, start["head"]) if start else (left, named, merged, "HEAD"):
             if isinstance(want, str) and want and not want.startswith("-"):
                 sha = self._git("rev-parse", "--verify", "--quiet",
                                 f"{want}^{{commit}}").stdout.strip()
@@ -512,8 +518,10 @@ class SwarmHost:
                                 sha).returncode:
             return None
         safe_git.pin(tree)                            # nobody was in it yet
+        if start:                                     # the worktree holds it now
+            self._git("update-ref", "-d", f"refs/axor/{self.swarm}/{mark}.given")
         a.base_sha = sha
-        if merged and sha in (left, named) and not isinstance(review, dict) and \
+        if not start and merged and sha in (left, named) and not isinstance(review, dict) and \
                 self._git("rev-parse", "--verify", "--quiet", merged).returncode == 0 and \
                 self._in(tree, "merge", "--no-edit", "-q", merged).returncode:
             self._in(tree, "merge", "--abort")
@@ -543,8 +551,23 @@ class SwarmHost:
                 said = {"verdict": "", "why": "what its run said could not be read"} \
                     if isinstance(a.task.get("review"), dict) else None
         said = {k: v for k, v in said.items() if k != "asks"} if isinstance(said, dict) else {}
-        return {**said,
-                **checkout_result(a.tree or self.workdir or Path.cwd(), code)}
+        got = {**{k: v for k, v in said.items() if k != exchange.PUT},
+               **checkout_result(a.tree or self.workdir or Path.cwd(), code)}
+        return self._to_go(a, got) if code == 0 and a.tree is not None else got
+
+    def _to_go(self, a: _Agent, got: dict) -> dict:
+        """What was made for another computer's lead, as the one commit it gets.
+        The gateway sends it, once the result may leave."""
+        try:
+            if (start := exchange.of(a.task)) is None:
+                return got
+            paths = a.task.get("paths")
+            sha = exchange.one_commit(a.tree, start["head"], paths if isinstance(paths, list) else [],
+                                      f"{str(a.task.get('workstream'))[:60]}: done by the swarm {self.swarm}")
+        except (exchange.Failed, safe_git.NotPinned) as exc:
+            return {**got, "digest": "", "claim": "fail", "why": str(exc)}
+        put = {"repo": str(self.workdir), "head": sha, "ref": start["made"]}
+        return {**got, "digest": f"git:{sha}", **({exchange.PUT: put} if sha != start["head"] else {})}
 
     def _drop_tree(self, a: _Agent) -> None:
         """Its commit stays reachable (refs/axor/...), its worktree goes."""
@@ -821,7 +844,13 @@ class SwarmHost:
                     write_private(a.result, {"asks": a.task.pop("asks", [])})
                     env.update({"AXOR_TASK": json.dumps(a.task, sort_keys=True),
                                 "AXOR_RESULT": str(a.result)})
-                a.tree = self._tree(a, slot, peer[0], a.task)
+                try:
+                    a.tree = self._tree(a, slot, peer[0], a.task)
+                except exchange.Failed as exc:
+                    log.warning("%s is not begun: %s", peer[0], exc)
+                    self.inbox.finish(peer[0], {"claim": "fail", "digest": "", "unavailable": True, "why": str(exc)})
+                    a.labels = dict(a.base_labels)
+                    return
                 review = isinstance(a.task.get("review"), dict)
                 if a.tree is None and (review or (self.workdir is not None and not self._git(
                         "rev-parse", "--git-dir").returncode)):
