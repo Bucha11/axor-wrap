@@ -54,6 +54,7 @@
 
 ### Fixed
 
+- **On Windows, tasks that reach a swarm at the same moment are all kept.** Its inbox had no lock there, so one could be lost and its sender waited in vain.
 - **Processes that need a new swarm's key at the same moment get the same one.** Each could make its own, and what the losers signed was refused as another's.
 - **On Windows an `icacls` that hangs no longer holds the worker for good.** Its time limit of 10 seconds did not end the wait, because its output was read through a pipe.
 - **The factory's Stop and its ceiling of tokens work while GitHub is away.** Both waited for GitHub's answer: with none, the agents ran on and spent. What runs now ends on this computer first, a Stop as soon as the page's answer is read, and the reason is written to the issue once GitHub is back.

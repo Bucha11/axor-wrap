@@ -190,6 +190,9 @@ def _empty() -> dict:
             "freshness": {}, "operators": {}, "applied": None}
 
 
+LOCK_WAIT_S = 60.0
+
+
 @contextlib.contextmanager
 def _locked(path: Path) -> Iterator[None]:
     """One reader-merger-writer of a state file at a time, across processes."""
@@ -199,7 +202,15 @@ def _locked(path: Path) -> Iterator[None]:
         if os.name == "nt":
             import msvcrt
 
-            msvcrt.locking(fd, msvcrt.LK_LOCK, 1)
+            until = time.monotonic() + LOCK_WAIT_S
+            while True:                  # LK_LOCK looks once a second and gives up after ten
+                try:
+                    msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                    break
+                except OSError:
+                    if time.monotonic() >= until:
+                        raise
+                    time.sleep(0.01)
             try:
                 yield
             finally:

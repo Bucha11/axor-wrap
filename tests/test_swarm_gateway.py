@@ -6,6 +6,7 @@ from __future__ import annotations
 import json
 import subprocess
 import sys
+import threading
 from pathlib import Path
 
 import pytest
@@ -323,3 +324,17 @@ def test_another_s_work_to_review_is_taken_before_a_new_piece(tmp_path):
     inbox.add("p/1", "p", "answers", json.dumps({"workstream": "a"}))
     inbox.add("p/2", "p", "answers", json.dumps({"review": {"workstream": "b"}}))
     assert [inbox.take("answers", f"s{i}")[0] for i in range(2)] == ["p/2", "p/1"]
+
+
+def test_tasks_that_come_at_once_are_all_kept(tmp_path):
+    """On Windows too, where the inbox once had no lock."""
+    def adds(peer):
+        for i in range(15):
+            sg.Inbox(tmp_path / "inbox.json").add(f"{peer}/{i}", peer, "work", "do it")
+
+    each = [threading.Thread(target=adds, args=(p,)) for p in ("a", "b", "c", "d")]
+    for t in each:
+        t.start()
+    for t in each:
+        t.join()
+    assert len(sg.Inbox(tmp_path / "inbox.json").all()) == 60
