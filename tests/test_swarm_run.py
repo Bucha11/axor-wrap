@@ -3,6 +3,7 @@ agent only on an order the swarm's signer signed for it, for as long as its
 lease lasts."""
 from __future__ import annotations
 
+import os
 import subprocess
 import time
 from pathlib import Path
@@ -196,10 +197,18 @@ def test_h1_a_variant_s_labels_reach_the_agent_and_one_it_cannot_run_is_skipped(
                                            "subscription")
 
 
+@pytest.mark.skipif(os.name != "nt", reason="Windows")
+def test_windows_has_no_groups_to_know_and_is_asked_nothing(monkeypatch):
+    monkeypatch.setattr(swarm_run.subprocess, "run", None)
+    assert swarm_run.proc_groups.started(os.getpid()) == ""
+    assert not swarm_run.proc_groups.ours(os.getpid(), "then", "bot")
+
+
 def test_h3_the_host_runs_only_a_signed_in_cli_never_an_api_variant(tmp_path, monkeypatch):
     runs = []
     monkeypatch.setattr(swarm_run.subprocess, "Popen",
                         lambda argv, **kw: runs.append((argv, kw)) or Proc(kw["env"]))
+    monkeypatch.setattr(swarm_run.proc_groups, "started", lambda pid: "then")     # no process to ask ps about
     start = swarm_run.variant_agent(("claude-code",), tmp_path)
     for env in ({}, {"AXOR_RUNTIME": "codex"},
                 {"AXOR_RUNTIME": "claude-code", "AXOR_ACCOUNT_CLASS": "api"}):

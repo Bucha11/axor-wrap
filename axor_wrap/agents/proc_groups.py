@@ -12,7 +12,8 @@ the computer the same number may be anybody's. Two things tell:
 
 Linux says both in /proc. macOS has no /proc: ``ps`` says the time, and the
 environment of what is not the system's own (``/bin/sh``), which is why the time
-comes first.
+comes first. Windows has neither, nor such groups: nothing is said there, and
+nothing is ours.
 """
 from __future__ import annotations
 
@@ -24,6 +25,8 @@ PROC = Path("/proc")
 
 
 def _ps(*args: str) -> str:
+    if os.name == "nt":
+        return ""
     try:
         # the same words whatever the zone and the language it is asked in
         return subprocess.run(["ps", *args], capture_output=True, timeout=10, check=False, stdin=subprocess.DEVNULL,
