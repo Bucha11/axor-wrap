@@ -111,7 +111,7 @@ def test_a_later_part_that_breaks_an_earlier_ones_check_does_not_go_in(make):
     # ...and the final check asks each gate all it asks
     runner.reached = tuple
     assert _go(runner, bad, "ui").merged
-    _head, failed = pf.final_check(runner.program, repo, runner.check)
+    _head, failed = pf.final_check(runner.program, repo, runner.check, "main")
     assert len(failed) == 1 and failed[0].startswith("api")
 
 
@@ -166,7 +166,7 @@ def test_a_test_renamed_then_edited_still_goes_to_main(make):
     assert _go(runner, _commit(repo, "x", {"server/tests/test_a.py": TEST.replace("test_f", "test_g")})).merged
     edited = TEST.replace("test_f", "test_g").replace("== 1", "== 1 and f() < 2")
     assert _go(runner, _commit(repo, "y", {"server/tests/test_a.py": edited}, start="program/auth")).merged
-    assert pf.final_check(runner.program, repo, runner.check)[1] == []
+    assert pf.final_check(runner.program, repo, runner.check, "main")[1] == []
 
 
 def test_a_check_its_owner_changed_holds_nobody_else_up(make):

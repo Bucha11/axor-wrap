@@ -44,7 +44,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from axor_wrap.agents import proc_groups, safe_git
+from axor_wrap.agents import base_branch, proc_groups, safe_git
 from axor_wrap.agents.events import OWN_PROGRAM
 from axor_wrap.agents.factory import OURS, OUTSIDE
 from axor_wrap.windows import read_list, write_private
@@ -211,11 +211,18 @@ def make_signer(keys: dict, swarm: str, hosts: dict, *, repo: str,
                        own_ceiling=keys.get("ceiling"))
 
 
-def git_main(checkout: Path | None) -> Callable[[], str]:
+def git_main(checkout: Path | None, base: str = "") -> Callable[[], str]:
+    """Where the branch merges go onto is now (``base``; "": the default one).
+    "" when the remote does not say: what it said before may be long past."""
     def main_sha() -> str:
         if checkout is None:
             return ""
-        return safe_git.run(checkout, "rev-parse", "refs/heads/main").stdout.strip()
+        try:
+            got = base_branch.look(checkout, base)
+        except ValueError as exc:
+            log.warning("%s", exc)
+            return ""
+        return safe_git.run(checkout, "rev-parse", f"{got.ref}^{{commit}}").stdout.strip() if got.now else ""
     return main_sha
 
 

@@ -29,12 +29,12 @@ class Solo:
     def __init__(self, keys: dict, program: str, swarm: str, *, call: Callable,
                  checkout: Path, check: list[str], start: Callable[[dict], Any],
                  slots: int = 4, host: str = "local",
-                 branch_from: str = "refs/heads/main") -> None:
+                 branch_from: str = "") -> None:
         from axor_core.kernel import swarm as sw
 
+        from axor_wrap.agents import base_branch, swarm_run
         from axor_wrap.agents import program_run as pr
         from axor_wrap.agents import swarm_gateway as sg
-        from axor_wrap.agents import swarm_run
         from axor_wrap.agents.signed import OrgTrust
         from axor_wrap.agents.swarm_signer import HostInfo
 
@@ -49,14 +49,14 @@ class Solo:
         if not (spec.peers.get(f"program-{program}") or {}).get("receive_lanes"):
             raise ValueError(f"swarm {swarm}'s spec does not take program {program}'s tasks: "
                              f"sign it with the peer program-{program} and its lanes")
-        self.service = pr.gateway_service(keys, program, checkout, check,
-                                          branch_from=branch_from)
+        base = base_branch.look(checkout, branch_from).ref      # as it is now, at every start
+        self.service = pr.gateway_service(keys, program, checkout, check, branch_from=base)
         self.gateway = sg.GatewayService(
             sg.make_gateway(swarm, body), sg.inbox_for(swarm), host="127.0.0.1", port=0,
             card=lambda: swarm_run.swarm_card(swarm, docs, endpoint=self.gateway.server.url))
         self.signer = swarm_run.make_signer(
             keys, swarm, {host: HostInfo(spec.pools[0])},
-            repo=self.service.pgw.program.repo, main_sha=swarm_run.git_main(checkout))
+            repo=self.service.pgw.program.repo, main_sha=swarm_run.git_main(checkout, base))
         self.host = swarm_run.SwarmHost(
             trust, swarm, host, spec.pools[0], slots, call, start,
             cursor_path=swarm_run.state_dir(swarm) / f"host-{host}.json",

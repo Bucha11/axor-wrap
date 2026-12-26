@@ -722,12 +722,12 @@ def gateway_service(keys: dict, program: str, checkout: Path, check: list[str], 
         gate.head()
     except (OSError, subprocess.SubprocessError):
         if not branch_from or subprocess.run(
-                ["git", "-C", str(checkout), "branch", "--", branch, branch_from],
+                ["git", "-C", str(checkout), "branch", "--no-track", "--", branch, branch_from],
                 capture_output=True, check=False).returncode:
             raise ValueError(f"{checkout} has no branch {branch}: create it (git branch "
-                             f"{branch} origin/{branch}, or from main) first") from None
+                             f"{branch} origin/{branch}, or from the branch the work starts at) first") from None
     if branch_from and gate.behind(branch_from):
-        gate.forward(branch_from)            # its earlier work is in main: go on from there
+        gate.forward(branch_from)            # its earlier work is in there: go on from it
     service = ProgramService(pgw, host=host, port=port, gate=gate, remotes=remotes or {})
     service.signed_program = kept_program(program)
     service.commands_path = commands_path(program)

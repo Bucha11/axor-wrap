@@ -243,12 +243,12 @@ def _build_parser() -> argparse.ArgumentParser:
     pr_cmd.add_argument("--lift", action="store_true", help="take back the commands over "
                                                             "this selector")
     pr_fin = pr_sub.add_parser("finish", help="check every gate on the integration head, "
-                                              "approve it, and open the one PR to main")
+                                              "approve it, and open the one PR")
     pr_fin.add_argument("program")
     pr_fin.add_argument("--checkout", type=Path, required=True)
     pr_fin.add_argument("--check", required=True, help="the gate command, as for the gateway")
     pr_fin.add_argument("--remote", default="origin")
-    pr_fin.add_argument("--base", default="main")
+    pr_fin.add_argument("--base", default="", help="the branch its PR goes to (none: the remote's default)")
     pr_fin.add_argument("--yes", action="store_true", help="approve without asking")
     pr_fin.add_argument("--head", default="", help="approve only this commit")
     pr_fin.add_argument("--allow", action="append", default=[], metavar="BLOB:PATH",
@@ -272,12 +272,13 @@ def _build_parser() -> argparse.ArgumentParser:
     pr_run.add_argument("program")
     pr_run.add_argument("--swarm", required=True, help="your swarm that works on it")
     pr_run.add_argument("--checkout", type=Path, default=Path.cwd(),
-                        help="the repository (program/<id> is made from main if missing)")
+                        help="the repository (program/<id> is made if missing)")
     pr_run.add_argument("--check", required=True,
                         help='the gate command run in the merged tree, e.g. "pytest -q"')
     pr_run.add_argument("--slots", type=int, default=4, help="agents at once")
-    pr_run.add_argument("--branch-from", default="refs/heads/main",
-                        help="where the program's branch starts when it is not there")
+    pr_run.add_argument("--branch-from", default="",
+                        help="where the program's branch starts when it is not there "
+                             "(none: at the remote's default branch, as it is now)")
     pr_run.add_argument("--agent", default="", help="run this command per task instead of "
                                                      "the variant's CLI (tests, other tools)")
     pr_run.add_argument("--runtimes", default="",
@@ -292,7 +293,7 @@ def _build_parser() -> argparse.ArgumentParser:
                           help="a machine the signer may give agents to (repeat)")
     s_signer.add_argument("--repo", default="", help="owner/name the merge gate guards")
     s_signer.add_argument("--checkout", type=Path, default=None,
-                          help="a clone whose main is the main merges go onto")
+                          help="a clone of it: merges go onto its remote's default branch")
     s_signer.add_argument("--once", action="store_true", help="one pass, then exit")
     s_reset = s_sub.add_parser("reset-signer", help="start a locked signer anew: what it kept is put "
                                                     "aside, and it starts no agent for 15 minutes")

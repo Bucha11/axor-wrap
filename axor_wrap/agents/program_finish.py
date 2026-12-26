@@ -7,7 +7,7 @@
    world). They all name the same commit: nothing unchecked rides along.
 2. **The owner's approval** of that commit, signed with the program-owner key.
 3. **The end holds** (:func:`axor_core.kernel.route.may_end`): then, and
-   only then, the integration branch goes to the forge and one PR to main.
+   only then, the integration branch goes to the forge and one PR to the main branch.
 
 A pushed branch may run by itself: a workflow it changed starts on the push,
 with what CI holds, before anybody reads the pull request. So a change of
@@ -24,6 +24,7 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Any
 
+from axor_wrap.agents import base_branch
 from axor_wrap.agents.program_gate import Check, ProgramGateRunner, _git
 
 
@@ -89,7 +90,7 @@ def gate_identity(keys: dict, program: str, *, now: int | None = None) -> dict:
     return held
 
 
-def final_check(program: Any, repo: Path, check: Check, base: str = "main") -> tuple[str, list[str]]:  # noqa: ANN401
+def final_check(program: Any, repo: Path, check: Check, base: str) -> tuple[str, list[str]]:  # noqa: ANN401
     """The integration head, and every gate before the approval that does
     not pass there (empty: they all do)."""
     got = _git(repo, "rev-parse", f"refs/heads/{program.integration_branch}", check=False)
@@ -111,12 +112,13 @@ def final_check(program: Any, repo: Path, check: Check, base: str = "main") -> t
 
 def finish(keys: dict, program: Any, repo: Path, check: Check, *,  # noqa: ANN401
            approve: Callable[[str, str], bool], remote: str = "origin",
-           base: str = "main", run: Callable[..., Any] = subprocess.run,
+           base: str = "", run: Callable[..., Any] = subprocess.run,
            now: int | None = None, closes: int = 0, title: str = "",
            draft: bool = False, allowed: Mapping[str, str] | None = MappingProxyType({})) -> str:
     """Check, sign, approve, end: the PR's URL, or SystemExit saying why not.
     ``approve(head, summary)`` asks the owner; ``closes``: the issue it came from, ``title`` its title.
-    ``base`` may be the remote's branch (``origin/main``). ``allowed``: what a person
+    ``base``: the branch it goes to, the remote's (``origin/main``) or one here; "": the
+    default one (:mod:`axor_wrap.agents.base_branch`). ``allowed``: what a person
     let through of the guarded files ({path: blob}); None: ``approve`` shows them to one."""
     from axor_core.federation import org as fo
     from axor_core.kernel import org as ko
@@ -126,6 +128,10 @@ def finish(keys: dict, program: Any, repo: Path, check: Check, *,  # noqa: ANN40
     from axor_wrap import keys as kk
 
     now = int(time.time()) if now is None else now
+    try:
+        base = base_branch.look(repo, base, remote).ref
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from None
     root = ko.root_state([keys["genesis"]], keys["pinned"], now, fo.verify, {})
     owner = kk.program_owner(keys, program.id)
     gate = gate_identity(keys, program.id, now=now)

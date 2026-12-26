@@ -54,6 +54,7 @@ from typing import Any
 from urllib.parse import quote
 
 from axor_wrap.agents import (
+    base_branch,
     checkpoints,
     codex_use,
     factory_leg,
@@ -445,14 +446,10 @@ class GitHub:
             return _run(["git", "-C", checkout, *args]).strip()
 
         git("fetch", "-q", "origin")
-        if base:
-            base = f"origin/{base}"
-        else:
-            try:
-                base = git("rev-parse", "--abbrev-ref", "origin/HEAD")
-            except RuntimeError:
-                git("remote", "set-head", "origin", "--auto")
-                base = git("rev-parse", "--abbrev-ref", "origin/HEAD")
+        name = base or base_branch.default_name(checkout)
+        if not name:
+            raise RuntimeError(f"origin of {checkout} names no default branch")
+        base = f"origin/{name}"
         if not branch:
             return base
 

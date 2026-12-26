@@ -584,6 +584,8 @@ class SwarmSigner:
             # the gate scores a PR by its lane (M8b): the slot's, from its spawn
             return "the gate judged it for another lane than its slot's"
         main = self.main_sha()
+        if not main:
+            return "where the main branch is now cannot be read: no merges"
         if body.get("base_sha") != main or base != main:
             return "judged against a base that is no longer main"
         return {"repo": self.repo, "head_sha": head, "base_sha": base, "slot": slot,

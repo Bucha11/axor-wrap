@@ -597,7 +597,7 @@ def _post_launch(call: Any, keys: dict, swarm: str, r: dict,  # noqa: ANN401
     from axor_core.kernel import program as pg
     from axor_core.kernel import swarm as sw
 
-    from axor_wrap.agents import program_finish, program_gate, programs_here
+    from axor_wrap.agents import base_branch, program_finish, program_gate, programs_here
     from axor_wrap.agents import program_run as pr
     from axor_wrap.agents.swarm_run import RUNTIMES, federation_key
 
@@ -621,8 +621,14 @@ def _post_launch(call: Any, keys: dict, swarm: str, r: dict,  # noqa: ANN401
                          f"({', '.join(RUNTIMES)}): give its variants a runtime")
     if not r.get("issue"):                   # started again from the page: still that issue's work
         held = next((e for e in programs_here.entries() if e["program"] == swarm), {})
-        r = {**r, "issue": held.get("issue")}
+        r = {**r, "issue": held.get("issue"),
+             **({"base": held["base"]} if held.get("issue") and held.get("base") else {})}
     run = programs_here.entry(swarm, r, runtimes=runtimes, now=time.time())
+    try:
+        base = base_branch.look(run["checkout"], run.get("base", ""))
+    except ValueError as exc:
+        raise SystemExit(f"refused: {exc}") from None
+    run["base"] = base.ref
     why = program_gate.cannot_start(shlex.split(run["check"]), Path(run["checkout"]))
     if why:
         raise SystemExit(f"refused: {why}")
@@ -647,7 +653,8 @@ def _post_launch(call: Any, keys: dict, swarm: str, r: dict,  # noqa: ANN401
                    for q in work["asks"].get(ws, [])))],
              f"  in {run['checkout']}, each head checked by `{run['check']}` (sandboxed), "
              + ("NOT reviewed by another agent, " if alone else "reviewed by another agent, ")
-             + f"merged into program/{swarm}; main only by your PR",
+             + f"merged into program/{swarm}; {base.name} only by your PR",
+             f"  it starts at {base.ref}" + (f" ({base.note})" if base.note else ""),
              f"  agents: {', '.join(runtimes)} (these CLIs, signed in on this machine), "
              f"{run['slots']} at once",
              f"swarm {swarm}:", *describe_spec(old, {**spec, "swarm": swarm}, commands),
@@ -730,12 +737,12 @@ def _post_go(keys: dict, r: dict, yes: bool | Ask) -> bool:
 
 
 def _post_finish(keys: dict, program: str, yes: bool | Ask) -> bool:
-    """The program's work goes to main: shown here, then a process of its own
+    """The program's work goes to its base branch: shown here, then a process of its own
     runs every check again at exactly the head shown and opens the PR; the
     program's page says how it went."""
     import subprocess
 
-    from axor_wrap.agents import program_finish, programs_here
+    from axor_wrap.agents import base_branch, program_finish, programs_here
     from axor_wrap.agents import program_run as pr
 
     entry = next((e for e in programs_here.entries() if e["program"] == program), None)
@@ -751,9 +758,13 @@ def _post_finish(keys: dict, program: str, yes: bool | Ask) -> bool:
         return got.stdout.strip()
 
     head = git("rev-parse", f"refs/heads/{p.integration_branch}")
-    guarded, _ = program_finish.guarded(Path(entry["checkout"]), "main", head, p.integration_branch)
-    stat = git("diff", "--stat", f"main...{head}").splitlines()
-    if not _confirm([f"program {program} to main: {p.feature}",
+    try:
+        base = base_branch.look(entry["checkout"], entry.get("base") or "")
+    except ValueError as exc:
+        raise SystemExit(f"refused: {exc}") from None
+    guarded, _ = program_finish.guarded(Path(entry["checkout"]), base.ref, head, p.integration_branch)
+    stat = git("diff", "--stat", f"{base.ref}...{head}").splitlines()
+    if not _confirm([f"program {program} to {base.name}: {p.feature}",
                      f"  {p.repo}: {p.integration_branch} at {head}",
                      f"  every check runs again, then this computer pushes {p.integration_branch} "
                      "to origin and opens a pull request; merging it stays yours",
@@ -763,7 +774,7 @@ def _post_finish(keys: dict, program: str, yes: bool | Ask) -> bool:
                      _mark({"program": program, "seq": p.seq, "head": head,
                             "check": entry["check"]})], yes):
         return False
-    programs_here.finish({**entry, "allow": guarded}, head)
+    programs_here.finish({**entry, "base": base.ref, "allow": guarded}, head)
     print(f"checking program {program} at {head[:12]}; its page says how it went")
     return True
 

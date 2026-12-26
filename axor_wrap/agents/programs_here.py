@@ -247,7 +247,8 @@ def entry(swarm: str, request: dict, *, runtimes: list[str], now: float) -> dict
             "check": str(request["check"]), "slots": int(request.get("slots", 4)),
             "runtimes": runtimes, "signed_at": now,
             **({"issue": n} if isinstance(n := request.get("issue"), int) else {}),
-            # the factory's own launch says these; the console's never does
+            # "base": where its branch starts and its pull request goes; the rest the
+            # factory's own launch says, the console's never does
             **{k: str(request[k]) for k in ("base", "title") if request.get(k)},
             **({"draft": True} if request.get("draft") is True and request.get("issue") else {})}
 
