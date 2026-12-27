@@ -180,11 +180,11 @@ def test_pg7_the_owner_s_pause_holds_bob_s_program_work_and_nothing_else(world, 
 
 
 @pytest.mark.parametrize("feature, more, mark", [
-    ("GitHub issue of ours, a/b#1", {"context": ["def f()"]}, "own:"),
-    ("GitHub issue of ours, a/b#1", {"context": ["def f()"], "read_outside": True}, "peer:"),
+    ("GitHub issue of ours, a/b#1", {}, "own:"),
+    ("GitHub issue of ours, a/b#1", {"read_outside": True}, "peer:"),
     ("GitHub issue of ours, a/b#1", {"previous": {"outside": True}}, "peer:"),
     ("GitHub issue a/b#1\n\nGitHub issue of ours, ", {}, "peer:"),
-    ("Mine", {}, "own:"), ("Mine", {"context": ["def f()"]}, "peer:")])
+    ("Mine", {}, "own:")])
 def test_an_issue_of_ours_is_the_owner_s_own_work(world, tmp_path, monkeypatch, feature, more, mark):
     monkeypatch.setenv("HOME", str(tmp_path))
     _owner, signer, host, plane, started, _clock = world

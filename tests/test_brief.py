@@ -261,8 +261,6 @@ def test_the_reviewer_is_told_of_changes_around_the_tests(tmp_path):
 def test_a_reviewer_is_told_that_it_only_reads_and_the_gate_runs_the_tests():
     said = brief({"program": "auth", "feature": "f", "review": {"workstream": "api"}})
     assert "You can only read" in said and "Do not run the project's check" in said
-    assert "whole" not in said and "main...HEAD" in brief(
-        {"program": "auth", "feature": "f", "review": {"workstream": "api", "whole": "main"}})
     assert "Never ask for a test to be removed" in said          # the gate would send it back, round after round
     assert "docstrings said before this change is meant so" in said
     for task in ({"program": "auth", "feature": "f", "review": {"workstream": "api"}}, TASK):

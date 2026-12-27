@@ -865,8 +865,7 @@ class SwarmHost:
                 clean = peer[1].get("clean") is True
                 own = (peer[1]["peer"] == self.own_peer or clean) and a.task \
                     and not a.task.get("read_outside") \
-                    and (feature.startswith(OURS) or not feature.startswith(OUTSIDE)
-                         and not a.task.get("context")) and not any(
+                    and (feature.startswith(OURS) or not feature.startswith(OUTSIDE)) and not any(
                     isinstance(a.task.get(k), dict) and a.task[k].get("outside")
                     for k in ("previous", "review"))
                 # or for another swarm of this operator's, or of one an org admin
@@ -1073,7 +1072,7 @@ def _agent_main(workdir: str) -> int:
         os.environ["AXOR_NO_SPAWN"] = "1"
     beside = None if review or alone or not result else _beside(workdir, task)
     spec = TreeSpec(task="\n\n".join(filter(None, [os.environ.get("AXOR_FOCUS") or "Work on the lane's focus.", laid,
-                                                   live.words(bool(beside.lead)) if beside is not None else ""])),
+                                                   live.words(bool(beside.box)) if beside is not None else ""])),
                     nodes=_tree_nodes(node) if not review and
                     os.environ.get("AXOR_TEMPLATE", "").startswith("tree@") else [node])
     used, over = os.environ.pop("AXOR_USAGE", ""), threading.Event()
@@ -1086,7 +1085,7 @@ def _agent_main(workdir: str) -> int:
         os.environ.update(AXOR_GATE_DIR=watch.folder, MCP_TOOL_TIMEOUT="1900000")
         watch.start()
     if beside is not None:
-        os.environ.update(AXOR_LIVE_DIR=beside.folder, AXOR_LIVE_LEAD="1" if beside.lead else "", MCP_TOOL_TIMEOUT="1900000")
+        os.environ.update(AXOR_LIVE_DIR=beside.folder, AXOR_LIVE_LEAD="1" if beside.box else "", MCP_TOOL_TIMEOUT="1900000")
         beside.start()
     reports: list[dict] = []
 

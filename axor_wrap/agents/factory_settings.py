@@ -8,23 +8,23 @@ import time
 from collections.abc import Mapping
 from typing import Any
 
-WAYS = ("single", "tree", "swarm", "lead")
+WAYS = ("single", "tree", "swarm")
 RUNTIMES = {"claude-code": "anthropic", "codex": "openai"}
 DEFAULTS: dict[str, Any] = {
     "label": "axor:ready",     # the label that is the go
     "who": [],                 # GitHub logins whose label counts; none: anyone who may label
     "mode": "auto",            # auto: an agent decides; or always one of WAYS
-    "ways": ["single", "tree", "swarm"],                     # what auto may choose; "lead" only where its owner says so
-    "agents": 0,               # of a swarm or a lead on one issue, at once; 0: as many as fit this machine
+    "ways": ["single", "tree", "swarm"],                     # what auto may choose
+    "agents": 0,               # of a swarm on one issue, at once; 0: as many as fit this machine
     "agent": {"runtime": "claude-code", "model": ""},        # writes
     "reviewer": {"runtime": "claude-code", "model": ""},     # reviews in a swarm
-    "planner": {"model": ""},  # reads the issue and decides
+    "planner": {"model": ""},  # reads the issue and decides; leads a swarm
     "approve": "never",        # wait for `@axor go` on the plan: never | big | always
     "base": "",                # the branch pull requests go to; "": the default one
     "draft": False,            # open them as drafts
     "ci": True,                # a red CI goes back to the agent
     "comments": True,          # so do reviews and @axor comments on the pull request
-    "checkpoints": "ask",      # ask: code and agent; look: the code only; off
+    "checkpoints": "ask",      # ask: code and agent (of a swarm the code only); look: the code only; off
     "at_once": 2,              # issues worked on at once
     "rounds": 4,               # for one issue by itself
     "tokens_issue": 0,         # a ceiling, in tokens without cache reads; 0: none
@@ -60,7 +60,7 @@ def read(said: Any) -> dict[str, Any]:  # noqa: ANN401 - a console's JSON
     _that(out["label"].lower() not in {f"axor:{w}" for w in WAYS}, "label is not one that names a way to work")
     _that(isinstance(out["who"], list) and len(out["who"]) <= 50 and all(
         isinstance(x, str) and _LOGIN.fullmatch(x) for x in out["who"]), "who is GitHub logins")
-    _that(isinstance(out["ways"], list) and out["ways"] and set(out["ways"]) <= set(WAYS),
+    _that(isinstance(out["ways"], list) and out["ways"] and all(w in WAYS for w in out["ways"]),
           f"ways are some of {', '.join(WAYS)}")
     out["ways"] = [w for w in WAYS if w in out["ways"]]
     for k in ("agent", "reviewer", "planner"):
@@ -106,11 +106,6 @@ def open_now(hours: Mapping | None, now: float | None = None) -> bool:
     return t.tm_hour < hours["to"] and (t.tm_wday - 1) % 7 in hours["days"]
 
 
-def leads(s: Mapping) -> bool:
-    """Whether a lead with agents of its own may be the way (agents/lead_run)."""
-    return s["mode"] == "lead" or "lead" in s["ways"]
-
-
 def words(s: Mapping) -> list[str]:
     """What is signed, as a person reads it."""
     who = f"by {', '.join(s['who'])} only" if s["who"] else "by whoever may label an issue there"
@@ -118,24 +113,23 @@ def words(s: Mapping) -> list[str]:
     other = " ".join(x for x in (s["reviewer"]["runtime"], s["reviewer"]["model"]) if x)
     ways = f"an agent reads the issue and the code and chooses: {', '.join(s['ways'])}" if s["mode"] == "auto" \
         else f"always {s['mode']}"
-    limits = [f"{s['at_once']} issues at once", f"up to {s['agents'] or 'as many as fit this machine,'} agents in a swarm{' or under a lead' if leads(s) else ''}", f"{s['rounds']} rounds each"]
+    limits = [f"{s['at_once']} issues at once", f"up to {s['agents'] or 'as many as fit this machine,'} agents in a swarm", f"{s['rounds']} rounds each"]
     if s["tokens_issue"]:
         limits.append(f"{s['tokens_issue']:,} tokens an issue")
     if s["tokens_day"]:
         limits.append(f"{s['tokens_day']:,} tokens a day")
-    out = [f"the label {s['label']}, put on {who}, is the go; axor:single, axor:tree, axor:swarm{', axor:lead' if leads(s) else ''} name the way",
-           f"way: {ways}; writes: {agent}; reviews in a swarm{' or under a lead' if leads(s) else ''}: {other}",
+    out = [f"the label {s['label']}, put on {who}, is the go; axor:single, axor:tree, axor:swarm name the way",
+           f"way: {ways}; writes: {agent}; reviews in a swarm: {other}",
            f"limits: {', '.join(limits)}",
-           "checkpoints: " + {"ask": "the code is checked and a copy of the agent is asked", "look":
+           "checkpoints: " + {"ask": "the code is checked and a copy of the agent is asked, in a swarm the code only", "look":
                               "the code is checked", "off": "none"}[s["checkpoints"]],
            f"pull requests {'as drafts ' if s['draft'] else ''}to {s['base'] or 'the default branch'}; goes on by itself "
            + ("when CI is red" if s["ci"] else "") + (" and " if s["ci"] and s["comments"] else "")
            + ("on reviews and @axor comments" if s["comments"] else "") + ("" if s["ci"] or s["comments"] else "on nothing")]
     if s["approve"] != "never":
-        out.append("waits for `@axor go` on the plan of " + ("every issue" if s["approve"] == "always" else "a swarm" + " or a lead" * leads(s)))
-    if leads(s):
-        out.append("a lead: an agent that starts others, tells and stops them, each within a share of its own that this computer signs")
-        out.append("  it may give a piece to a colleague's computer that you added here (axor-wrap neighbour list)")
+        out.append("waits for `@axor go` on the plan of " + ("every issue" if s["approve"] == "always" else "a swarm"))
+    out.append("a swarm: one agent leads it from start to end: it starts others, tells and stops them, each within a share of its own that this computer signs")
+    out.append("  it may give a piece to a colleague's computer that you added here (axor-wrap neighbour list)")
     if s["hours"]:
         h = s["hours"]
         out.append(f"new work from {h['from']}:00 to {h['to']}:00, on "

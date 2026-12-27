@@ -233,7 +233,7 @@ def _build_parser() -> argparse.ArgumentParser:
     k_sign.add_argument("swarm")
     k_sign.add_argument("id")
     k_sign.add_argument("--yes", action="store_true", help="sign without asking")
-    p_near = sub.add_parser("neighbour", help="a colleague's computer does pieces for a lead of yours, or yours for theirs")
+    p_near = sub.add_parser("neighbour", help="a colleague's computer does pieces of your swarms, or yours of theirs")
     n_sub = p_near.add_subparsers(dest="neighbour_command", required=True)
     n_join = n_sub.add_parser("join", help="in your clone: this computer does pieces for a colleague's lead")
     n_join.add_argument("code", nargs="?", default="", help="the code they sent back (none: begin, and be asked for it)")

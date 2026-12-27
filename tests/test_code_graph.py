@@ -1,13 +1,11 @@
 """Which file uses which, read from the code: with a parser, and without."""
 from __future__ import annotations
 
-import json
 import subprocess
-from contextlib import nullcontext
 
 import pytest
 
-from axor_wrap.agents import code_graph, factory_leg, factory_plan, program_context
+from axor_wrap.agents import code_graph
 
 
 @pytest.fixture
@@ -128,7 +126,6 @@ def test_files_that_import_each_other_end(made):
                  "p/b.py": "from p.a import *\nfrom p import nowhere\ndef two(): one()\n",
                  "x.ts": "export * from './y'\nimport {gone} from './y'\n", "y.ts": "export * from './x'\nimport {gone} from './x'\n"})
     assert "p/b.py" in g.uses["p/a.py"] and "p/a.py" in g.uses["p/b.py"] and "y.ts" in g.uses["x.ts"]
-    assert "p/b.py (which uses it too)" in code_graph.outline(g, "")
 
 
 def test_a_file_with_an_error_in_it_still_says_what_can_be_read(made):
@@ -157,75 +154,3 @@ def test_a_file_is_read_once_whatever_its_name_and_a_broken_store_costs_only_tim
     code_graph.store().write_bytes(b"not a database" * 100)
     code_graph._graph.cache_clear()
     assert made(of={"e.py": "y = 1\n"}).uses["b.py"] == first.uses["b.py"]
-
-
-def test_a_large_repository_is_mapped_within_what_an_agent_reads(made):
-    files = {f"pkg/m{i}.py": f"from pkg.m{i // 2} import work_{i // 2}\ndef work_{i}(): work_{i // 2}()\n" for i in range(1, 3000)}
-    g = made(of={"pkg/__init__.py": "", "pkg/m0.py": "def work_0(): pass\n", **files})
-    said = code_graph.outline(g, "Mend work_2741, see `pkg/m17.py`.")
-    assert len(said) < code_graph.MAP + 200 and "more files are not in this list" in said
-    lines = said.splitlines()[1:]
-    assert {x.split()[0] for x in lines[:2]} == {"pkg/m17.py", "pkg/m2741.py"}               # what it names, then what is next to it
-    assert {"pkg/m8.py", "pkg/m34.py", "pkg/m35.py", "pkg/m1370.py"} <= {x.split()[0] for x in lines[2:8]}
-
-
-TIED = {"a/x.py": "from b.y import b1, b2, b3\ndef a1(): b1()\ndef a2(): b2()\ndef a3(): b3()\n",
-        "b/y.py": "def b1():\n    from a.x import a1, a2, a3\ndef b2(): pass\ndef b3(): pass\n",
-        "c/z.py": "from a.x import a1, a2, a3\ndef c1(): pass\n", "tests/test_c.py": "from c.z import c1\n"}
-
-
-def test_two_pieces_that_need_one_another_are_named_and_one_way_is_fine(made):
-    g = made(of=TIED)
-    assert code_graph.tangled(g, {"a": ["a/**"], "b": ["b/**"]}) == "a uses b1, b2, b3 of b, and b uses a1, a2, a3 of a"
-    assert code_graph.tangled(g, {"a": ["a/**", "b/**"], "c": ["c/**", "tests/**"]}) == ""
-    # what two whole packages have in common is little of either
-    g = made(of={"b/more.py": "".join(f"def more_{i}(): pass\n" for i in range(40))})
-    assert code_graph.tangled(g, {"a": ["a/**"], "b": ["b/**"]}) == ""
-
-
-ROUTE = [{"id": "all", "goal": "g", "world": [{"kind": "tests_pass", "args": {}}], "outputs": [], "questions": []}]
-APART = [{"id": "a", "does": "x", "paths": ["a/**"]}, {"id": "b", "does": "y", "paths": ["b/**"]}]
-ONE = [{"id": "ab", "does": "x", "paths": ["a/**", "b/**"]}, {"id": "c", "does": "y", "paths": ["c/**"]}]
-
-
-@pytest.mark.parametrize("then, ids", [(ONE, ["ab", "c"]), (APART, ["a", "b"]), (None, ["a", "b"])])
-def test_the_lead_has_the_map_and_hears_once_that_its_pieces_need_one_another(made, monkeypatch, then, ids):
-    made(of=TIED)
-    monkeypatch.setattr(factory_plan, "worktree", lambda *_a: nullcontext(made.repo))
-    monkeypatch.setattr(factory_plan, "heard_outside", lambda _w: False)
-    asked, answers = [], [json.dumps({"parts": APART}), *[json.dumps({"parts": then}) if then else "no idea"] * 2]
-    monkeypatch.setattr(factory_leg, "ask_once", lambda _a, prompt, *_r, **_k: asked.append(prompt) or answers.pop(0))
-    got = factory_leg.leg({"checkout": "c", "branch": "b", "program": "p", "agent": "claude-code", "most": 3, "route": ROUTE,
-                           "at": 0, "facts": [], "text": "t"})
-    assert "a/x.py declares a1, a2, a3; uses b/y.py (which uses it too)" in asked[0] and "Nothing is done yet." in asked[0]
-    assert "a uses b1, b2, b3 of b" in asked[1] and [p["id"] for p in got["parts"]] == ids
-
-
-def test_a_planner_that_cuts_what_belongs_together_leaves_it_to_the_lead(made, monkeypatch):
-    made(of=TIED)
-    asked = []
-
-    def ask(_agent, prompt, *_r, **_k):
-        asked.append(prompt)
-        return json.dumps({"way": "swarm", "why": "w", "route": ROUTE, "cut": {"parts": cut}})
-
-    monkeypatch.setattr(factory_plan, "ask_once", ask)
-    monkeypatch.setattr(factory_plan, "worktree", lambda *_a: nullcontext(made.repo))
-    monkeypatch.setattr(factory_plan, "heard_outside", lambda _w: False)
-    job = {"checkout": "c", "base": "main", "repo": "a/b", "program": "p", "agent": "claude-code", "text": "t", "most": 3}
-    for cut, kept in ((APART, False), (ONE, True)):
-        got = factory_plan.decide({**job, "ways": ["swarm"]})
-        assert ("cut" in got) is kept and "a/x.py declares" in asked[-1]
-    factory_plan.read(json.dumps({"way": "tree", "why": "w", "route": ROUTE}))
-    cut = ONE
-    monkeypatch.setattr(code_graph, "graph", lambda *_a: (_ for _ in ()).throw(OSError("no git")))
-    assert "cut" in factory_plan.decide({**job, "ways": ["swarm"]}) and "BEGIN MAP" not in asked[-1]
-
-
-def test_a_neighbour_is_told_of_methods_and_arrows(made):
-    made(of={**PY, **TS})
-    pieces = {"ui": ["app/ui.py", "web/src/page.tsx"], "rest": ["app/store/**", "web/src/api.ts"]}
-    said = program_context.handed(made.repo, "HEAD", pieces, "ui")
-    assert any(x.startswith("app/store/tree.py (piece rest): in Store: async def save_all(self") for x in said)
-    assert any(x.startswith("web/src/api.ts (piece rest): export const loadOne = async") for x in said)
-    assert any("app/other.py" in x for x in program_context.handed(made.repo, "HEAD", pieces, "rest"))

@@ -12,10 +12,16 @@
 
 ### Changed
 
+- **A swarm is one way, and one agent leads it.** `swarm` is what 0.5.104 brought as `lead`: one agent stays from start to end, cuts the work, starts others, here or on a colleague's computer you added, tells them what it learns and answers them. Another reviews the whole.
 - **Package managers work in a swarm's and the factory's agents**: npm, pnpm, yarn, bun, pip, uv, Poetry, Cargo, Go, Maven (3.9 or newer), Gradle, RubyGems, Bundler and Composer. Their sandbox cannot write to the home folder, where most of these keep their files. Each run gets folders of its own for them, removed when it ends. Your settings for Cargo, Gradle and Bundler are still read. Maven, Gradle, yarn 2 and Node's own requests are also told the sandbox's proxy, without which they reached nothing.
 - **Agents may also reach `codeload.github.com`**, where GitHub sends a download of a repository, and `packagist.org`, which Composer asks.
 - **A swarm's and the factory's Codex agents reach the same hosts.** They had no network at all, so an install failed. Needs Codex 0.145 or newer; with an older one, or where a Codex config file (the repository's too) has `network_proxy` settings of its own, they stay without a network.
 - **The team's policy says which hosts those are**, one list for the factory and every swarm: the sites agents may reach (the public package registries until the team names its own), its trusted sources, and the hosts it may send to. A swarm's signed `egress` adds what that swarm alone needs. A machine that takes the team's rules only signed takes this list only signed too, and it never opens this machine's own addresses. The console edits it from the control plane that has "Sites agents may reach".
+
+### Removed
+
+- **The way `lead` and the label `axor:lead`.** Settings that name `lead` start nothing, and the page says why: choose "Swarm" there and save them once more.
+- **The swarm that was cut anew at each checkpoint**, with nobody leading. Let the issues that are worked on so finish before you update, or put the label on them again after.
 
 ## 0.5.106 — 2026-12-28
 

@@ -337,7 +337,7 @@ def test_the_factory_gives_a_lead_who_was_added_for_its_repository(two, monkeypa
     two.at("ada")
     f = factory.Factory.__new__(factory.Factory)
     monkeypatch.setattr(f, "_reviewer", lambda *_a: {}, raising=False)
-    s = factory.fs.read({"ways": ["lead"]})
+    s = factory.fs.read({})
     for repo, near in (("acme/api", ["bob"]), ("acme/web", [])):
         assert list(f._share({"repo": repo, "settings": s}, {}, "t", [])["neighbours"]) == near
 
