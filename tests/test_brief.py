@@ -11,7 +11,7 @@ from pathlib import Path
 import pytest
 from axor_core.kernel import program as pg
 
-from axor_wrap.agents import swarm_run, try_out
+from axor_wrap.agents import safe_git, swarm_run, try_out
 from axor_wrap.agents.brief import brief, probe, probe_answer, same_answer, task_of, verdict_of
 from axor_wrap.agents.program_gate import Candidate, ProgramGateRunner, command_check
 from axor_wrap.agents.runners import ask_again_argv, session_of
@@ -44,9 +44,15 @@ def test_answers_are_read_structurally():
     assert probe_answer('{"workstream": "api", "passes": "yes"}') == {} == probe_answer("yes")
     assert session_of("codex", '{"type":"thread.started","thread_id":"t-1"}\n{}') == "t-1"
     assert session_of("claude-code", '{"session_id": "--evil"}') == ""
-    argv = ask_again_argv("claude-code", "s-1", "", "?")
-    assert argv[argv.index("--tools") + 1] == "" and "--fork-session" in argv
-    assert "read-only" in ask_again_argv("codex", "t-1", "", "?")
+    run = ["claude", "-p", "do it", "--settings", "{}", "--strict-mcp-config"]      # as it ran, or the cache is lost
+    assert ask_again_argv("claude-code", run, "do it", "s-1", "?") == [
+        "claude", "-p", "?", "--settings", "{}", "--strict-mcp-config", "--resume", "s-1", "--fork-session"]
+    assert "--resume" not in ask_again_argv("claude-code", run, "do it", "", "?")
+    run = ["codex", "exec", "--json", "--sandbox", "workspace-write", "--output-last-message", "/gone",
+           "--disable", "apps", "-c", "features.hooks=true", "do it"]
+    assert ask_again_argv("codex", run, "do it", "t-1", "?") == [        # what the run was kept from, its copy is too
+        "codex", "exec", "--json", "--sandbox", "read-only", "--disable", "apps", "-c", "features.hooks=true",
+        "resume", "t-1", "?"]
 
 
 FAKE = """#!{python}
@@ -101,6 +107,7 @@ def test_a_slot_s_agent_works_from_the_brief_is_asked_after_and_its_work_committ
              "AXOR_RESULT": str(result)})
     assert ran.returncode == 0, ran.stdout + ran.stderr
     host = swarm_run.SwarmHost.__new__(swarm_run.SwarmHost)
+    safe_git.pin(repo)                           # as the host does of the worktree it makes
     a = swarm_run._Agent(1, 0.0, None, tree=repo, task=task, result=result)
     got = host._finished(a, 0)
     assert got["claim"] == "pass"
@@ -253,17 +260,23 @@ def test_the_reviewer_is_told_of_changes_around_the_tests(tmp_path):
 
 def test_a_reviewer_is_told_that_it_only_reads_and_the_gate_runs_the_tests():
     said = brief({"program": "auth", "feature": "f", "review": {"workstream": "api"}})
-    assert "You can only read" in said and "Do not run the tests" in said
-    assert ("try_out(script)" in said) is try_out.available()
-    assert "try_out" not in brief(
-        {"program": "auth", "feature": "f", "review": {"workstream": "api"}}, runtime="codex")
-
+    assert "You can only read" in said and "Do not run the project's check" in said
+    assert "whole" not in said and "main...HEAD" in brief(
+        {"program": "auth", "feature": "f", "review": {"workstream": "api", "whole": "main"}})
+    assert "Never ask for a test to be removed" in said          # the gate would send it back, round after round
+    assert "docstrings said before this change is meant so" in said
+    for task in ({"program": "auth", "feature": "f", "review": {"workstream": "api"}}, TASK):
+        for runtime in ("claude-code", "codex"):
+            assert ("try_out(script)" in brief(task, runtime=runtime)) is try_out.available()
 
 
 def test_a_reviewer_runs_code_with_what_the_gates_check_runs_it_with():
     check = "/work/.venv/bin/python -m pytest -q"
     said = brief({"program": "auth", "feature": "f", "check": check, "review": {"workstream": "api"}})
-    assert (check in said) is try_out.available()
+    assert (check in said) is try_out.available() is ("run by nobody but you" in said)
+    assert ("still be in the making" in said) is try_out.available()
+    assert "in the making" not in brief({"program": "auth", "feature": "f", "check": check,
+                                         "review": {"workstream": "api", "ended": True}})
 
 
 def test_the_program_s_questions_are_asked_after_the_work_and_never_in_the_brief():

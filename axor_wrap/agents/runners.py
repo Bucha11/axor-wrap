@@ -23,13 +23,18 @@ import asyncio
 import json
 import os
 import re
+import subprocess
 import tempfile
+import tomllib
+import uuid
 from collections.abc import AsyncIterator, Callable
+from pathlib import Path
 from typing import Any
 
 from axor_core.contracts.invokable import Invokable
 from axor_core.contracts.result import ExecutorEvent, ExecutorEventKind
 
+from axor_wrap.agents.events import OWN_PROGRAM
 from axor_wrap.agents.install import events_for, hook_command
 from axor_wrap.windows import cli_argv
 
@@ -37,6 +42,8 @@ _READ_ONLY_CLAUDE_TOOLS = "Write,Edit,MultiEdit,NotebookEdit"
 # Claude Code's own question to its person: nobody is there to answer it in a
 # headless run — a node asks through the tree's ``axor_context`` ask tool
 _ASK_CLAUDE_TOOL = "AskUserQuestion"
+# what starts other agents (Agent was called Task): not for an agent of a swarm
+_SPAWN_CLAUDE_TOOLS = "Agent,Task,Workflow"
 _READ_ONLY_QWEN_TOOLS = "write_file,edit,notebook_edit"
 # Qwen Code reads a "system defaults" settings file named by this variable: its
 # hooks run beside the user's and the project's, need no approval and load in
@@ -56,16 +63,16 @@ def _snapshot_of(cwd: str) -> str:
     import subprocess
     import tempfile
 
+    from axor_wrap.agents import safe_git
+
     try:
-        top = subprocess.run(["git", "-C", cwd, "rev-parse", "--show-toplevel"],
-                             capture_output=True, text=True, timeout=10).stdout.strip()
+        top = safe_git.run(cwd, "rev-parse", "--show-toplevel", timeout=10).stdout.strip()
         if not top:
             return ""
-        index = subprocess.run(["git", "-C", top, "rev-parse", "--path-format=absolute",
-                                "--git-path", "index"], capture_output=True, text=True,
-                               timeout=10).stdout.strip()
+        index = safe_git.run(top, "rev-parse", "--path-format=absolute", "--git-path", "index",
+                             timeout=10).stdout.strip()
         with tempfile.TemporaryDirectory() as tmp:
-            env = {**os.environ, "GIT_INDEX_FILE": os.path.join(tmp, "index")}
+            env = {"GIT_INDEX_FILE": os.path.join(tmp, "index")}
             if index and os.path.isfile(index):
                 # the checkout's own index, copied: its stat data spares
                 # re-hashing every tracked file
@@ -73,12 +80,10 @@ def _snapshot_of(cwd: str) -> str:
 
                 shutil.copyfile(index, env["GIT_INDEX_FILE"])
             else:
-                subprocess.run(["git", "-C", top, "read-tree", "HEAD"], env=env,
-                               capture_output=True, timeout=30)
-            subprocess.run(["git", "-C", top, "add", "-A"], env=env, capture_output=True,
-                           timeout=120, check=True)
-            out = subprocess.run(["git", "-C", top, "write-tree"], env=env,
-                                 capture_output=True, text=True, timeout=30)
+                safe_git.run(top, "read-tree", "HEAD", env=env, timeout=30)
+            safe_git.run(top, "add", "-A", "--", ".", *safe_git.but(safe_git.nested(top, env)),
+                         env=env, timeout=120, check=True)
+            out = safe_git.run(top, "write-tree", env=env, timeout=30)
     except (OSError, subprocess.SubprocessError):
         return ""
     sha = out.stdout.strip()
@@ -89,9 +94,10 @@ def _toplevel(cwd: str) -> str:
     """The top of the git repository ``cwd`` is in; ``cwd`` when none."""
     import subprocess
 
+    from axor_wrap.agents import safe_git
+
     try:
-        out = subprocess.run(["git", "-C", cwd, "rev-parse", "--show-toplevel"],
-                             capture_output=True, text=True, timeout=10)
+        out = safe_git.run(cwd, "rev-parse", "--show-toplevel", timeout=10)
     except (OSError, subprocess.SubprocessError):
         return cwd
     return out.stdout.strip() if out.returncode == 0 and out.stdout.strip() else cwd
@@ -177,26 +183,46 @@ def _context_server(store: str, ask_file: str = "") -> tuple[str, list[str]]:
                             *([ask_file] if ask_file else [])]
 
 
+def _no_codex_servers() -> list[str]:
+    """The MCP servers of the person's own Codex settings, off. One table: a
+    name with a space or a dot in it is no path of its own to ``-c``."""
+    home = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
+    try:
+        got = tomllib.loads((home / "config.toml").read_text(encoding="utf-8")).get("mcp_servers")
+    except (OSError, ValueError):
+        return []
+    off = ",".join(f"{json.dumps(name, ensure_ascii=False)}={{enabled=false}}" for name in got or {})
+    return ["-c", f"mcp_servers={{{off}}}"] if off else []
+
+
 def default_argv(agent: str, model: str, prompt: str, *, read_only: bool,
                  last_message_file: str = "",
                  permission_mode: str = "bypassPermissions",
-                 context_store: str = "", ask_file: str = "") -> list[str]:
+                 context_store: str = "", ask_file: str = "", services: bool = True,
+                 spawns: bool = True) -> list[str]:
     """The non-interactive command line for an agent. Approval prompts cannot
     be answered in a tree, so the CLI's own prompts are off; the axor hooks are
-    the gate (Claude Code runs PreToolUse hooks in every permission mode)."""
+    the gate (Claude Code runs PreToolUse hooks in every permission mode).
+    ``services=False``: without the MCP servers and connectors of the person
+    whose machine this is (their mail, their tracker, their paired sessions):
+    what a repository's text talks an agent into must not reach those.
+    ``spawns=False``: without the tools that start other agents."""
     if agent == "claude-code":
         argv = ["claude", "-p", prompt, "--output-format", "json",
                 "--settings", _claude_hooks(), "--permission-mode", permission_mode]
         if model:
             argv += ["--model", model]
         disallowed = [*([_READ_ONLY_CLAUDE_TOOLS] if read_only else []),
-                      *([_ASK_CLAUDE_TOOL] if context_store and ask_file else [])]
+                      *([_ASK_CLAUDE_TOOL] if context_store and ask_file else []),
+                      *([] if spawns else [_SPAWN_CLAUDE_TOOLS])]
         if disallowed:
             argv += ["--disallowedTools", ",".join(disallowed)]
         if context_store:
             command, args = _context_server(context_store, ask_file)
             argv += ["--mcp-config", json.dumps({"mcpServers": {
                 "axor_context": {"command": command, "args": args}}})]
+        if not services:
+            argv += ["--strict-mcp-config"]
         return argv
     if agent == "codex":
         argv = ["codex", "exec", "--json", "--skip-git-repo-check",
@@ -205,10 +231,21 @@ def default_argv(agent: str, model: str, prompt: str, *, read_only: bool,
             argv += ["-m", model]
         if last_message_file:
             argv += ["--output-last-message", last_message_file]
+        if not services:                             # first: the table is set whole, then ours goes into it
+            argv += ["--disable", "apps", "--disable", "plugins", *_no_codex_servers()]
+        if not spawns:                               # as a setting: one a version does not know changes nothing
+            argv += ["-c", "features.multi_agent=false"]
         if context_store:
             command, args = _context_server(context_store, ask_file)
+            # Codex hands its servers no environment of its own
+            argv += [x for name in ("AXOR_LIVE_DIR", "AXOR_LIVE_LEAD", "AXOR_LEAD_DIR", "AXOR_LEAD_MAY") if (v := os.environ.get(name))
+                     for x in ("-c", f"mcp_servers.axor_context.env.{name}={json.dumps(v)}")]
             argv += ["-c", f"mcp_servers.axor_context.command={json.dumps(command)}",
-                     "-c", f"mcp_servers.axor_context.args={json.dumps(args)}"]
+                     "-c", f"mcp_servers.axor_context.args={json.dumps(args)}",
+                     # exec has nobody to ask: without it every call is refused
+                     "-c", 'mcp_servers.axor_context.default_tools_approval_mode="approve"',
+                     # try_out may wait for a free place before its own limit begins
+                     "-c", "mcp_servers.axor_context.tool_timeout_sec=600"]
         return argv + [prompt]
     if agent == "qwen-code":
         # yolo: Qwen Code's own prompts are off (PreToolUse hooks still deny
@@ -277,17 +314,58 @@ def session_of(agent: str, stdout: str) -> str:
     return ""
 
 
-def ask_again_argv(agent: str, session: str, model: str, question: str) -> list[str]:
-    """One question to a finished session, in a copy of it where the CLI makes
-    one, with nothing it can change: Claude Code with no tools (so no hook has
-    anything to govern), Codex in its read-only sandbox."""
+def ask_again_argv(agent: str, argv: list[str], prompt: str, session: str, question: str) -> list[str]:
+    """One question to a session, in a copy of it where the CLI makes one,
+    started as the run itself was (``argv``, on ``prompt``): with other tools
+    none of what the session holds would come from the cache, and what the run
+    was kept from its copy is too. That it calls none of them is the sidecar's
+    to see to (``AXOR_ACCESS=none``); Codex is in its read-only sandbox as well."""
+    at = argv.index(prompt)
     if agent == "claude-code":
-        return ["claude", "-p", question, "--resume", session, "--fork-session",
-                "--output-format", "json", "--tools", "", "--strict-mcp-config",
-                "--settings", json.dumps({"disableAllHooks": True}),
-                *(["--model", model] if model else [])]
-    return ["codex", "exec", "--json", "--skip-git-repo-check", "--sandbox", "read-only",
-            *(["-m", model] if model else []), "resume", session, question]
+        return [*argv[:at], question, *argv[at + 1:], *(["--resume", session, "--fork-session"] if session else [])]
+    said = ["read-only" if a == "workspace-write" else a for a in argv[:at]]
+    if "--output-last-message" in said:              # the run's own file, gone by now
+        i = said.index("--output-last-message")
+        said = [*said[:i], *said[i + 2:]]
+    if said[-2:-1] == ["resume"]:                    # the run had gone on after a break
+        said = said[:-2]
+    return [*said, *(["resume", session] if session else []), question]
+
+
+def ask_again(question: str, session: str, within: float) -> str:
+    """What a copy of this process's agent says; ``session`` "": one that knows
+    nothing of the work. "" when it could not be asked. It is a node of its own,
+    and every call it makes is refused and recorded."""
+    from axor_wrap.agents import client
+
+    if CliAgent.last_run is None:
+        return ""
+    agent, argv, prompt, env, cwd = CliAgent.last_run
+    env = {**env, "AXOR_NODE_ID": f"{ASKED_NODE}{uuid.uuid4().hex[:12]}", "AXOR_ACCESS": "none",
+           client.ENV_FAIL_CLOSED: "1",             # a hook that cannot judge refuses
+           "AXOR_PARENT_NODE": env.get("AXOR_NODE_ID", "")}
+    try:
+        client.issue_node(client.workspace_root(cwd), env["AXOR_NODE_ID"], env)
+        got = subprocess.run(cli_argv(ask_again_argv(agent, argv, prompt, session, question)), cwd=cwd, env=env,
+                             capture_output=True, text=True, timeout=within, stdin=subprocess.DEVNULL, check=False)
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+        return ""
+    return parse_output(agent, got.stdout)[0] if got.returncode == 0 else ""
+
+
+ASKED_NODE = "ask."                 # a copy's node id starts so
+
+GO_ON = "The connection broke off. Go on where you stopped, and finish the task."
+
+
+def _go_on(agent: str, argv: list[str], prompt: str, session: str) -> list[str]:
+    """The same command line, going on with ``session`` itself."""
+    at = argv.index(prompt)
+    if agent == "codex":
+        said = argv[:at] if argv[at - 2:at - 1] == ["resume"] else [*argv[:at], "resume", session]
+        return [*said, GO_ON, *argv[at + 1:]]
+    rest = argv[at + 1:]
+    return [*argv[:at], GO_ON, *rest, *([] if "--resume" in rest else ["--resume", session])]
 
 
 def _qwen_result(stdout: str) -> dict | None:
@@ -326,7 +404,11 @@ _UNAVAILABLE = (
         r"\b401\b|unauthorized|codex login|oauth token (?:has )?expired|"
         r"could not be refreshed|log ?in again|not authenticated", re.I)),
 )
-UNAVAILABLE_WORDS = {"quota": "was out of quota", "rate": "was rate-limited",
+# the provider could not be reached, or answered with a fault of its own
+_BROKE = re.compile(r"EAI_AGAIN|ENOTFOUND|ECONNRE(?:SET|FUSED)|ETIMEDOUT|EPIPE|can't reach the API|connection error|"
+                    r"fetch failed|stream disconnected|overloaded|API Error: 5\d\d", re.I)
+AGAIN_S = (15.0, 60.0, 180.0, 600.0)     # waited before the session goes on
+UNAVAILABLE_WORDS = {"network": "lost its connection", "quota": "was out of quota", "rate": "was rate-limited",
                      "login": "was not logged in", "missing": "is not installed on this laptop"}
 
 
@@ -439,7 +521,9 @@ class CliAgent(Invokable):
         fallback_label: str = "",
         protected: tuple[str, ...] = (),
         run_base: str = "",
+        services: bool = True,
     ) -> None:
+        self.services = services
         self.context_store = context_store
         # plan W1: the commit a tree's files are judged against — the tree's
         # own base, so what an earlier node merged keeps its provenance
@@ -464,11 +548,16 @@ class CliAgent(Invokable):
         self.read_only, self.command, self.timeout = read_only, command, timeout
         self._report_fn = report
         self._env = env
+        # the whole tree's task is somebody else's words: every step's prompt is marked so
+        mark = (env if env is not None else os.environ).get("AXOR_TASK_FROM", "")
+        self._task_from_outside = bool(mark) and not mark.startswith(OWN_PROGRAM)
         self._reports: dict[str, dict] = {}
 
     # the last session a run here was (agent, its id): a swarm's slot runs one
     # agent in a process of its own and asks it once more when it is done
     last_session: tuple[str, str] = ("", "")
+    # how it was started: (agent, argv, prompt, model, env, folder), for a copy of it
+    last_run: tuple[str, list[str], str, str, dict, str] | None = None
 
     @property
     def label(self) -> str:
@@ -482,7 +571,8 @@ class CliAgent(Invokable):
         return default_argv(agent or self.agent, self.model if model is None else model,
                             prompt, read_only=self.read_only,
                             last_message_file=last_message_file,
-                            context_store=self.context_store, ask_file=ask_file)
+                            context_store=self.context_store, ask_file=ask_file, services=self.services,
+                            spawns=os.environ.get("AXOR_NO_SPAWN", "") in ("", "0"))
 
     async def _run(self, prompt: str, env: dict, agent: str = "",
                    model: str | None = None,
@@ -510,27 +600,40 @@ class CliAgent(Invokable):
         argv, env = await asyncio.to_thread(governed, who, argv, env)
         why: str | None = None
         asked = ""
+        if prompt in argv:
+            CliAgent.last_run = (who, argv, prompt, env, cwd or self.workspace)
+        own = bool(self.command and not agent)       # a command node: not a session to go on with
         try:
-            proc = await asyncio.create_subprocess_exec(
-                *cli_argv(argv),
-                cwd=cwd or self.workspace,
-                env=env, stdin=asyncio.subprocess.DEVNULL,
-                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
-            try:
-                out, err = await asyncio.wait_for(proc.communicate(), self.timeout)
-            except TimeoutError:
-                proc.kill()
-                await proc.wait()
-                text, usage = f"[{label} timed out after {self.timeout:.0f}s]", {}
-            else:
+            for wait in (*(() if own else AGAIN_S), None):
+                proc = await asyncio.create_subprocess_exec(
+                    *cli_argv(argv),
+                    cwd=cwd or self.workspace,
+                    env=env, stdin=asyncio.subprocess.DEVNULL,
+                    stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+                try:
+                    out, err = await asyncio.wait_for(proc.communicate(), self.timeout)
+                except TimeoutError:
+                    proc.kill()
+                    await proc.wait()
+                    text, usage = f"[{label} timed out after {self.timeout:.0f}s]", {}
+                    break
                 with open(last_file, encoding="utf-8", errors="replace") as fh:
                     last = fh.read()
                 stdout, stderr = out.decode(errors="replace"), err.decode(errors="replace")
                 text, usage = parse_output(who, stdout, last)
-                CliAgent.last_session = (who, session_of(who, stdout))
+                session = session_of(who, stdout)
+                CliAgent.last_session = (who, session)
                 why = unavailable(who, proc.returncode or 0, stdout, stderr)
                 if proc.returncode != 0 and not text.strip():
                     text = f"{EXITED} — {label} exited {proc.returncode}: {last_lines(stderr)}]"
+                if own or why or not _BROKE.search(_error_text(who, proc.returncode or 0, stdout, stderr)):
+                    break
+                why = "network"                      # what it did so far is not its work done
+                if wait is None or not session or who == "qwen-code":
+                    break
+                await asyncio.sleep(wait)
+                why, argv = None, _go_on(who, argv, prompt, session)
+                prompt = GO_ON
         except FileNotFoundError:
             text, usage, why = f"[{label}: the {who} CLI is not installed here]", {}, "missing"
         finally:
@@ -633,13 +736,23 @@ class CliAgent(Invokable):
 
     def output_provenance(self, node_id: str):  # noqa: ANN201 - CausalRoot | None
         """What the node's answer carries. A node its hooks never reported on
-        ran ungoverned as far as anyone can tell: its answer is untrusted."""
+        ran ungoverned as far as anyone can tell: its answer is untrusted.
+
+        In a tree whose whole task is from outside, what its steps write is
+        marked by that task alone, and a step that read it back would keep the
+        next from starting: its answer repeats words of the task, and so does
+        that one's prompt. The mark is not lost there. It is on every step's
+        prompt, so nothing said in one names a destination it may trust. What a
+        step fetched, was told by a service or read in a flagged file still counts."""
         from axor_core.contracts.taint import TaintSource
         from axor_core.taint.causal_root import CausalRoot
 
         report = self._report(node_id)
         if not report.get("known"):
             return CausalRoot.cross_process_in()
+        if self._task_from_outside and report.get("outside") is True \
+                and set(report.get("sources", [])) <= {"unknown_external"}:
+            return None
         names = {"web": TaintSource.WEB, "mcp": TaintSource.MCP,
                  "child_agent": TaintSource.CHILD_AGENT}
         sources = frozenset(names.get(s, TaintSource.UNKNOWN_EXTERNAL)

@@ -58,6 +58,29 @@ class RunLinesTest(unittest.TestCase):
         self.assertEqual(seq, [("tool_call", "read"), ("tool_result", "read"), ("tool_call", "send"),
                                ("tool_call", "calc"), ("tool_result", "calc")])
 
+    def test_a_failed_call_says_what_it_failed_with_and_no_other_answer_does(self) -> None:
+        def down(**a: object) -> object:
+            raise ConnectionError("no route to db for ann@example.com " + "x" * 5000)
+
+        web = {**_m("fetch", "READ"), "untrusted_fields": ["result.*"]}
+        ts = WrappedToolset({"down": down, "refund": lambda **a: {"error": "payments down"},
+                             "lookup": lambda **a: {"name": "Ann"}, "fetch": lambda **a: {"error": "503"}},
+                            [_m("down", "READ"), _m("refund", "WRITE", side=True), _m("lookup", "READ"), web],
+                            node_id="n")
+        with self.assertRaises(ConnectionError):
+            ts.call("down", {})
+        for name in ("refund", "lookup", "fetch"):
+            ts.call(name, {})
+        results = {ln["payload"]["tool"]: ln["payload"] for ln in ts.run_lines("Done.")
+                   if ln["kind"] == "tool_result"}
+        self.assertTrue(results["down"]["preview"].startswith("ConnectionError: no route to db for [email#"))
+        self.assertLess(len(results["down"]["preview"]), 2100)
+        self.assertEqual(results["refund"]["preview"], "payments down")
+        # outside text: the kernel's own line for the result, an error all the same
+        self.assertEqual((results["fetch"]["status"], results["fetch"]["preview"]), ("error", "503"))
+        self.assertEqual(results["lookup"]["status"], "ok")
+        self.assertNotIn("preview", results["lookup"])
+
     def test_no_answer_no_claim(self) -> None:
         ts = WrappedToolset({"t": lambda **a: 1}, [_m("t", "READ")], node_id="n")
         ts.call("t", {})

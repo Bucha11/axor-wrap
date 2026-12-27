@@ -5,6 +5,7 @@ from __future__ import annotations
 import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 import pytest
@@ -87,6 +88,33 @@ def test_pg5_2_two_heads_that_break_together_are_caught_and_integration_never_br
     assert "server/on" in tree and "web/on" not in tree
 
 
+def test_checks_run_ahead_of_their_turn_decide_as_they_would_in_it(gate, monkeypatch):
+    repo, runner, _ = gate
+    ran, check = [], runner.check
+
+    def counted(tree, name, *report):
+        ran.append(_git(tree, "rev-parse", "HEAD"))
+        return check(tree, name, *report)
+
+    counted.reports = True
+    runner.check = counted
+    good = [Candidate("ada", "api", _commit(repo, "ada", {"server/on": "1"}), spawn_digests=("sha256:a",)),
+            Candidate("bob", "ui", _commit(repo, "bob", {"web/b": "1"}), spawn_digests=("sha256:b",))]
+    runner.ahead(good)
+    runner.ahead(good)                                                # asked again, not run again
+    assert len(ran) == 2 and _git(repo, "rev-parse", "program/auth") == _git(repo, "rev-parse", "main")
+    first, second = runner.train(good)
+    assert (first.merged, second.merged) == (True, True) and {first.head, second.head} == set(ran[:2])
+    assert ran[2:] in ([], [_git(repo, "rev-parse", "main")])        # none again but the base's, for its tests
+
+    bad = [Candidate("bob", "ui", _commit(repo, "bob2", {"web/on": "1"}), spawn_digests=("sha256:b",)),
+           Candidate("ada", "api", _commit(repo, "ada2", {"server/c": "1"}), spawn_digests=("sha256:a",))]
+    runner.ahead(bad)
+    first, second = runner.train(bad)
+    assert not first.merged and second.merged                         # its head is another one now: checked by itself
+    assert ran[-1] == second.head and "web/on" not in _git(repo, "ls-tree", "-r", "--name-only", runner.head())
+
+
 def test_pg5_1_work_outside_the_workstream_needs_the_owner_s_review(gate):
     repo, runner, _ = gate
     sha = _commit(repo, "bob2", {"web/b.ts": "x", "server/b.py": "x"})
@@ -160,6 +188,9 @@ def test_pg4_a_member_s_check_never_sees_the_owner_s_keys(tmp_path, monkeypatch)
     (home / ".gitconfig").write_text("[credential]")
     monkeypatch.setenv("HOME", str(home))
     monkeypatch.setenv("AXOR_SECRET_TOKEN", "x")
+    # the scratch folder a check may write in: nobody's home is inside it
+    (tmp_path / "scratch").mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path / "scratch"))
     tree = tmp_path / "tree"
     tree.mkdir()
     probe = ("import os, pathlib, sys\n"

@@ -232,8 +232,12 @@ def main() -> int:
     programs = threading.Thread(target=programs_here.run, name="axor-programs", daemon=True,
                                 args=(programs_here.Programs(http), stop))
     programs.start()
+    from axor_wrap import neighbours
     from axor_wrap.agents import factory
 
+    # the pieces this computer does for colleagues' leads
+    theirs = threading.Thread(target=neighbours.Serving().run, name="axor-neighbours", daemon=True, args=(stop,))
+    theirs.start()
     threading.Thread(target=factory.run, name="axor-factory", daemon=True,
                      args=(factory.Factory(http), stop)).start()
     # the console's "Pair a phone", for the browser on this machine only
@@ -255,6 +259,7 @@ def main() -> int:
         signal.signal(signal.SIGTERM, signal.SIG_IGN)   # a second TERM does not cut the cleanup short
         stop.set()
         programs.join(timeout=40)      # its runs end with it, not orphaned
+        theirs.join(timeout=40)
         if api is not None:
             api.close()
     return 0

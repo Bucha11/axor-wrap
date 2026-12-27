@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "axor-wrap"
-version = "0.5.95"
+version = "0.5.105"
 description = "Wrap engine for the Axor ecosystem: scan agent code, emit tool manifests, compile governance, wrap the runtime"
 readme = { file = "README.md", content-type = "text/markdown" }
 license = { text = "Apache-2.0" }
@@ -39,7 +39,11 @@ dependencies = [
     #
     # 0.13: a fix to replay and a new integrity signal (code fetched by name),
     # no contract change this package relies on. Ceiling only again.
-    "axor-core>=0.13.14,<0.14",
+    #
+    # The floor is 0.13.15: with an older kernel two computers of one
+    # organization do not trust each other's work, and an upgrade of this
+    # package alone would leave the old one in place.
+    "axor-core>=0.13.15,<0.14",
     # the checkpoints of an agent's work ask a copy of it through its expectation probes
     "axor-probe>=0.3.0,<0.4",
     # what misled agents is traced by its rule P5; path_roots and WRITE_LOCAL came in 0.5
@@ -70,6 +74,11 @@ plane = [
     "qrcode>=7.4",
     "axor-eval>=0.4.1",
     "pyte>=0.8",
+    # which file uses which, for who cuts a swarm's work into pieces
+    # (axor_wrap.agents.code_graph); without them the lines are read by shape
+    "tree-sitter>=0.25,<1",
+    "tree-sitter-python>=0.23,<1",
+    "tree-sitter-typescript>=0.23,<1",
 ]
 # `axor-wrap worker`: the skill evals queued from the plane's UI run through
 # axor-eval (which itself depends on this package — pip resolves the cycle).
@@ -99,6 +108,10 @@ dev = [
     "pytest-asyncio>=0.23",
     # the plane tests verify ed25519 operator signatures
     "cryptography>=42.0",
+    # the code graph's parsers
+    "tree-sitter>=0.25,<1",
+    "tree-sitter-python>=0.23,<1",
+    "tree-sitter-typescript>=0.23,<1",
 ]
 
 [project.scripts]

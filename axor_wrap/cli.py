@@ -64,6 +64,7 @@ def main(argv: list[str] | None = None) -> int:
         "keys": _cmd_keys,
         "swarm": _cmd_swarm,
         "program": _cmd_program,
+        "neighbour": _cmd_neighbour,
     }[args.command]
     return handler(args)
 
@@ -109,6 +110,9 @@ def _build_parser() -> argparse.ArgumentParser:
                              "admin signs, and only the org's brake commands it) or "
                              "'operator/<id>' (that operator's policy, and its commands — "
                              "a resume needs one)")
+    p_conn.add_argument("--file-names", choices=["on", "off"], default=None,
+                        help="whether the plane learns the names of the files Sentinel marks, "
+                             "or only their levels and how many there are (default: off)")
     p_conn.add_argument("--no-service", action="store_true",
                         help="do not install the background service (axor-wrap daemon)")
     sub.add_parser("disconnect", help="forget this machine's Control Plane")
@@ -196,12 +200,17 @@ def _build_parser() -> argparse.ArgumentParser:
     k_acc.add_argument("file", type=Path)
     k_acc.add_argument("--org-root", required=True,
                        help="the org root's fingerprint, as the admin told you")
+    k_two = k_sub.add_parser("promote", help="(admin) two operators take each other's word as their own")
+    k_two.add_argument("one")
+    k_two.add_argument("other")
+    k_took = k_sub.add_parser("promoted", help="take what the admin signed about you and a colleague")
+    k_took.add_argument("file", type=Path)
     k_spec = k_sub.add_parser("spec", help="sign a swarm's spec (JSON) and post it")
     k_spec.add_argument("swarm")
     k_spec.add_argument("file", type=Path)
     k_spec.add_argument("--yes", action="store_true", help="sign without asking")
     k_ceil = k_sub.add_parser("ceiling", help="sign the org ceiling (JSON: max_replicas_per_lane, "
-                                              "max_replicas_total, usd_per_hour, usd_total, "
+                                              "max_replicas_total, tokens_per_hour, tokens_total, "
                                               "runtimes, providers, account_classes) over "
                                               "every swarm")
     k_ceil.add_argument("file", type=Path)
@@ -215,7 +224,7 @@ def _build_parser() -> argparse.ArgumentParser:
                             "swarm")
     k_cmd.add_argument("--param", action="append", default=[], metavar="KEY=VALUE",
                        help="scale_down replicas=N; throttle open_prs=N, "
-                            "open_prs_per_agent=N or usd_per_hour=X")
+                            "open_prs_per_agent=N or tokens_per_hour=N")
     k_cmd.add_argument("--yes", action="store_true", help="sign without asking")
     k_req = k_sub.add_parser("requests", help="what the console asked you to sign")
     k_req.add_argument("swarm", nargs="?", default="")
@@ -224,6 +233,28 @@ def _build_parser() -> argparse.ArgumentParser:
     k_sign.add_argument("swarm")
     k_sign.add_argument("id")
     k_sign.add_argument("--yes", action="store_true", help="sign without asking")
+    p_near = sub.add_parser("neighbour", help="a colleague's computer does pieces for a lead of yours, or yours for theirs")
+    n_sub = p_near.add_subparsers(dest="neighbour_command", required=True)
+    n_join = n_sub.add_parser("join", help="in your clone: this computer does pieces for a colleague's lead")
+    n_join.add_argument("code", nargs="?", default="", help="the code they sent back (none: begin, and be asked for it)")
+    n_join.add_argument("--as", dest="name", default="", help="your name, where no keys are here yet")
+    n_join.add_argument("--agents", type=int, choices=range(1, 21), default=2, metavar="N", help="at once, at most (default: 2)")
+    n_join.add_argument("--runtime", choices=["claude-code", "codex"], default="", help="none: the one installed here")
+    n_join.add_argument("--model", default="")
+    n_join.add_argument("--at", default="", metavar="HOST[:PORT]", help="where they reach this computer, or the URL of what "
+                        "leads to it (none: its address on the network, port 8470)")
+    n_join.add_argument("--listen", default="", metavar="HOST:PORT", help="where it is taken here, when that is another place")
+    n_join.add_argument("--checkout", type=Path, default=Path.cwd())
+    n_join.add_argument("--yes", action="store_true", help="do not ask")
+    n_add = n_sub.add_parser("add", help="a colleague's computer may do pieces for leads here")
+    n_add.add_argument("code", nargs="?", default="", help="the code they sent (none: be asked for it)")
+    n_add.add_argument("--name", default="", help="what leads call it (none: the colleague's name)")
+    n_add.add_argument("--yes", action="store_true", help="do not ask")
+    n_sub.add_parser("list", help="who does pieces for whom, and whether they answer")
+    n_rm = n_sub.add_parser("remove", help="end it, with a neighbour or with whom you do pieces for")
+    n_rm.add_argument("name")
+    n_serve = n_sub.add_parser("serve", help="(internal) what the background service runs")
+    n_serve.add_argument("swarm")
     p_prog = sub.add_parser("program", help="a program across members' swarms (you its owner)")
     pr_sub = p_prog.add_subparsers(dest="program_command", required=True)
     pr_sign = pr_sub.add_parser("sign", help="sign the program (JSON) and post it to the plane")
@@ -235,22 +266,25 @@ def _build_parser() -> argparse.ArgumentParser:
     pr_post.add_argument("text")
     pr_post.add_argument("--url", required=True, help="the program gateway, http://host:port")
     pr_cmd = pr_sub.add_parser("command", help="hold members' program work (pause, drain, "
-                                               "stop, quarantine); --lift takes it back")
+                                               "stop, quarantine) or what merges of it "
+                                               "(halt_merge_train); --lift takes it back")
     pr_cmd.add_argument("program")
-    pr_cmd.add_argument("action", choices=["pause", "drain", "stop", "quarantine"])
+    pr_cmd.add_argument("action", choices=["pause", "drain", "stop", "quarantine", "halt_merge_train"])
     pr_cmd.add_argument("--select", action="append", default=[], metavar="KEY=VALUE",
                         help="member, workstream, lane, variant, ...; none: all program work")
     pr_cmd.add_argument("--lift", action="store_true", help="take back the commands over "
                                                             "this selector")
     pr_fin = pr_sub.add_parser("finish", help="check every gate on the integration head, "
-                                              "approve it, and open the one PR to main")
+                                              "approve it, and open the one PR")
     pr_fin.add_argument("program")
     pr_fin.add_argument("--checkout", type=Path, required=True)
     pr_fin.add_argument("--check", required=True, help="the gate command, as for the gateway")
     pr_fin.add_argument("--remote", default="origin")
-    pr_fin.add_argument("--base", default="main")
+    pr_fin.add_argument("--base", default="", help="the branch its PR goes to (none: the remote's default)")
     pr_fin.add_argument("--yes", action="store_true", help="approve without asking")
     pr_fin.add_argument("--head", default="", help="approve only this commit")
+    pr_fin.add_argument("--allow", action="append", default=[], metavar="BLOB:PATH",
+                        help="with --yes: a file CI runs, or that guards the agents, that a person let through as it is")
     pr_fin.add_argument("--closes", type=int, default=0, help="the GitHub issue its PR closes")
     pr_fin.add_argument("--title", default="", help="its PR's title")
     pr_fin.add_argument("--draft", action="store_true", help="open its PR as a draft")
@@ -270,12 +304,13 @@ def _build_parser() -> argparse.ArgumentParser:
     pr_run.add_argument("program")
     pr_run.add_argument("--swarm", required=True, help="your swarm that works on it")
     pr_run.add_argument("--checkout", type=Path, default=Path.cwd(),
-                        help="the repository (program/<id> is made from main if missing)")
+                        help="the repository (program/<id> is made if missing)")
     pr_run.add_argument("--check", required=True,
                         help='the gate command run in the merged tree, e.g. "pytest -q"')
     pr_run.add_argument("--slots", type=int, default=4, help="agents at once")
-    pr_run.add_argument("--branch-from", default="refs/heads/main",
-                        help="where the program's branch starts when it is not there")
+    pr_run.add_argument("--branch-from", default="",
+                        help="where the program's branch starts when it is not there "
+                             "(none: at the remote's default branch, as it is now)")
     pr_run.add_argument("--agent", default="", help="run this command per task instead of "
                                                      "the variant's CLI (tests, other tools)")
     pr_run.add_argument("--runtimes", default="",
@@ -290,8 +325,12 @@ def _build_parser() -> argparse.ArgumentParser:
                           help="a machine the signer may give agents to (repeat)")
     s_signer.add_argument("--repo", default="", help="owner/name the merge gate guards")
     s_signer.add_argument("--checkout", type=Path, default=None,
-                          help="a clone whose main is the main merges go onto")
+                          help="a clone of it: merges go onto its remote's default branch")
     s_signer.add_argument("--once", action="store_true", help="one pass, then exit")
+    s_reset = s_sub.add_parser("reset-signer", help="start a locked signer anew: what it kept is put "
+                                                    "aside, and it starts no agent for 15 minutes")
+    s_reset.add_argument("swarm")
+    s_reset.add_argument("--yes", action="store_true", help="do not ask")
     s_card = s_sub.add_parser("card", help="the swarm's signed federation card, for peer "
                                            "swarms (they declare its public_key in peers)")
     s_card.add_argument("swarm")
@@ -310,6 +349,9 @@ def _build_parser() -> argparse.ArgumentParser:
     s_ask.add_argument("--from-lane", required=True,
                        help="our lane it is sent from (one the spec lets send to the peer)")
     s_ask.add_argument("--wait", type=float, default=3600.0, help="seconds to wait for the result")
+    s_ask.add_argument("--part-of", default="", metavar="TASK",
+                       help="the task from a peer that this is a part of (its key in this swarm's inbox): "
+                            "cancelled with it, and sent only while its sender stands behind it")
     s_join = s_sub.add_parser("join", help="join a program with this swarm (its gateway must "
                                            "be up at --endpoint)")
     s_join.add_argument("swarm")
@@ -344,11 +386,14 @@ def _cmd_swarm(args: argparse.Namespace) -> int:
             stream.reconfigure(line_buffering=True)
 
     from axor_wrap import connection, keys
-    from axor_wrap.agents import swarm_run
+    from axor_wrap.agents import programs_here, swarm_run
     from axor_wrap.agents.swarm_signer import HostInfo
     from axor_wrap.worker import http_client
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s")
+    if args.swarm_command == "host" and (why := programs_here.cannot_run_here(args.runtimes.split(","))):
+        print(f"error: {why}", file=sys.stderr)
+        return 2
     url, key = connection.plane_url(), connection.ingest_key()
     if not url or not key:
         print("not connected: run `axor-wrap connect <url> --key <key>` first", file=sys.stderr)
@@ -376,19 +421,24 @@ def _cmd_swarm(args: argparse.Namespace) -> int:
             return 2
         docs = call("GET", f"/v1/swarms/{args.swarm}/documents", None)
         trust = OrgTrust(pinned)
+        limits = sg.InForce(trust, args.swarm, call)
         trust.ingest(docs.get("org"))
         try:
-            gateway = sg.make_gateway(args.swarm, trust.spec(args.swarm, docs))
+            body = trust.spec(args.swarm, docs)
+            gateway = sg.make_gateway(args.swarm, body, trust.org(body))
             if args.swarm_command == "ask":
+                part_of = sg.Part(gateway, sg.inbox_for(args.swarm), args.part_of) if args.part_of else None
                 print(json.dumps(sg.ask(gateway, args.peer, args.url, from_lane=args.from_lane,
-                                        lane=args.lane, text=args.text, wait_s=args.wait),
+                                        lane=args.lane, text=args.text, wait_s=args.wait,
+                                        card=sg.card_of(args.swarm, docs), part_of=part_of),
                                  indent=2))
                 return 0
             host, _, port = args.listen.rpartition(":")
             service = sg.GatewayService(
                 gateway, sg.inbox_for(args.swarm), host=host or "127.0.0.1", port=int(port),
                 # signed afresh for each peer that asks: a card lasts a day
-                card=lambda: swarm_run.swarm_card(args.swarm, docs, endpoint=args.endpoint))
+                card=lambda: sg.card_of(args.swarm, docs, endpoint=args.endpoint),
+                held=lambda item: sg.held_back(limits(), item), org=lambda: trust.org(body))
         except (ValueError, PeerRefused) as exc:
             print(f"error: {exc}", file=sys.stderr)
             return 2
@@ -434,6 +484,23 @@ def _cmd_swarm(args: argparse.Namespace) -> int:
             if not args.keep:
                 return 0
             joined_at = time.time()
+    if args.swarm_command == "reset-signer":
+        import time
+
+        from axor_wrap.agents.swarm_signer import SwarmSigner
+
+        kept = swarm_run.state_dir(args.swarm) / swarm_run.SIGNER_STATE
+        if not kept.exists():
+            print(f"error: no signer of swarm {args.swarm} ran on this computer", file=sys.stderr)
+            return 2
+        print(f"  the signer of swarm {args.swarm} forgets which agents it started, the org ceiling and the "
+              "narrowing commands it was given\n  it takes again only what the plane or these keys still hold: "
+              "check the ceiling and the stops after\n  it starts no agent for 15 minutes, until those it "
+              "forgot have no lease left")
+        if not args.yes and input("reset? [y/N] ").strip().lower() not in ("y", "yes"):
+            return 1
+        print(f"reset; what it kept is in {SwarmSigner.reset(kept, time.time())}")
+        return 0
     if args.swarm_command == "signer":
         hosts = {}
         for h in args.host:
@@ -522,7 +589,7 @@ def _cmd_program(args: argparse.Namespace) -> int:
         key = signed["doc"]["body"]["program"]["gateway"]["key"]
         print(f"program {program} version {args.seq} signed; its gateway is the peer "
               f'"program-{program}" with public_key {key} (for your swarm spec\'s peers)')
-        keys._plane()("POST", f"/v1/programs/{program}", signed)
+        keys.post_program(keys._plane(), k, signed)
         print("posted to the plane")
         return 0
     from axor_wrap.agents.program_gate import command_check
@@ -558,7 +625,10 @@ def _cmd_program(args: argparse.Namespace) -> int:
                                                       sandbox=program.ceiling.sandbox),
                                         approve=approve,
                                         remote=args.remote, base=args.base, closes=args.closes,
-                                        title=args.title, draft=args.draft)
+                                        title=args.title, draft=args.draft,
+                                        # who types y has read it; --yes is a process that has not
+                                        allowed={p: blob for blob, _, p in (x.partition(":") for x in args.allow)}
+                                        if args.yes else None)
         except (SystemExit, Exception) as exc:
             say("refused", why=str(exc) or type(exc).__name__)
             raise
@@ -585,10 +655,13 @@ def _cmd_program(args: argparse.Namespace) -> int:
 
 def _program_run(args: argparse.Namespace, k: dict) -> int:
     from axor_wrap import connection
-    from axor_wrap.agents import swarm_run
+    from axor_wrap.agents import programs_here, swarm_run
     from axor_wrap.agents.solo import Solo
     from axor_wrap.worker import http_client
 
+    if why := programs_here.cannot_run_here(args.runtimes.split(",")):
+        print(f"error: {why}", file=sys.stderr)
+        return 2
     url, key = connection.plane_url(), connection.ingest_key()
     if not url or not key:
         print("not connected: run `axor-wrap connect <url> --key <key>` first", file=sys.stderr)
@@ -620,6 +693,16 @@ def _cmd_keys(args: argparse.Namespace) -> int:
     from axor_wrap import keys
 
     return keys.run(args)
+
+
+def _cmd_neighbour(args: argparse.Namespace) -> int:
+    import logging
+
+    from axor_wrap import neighbours
+
+    logging.basicConfig(level=logging.INFO if args.neighbour_command == "serve" else logging.WARNING,
+                        format="%(asctime)s %(name)s %(message)s")
+    return neighbours.run(args)
 
 
 def _cmd_hook(args: argparse.Namespace) -> int:
@@ -711,6 +794,13 @@ def _cmd_connect(args: argparse.Namespace) -> int:
         if not url:
             print(f"not connected — {NOT_CONNECTED}")
             return EXIT_EMPTY
+        if args.file_names:
+            if connection.load().get("url") != url.rstrip("/"):
+                print("the plane's address comes from the environment here: connect this machine first")
+                return EXIT_EMPTY
+            connection.set_file_names(args.file_names == "on")
+            print("Sentinel tells it the names of the files it marks" if args.file_names == "on" else
+                  "Sentinel tells it only the levels and how many files it marks")
         try:
             connection.check(url, connection.ingest_key())
         except connection.ConnectError as exc:
@@ -773,6 +863,8 @@ def _cmd_connect(args: argparse.Namespace) -> int:
     # git says C:/… on Windows: kept as the system writes it
     where = connection.save(url, key, operator_keys=keys or None, org_root=root or None, policy_namespace=ns,
                             repo=os.path.normpath(top) if top else None)
+    if args.file_names:
+        connection.set_file_names(args.file_names == "on")
     # the id this machine reports as, settled before the service starts the
     # daemon: a new team runner's is its own (axor_wrap.machine)
     from axor_wrap import machine

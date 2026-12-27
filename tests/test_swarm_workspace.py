@@ -100,6 +100,28 @@ def test_w1_a_file_changed_by_an_untracked_process_reads_tainted(repo):
                           env=env))["allow"] is False
 
 
+def test_w1_an_empty_file_nobody_was_seen_to_make_marks_no_reader(repo):
+    """A CLI's sandbox puts empty files at the top (.bashrc, .mcp.json); the
+    dots of a sed's pattern read as a glob that names them."""
+    root, base = repo
+    env = {"AXOR_RUN_BASE": base}
+    for name in (".bashrc", ".mcp.json", "a.py"):
+        open(f"{root}/{name}", "w").close()
+    line = {"command": "sed -i 's/x if .*/  x/' a.py"}
+    car = _car(root)
+    assert _call(car, root, "E", "Bash", line, "e1", "", env=env)["allow"]
+    session = next(s for s in car.sessions.values() if s.session_id == "E")
+    assert not session.sources
+    # one with something in it, and one of the repository's that was emptied, are a writer nobody saw
+    with open(f"{root}/.bashrc", "w") as fh:
+        fh.write(NOTE)
+    assert _call(car, root, "E", "Bash", line, "e2", "", env=env)["allow"]
+    assert session.sources == {"unknown_external"}
+    open(f"{root}/README.md", "w").close()
+    _call(car, root, "F", "Read", {"file_path": f"{root}/README.md"}, "f1", "", env=env)
+    assert next(s for s in car.sessions.values() if s.session_id == "F").sources == {"unknown_external"}
+
+
 def test_w1_without_a_base_a_bare_sidecar_keeps_todays_behaviour(repo):
     root, _ = repo
     car = _car(root)

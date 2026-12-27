@@ -56,15 +56,39 @@ def test_the_hook_refuses_it_and_says_what_to_do(tmp_path):
     assert car.handle(pre("claude-code", "Bash", {"command": "ls"}, tid="t2"))["allow"]
 
 
-def test_a_factory_agent_s_sandbox_opens_the_package_registries_and_no_more(monkeypatch):
-    from axor_wrap.agents import factory
-    from axor_wrap.agents.runners import _claude_hooks
+def _policy(**team):
+    return {"rules": {"allow": [], "mode": "enforce", **team}}
 
-    monkeypatch.setenv("AXOR_SANDBOX", "1")
-    monkeypatch.setenv("AXOR_EGRESS", ",".join(factory.REGISTRIES))     # as swarm_run passes a spec's
-    network = json.loads(_claude_hooks())["sandbox"]["network"]
-    assert network["strictAllowlist"] is True
-    assert set(network["allowedDomains"]) == {"github.com", "api.github.com", *factory.REGISTRIES}
+
+def test_the_registries_are_open_until_the_team_names_its_own_list():
+    for policy in (None, {}, {"rules": None}, _policy()):
+        assert set(rules.sandbox_hosts(policy)) == set(rules.REGISTRIES)
+    assert rules.sandbox_hosts(_policy(reach=[])) == []
+    assert rules.sandbox_hosts(_policy(reach=["npm.acme.dev"])) == ["npm.acme.dev"]
+
+
+def test_what_the_team_trusts_or_may_send_to_is_open_too():
+    assert rules.sandbox_hosts(_policy(
+        reach=[], trusted_sources=["*.readthedocs.io"],
+        exceptions=[{"rule": "sends_out", "host": "stand.acme.dev"},
+                    {"rule": "secrets", "path": "tests/fixtures/*"}])) == \
+        ["*.readthedocs.io", "readthedocs.io", "stand.acme.dev"]
+
+
+def test_reaching_a_site_does_not_trust_it():
+    assert rules.trusted_sources(_policy(reach=["npm.acme.dev"])) == []
+
+
+@pytest.mark.parametrize("host", [
+    "localhost", "api.localhost", "*.localhost", "127.0.0.1", "127.1", "0.0.0.0", "0x7f.0.0.1",
+    "127.0.0.1.", "169.254.169.254", "", "*."])
+def test_no_list_opens_this_machine_s_own_services(host):
+    assert rules.sandbox_hosts(_policy(
+        reach=[host], trusted_sources=[host], exceptions=[{"rule": "sends_out", "host": host}])) == []
+
+
+def test_a_private_registry_s_address_can_be_named():
+    assert rules.sandbox_hosts(_policy(reach=["10.0.0.5"])) == ["10.0.0.5"]
 
 
 # ── the real CLI ─────────────────────────────────────────────────────────────

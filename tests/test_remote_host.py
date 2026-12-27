@@ -79,6 +79,24 @@ def test_status_follows_the_session() -> None:
     assert registry.load_all(now=7.0 + 24 * 3600 + 1) == []
 
 
+def test_an_open_session_stays_however_long_nobody_wrote_to_it(monkeypatch) -> None:
+    from axor_wrap.remote.terminal import AGENT_ANCHOR
+
+    runs = {"42:7:claude"}
+    monkeypatch.setattr(registry, "process_running", lambda tag: "claude" if tag in runs else "")
+    monkeypatch.setattr(registry, "_anchors",
+                        lambda env: {"WEZTERM_PANE": "7", AGENT_ANCHOR: "42:7:claude"})
+    registry.record(_event("UserPromptSubmit"), ENV, now=1.0)
+    registry.record(_event("Stop"), ENV, now=2.0)
+    later = 5 * 24 * 3600.0
+    assert [r["status"] for r in registry.load_all(now=later)] == ["done"]
+    assert registry.load("claude-code:s1", now=later) is not None
+    # its agent gone: as before, not listed for ever
+    runs.clear()
+    assert registry.load("claude-code:s1", now=later) is None
+    assert registry.load_all(now=later) == []
+
+
 # real Notification payloads: Claude Code sends `notification_type` and `message`
 @pytest.mark.parametrize(("ntype", "message", "status"), [
     ("permission_prompt", "Claude needs your permission to use Bash", "permission"),

@@ -1,12 +1,14 @@
 """``axor_pair`` — the agents of a pair, writing to each other (MCP, stdio).
 
-Three tools, the same for Claude Code and Codex, so a Claude agent writes to a
+Four tools, the same for Claude Code and Codex, so a Claude agent writes to a
 Codex one and back:
 
 * ``peers()`` — the sessions this agent may write to: another session of the
   same developer, or one joined by a pair session on the Control Plane
 * ``send(to, text)`` — a message to a peer session's agent
 * ``thread(peer)`` — the latest messages either way with one peer
+* ``handoff_fixed(handoff, summary)`` — a production agent's problem given to
+  this session is fixed: the person who gave it sees the fix is ready
 
 This server only carries the call. Which session is calling is known to the
 workspace sidecar, which saw the very same call a moment earlier in the agent's
@@ -50,6 +52,17 @@ TOOLS = [
      "inputSchema": {"type": "object", "properties": {
          "peer": {"type": "string", "description": "the peer session's node_id"}},
          "required": ["peer"]}},
+    {"name": "handoff_fixed",
+     "description": "Say that a production agent's problem given to you (an Axor handoff, "
+                    "ho-…) is fixed: what you changed and the pull request. The people see "
+                    "the fix is ready. Call it once the fix is done and tested, never for a "
+                    "fix you only plan.",
+     "inputSchema": {"type": "object", "properties": {
+         "handoff": {"type": "string", "description": "the handoff's id, ho-…"},
+         "summary": {"type": "string", "description": "what was wrong and what you changed, "
+                                                      "in a sentence or two"},
+         "pr_url": {"type": "string", "description": "the pull request's link, if there is one"}},
+         "required": ["handoff", "summary"]}},
     # the swarm's board (plan B1): channels, threads, shared docs
     {"name": "board_channels",
      "description": "The swarm board's channels.",

@@ -23,6 +23,7 @@ from axor_wrap import windows
 from axor_wrap.agents import client, install, rules, sidecar
 
 on_windows = pytest.mark.skipif(not windows.IS_WINDOWS, reason="needs native Windows")
+SLOW = 180      # seconds: the first start of a program on a CI runner took 43 once, and over 60 twice
 
 
 # ── the sidecar on 127.0.0.1, behind a token ─────────────────────────────────
@@ -93,6 +94,16 @@ def test_the_endpoint_file_is_made_this_users_alone(tmp_path: Path,
     assert ran == [["icacls", str(tmp_path / "x.json"), "/inheritance:r", "/grant:r", "LAB\\ada:F"]]
 
 
+def test_an_icacls_that_hangs_is_left_after_its_time(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """What it started may hold its output open: with a pipe there, ``run`` waits on after the timeout."""
+    seen: dict = {}
+    monkeypatch.setattr(windows, "IS_WINDOWS", True)
+    monkeypatch.setattr(windows.subprocess, "run", lambda _argv, **kw: seen.update(kw))
+    windows.protect(tmp_path / "x.json")
+    assert seen["timeout"] and not seen.get("capture_output")
+    assert seen["stdout"] == seen["stderr"] == subprocess.DEVNULL
+
+
 @on_windows
 def test_a_real_sidecar_answers_a_hook_on_windows(tmp_path: Path,
                                                   monkeypatch: pytest.MonkeyPatch) -> None:
@@ -147,7 +158,7 @@ def test_the_installed_hook_command_runs_in_windows_shells(shell: list[str], tmp
     env = {**os.environ, "USERPROFILE": str(tmp_path), "HOME": str(tmp_path),
            "AXOR_REMOTE": "0"}
     out = subprocess.run([*shell, command], input="not json", capture_output=True, text=True,
-                         timeout=60, env=env, check=False)
+                         timeout=SLOW, env=env, check=False)
     assert out.returncode == 0, out.stderr
     assert "axor: unreadable hook event" in out.stderr
 
@@ -218,10 +229,10 @@ def test_an_agent_exe_is_run_by_its_full_path_and_elsewhere_nothing_changes(
 def test_the_heartbeat_says_the_system_and_sessions_on_every_system(
         monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(windows, "IS_WINDOWS", False)
-    assert windows.machine_traits()["capabilities"] == ["remote_sessions", "tree_worktrees", "step_accounts"]
+    assert windows.machine_traits()["capabilities"] == ["remote_sessions", "tree_worktrees", "step_accounts", "github_writers"]
     monkeypatch.setattr(windows, "IS_WINDOWS", True)
     monkeypatch.setattr("platform.system", lambda: "Windows")
-    assert windows.machine_traits() == {"platform": "windows", "capabilities": ["remote_sessions", "tree_worktrees", "step_accounts"]}
+    assert windows.machine_traits() == {"platform": "windows", "capabilities": ["remote_sessions", "tree_worktrees", "step_accounts", "github_writers"]}
 
 
 # ── the rules read Windows paths ─────────────────────────────────────────────

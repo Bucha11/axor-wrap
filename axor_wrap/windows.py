@@ -93,11 +93,12 @@ def ensure_wsl_interop(run_dir: str = "/run/WSL") -> str:
 def machine_traits() -> dict[str, Any]:
     """What a machine's heartbeat says of it: its system, and what it offers
     beyond jobs — remote sessions, worktrees, a tree step on an account of
-    its own — on every system."""
+    its own, a job asked for on GitHub only for who may write there — on every system."""
     import platform
 
     return {"platform": platform.system().lower() or "unknown",
-            "capabilities": ["remote_sessions", "tree_worktrees", "step_accounts"]}
+            "capabilities": ["remote_sessions", "tree_worktrees", "step_accounts",
+                             "github_writers"]}
 
 
 def runtime_dir() -> str:
@@ -127,7 +128,9 @@ def protect(path: str | os.PathLike[str]) -> None:
     profile is already closed to other users; this also shuts out what the
     folder lets in beyond them. Elsewhere the caller's 0600 / 0700 does it,
     and this is nothing. Best effort: a file icacls cannot change keeps the
-    profile's ACL."""
+    profile's ACL. Its output goes nowhere: where it is a pipe, ``run`` waits
+    for the pipe without end after a timeout, and icacls that hung held the
+    worker for good."""
     if not IS_WINDOWS:
         return
     user = getpass.getuser()
@@ -135,7 +138,8 @@ def protect(path: str | os.PathLike[str]) -> None:
     who = f"{domain}\\{user}" if domain else user
     with contextlib.suppress(OSError, subprocess.SubprocessError):
         subprocess.run(["icacls", str(path), "/inheritance:r", "/grant:r", f"{who}:F"],
-                       capture_output=True, timeout=10, check=False,
+                       stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                       stderr=subprocess.DEVNULL, timeout=10, check=False,
                        creationflags=CREATE_NO_WINDOW)
 
 

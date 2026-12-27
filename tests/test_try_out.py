@@ -46,7 +46,8 @@ def test_it_runs_where_the_agent_is_and_leaves_nothing_behind(tmp_path, monkeypa
     assert code is None and failed and "git worktree only" in said
     subprocess.run(["git", "init", "-q", str(work)], check=True)
     assert call(script, work / "sub", monkeypatch) == (0, "here", False)
-    assert list(tmp.iterdir()) == []
+    # but for the places checks queue in (agents/limits)
+    assert [p for p in tmp.iterdir() if not p.name.startswith("axor-checks-")] == []
 
 
 @pytest.mark.skipif(not available(), reason="no sandbox here")

@@ -138,3 +138,13 @@ def test_a_slash_command_is_the_persons_line_and_what_it_printed_a_note() -> Non
     assert bare["text"] == "/clear"
     assert claude_events(_line("<local-command-stdout></local-command-stdout>")) == []
     assert claude_events(_line("<local-command-caveat>run directly</local-command-caveat>")) == []
+
+
+def test_a_slash_command_turned_down_in_its_dialog_shows_too() -> None:
+    def line(content: str) -> dict:
+        return {"type": "system", "subtype": "local_command", "uuid": "u1", "timestamp": "t",
+                "isMeta": False, "content": content}
+    [said] = claude_events(line("<command-name>/model</command-name>\n<command-args>sonnet</command-args>"))
+    assert (said["role"], said["text"]) == ("user", "/model sonnet")
+    [out] = claude_events(line("<local-command-stdout>Kept model as `Opus 5.5`</local-command-stdout>"))
+    assert (out["role"], out["text"]) == ("tool", "Kept model as `Opus 5.5`")

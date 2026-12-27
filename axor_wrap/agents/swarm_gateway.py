@@ -14,6 +14,8 @@ swarms. It holds the swarm's federation key; agents never do.
 from __future__ import annotations
 
 import contextlib
+import dataclasses
+import hashlib
 import json
 import logging
 import time
@@ -21,14 +23,18 @@ from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
 
+from axor_wrap.agents import exchange
 from axor_wrap.windows import write_private
 
 log = logging.getLogger(__name__)
 POLL_S = 2.0
+PUT_AGAIN_S, PUTS = 30.0, 5      # work the remote did not take is sent again so often
+RENEW_S = 60.0           # how often a sender says it still stands behind its task (a lease is 15 minutes)
 
 
-def make_gateway(swarm: str, body: dict) -> Any:  # noqa: ANN401
-    """``body``: the swarm's spec as OrgTrust.spec verified it: it says who the peers are."""
+def make_gateway(swarm: str, body: dict, org: Any = None) -> Any:  # noqa: ANN401
+    """``body``: the swarm's spec as OrgTrust.spec verified it: it says who the
+    peers are. ``org`` (OrgTrust.org): which of them are this operator's too."""
     from axor_core.federation.swarm_gateway import SwarmGateway
     from axor_core.kernel import swarm as sw
 
@@ -39,7 +45,25 @@ def make_gateway(swarm: str, body: dict) -> Any:  # noqa: ANN401
         raise ValueError(f"the swarm's spec does not hold: {spec.reason}")
     if spec.swarm != swarm:
         raise ValueError(f"the spec is for swarm {spec.swarm!r}")
-    return SwarmGateway(spec, federation_key(swarm))
+    return SwarmGateway(spec, federation_key(swarm), org=org)
+
+
+def card_of(swarm: str, documents: dict, *, endpoint: str = "") -> dict:
+    """The card a peer is shown, with the certificates that say whose swarm this
+    is where its operator's key is on this machine (else it is any other peer)."""
+    from axor_core.federation import org as fo
+
+    from axor_wrap import keys as kk
+    from axor_wrap.agents.swarm_run import federation_key, swarm_card
+
+    card = swarm_card(swarm, documents, endpoint=endpoint)
+    try:
+        keys = kk.load()
+        if f"operator/{keys['operator']}/swarm/{swarm}" != documents["spec"]["doc"]["body"].get("namespace"):
+            return card
+        return {**card, "chain": kk.swarm_chain(keys, swarm, fo.public_of(federation_key(swarm)))}
+    except (SystemExit, KeyError, OSError):
+        return card
 
 
 # ── the inbox: tasks from peers, shared by the gateway and the hosts here ────
@@ -53,13 +77,9 @@ class Inbox:
 
     @contextlib.contextmanager
     def _held(self) -> Iterator[dict]:
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        with open(self.path.with_suffix(".lock"), "a+") as lock:
-            try:
-                import fcntl
-                fcntl.flock(lock, fcntl.LOCK_EX)
-            except ImportError:      # Windows: one gateway and one host, best effort
-                pass
+        from axor_wrap.agents.signed import _locked
+
+        with _locked(self.path.with_suffix("")):      # inbox.lock
             try:
                 items = json.loads(self.path.read_text(encoding="utf-8"))
             except (OSError, ValueError):
@@ -73,17 +93,29 @@ class Inbox:
         with self._held() as items:
             return [(k, dict(v)) for k, v in items.items()]
 
+    def lease(self, key: str) -> Path:
+        """Where it stands until when the task's sender was last heard to stand
+        behind it. No such file: it gave no lease."""
+        return self.path.parent / "leases" / (hashlib.sha256(key.encode()).hexdigest()[:24] + ".json")
+
+    def leased(self, key: str, until: float | None) -> None:
+        if until is not None:
+            self.lease(key).parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+            write_private(self.lease(key), {"until": until})
+
     def add(self, key: str, peer: str, lane: str, text: str,
-            envelope: dict | None = None) -> None:
+            envelope: dict | None = None, clean: bool = False) -> None:
+        """``clean``: this operator's own words, by a swarm of theirs that says so."""
         with self._held() as items:
             items.setdefault(key, {"peer": peer, "lane": lane, "text": text,
-                                   "envelope": envelope,
+                                   "envelope": envelope, "clean": clean,
                                    "status": "pending", "slot": "", "result": None})
 
     def take(self, lane: str, slot: str, skip: frozenset[str] = frozenset()
              ) -> tuple[str, dict] | None:
         with self._held() as items:
-            for key, item in items.items():
+            # another's work that waits for a review goes before a new piece
+            for key, item in sorted(items.items(), key=lambda kv: not _is_review(kv[1])):
                 if item["lane"] == lane and item["status"] == "pending" and key not in skip:
                     item["status"], item["slot"] = "taken", slot
                     return key, dict(item)
@@ -103,10 +135,17 @@ class Inbox:
                 if item["status"] == "taken":
                     item["status"], item["slot"] = "pending", ""
 
-    def finish(self, key: str, result: dict) -> None:
+    def finish(self, key: str, result: dict, labels: dict | None = None) -> None:
+        """``labels``: of the agent whose result it is, as it was spawned."""
         with self._held() as items:
             if key in items and items[key]["status"] == "taken":
-                items[key]["status"], items[key]["result"] = "done", result
+                items[key].update(status="done", result=result, labels=dict(labels or {}))
+
+    def labels(self, digest: str) -> dict:
+        """Of the agent whose result is this head; {} when it is none of here."""
+        with self._held() as items:
+            return next((dict(v.get("labels") or {}) for v in items.values() if not _is_review(v)
+                         and digest and (v.get("result") or {}).get("digest") == digest), {})
 
     def done(self) -> list[tuple[str, dict]]:
         with self._held() as items:
@@ -133,6 +172,53 @@ class Inbox:
         with self._held() as items:
             if key in items:
                 items[key]["status"] = "reported"
+        self.lease(key).unlink(missing_ok=True)
+
+
+def _is_review(item: dict) -> bool:
+    try:
+        return isinstance(json.loads(item["text"]).get("review"), dict)
+    except (KeyError, TypeError, ValueError, AttributeError):
+        return False
+
+
+def held_back(eff: Any, item: dict, *, merges: bool = True) -> str:  # noqa: ANN401
+    """Why an agent's result does not leave this swarm yet ("": it may): the
+    agent is quarantined, or, with ``merges``, the swarm's merges are halted
+    and it is work for a program. ``eff``: the spec in force."""
+    from axor_core.kernel import swarm as sw
+
+    if eff is None:
+        return "the swarm's spec has not been read yet"
+    if "quarantine" in sw.holds(eff, item.get("labels") or {}):
+        return "its agent is quarantined"
+    if merges and eff.merge_halted and str(item.get("peer", "")).startswith("program-") and not _is_review(item):
+        return "the swarm's merges are halted"
+    return ""
+
+
+class InForce:
+    """The spec in force with its commands, read again every ``READ_S``; the
+    last one read stands while the plane is away, None before the first."""
+    READ_S = 10.0
+
+    def __init__(self, trust: Any, swarm: str, call: Callable) -> None:  # noqa: ANN401
+        self.trust, self.swarm, self.call = trust, swarm, call
+        self._eff: Any = None
+        self._next = 0.0
+
+    def __call__(self) -> Any:  # noqa: ANN401
+        if time.monotonic() >= self._next:
+            self._next = time.monotonic() + self.READ_S
+            try:
+                docs = self.call("GET", f"/v1/swarms/{self.swarm}/documents", None)
+                if isinstance(docs.get("org"), dict):
+                    self.trust.ingest(docs["org"])
+                self._eff = self.trust.in_force(self.swarm, docs, self.trust.spec(self.swarm, docs),
+                                                now=int(time.time()))
+            except Exception as exc:  # noqa: BLE001 - the plane away, or words nobody signed
+                log.warning("what is in force for %s could not be read: %s", self.swarm, exc)
+        return self._eff
 
 
 def inbox_for(swarm: str) -> Inbox:
@@ -149,9 +235,10 @@ def checkout_result(workdir: Path, code: int | None) -> dict:
     """What an agent's run comes to: the commit its checkout is at."""
     import subprocess
 
+    from axor_wrap.agents import safe_git
+
     try:
-        sha = subprocess.run(["git", "-C", str(workdir), "rev-parse", "HEAD"],
-                             capture_output=True, text=True, timeout=10).stdout.strip()
+        sha = safe_git.run(workdir, "rev-parse", "HEAD", timeout=10).stdout.strip()
     except (OSError, subprocess.SubprocessError):
         sha = ""
     return {"digest": f"git:{sha}" if sha else "", "claim": "pass" if code == 0 else "fail",
@@ -162,12 +249,19 @@ def checkout_result(workdir: Path, code: int | None) -> dict:
 
 class GatewayService:
     def __init__(self, gateway: Any, inbox: Inbox, *, host: str, port: int,  # noqa: ANN401
-                 card: dict | None = None) -> None:
+                 card: dict | None = None, held: Callable[[dict], str] | None = None,
+                 org: Callable[[], Any] | None = None) -> None:
         from axor_core.federation.peer_http import PeerTaskServer
 
         self.gateway, self.inbox = gateway, inbox
+        self.held, self._waits = held, {}        # why a result stays here (held_back), as said last
+        self._puts: dict[str, tuple[int, float]] = {}      # key -> (times its work was not taken, when next)
         self.tasks: dict[str, Any] = {}
-        self.server = PeerTaskServer(gateway, self._take, host=host, port=port, card=card)
+        self.org, self._org_at = org, 0.0        # what is held of the org, as the plane last carried it
+        # (a core from before leases gives none and is told of none)
+        leases = {"on_lease": lambda task, until: self.inbox.leased(task_key(task), until)} \
+            if hasattr(gateway, "lease_until") else {}
+        self.server = PeerTaskServer(gateway, self._take, host=host, port=port, card=card, **leases)
         self._resume()
 
     def _resume(self) -> None:
@@ -190,22 +284,38 @@ class GatewayService:
                 self._answer(key, task, item["result"])
 
     def _answer(self, key: str, task: Any, result: dict) -> None:  # noqa: ANN401
+        from axor_core.contracts.taint import TaintSource
         from axor_core.federation.peer_http import PeerRefused
+        from axor_core.taint.causal_root import CausalRoot
 
+        root = task.verdict.root
+        result = {k: v for k, v in result.items() if k != exchange.PUT}      # of this computer alone
+        if self._mine(task) and result.get("outside") is not False:
+            # one of this operator's swarms takes our marks as they are: what an
+            # agent that read outside text says, or nobody knows of, is no clean word
+            root = CausalRoot.mint(root, CausalRoot.external_read(TaintSource.CHILD_AGENT))
         try:
-            self.server.finish(task, result, task.verdict.root)
+            self.server.finish(task, result, root)
         except PeerRefused as exc:
             log.warning("a result for %s could not go back: %s", key, exc)
+
+    def _mine(self, task: Any) -> bool:  # noqa: ANN401
+        return self.gateway.standing(task.peer) == "intra"
 
     def _take(self, task: Any) -> None:  # noqa: ANN401
         key = task_key(task)
         self.tasks[key] = task
-        self.inbox.add(key, task.peer, task.lane, str(task.text),
-                       self.server.envelope(task))
+        if hasattr(self.gateway, "lease_until"):
+            self.inbox.leased(key, self.gateway.lease_until(task))      # before a host may take it
+        self.inbox.add(key, task.peer, task.lane, str(task.text), self.server.envelope(task),
+                       clean=self._mine(task) and not task.verdict.root.is_tainted)
         log.info("a task from %s for lane %s (%s)", task.peer, task.lane, task.verdict.level)
 
     def step(self) -> None:
         """Report what the agents here finished to the peers that asked."""
+        if self.org is not None and time.monotonic() >= self._org_at and hasattr(self.gateway, "hold"):
+            self._org_at = time.monotonic() + InForce.READ_S
+            self.gateway.hold(self.org(), now=time.time())
         for key, task in list(self.tasks.items()):
             if self.server.cancelled(task):
                 self.inbox.drop(key)
@@ -216,8 +326,40 @@ class GatewayService:
             if self.server.cancelled(task):
                 self.inbox.reported(key)
                 continue
-            self._answer(key, task, item["result"])
+            result = item["result"]
+            if why := self.held(item) if self.held is not None else "":
+                if not _is_review(item):
+                    if self._waits.get(key) != why:
+                        self._waits[key] = why
+                        log.info("the result of %s waits: %s", key, why)
+                    continue
+                # nobody waits for a verdict that does not count: another gives one
+                result = {"claim": "fail", "digest": "", "verdict": "", "unavailable": True, "why": why}
+            self._waits.pop(key, None)
+            if exchange.PUT in result and (result := self._sent(key, task, result)) is None:
+                continue
+            self._answer(key, task, result)
             self.inbox.reported(key)
+
+
+    def _sent(self, key: str, task: Any, result: dict) -> dict | None:  # noqa: ANN401
+        """``result`` once its commit is on the remote, for a lead on another
+        computer; None: not yet. Nothing goes out for a task whose sender is gone."""
+        tried, again = self._puts.get(key, (0, 0.0))
+        until = self.gateway.lease_until(task) if hasattr(self.gateway, "lease_until") else None
+        if time.monotonic() < again or until is not None and time.time() > until:
+            return None
+        put = result[exchange.PUT]
+        try:
+            exchange.put(put["repo"], put["head"], put["ref"])
+        except exchange.Failed as exc:
+            log.warning("the work of %s does not go out: %s", key, exc)
+            self._puts[key] = tried + 1, time.monotonic() + PUT_AGAIN_S
+            if tried + 1 < PUTS:
+                return None
+            result = {"claim": "fail", "digest": "", "why": f"it was done, but could not be handed over: {exc}"}
+        self._puts.pop(key, None)
+        return result
 
 
 def run_gateway(service: GatewayService, *, poll_s: float = POLL_S) -> None:
@@ -238,19 +380,81 @@ def run_gateway(service: GatewayService, *, poll_s: float = POLL_S) -> None:
 
 # ── asking a peer ────────────────────────────────────────────────────────────
 
+class Part:
+    """A task taken here (its key in the inbox) that a part is given on of: as
+    the gateway's own process keeps it, for this one."""
+
+    def __init__(self, gateway: Any, inbox: Inbox, key: str) -> None:  # noqa: ANN401
+        from axor_core.federation.peer_http import envelope_from_dict
+        from axor_core.policy.gates import GateDecision
+
+        if not hasattr(gateway, "stands_until"):
+            raise ValueError("this axor-core cannot give on a part of a task: update it")
+        self.gateway, self.inbox, self.key = gateway, inbox, key
+        item = dict(inbox.all()).get(key)
+        if item is None or item["status"] != "taken" or not item.get("envelope"):
+            raise ValueError(f"no agent here works on a task {key!r}")
+        env = envelope_from_dict(item["envelope"])
+        self.task = gateway.inbound(env, now=time.time())
+        if isinstance(self.task, GateDecision):
+            raise ValueError(self.task.reason)
+        if item.get("clean") is True and not env.root.is_tainted:
+            # its peer showed the gateway whose it is; this process saw no card
+            self.task = dataclasses.replace(self.task, verdict=dataclasses.replace(self.task.verdict, root=env.root))
+        self.look()
+
+    def look(self) -> bool:
+        """Take over how long it stands; True: it was cancelled."""
+        until = lease_until(self.inbox.lease(self.key))
+        if until is not None:
+            self.gateway.stands_until(self.task, until)
+        return self.key in self.inbox.cancelled()
+
+
+def lease_until(path: Path | str) -> float | None:
+    """Until when the task whose lease is kept at ``path`` stands: None when it
+    has none, 0 when that cannot be read."""
+    try:
+        return float(json.loads(Path(path).read_text(encoding="utf-8"))["until"])
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError, KeyError, TypeError):
+        return 0.0
+
 def ask(gateway: Any, peer: str, url: str, *, from_lane: str, lane: str,  # noqa: ANN401
         text: str, wait_s: float, clock: Callable[[], float] = time.time,
-        sleep: Callable[[float], None] = time.sleep, poll_s: float = POLL_S) -> dict:
+        sleep: Callable[[float], None] = time.sleep, poll_s: float = POLL_S,
+        card: dict | None = None, part_of: Part | None = None,
+        ended: Callable[[], bool] = lambda: False, root: Any = None) -> dict:  # noqa: ANN401
     """Send ``text`` to ``peer``'s ``lane`` and wait up to ``wait_s`` for its
-    result. A wait that runs out fences the task on our side."""
+    result. A wait that runs out fences the task on our side. ``card``
+    (:func:`card_of`) is shown to the peer, so it knows whose we are.
+    ``part_of``: the task here this is a part of; it ends with that one.
+    ``ended``: whether whoever asks wants it no more. ``root``: where
+    ``text`` came from (a CausalRoot); None: it is this operator's own word."""
     from axor_core.federation.peer_http import HttpPeerTransport
     from axor_core.taint.causal_root import CausalRoot
 
     client = HttpPeerTransport(gateway, peer, url, clock=clock)
-    grant = gateway.open(peer, client.card(), now=clock())
-    task = client.submit(from_lane, lane, text, CausalRoot.constant())
+    theirs = client.card()
+    grant = gateway.open(peer, theirs, now=clock(), chain=theirs.get("chain") if isinstance(theirs, dict) else None)
+    if card is not None and hasattr(client, "greet"):
+        client.greet({k: v for k, v in card.items() if k != "chain"}, card.get("chain"))
+    if part_of is None:
+        task = client.submit(from_lane, lane, text, root or CausalRoot.constant())
+    else:                                # what came with the task goes on with its part
+        part_of.look()
+        task = client.submit(from_lane, lane, text, part_of.task.verdict.root, because=part_of.task)
     deadline = clock() + wait_s
+    again = clock() + RENEW_S
     while True:
+        if ended() or (part_of is not None and part_of.look()):
+            client.cancel(task)
+            return {"peer": peer, "task_id": task.task_id, "channel": grant.level,
+                    "result": None, "cancelled": True}
+        if clock() >= again and hasattr(client, "renew"):
+            again = clock() + RENEW_S
+            client.renew(task)
         got = client.result(task)
         if got is not None:
             body, verdict = got

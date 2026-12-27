@@ -8,14 +8,14 @@ import time
 from collections.abc import Mapping
 from typing import Any
 
-WAYS = ("single", "tree", "swarm")
+WAYS = ("single", "tree", "swarm", "lead")
 RUNTIMES = {"claude-code": "anthropic", "codex": "openai"}
 DEFAULTS: dict[str, Any] = {
     "label": "axor:ready",     # the label that is the go
     "who": [],                 # GitHub logins whose label counts; none: anyone who may label
     "mode": "auto",            # auto: an agent decides; or always one of WAYS
-    "ways": list(WAYS),        # what auto may choose
-    "parts": 6,                # a big issue in at most so many; 1: never split
+    "ways": ["single", "tree", "swarm"],                     # what auto may choose; "lead" only where its owner says so
+    "agents": 0,               # of a swarm or a lead on one issue, at once; 0: as many as fit this machine
     "agent": {"runtime": "claude-code", "model": ""},        # writes
     "reviewer": {"runtime": "claude-code", "model": ""},     # reviews in a swarm
     "planner": {"model": ""},  # reads the issue and decides
@@ -33,7 +33,7 @@ DEFAULTS: dict[str, Any] = {
     "notes": "",               # what every agent of this repository is told
 }
 _CHOICES = {"mode": ("auto", *WAYS), "approve": ("never", "big", "always"), "checkpoints": ("ask", "look", "off")}
-_RANGE = {"parts": (1, 6), "at_once": (1, 5), "rounds": (1, 10), "tokens_issue": (0, 10**9), "tokens_day": (0, 10**10)}
+_RANGE = {"agents": (0, 20), "at_once": (1, 5), "rounds": (1, 10), "tokens_issue": (0, 10**9), "tokens_day": (0, 10**10)}
 _LABEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9 :._/-]{0,48}")
 _LOGIN = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})")
 _MODEL = re.compile(r"[A-Za-z0-9._:/\[\]-]{0,80}")
@@ -106,6 +106,11 @@ def open_now(hours: Mapping | None, now: float | None = None) -> bool:
     return t.tm_hour < hours["to"] and (t.tm_wday - 1) % 7 in hours["days"]
 
 
+def leads(s: Mapping) -> bool:
+    """Whether a lead with agents of its own may be the way (agents/lead_run)."""
+    return s["mode"] == "lead" or "lead" in s["ways"]
+
+
 def words(s: Mapping) -> list[str]:
     """What is signed, as a person reads it."""
     who = f"by {', '.join(s['who'])} only" if s["who"] else "by whoever may label an issue there"
@@ -113,14 +118,13 @@ def words(s: Mapping) -> list[str]:
     other = " ".join(x for x in (s["reviewer"]["runtime"], s["reviewer"]["model"]) if x)
     ways = f"an agent reads the issue and the code and chooses: {', '.join(s['ways'])}" if s["mode"] == "auto" \
         else f"always {s['mode']}"
-    limits = [f"{s['at_once']} at once", f"{s['rounds']} rounds each", f"split in {s['parts']} at most"
-              if s["parts"] > 1 else "never split"]
+    limits = [f"{s['at_once']} issues at once", f"up to {s['agents'] or 'as many as fit this machine,'} agents in a swarm{' or under a lead' if leads(s) else ''}", f"{s['rounds']} rounds each"]
     if s["tokens_issue"]:
         limits.append(f"{s['tokens_issue']:,} tokens an issue")
     if s["tokens_day"]:
         limits.append(f"{s['tokens_day']:,} tokens a day")
-    out = [f"the label {s['label']}, put on {who}, is the go; axor:single, axor:tree, axor:swarm name the way",
-           f"way: {ways}; writes: {agent}; reviews in a swarm: {other}",
+    out = [f"the label {s['label']}, put on {who}, is the go; axor:single, axor:tree, axor:swarm{', axor:lead' if leads(s) else ''} name the way",
+           f"way: {ways}; writes: {agent}; reviews in a swarm{' or under a lead' if leads(s) else ''}: {other}",
            f"limits: {', '.join(limits)}",
            "checkpoints: " + {"ask": "the code is checked and a copy of the agent is asked", "look":
                               "the code is checked", "off": "none"}[s["checkpoints"]],
@@ -128,7 +132,10 @@ def words(s: Mapping) -> list[str]:
            + ("when CI is red" if s["ci"] else "") + (" and " if s["ci"] and s["comments"] else "")
            + ("on reviews and @axor comments" if s["comments"] else "") + ("" if s["ci"] or s["comments"] else "on nothing")]
     if s["approve"] != "never":
-        out.append("waits for `@axor go` on the plan of " + ("every issue" if s["approve"] == "always" else "a split issue"))
+        out.append("waits for `@axor go` on the plan of " + ("every issue" if s["approve"] == "always" else "a swarm" + " or a lead" * leads(s)))
+    if leads(s):
+        out.append("a lead: an agent that starts others, tells and stops them, each within a share of its own that this computer signs")
+        out.append("  it may give a piece to a colleague's computer that you added here (axor-wrap neighbour list)")
     if s["hours"]:
         h = s["hours"]
         out.append(f"new work from {h['from']}:00 to {h['to']}:00, on "

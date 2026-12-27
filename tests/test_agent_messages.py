@@ -51,6 +51,10 @@ class PairLink:
             async def get_agent_thread(self, peer):
                 return [{"from_node": outer.node_id, "node_id": peer, "text": "hi"}]
 
+            async def handoff_call(self, method, path, body=None):
+                outer.sent.append((method, path, body))
+                return {"id": "ho-12ab", "status": "fix_proposed"}
+
             async def get_coding_policy(self):
                 return {"skills_off": []}
 
@@ -195,10 +199,29 @@ def test_codex_is_not_kept_going(setup) -> None:
     assert render_decision(stop, car.handle(stop)) == ("", 0)
 
 
+def test_a_session_says_the_handoff_it_was_given_is_fixed(setup) -> None:
+    car, links = setup
+    args = {"handoff": "ho-12ab", "summary": "the file is written first",
+            "pr_url": "https://github.com/acme/api/pull/9"}
+
+    def call(a: dict) -> dict:
+        car.handle(ev("claude-code", "PreToolUse", tool_name="mcp__axor_pair__handoff_fixed",
+                      tool_input=a, tool_use_id="t1"))
+        return car.pair_call("handoff_fixed", a)
+
+    assert call(args)["result"]["status"] == "fix_proposed"
+    link = next(iter(links.values()))
+    [(method, path, body)] = link.sent
+    assert (method, path) == ("POST", "/ho-12ab/fixed")
+    assert body == {"node_id": link.node_id, "summary": args["summary"], "pr_url": args["pr_url"]}
+    # an id is an id, never another path of the plane
+    assert "id" in call({**args, "handoff": "../machines"})["error"] and len(link.sent) == 1
+
+
 def test_the_mcp_server_lists_and_relays() -> None:
     listed = pair_mcp.handle({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
     assert [t["name"] for t in listed["result"]["tools"]] == [
-        "peers", "send", "thread",
+        "peers", "send", "thread", "handoff_fixed",
         "board_channels", "board_post", "board_read", "doc_read", "doc_edit"]
     calls = []
 

@@ -35,7 +35,7 @@ from axor_wrap.machine import machine_id  # noqa: F401 - this machine's one id, 
 from axor_wrap.remote import accounts as accounts_mod
 from axor_wrap.remote import devices as devices_mod
 from axor_wrap.remote import changes as changes_mod
-from axor_wrap.remote import e2e, past, profiles, prompts, providers, registry, spawn, team, terminal
+from axor_wrap.remote import e2e, folders, past, profiles, prompts, providers, registry, spawn, team, terminal
 from axor_wrap.remote import transcript as transcript_mod
 from axor_wrap.remote import uploads as uploads_mod
 from axor_wrap.remote.transcript import Reader
@@ -56,6 +56,9 @@ HEARTBEAT_RETRY_S = 5.0     # after a heartbeat the plane did not take
 ALIVE_TTL_S = 10.0     # how long "this pane still answers" is trusted
 ACCOUNTS_S = 30.0      # how long the accounts found on disk are trusted
 NAME_MAX = 80          # a session's name, as its owner gives it
+# how long after a slash command its session's screen is read for a dialog: no
+# hook says "/model" asks "Switch model?", and a slow round takes half a minute
+COMMAND_LOOK_S = 120.0
 TOPIC_TTL_S = 10.0     # how long a session's topic (its pane's title, its transcript) is trusted
 TICK_S = 1.0
 INBOX_WAIT_S = 20
@@ -145,7 +148,8 @@ class Host:
         self.readers: dict[str, Reader] = {}
         self.watching: set[str] = set()
         self.screens: dict[str, str] = {}
-        self._last_snapshot: tuple[list[dict[str, Any]], list[str]] | None = None
+        self._last_snapshot: tuple[list[dict[str, Any]], list[str], list[str]] | None = None
+        self.start_folders: list[str] = []        # where New session may start (folders.known)
         self.inbox_after = 0
         self._alive: dict[terminal.Pane, tuple[float, bool]] = {}
         self._topics: dict[str, tuple[float, str]] = {}     # session id -> (when, topic)
@@ -212,6 +216,9 @@ class Host:
         # the phone's own id of each message typed: a retry of one that went
         # through (its answer lost while the plane restarted) is not typed twice
         self._typed_ids: dict[str, None] = {}
+        # session id -> when a slash command was last typed into it, or the
+        # dialog it opened last seen (_look_for_prompts)
+        self._commanded: dict[str, float] = {}
         self._sleep: Callable[[float], None] = time.sleep
         self._local_minutes: Callable[[], int] = lambda: (
             time.localtime().tm_hour * 60 + time.localtime().tm_min)
@@ -357,7 +364,9 @@ class Host:
                 "_calls": rec.get("calls") or [],
                 "_asked": rec.get("asked_tool", ""),
             })
+        offered = folders.known((self._home(rec), float(rec.get("updated") or 0)) for rec in recs)
         with self._lock:
+            self.start_folders = offered
             self.panes, self.spawn_env, self.recent = panes, envs, recent
             self.sessions = {s["id"]: s for s in out}
         return out
@@ -390,13 +399,16 @@ class Host:
             self._accounts = (now, self._load_accounts())
         return self._accounts[1] + providers.PLANE.accounts()
 
+    def _just_commanded(self, sid: str) -> bool:
+        return self._clock() - self._commanded.get(sid, float("-inf")) <= COMMAND_LOOK_S
+
     def _model(self, sid: str, transcript: str, ins: dict[str, str],
                agent: str = "claude-code") -> str:
         """The model a session talks to: the last its transcript names
         (``message.model``), else the one its environment asked for."""
         now = self._clock()
         seen = self._models.get(sid)
-        if seen is not None and now - seen[0] <= TOPIC_TTL_S:
+        if seen is not None and now - seen[0] <= TOPIC_TTL_S and not self._just_commanded(sid):
             return seen[1]
         found = (transcript_mod.model(transcript) if transcript else "") or ins.get(
             "openai_model" if agent == "qwen-code" else "model", "")
@@ -408,7 +420,7 @@ class Host:
         picker showed none, so what was set could not be seen there."""
         now = self._clock()
         seen = self._efforts.get(sid)
-        if seen is not None and now - seen[0] <= TOPIC_TTL_S:
+        if seen is not None and now - seen[0] <= TOPIC_TTL_S and not self._just_commanded(sid):
             return seen[1]
         home = ins.get("claude_config_dir") or os.environ.get("CLAUDE_CONFIG_DIR") \
             or str(Path.home() / ".claude")
@@ -506,9 +518,10 @@ class Host:
         asked, seen = self._look_for_prompts(sessions)
         wire = [{k: v for k, v in s.items() if not k.startswith("_")} for s in sessions]
         terminals = self.terminals()
-        if (wire, terminals) != self._last_snapshot:
-            frames.append({"type": "sessions", "sessions": wire, "terminals": terminals})
-            self._last_snapshot = (wire, terminals)
+        if (wire, terminals, self.start_folders) != self._last_snapshot:
+            frames.append({"type": "sessions", "sessions": wire, "terminals": terminals,
+                           "folders": self.start_folders})
+            self._last_snapshot = (wire, terminals, self.start_folders)
         live = set()
         for s in sessions:
             live.add(s["id"])
@@ -562,14 +575,24 @@ class Host:
             sid, pane = s["id"], panes.get(s["id"])
             may_ask = s["status"] in ("asks", "permission") or (
                 s["agent"] == "codex" and s["status"] == "working")
+            # a slash command typed from the phone may open a dialog of its own
+            # ("/model" in a cached conversation), its session still "done"
+            commanded = self._just_commanded(sid)
             found = None
-            if pane is not None and s["profile"] is not None and (may_ask or sid in self.prompts):
+            if pane is not None and s["profile"] is not None \
+                    and (may_ask or commanded or sid in self.prompts):
                 try:
                     seen[sid] = self._backend(pane).screen(pane)
                 except terminal.TerminalError:
                     s["prompt"] = self.prompts.get(sid, {}).get("id", "")
                     continue                    # not read: what was asked stays
-                found = prompts.build(sid, s["agent"], seen[sid], s["_calls"], s["_asked"])
+                if may_ask or not commanded:
+                    found = prompts.build(sid, s["agent"], seen[sid], s["_calls"], s["_asked"])
+                elif not prompts.takes_message(seen[sid], s["agent"]):
+                    # the command's own dialog: about none of the session's calls
+                    found = prompts.build(sid, s["agent"], seen[sid])
+                    if found is not None:
+                        self._commanded[sid] = self._clock()     # read until it is answered
             old = self.prompts.get(sid)
             if found != old:
                 if found is None:
@@ -580,6 +603,8 @@ class Host:
                     frames.append({"type": "prompt", "session": sid, **found})
             s["prompt"] = found["id"] if found else ""
         live = {s["id"] for s in sessions}
+        for sid in [k for k in list(self._commanded) if k not in live]:
+            self._commanded.pop(sid, None)
         for sid in [k for k in self.prompts if k not in live]:
             frames.append({"type": "prompt_gone", "session": sid, "id": self.prompts.pop(sid)["id"]})
         return frames, seen
@@ -923,6 +948,8 @@ class Host:
                     # its box until the next one went with it
                     self._sleep(FILES_SETTLE_S)
                 backend.send_keys(pane, ["enter"])
+                if text.startswith("/"):
+                    self._commanded[sid] = self._clock()
             if mid:
                 self._typed_ids[mid] = None
                 while len(self._typed_ids) > TYPED_IDS_KEPT:
@@ -1342,7 +1369,7 @@ class Host:
             self._last_devices = None
             frames = [{"type": "sessions", "terminals": self.terminals(),
                        "sessions": [{k: v for k, v in s.items() if not k.startswith("_")}
-                                    for s in self.snapshot()]},
+                                    for s in self.snapshot()], "folders": self.start_folders},
                       *[{"type": "prompt", "session": sid, **p} for sid, p in list(self.prompts.items())],
                       {"type": "result", "ref": seq, **echo, "ok": True, "error": None}]
         elif kind == "history":

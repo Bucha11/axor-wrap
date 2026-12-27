@@ -8,7 +8,189 @@
 
 ### Fixed
 
-- **A swarm's and the factory's Claude Code agents reach only the hosts they were given.** Their sandbox asked about any other host, and a node's asks are all answered yes, so every host and this machine's own services were open. Anything else is refused now (`network.strictAllowlist`): the factory's agents still reach the public package registries; a swarm's lane that installs packages needs its registry in the signed spec's `egress`.
+- **A swarm's and the factory's Claude Code agents reach only the hosts they were given.** Their sandbox asked about any other host, and a node's asks are all answered yes, so every host and this machine's own services were open. Anything else is refused now (`network.strictAllowlist`).
+
+### Changed
+
+- **The team's policy says which hosts those are**, one list for the factory and every swarm: the sites agents may reach (the public package registries until the team names its own), its trusted sources, and the hosts it may send to. A swarm's signed `egress` adds what that swarm alone needs. A machine that takes the team's rules only signed takes this list only signed too, and it never opens this machine's own addresses. The console edits it from the control plane that has "Sites agents may reach".
+
+## 0.5.105 — 2026-12-27
+
+### Fixed
+
+- **An open session stays in the phone's list however long nobody wrote to it.** Its record was removed after a day without a message, though its agent still ran in its terminal, and it came back only when someone typed there. A silent session now goes once its agent's process is gone (known on Windows and in WSL; elsewhere it is a day, as before).
+
+## 0.5.104 — 2026-12-27
+
+### Added
+
+- **A swarm with a lead starts without the factory.** The interface asks for the task, the repository and the check; one signature starts it. The lead cuts the work and starts the others, up to 8 at once unless you name a number. What must be true at the end is planned beside the work by an agent that sees the task and the code, and the end is judged by it, by your check and by a reviewer. The swarm's page shows its agents and stops any of them. A finished swarm's files on the computer go after a week.
+- **A `tree` never opens a pull request nobody reviewed.** The kernel refuses to start a step whose task repeats words of a step that had read text from outside, such as a web page. The tree then ended before its own review, its check passed, and the pull request was opened without a word. Now another agent reviews the change first, as a swarm's is, and can send it back. The same holds when the agent's run ended for any other reason.
+- **Empty files a sandbox leaves are no text from outside.** Claude Code's sandbox puts empty files into the folder an agent works in (`.bashrc`, `.mcp.json`). A pattern such as `.*` in an agent's `sed` was read as naming them, and everything that command wrote was marked as from outside, since nobody was seen to make them. That is what stopped a tree before its review.
+- **`scripts/compare_ways.py`** gives one set of issues to each of the factory's ways with live agents and judges what came out with tests they never saw.
+- **The factory keeps what each issue took**: how long its agents worked (neither a person's time nor the computer's sleep), how many there were, how often work came back, how often you were asked, rounds after the pull request, and whether it ended with commits that are not axor's. The console's list goes back 200 issues instead of 50.
+- **The factory has a fourth way, `lead`, off until you allow it.** One agent stays with the issue and leads: it starts others when it sees what is needed, tells them what it learns, answers their questions, stops them, and may give a large part to an agent that leads others in turn. Allow it in the factory's settings (`ways`), then the label `axor:lead` or the planner chooses it. It is new: which way does better on what is not measured yet, so `tree` stays the usual one.
+- **A lead proposes, code decides.** It only reads and merges nothing. This computer signs a share for each agent (files, agents at once, starts, tokens, time, whether it may lead), cut from the one above, up to yours; more than is left is refused with the reason. What passes the project's check goes into the lead's branch, a part goes up as one commit, another agent reviews the whole, and the program's own gate and last checks come after that as ever.
+- **What falls over goes on.** An agent that ends early starts again from its work, a lead whose session ended gets a successor that knows the plan, and a restart of the computer picks the tree up where it was. Stop one agent on the issue's page and all it started ends with it.
+- **A lead may give a piece to a colleague's computer.** It works on their account and under their limits, and its commit takes your gate like any other.
+- **Two commands connect it.** The colleague runs `axor-wrap neighbour join --as bob` in their clone and sends you the code it prints; you run `axor-wrap neighbour add` with it and send back yours. Both of you see in words what it means and a number to compare by another way, and nothing is changed before the yes. The background service keeps it running, `neighbour list` says whether it answers, and either of you ends it alone with `neighbour remove`.
+- **A large piece gets a lead of its own on the colleague's computer.** It starts agents there, never more at once than the colleague gave when they joined, and hands back one commit that takes your gate. When it asks you something, or that computer restarts, it goes on from what it had. A colleague who gave one agent does pieces for one agent only.
+- **An agent that leads a part may give pieces of it to a colleague's computer too**, not only the one that leads the whole. Which computers is signed in its share: the lead above names them, or passes on all it has.
+- **A colleague you add is trusted.** An org admin's `add` signs that the two of you take each other's word: what is your own arrives there as your own, and so does their answer. What an agent read outside stays marked on both sides, and the gate checks the work as before. Two members of which neither is the admin ask for it with `axor-wrap keys promote`; someone of another organization can do pieces too, and is read as outside text.
+- **That computer begins from the lead's branch, and neither has to reach the other's files.** The code goes there and back through the repository's `origin`, under `refs/axor/share/`. These are no branches, so a push there starts no workflow; whoever may read the repository can read them, and they are taken away when the piece is done. The other computer takes only a commit that is on the remote under the name it was told, and gives back one commit with nothing but the piece's files. Nothing goes out while the one who asked is gone or its agent is quarantined. `remote` in `neighbours` is no more.
+- **Swarms of one operator know each other.** `swarm gateway` and `swarm ask` show the certificates that say whose a swarm is, where the operator's key is on that machine. Between two of one operator the marks on a text are kept as they are: the owner's own words arrive as theirs, and an answer is clean only when its agent is known to have read nothing from outside. Before, every such task came as a stranger's. A certificate that is revoked closes the channel.
+- **A task whose sender is gone has nothing more sent out for it.** The one who gives a task says every minute that it is still wanted. After 15 minutes without that, the agent on it is refused pages, services, pushes and other calls that leave the machine; it goes on reading, editing, testing and committing, and gets the rest back when the sender is heard. Shell lines that are not plainly work on what is here count as leaving.
+- **`swarm ask --part-of TASK`**: what is asked is a part of a task taken here. It is cancelled with it, cannot go in a circle, and is sent only while that task stands.
+- The three above need the `axor-core` that comes with them; with an older one swarms work as before.
+- **Agents of a program hear what changed under them.** When another's piece goes in, code compares what this agent's files use of it, before and after, and says what is declared otherwise with the agent's next tool result, or before Claude Code ends its turn. Nothing is said of changes it does not use. Where the task is all its owner's words, only the files are named.
+- **They may ask while they work.** `ask_lead` answers from what is declared on the program's branch, then, in the factory, asks the lead, who sees the pieces, the reasons of the cut and its earlier answers. An answer is outside text when the question was, when the lead read some, or when an earlier answer it was given was. At most 8 questions a run, 3 of them to the lead, 20 lead answers a stretch.
+- **`need_help`: a piece too large for one.** Its agent leaves what holds and says what is left. The piece does not go back to the same agent; the lead cuts what is left when the stretch ends, and the checkpoint counts as not reached until then.
+- **The next lead knows why the work was cut so**: the pieces, the reason given, and what agents were answered.
+
+### Security
+
+- **An agent may not read its owner's signing keys.** The rule on secrets named the computer's own key and not the keys folder (`~/.axor/keys`), nor those of a swarm or a lead. An agent in a session without a sandbox could read them, and who has them signs as you.
+- **An agent can no longer have axor's own git run its code outside the sandbox.** git takes programs to run from the repository it finds, and in a worktree the way there is a small file in the agent's folder. By replacing it, or by leaving a repository of its own inside its work, an agent could have the host, the checkpoints or a tree's next commit run a program with the owner's rights. The repository of every such worktree is now noted before an agent is in it, and named to git from then on (`agents/safe_git`). A repository found inside the work is left out of the commit.
+- **A read-only node's `try_out` copies its worktree only.** It asked git where the top was, and an agent's own `.git` could name the owner's home folder.
+- **A change of what CI runs is not pushed by itself.** A pushed branch starts its workflows before anyone reads the pull request. When the work changes `.github/**`, another CI's configuration, or what guards the agents, the factory shows the change on the issue and pushes nothing until a person answers `@axor allow`. The answer is for exactly that content: changed again, it is asked again. `program finish --yes` refuses such a change unless it is named with `--allow`; without `--yes` it is shown before you answer. What is on GitHub already is asked of GitHub, not of local names for it.
+- **`@axor go` starts the text of the issue as it was read.** An outsider's text changed after its label waits for a person, but the text kept from before was what started: changed back in time, it was read harmless and worked on harmful. The issue is now read again at the go. Changed after the go, it is asked again; and a plan made for another text is made anew and shown.
+- **A swarm's signer that lost its org ceiling signs nothing.** When the ceiling it kept no longer held after a restart (its admin's key was revoked), the next pass took the spec without any ceiling, and a state file it could not read made it forget its running agents and start others past `replicas`. It is now locked, over restarts too, until a newer ceiling holds or a person runs `axor-wrap swarm reset-signer`. After a reset it starts no agent for 15 minutes, until those it forgot have no lease left. A ceiling the admin signed that this version cannot read locks it as well.
+- **A job asked for on GitHub runs only for who may write to the repository.** A team's runner took one from anybody who may put the label on or whom GitHub shows as a member or collaborator, and both may have triage or read access only. The runner now asks GitHub with its own token before the job starts. When the person may not write, or GitHub does not say, the job ends as failed with that reason and no agent is started.
+- **An issue's text is no word of the owner for a team's runner either.** A job from GitHub took it as its developer's own request, so an agent could open an address a stranger had written in the issue. The runner now asks GitHub who wrote and edited the issue. Unless all of them may write to the repository, and always for a pull request or when GitHub does not say, every step of the tree gets the text marked as from outside, and so what it pulls from an earlier step.
+- **A tree whose task is from outside goes through all its steps.** What it writes carries the mark of the task, and a step that read its own files again kept the next one from starting, a review for instance. That mark alone no longer does: the next step's prompt has it already. A page, a service's answer or a flagged file still stops it, as before.
+- **`/dev/null` is no file that misled an agent.** One refused command that ended in `2>/dev/null` put it among the flagged files, and from then on the result of every command with it counted as text from outside, which kept the next step of a tree from starting.
+- **The factory's planner and lead do not take a stranger's issue for their owner's words.** The agents that do the work had such a text marked as from outside, and those that plan it, cut it into pieces and answer questions had not: an address written in the issue counted as one the owner named, and they could open it. Their prompt is now marked too, also when a log, a reviewer or an earlier agent is quoted in it. Reading the code and trying out the tests go on as before.
+- **Only a person who may write to the repository is heard by the factory.** It went by the role GitHub shows beside a comment, and a member of the organization or an invited collaborator may have read or triage access only. Their issue was taken as the team's own, and their `@axor go` approved a plan, their `@axor allow` a change of what CI runs. The factory now asks GitHub for the right itself, for who wrote or edited the issue and for each `@axor` comment, review and line comment. When GitHub does not say, the issue waits and its page says why. Putting the label on still takes triage access; name the people whose label counts in the factory's settings.
+- **A swarm never has more signed agents than `replicas`.** A fenced agent was no longer counted, though a fence is only the plane's word and the agent may run until its lease ends: by fencing and asking again, a plane could have twice as many and more. It now counts until that lease is over (15 minutes at most, and a minute for its host to end it). The next attempt of a slot on the same host starts at once, as before: the host ends the one before it. A slot that moves to another host while its lane is full waits, and the order stays pending instead of being refused. A program that starts again on one computer, as the factory's do, does not wait: its host has ended those agents itself.
+- **The gate takes no change of the agents' own guard** (`.axor/**`, the settings files of Claude Code, Codex and Qwen Code), by whatever way it was written.
+
+### Changed
+
+- **A lead starts all pieces at once whose names the code already declares.** A piece that fails the check only because another is not in yet waits for that one and is tried again after each that goes in, at the end together with the others that wait; before, it went back to the lead at once. While it waits it takes no agent's place. The lead is also told the command that checks the project. On one larger task (one run each) this took 5.8 minutes instead of 9.4, at the same quality and about the same cost.
+- **It needs axor-core 0.13.15**, so an upgrade brings the kernel by which two computers of one organization trust each other's work.
+- **A plan is approved, and an issue that stopped is tried again, only by a signature on this computer.** The plane's word was enough, so whoever held the plane could start work and give an issue its whole token ceiling again. A go is now a signing request (`keys sign`, or your paired phone) that shows the plan or the stop, the issue's text and what it may take; it holds for exactly that, and the issue says that it was given. An unsigned "again" from an older console starts nothing. `@axor go` on the issue works as before.
+- **A program is posted with its org's root**, so a console that checks signatures can check it. The next console keeps only versions their org's keys signed; it refuses a program from an older axor-wrap when no swarm of that org is in the workspace.
+- **Agents of a swarm start no agents of their own.** Their CLI's subagents were still there. One agent (`single`) and a `tree` keep them.
+- **The console is told what Sentinel marks in a repository**: levels, reasons and how many, and no names; a file is a salted hash that is the same each time. `axor-wrap connect --file-names on` tells it the names too, for that console only.
+- A new org ceiling goes to every swarm that takes it. One that refuses it (another org's, in the same workspace) is named, and no longer keeps it from the rest.
+- The rule `persistence` also refuses changes to git's own files that name programs (`.git`, `.git/config` and those of its worktrees and submodules) and `git config` of a hook folder, a filter, an ssh command and the like. Reading them, `git config user.email` and `git remote` stay as they were. A repository that needs more turns the rule off in `.axor/rules.json`, as before.
+
+### Fixed
+
+- **On Windows, tasks that reach a swarm at the same moment are all kept.** Its inbox had no lock there, so one could be lost and its sender waited in vain.
+- **Processes that need a new swarm's key at the same moment get the same one.** Each could make its own, and what the losers signed was refused as another's.
+- **On Windows an `icacls` that hangs no longer holds the worker for good.** Its time limit of 10 seconds did not end the wait, because its output was read through a pipe.
+- **The factory's Stop and its ceiling of tokens work while GitHub is away.** Both waited for GitHub's answer: with none, the agents ran on and spent. What runs now ends on this computer first, a Stop as soon as the page's answer is read, and the reason is written to the issue once GitHub is back.
+- **An older comment no longer undoes a Stop or the ceiling.** An `@axor` comment written while the agents worked started them again within a minute. It now takes a new one, or "Try again" on the page; the older one is heard with it.
+- **A swarm's host that was killed leaves no agents running, on macOS too.** The next host knew them by their environment in `/proc`, which macOS does not have, so there they ran on beside the new ones. It now notes when each started. On every system it also ends what an agent had started when the agent itself is gone, and an agent that was told to end and did not; and it never takes a process that got the same number later for its own.
+- **A swarm works in a repository whose main branch is not called `main`, and starts from what is there now.** A program started from this computer's own `main`: with another name it did not start, and with an old one its agents worked on old code. It now starts at the remote's default branch, fetched at each start; its checkpoints are drafted on that code, and its pull request goes there. The yes to a Start names the branch, and says when commits on this computer are not on the remote or the remote did not answer. `program finish --base` and `program run --branch-from` still take another one.
+- **The factory sees every labelled issue, and begins with the oldest.** It looked at the 50 newest only, so in a repository with more of them an old one was never begun. An issue whose label does not count is asked about again only when it changes, and a board of very many issues stays in the size the plane takes: a larger one was refused whole, and a Stop with it.
+- **`axor-wrap swarm host` on Windows says that it cannot run there.** It stopped with a Python error. It refuses at once now, as a program's start does, and points to WSL; so does `program run` from a terminal. On Linux both also say at once when Claude Code's sandbox lacks `bubblewrap` or `socat`.
+- **What a swarm's owner signs now holds its agents.** Several of the signed limits and commands were taken and did nothing:
+  - `halt_merge_train` is asked before every merge of a program, also when it comes while a head is being checked. The program's owner can halt merging too: `axor-wrap program command <program> halt_merge_train`.
+  - `quarantine`: the agent finishes what it has and its result stays in the swarm; a verdict of a quarantined reviewer does not count and is asked of another.
+  - `pause` and `drain` reach an agent that takes task after task: it ended none of them and went on to the next.
+  - Tokens and turns are counted, from Claude Code's and Codex's own records, so `lifetime.tokens` and `lifetime.turns` end an agent, and `budgets.tokens_per_hour` and `tokens_total` keep new work from starting. What runs is finished, so the last agents may go over.
+  - `open_prs` and `open_prs_per_agent` are counted on GitHub, by the name of the branch: an agent of such a lane is told to begin its own with `axor/<swarm>/<slot>-`. At the limit nothing new begins.
+- **A limit nothing enforces is no longer signed.** Dollar budgets, `flow`, `probe_rate` and `route_mode` are refused with what to set instead (a run on a subscription has no price: limit tokens). What was signed before still runs. Token budgets and this refusal need the axor-core after 0.13.14.
+- **Pieces of a swarm that only pass together go in together.** Each was checked on its own, so two that call each other were both sent back until their attempts ran out. When nothing else is still being made, the program tries those that wait as one, and either all go in or none. Those that do not fit are sent back with each other's commits named.
+- **A head the project's check refuses goes back before a reviewer reads it**, in a program its owner wrote. The check's result is used again when its turn to merge comes, on the same code.
+- **Sentinel sees a swarm as one, and hears its gate.** Each agent works in a worktree of its own, and each worktree had a reputation book of its own, so three agents misled by one file never met; and nothing but a test ever told the book that work was refused.
+  - All worktrees and clones of a repository keep one book now (`~/.axor/reputation`), written by one process at a time and merged with what the others wrote.
+  - An agent's result says which files it had read. When the check refuses the work itself, those files are evidence. Not when it does not merge, when the check could not run or did not end, or when the check fails without the work too. A file read for three refused pieces is flagged; an agent that opens it afterwards is held stricter, and one given a task is told of it on any computer.
+  - A file read for work that went in is no evidence: a README everybody reads is not what the failed ones have in common.
+  - What the authors of a program answered its owner's questions reaches the rule that finds what misled two agents alike. Only the factory's own checkpoints did.
+- **The work of a piece that did not go in is no longer lost.** The next attempt at the same files starts from its commit, an agent given one of those files is told of it, and the lead sees which commit it is and what it changed.
+- **What an early review found is mended with the next stretch**, not at the end: the lead reads it before it cuts, and the last review is told that it was asked for.
+- **Two pieces can no longer be given the same file.** Only equal paths were refused; `src/**` beside `src/a.py` passed. Files that are there and patterns for new ones are both compared, and the lead has three tries instead of two.
+- **An agent that has the task wrong is told so whether or not its code passes.** With a red check it was told only of the check. And what one model alone read out of the issue no longer holds back code that passes: the issue is read a second time by the reviewer's model where that is another one, and only what both read the same can.
+- **A swarm's work is cut by what the code says of itself.** The agent that cuts it has a map of which file uses which, and is told once when two of its pieces take much of each other. An agent is told how its neighbours declare what it uses also for methods, `export const f = () =>` and names that pass through another file. Python, TypeScript and JavaScript are parsed (`tree-sitter`, in the `plane` extra); other languages, and an install without it, are read by the shape of their lines as before.
+- `axor-wrap keys requests` stopped with an error when a factory waited to be turned on or off.
+- An empty repository an agent left in its work made the whole stage's commit fail.
+
+## 0.5.103 — 2026-12-25
+
+### Added
+
+- **The factory minds a ChatGPT plan's limit.** From 90% of its 5 hours or its week, read from Codex's own records on this machine, Claude Code reviews in Codex's place (the issue's log says so), and a factory whose code Codex writes begins nothing new until the window resets. What is approved is finished all the same.
+
+### Fixed
+
+- **Codex's tokens count** in what an issue and a day took: the ceilings did not see them.
+
+## 0.5.102 — 2026-12-25
+
+### Changed
+
+- **A swarm on an issue begins sooner.** The agent that decides how the issue is worked on also cuts the first stretch into pieces; a second one read the same code again before. With no planner model set, it runs on the agents' model.
+- **An agent of a swarm is told which examples and tests use what its files declare**, found by code in any language: what broke where two pieces meet was in files nobody had named to it.
+- **Codex tries code out as Claude Code does**, on a sandboxed copy (`try_out`), as an author and as a reviewer. A reviewer runs the tests and examples the project's check does not, asks for nothing against what the docs said before the change, and knows when the other pieces are still being written.
+
+### Fixed
+
+- **A checkpoint that asks for a test's file finds it.** It looked for a file called `tests/test_a.py::test_b`, so it was never reached and the swarm stopped after three goes.
+
+## 0.5.101 — 2026-12-25
+
+### Added
+
+- **A session says the production problem it was given is fixed.** A new `axor_pair` tool, `handoff_fixed` (what was changed, the pull request), and the message that brings the problem says to use it. Only a runner's job could report a fix, so a handoff given to a session stayed "being fixed". Needs Control Plane 0.7.141; a session started before the update gets the tool once it is restarted.
+
+## 0.5.100 — 2026-12-25
+
+### Added
+
+- **A production agent's failed call says what it failed with.** The plane was told only "error". The exception's type and message, or the tool's own `error`, go with it now (up to 2000 characters, personal data and credentials taken out); an answer that is no error still never leaves the process. An error a tool that reads outside text returned was recorded as "ok".
+
+## 0.5.99 — 2026-12-25
+
+### Fixed
+
+- **The phone is told which folders you start agents in**, the last used first, remembered after their sessions are gone, a folder that is no repository too. It had to guess from the sessions, which name where an agent went with `cd`: the folder a session was started from was missing, and a swarm's scratch folders in the temporary one were offered. Those, worktrees and the home folder are left out.
+
+## 0.5.98 — 2026-12-25
+
+### Fixed
+
+- **Reading a download's JSON is no "download and run".** `curl … | python3 -I -c '…'` was refused for the `-I`, and a word such as `axor-eval` later on the line counted as code. Only the one-liner's own code is read now, all of its lines, and what it prints piped into a shell or handed to `eval` is refused.
+- **`docker compose exec -T` after a curl is no upload.**
+- **Looking whether a secret file is there reads no secret**: `ls ~/.aws`, `[ -f ~/.npmrc ]`, `test -e …`, unless its words go on to another command.
+- A variable set for a command no longer hides it from the secrets rule (`X=1 env`), nor passes for it (`N=/opt/node grep "process.env"`).
+
+## 0.5.97 — 2026-12-24
+
+### Fixed
+
+- **A model just picked shows at once.** The model was the last answer's, so after `/model` the phone kept the old one until the agent answered again.
+- **The effort is the session's own.** It was looked for anywhere in the transcript, quotes included, and when the command was far back the machine's default was shown instead; now it is the last answer's, or an `/effort` since.
+- After a slash command from the phone both are read each round, not every ten seconds.
+
+## 0.5.96 — 2026-12-24
+
+### Fixed
+
+- **The question a slash command opens goes to the phone.** `/model` in a cached conversation asks "Switch model?" in the terminal while its session is "done" and no hook says so: the phone saw nothing and its message was never seen in the chat. The screen is read for two minutes after a slash command from the phone, and until its dialog is answered; the dialog comes as buttons.
+- A slash command turned down in its dialog ("Kept model as Opus 5.5") shows in the chat: Claude Code keeps it as a system line, which was left out.
+
+## Unreleased
+
+### Changed
+
+- **A swarm goes from checkpoint to checkpoint, all its agents together.** The two or three checkpoints are fixed before the work. The way to the next one is cut into independent pieces only when the last is reached, from the code as it is and from checked facts; agents do them side by side; code puts them together and checks. A piece that did not go in, or an idea of the task that every agent asked had wrong, is mended before the way goes on. Another agent reviews the whole at the end, not each piece.
+- Work that does not need the next checkpoint does not wait for it: it is done side by side with what the checkpoint is about. A later checkpoint that holds already is passed.
+- A large change is reviewed by several agents side by side, each its own files; what they ask for is mended side by side too, and then only what was mended is read again.
+- A swarm has as many agents as there are pieces and as fit the machine; the new setting `agents` caps it.
+- One agent working alone has its copy asked only at its first checkpoint. Asking at every one took over 40% of a swarm's tokens and caught nothing.
+
+### Fixed
+
+- A session whose connection broke off goes on when the network is back. Before, what it had done so far passed for finished work.
+- A process of an agent or a check that takes over a quarter of the machine's memory is stopped; at most three checks run at once; a check that does not end in half an hour fails.
+- A checkpoint takes the file of a test where it asked for its name.
+- Agents are told to try code out with `try_out`, not with scripts the gate refuses, and not to ask a person about a refusal.
+- Pieces that wait to be merged are checked ahead, three at a time; each is still judged in its turn.
+- What a checkpoint looks for is checked at the same time, not one after the other.
+- Codex may call the tools it is given (it refused every call), and is no longer told of checkpoints, which only Claude Code has.
 
 ## 0.5.95 — 2026-12-23
 

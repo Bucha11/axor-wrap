@@ -2,6 +2,7 @@
 its tasks, the run kept here), the daemon keeps it running until Stop."""
 from __future__ import annotations
 
+import json
 import subprocess
 
 import pytest
@@ -10,7 +11,9 @@ from types import SimpleNamespace
 from axor_core.kernel import swarm as sw
 
 from axor_wrap import keys as kk
+from axor_wrap.agents import lead_files
 from axor_wrap.agents import programs_here as ph
+from axor_wrap.windows import write_private
 
 SPEC = {"lanes": {"build": {"replicas": {"claude": 1}}, "review": {"replicas": {"gpt": 1}}},
         "variants": {"claude": {"runtime": "claude-code", "provider": "anthropic"},
@@ -22,6 +25,12 @@ SPEC = {"lanes": {"build": {"replicas": {"claude": 1}}, "review": {"replicas": {
 def _its_check_can_start(monkeypatch):
     """What the sandbox of this machine holds is test_program_gate's to say."""
     monkeypatch.setattr("axor_wrap.agents.program_gate.cannot_start", lambda *_: None)
+
+
+def _repository(at):
+    subprocess.run(["git", "init", "-q", "-b", "main", str(at)], check=True)
+    subprocess.run(["git", "-C", str(at), "-c", "user.name=t", "-c", "user.email=t@example.invalid",
+                    "commit", "-q", "--allow-empty", "-m", "base"], check=True)
 
 
 def _launch(checkout):
@@ -39,7 +48,7 @@ def test_keys_signs_a_launch_program_spec_and_the_run_kept_here(tmp_path, monkey
     monkeypatch.setenv("HOME", str(tmp_path))
     keys = kk.init("acme", "ada")
     repo = tmp_path / "app"
-    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    _repository(repo)
     posted = {}
 
     def call(method, path, body):
@@ -78,7 +87,7 @@ def test_an_issue_s_work_keeps_its_issue_and_one_agent_alone_is_said_to_have_no_
     monkeypatch.setenv("HOME", str(tmp_path))
     kk.init("acme", "ada")
     repo = tmp_path / "app"
-    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    _repository(repo)
     ask = {**_launch(repo), "issue": 12}
     ask["spec"] = {**ask["spec"], "template": {"id": "single", "version": "1"}}
     posted = {}
@@ -93,10 +102,103 @@ def test_an_issue_s_work_keeps_its_issue_and_one_agent_alone_is_said_to_have_no_
     sign = SimpleNamespace(keys_command="sign", swarm="bot", id="r1", yes=True)
     assert kk.run(sign) == 0
     assert posted["/v1/programs/bot"]["doc"]["body"]["ceiling"]["cross_member_review"] is False
+    # and no way of work lets an agent's change of its own guard in
+    assert "**/.axor/**" in posted["/v1/programs/bot"]["doc"]["body"]["ceiling"]["protected_paths"]
     assert "NOT reviewed by another agent" in capsys.readouterr().out
     ask.pop("issue")                                  # started again from the page
     assert kk.run(sign) == 0
     assert ph.entries()[0]["issue"] == 12 and "closes issue #12" in capsys.readouterr().out
+
+
+def _signs(tmp_path, monkeypatch, ask):
+    monkeypatch.setattr("shutil.which", lambda tool, *a, **k: f"/usr/bin/{tool}")
+    monkeypatch.setenv("HOME", str(tmp_path))
+    kk.init("acme", "ada")
+    _repository(tmp_path / "app")
+    posted = {}
+
+    def call(method, path, body):
+        if method == "POST":
+            posted[path] = body
+            return {}
+        return {"requests": [ask], "slots": []} if path == "/v1/swarms/bot" else {"spec": None, "commands": []}
+
+    monkeypatch.setattr(kk, "_plane", lambda: call)
+    return posted, lambda: kk.run(SimpleNamespace(keys_command="sign", swarm="bot", id="r1", yes=True))
+
+
+def _led(checkout, **program):
+    return {**_launch(checkout), "slots": 1, "spec": {
+        "lanes": {"work": {"replicas": {"default": 1}}}, "template": {"id": "lead", "version": "1"}, "pools": ["laptop"],
+        "variants": {"default": {"runtime": "claude-code", "provider": "anthropic", "model": "sonnet"},
+                     "reviewer": {"runtime": "codex", "provider": "openai"}}},
+        "program": {"feature": "Add SSO", "repo": "acme/app", "workstreams": {"work": ["**"]}, **program}}
+
+
+def test_a_swarm_with_a_lead_starts_without_the_factory(tmp_path, monkeypatch, capsys):
+    """Its lead cuts the work: the owner names the task, the repository and the check."""
+    monkeypatch.setattr("os.cpu_count", lambda: 12)
+    posted, sign = _signs(tmp_path, monkeypatch, _led(tmp_path / "app"))
+    assert sign() == 0
+    shown = capsys.readouterr().out
+    assert "one leads" in shown and "8 at once" in shown and "reviewed by another agent (codex)" in shown and "NOT reviewed" not in shown
+    job = json.loads((lead_files.folder("bot") / "job.json").read_text())
+    assert job["alone"] and job["text"] == "Add SSO" and job["check"] == "pytest -q"
+    assert (job["agent"], job["reviewer"]["runtime"]) == ({"runtime": "claude-code", "model": "sonnet"}, "codex")
+    assert job["grant"]["doc"]["body"]["share"]["agents"] == 8
+    [run] = ph.entries()
+    assert run["slots"] == 1 and run["runtimes"] == ["claude-code", "codex"]      # one place: its lead and all it starts
+    assert "/v1/programs/bot" in posted
+
+
+def test_a_lead_is_given_the_whole_work_or_nothing_is_signed(tmp_path, monkeypatch):
+    posted, sign = _signs(tmp_path, monkeypatch, _led(tmp_path / "app", workstreams={"api": ["a/**"], "ui": ["b/**"]}))
+    with pytest.raises(SystemExit, match="a lead takes the whole work"):
+        sign()
+    assert "/v1/programs/bot" not in posted and not lead_files.folder("bot").exists()
+
+
+def test_an_agent_of_the_lead_stopped_on_the_page_is_told_to_its_keeper_once(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    ph.keep({"program": "bot", "swarm": "bot", "checkout": str(tmp_path), "check": "true", "seq": 2})
+    plane = {"program": {"seq": 1}, "stopped_at": None, "prune": ["api"]}
+    programs = ph.Programs(lambda *_: dict(plane), spawn=lambda _e: Proc(), clock=lambda: 0.0)
+    programs.step()
+    assert not (lead_files.folder("bot") / "asked").exists()      # said of another version
+    plane["program"] = {"seq": 2}
+    programs.step()
+    programs.step()
+    [asked] = (lead_files.folder("bot") / "asked").glob("*.json")
+    assert json.loads(asked.read_text()) == {"stop": "api"}
+
+
+def test_a_start_that_fails_or_has_no_lead_leaves_no_wrong_tree(tmp_path, monkeypatch):
+    ask = _led(tmp_path / "app")
+    _, sign = _signs(tmp_path, monkeypatch, ask)
+    assert sign() == 0
+    job = lead_files.folder("bot") / "job.json"
+    kept = job.read_text()
+    ask["program"] = {**ask["program"], "feature": "Another task"}
+    with monkeypatch.context() as m:
+        m.setattr(kk, "_post_spec", lambda *_: False)
+        sign()
+    assert job.read_text() == kept                                # what is in force keeps its job
+    write_private(job.with_name("state.json"), {"nodes": {"root": {}}})
+    ask.update(_launch(tmp_path / "app"))
+    assert sign() == 0 and lead_files.shown("bot") == []
+
+
+@pytest.mark.parametrize("change", [{"replicas": {}}, {"reviewer": "qwen-code"}, {"default": "qwen-code"}, {"feature": "x" * 14_001}])
+def test_what_a_lead_cannot_do_here_is_refused_before_it_is_signed(tmp_path, monkeypatch, change):
+    ask = _led(tmp_path / "app", **{k: v for k, v in change.items() if k == "feature"})
+    for name in {"reviewer", "default"} & set(change):
+        ask["spec"]["variants"][name]["runtime"] = change[name]
+    if "replicas" in change:
+        ask["spec"]["lanes"]["work"]["replicas"] = {}
+    posted, sign = _signs(tmp_path, monkeypatch, ask)
+    with pytest.raises(SystemExit, match="refused"):
+        sign()
+    assert "/v1/programs/bot" not in posted
 
 
 class Proc:
@@ -198,7 +300,7 @@ def test_the_paired_phone_sees_the_laptop_s_words_and_signs_only_those(tmp_path,
     monkeypatch.setenv("HOME", str(tmp_path))
     kk.init("acme", "ada")
     repo = tmp_path / "app"
-    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    _repository(repo)
     posted = {}
     asked = [_launch(repo)]
 

@@ -118,6 +118,30 @@ def trusted_policy(keys: dict[str, str], policy: dict | None,
     return out, min_seq, False
 
 
+class MachinePolicy:
+    """The plane's coding policy as this machine takes it outside a sidecar, in
+    the posture it was connected in: under a pinned org root, or with operator
+    keys, what widens only as it was signed; with neither, as the plane says."""
+
+    def __init__(self) -> None:
+        self._seq = 0
+        self._revoked: set[str] = set()
+
+    def take(self, answer: dict) -> dict:
+        from axor_wrap.agents import signed
+
+        if pinned := signed.org_root():
+            trust = signed.OrgTrust(pinned, policy_namespace=signed.policy_namespace())
+            return signed.trusted_policy(trust, answer)[0] or {}
+        roots = operator_keys()
+        if not roots:
+            return answer
+        # every key revoked trusts nobody, never the plane
+        keys = apply_operators(roots, answer.get("operators"), self._revoked)
+        policy, self._seq, _ = trusted_policy(keys, answer, self._seq)
+        return policy or {}
+
+
 def fingerprint(keys: dict[str, str]) -> str:
     """A short digest of a keyset to compare by eye — the same the plane's
     Connect page shows (axor_backend.signing.fingerprint)."""

@@ -263,3 +263,36 @@ def test_a_term_ends_the_daemon_through_its_finally(tmp_path: Path) -> None:
     finally:
         proc.kill()
         proc.wait()
+
+
+def test_new_session_is_offered_the_folders_its_person_started_agents_in(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from axor_wrap.remote import folders
+
+    monkeypatch.setattr(daemon, "_temp_root", lambda: str(tmp_path / "system-temp"))
+    work = tmp_path / "work"                    # no repository: those are in it
+    api, web = _git_repo(work / "api"), _git_repo(work / "web")
+    scratch = tmp_path / "system-temp" / "axor-piece-1"
+    scratch.mkdir(parents=True)
+    tree = tmp_path / "tree"
+    tree.mkdir()
+    (tree / ".git").write_text(f"gitdir: {api}/.git/worktrees/tree\n")
+    started = [(str(api), 100.0), (str(work), 300.0), (str(scratch), 400.0), (str(tree), 500.0),
+               (str(tmp_path), 600.0), (str(tmp_path / "gone"), 700.0), ("", 800.0), (str(web), 200.0)]
+    assert folders.known(started) == [str(work), str(web), str(api)]
+    # a day later no session is left: remembered, while the folder is there
+    shutil.rmtree(web)
+    assert folders.known([]) == [str(work), str(api)]
+    assert folders.known([(str(api), 900.0)]) == [str(api), str(work)]
+
+
+def test_the_phone_is_told_where_a_session_started_not_where_its_agent_went(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(daemon, "_temp_root", lambda: str(tmp_path / "system-temp"))
+    work = tmp_path / "work"
+    (work / "api").mkdir(parents=True)
+    _session(work, "s1")
+    _session(work / "api", "s1")                # cd api, in the same session
+    host = Host(_Plane(), machine="m", backends=[], load_profiles=lambda: None)
+    assert host.snapshot()[0]["cwd"] == str(work / "api")
+    assert host.start_folders == [str(work)]

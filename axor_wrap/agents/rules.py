@@ -48,6 +48,9 @@ SECRET_PATH = re.compile(
     # this machine's own: its host key (what a team runner's secrets are
     # sealed to, what the phone pairs with) and its key to the plane
     r"|\.axor/host(?:/|\b)|\bhost/key\.json\b|\.axor/connection\.json\b"
+    # its owner's keys, those of their swarms and of their leads: who reads one
+    # signs as them, here and at every colleague's computer that trusts them
+    r"|\.axor/keys(?:/|\b)|\.axor/swarm/[^/\s]+/(?:signer|federation)\.json\b|\.axor/leads/[^/\s]+\.tree(?:/|\b)"
     # the workspace's reputation book (plan S4): an agent that edits it
     # clears a poisoned file, or flags one to tighten the others
     r"|\.axor/reputation(?:/|\b)"
@@ -113,6 +116,17 @@ AGENT_CONFIG = re.compile(
     r"|(?:^|/)\.qwen/(?:settings\.json|\.env)$|(?:^|/)\.axor/rules\.json$")
 PERSIST_CMD = re.compile(
     r"\bcrontab\s+(?!-l\b)|\bsystemctl\s+(?:--user\s+)?enable\b|\blaunchctl\s+(?:load|bootstrap)\b")
+# git's own files that name programs it runs, or the repository it reads that from:
+# the next `git status`, of a person or of axor's, would run them
+_GIT_FILE = r"(?:config(?:\.worktree)?|commondir|gitdir|hooks(?:/.*)?)"
+GIT_OWN = re.compile(rf"(?:^|/)\.git(?:/(?:(?:worktrees|modules)/.+/)?{_GIT_FILE})?$")
+_GIT_RUNS = re.compile(
+    r"core\.(?:fsmonitor|hookspath|sshcommand|gitproxy|askpass|worktree)|init\.templatedir"
+    r"|filter\..+\.(?:clean|smudge|process)|diff\.(?:external|.+\.(?:command|textconv))|merge\..+\.driver"
+    r"|(?:diff|merge)tool\..+\.cmd|include(?:if\..+)?\.path|gpg\.(?:.+\.)?program|interactive\.difffilter"
+    r"|remote\..+\.(?:uploadpack|receivepack|vcs)|uploadpack\.packobjectshook|trailer\..+\.(?:command|cmd)")
+_GIT_SHOWS = re.compile(r"core\.(?:pager|editor)|sequence\.editor|pager\..+")
+_SHOWS = re.compile(r"(?:(?:cat|less|more|delta|vim?|nvim|nano|emacs|true|:|code)(?:\s+-[\w-]+)*)?")
 SYSTEM_DIRS = ("/etc/", "/usr/", "/bin/", "/sbin/", "/lib/", "/opt/", "/boot/", "/Library/",
                "/System/")
 TEMP_DIRS = ("/tmp/", "/private/tmp/", "/var/folders/", "/private/var/folders/", "/dev/null")
@@ -266,9 +280,28 @@ def _write_targets(command: str) -> list[str]:
 
 # an interpreter's own one-liner the download is piped into: it is the code's
 # input (`| python3 -c "import json,sys; …"`), unless the code runs it
-_ONE_LINER = re.compile(r"(?:python3?|node|perl|ruby)\s+-(?:c|e|p|ne|pe)\b", re.I)
-_RUNS_INPUT = re.compile(r"\b(?:exec|eval|compile|system|popen|spawn|execSync|Function|"
+# (python's options that only say how it starts may come first: `python3 -I -c`)
+_ONE_LINER = re.compile(r"(?:python3?\s+(?:-[IsSEuB]+\s+)*-[IsSEuB]*c|(?:node|perl|ruby)\s+-(?:e|p|ne|pe))\b")
+_RUNS_INPUT = re.compile(r"\b(?:exec|eval|(?<!\bre\.)compile|system|popen|spawn|execSync|Function|"
                          r"child_process|subprocess|runpy|__import__)\b")
+
+
+# what the line does after it with what it printed: `eval "$v"`, `| sh`
+_RUNS_AFTER = re.compile(rf"(?:^|[;&|({{]|\b(?:then|do|else)\s)\s*(?:eval|exec)(?![\w.-])"
+                         rf"|^[^;&\n]*\|\s*(?:{_RUN})")
+
+
+def _one_liner_reads(piped: str) -> bool:
+    """``piped`` starts with an interpreter's one-liner that only reads its
+    input: neither its code nor what follows on the line runs it."""
+    m = _ONE_LINER.match(piped)
+    if m is None:
+        return False
+    code = re.match(r"\s*('[^']*'|\"(?:[^\"\\]|\\.)*\")", piped[m.end():], re.S)
+    if code is None:                         # not quoted whole: all of the line is
+        return not _RUNS_INPUT.search(piped.split("\n", 1)[0])
+    after = piped[m.end() + code.end():].split("\n", 1)[0]
+    return not (_RUNS_INPUT.search(code.group(1)) or _RUNS_AFTER.search(after))
 
 
 def _download_and_run(tool: str, args: dict, root: str) -> bool:
@@ -276,11 +309,11 @@ def _download_and_run(tool: str, args: dict, root: str) -> bool:
         return False
     cmd = _without_source_text(args.get("command", ""))
     for m in DOWNLOAD_AND_RUN.finditer(cmd):
-        rest = cmd[m.start():].split("\n", 1)[0]
+        rest = cmd[m.start():]
         if "|" not in m.group(0):
             return True                     # sh <(curl …), eval "$(curl …)"
         piped = rest[rest.index("|") + 1:].lstrip()
-        if not (_ONE_LINER.match(piped) and not _RUNS_INPUT.search(piped)):
+        if not _one_liner_reads(piped):
             return True
     return False
 
@@ -451,7 +484,7 @@ def _code_run(cmd: str, commands: list[list[str]]) -> str:
         body = "\n".join(lines[i:end])
         before = re.split(r"&&|\|\||;|\|", line[:m.start()])[-1]
         after = re.split(r"&&|;", line[m.end():])[0]
-        head = (before.split() or [""])[0].rsplit("/", 1)[-1]
+        head = (_unassigned(before.split()) or [""])[0].rsplit("/", 1)[-1]
         targets = {t.strip("'\"").rsplit("/", 1)[-1] for t in
                    _write_targets(before + " " + after.partition("|")[0])}
         if _PYTHON_HEAD.match(head) or any(t.endswith(".py") for t in targets & ran):
@@ -507,6 +540,15 @@ def _unwrap(words: list[str]) -> list[str]:
         while words and (words[0].startswith("-") or re.fullmatch(r"\d+(?:\.\d+)?[smhd]?", words[0])):
             words = words[1:]
     return words
+
+
+def _unassigned(words: list[str]) -> list[str]:
+    """A command's words without the variables set for it (``N=1 python3 …``):
+    ``N=/opt/node grep …`` runs grep, not node."""
+    i = 0
+    while i < len(words) and re.fullmatch(r"[A-Za-z_]\w*=[^(`]*", words[i]):
+        i += 1
+    return words[i:]
 
 
 def _env_dumps(args: list[str], depth: int) -> bool:
@@ -651,7 +693,7 @@ def _code_reads_dotenv(cmd: str, commands: list[list[str]]) -> bool:
         m = _HEREDOC.search(line)
         if m is None:
             continue
-        before = _unwrap(re.split(r"&&|\|\||;|\|", line[:m.start()])[-1].split())
+        before = _unwrap(_unassigned(re.split(r"&&|\|\||;|\|", line[:m.start()])[-1].split()))
         end = next((k for k in range(n + 1, len(lines)) if lines[k].strip() == m.group(3)), len(lines))
         if before and _INTERPRETER.match(before[0].rsplit("/", 1)[-1]):
             codes.append("\n".join(lines[n + 1:end]))
@@ -733,6 +775,32 @@ def _unquoted(cmd: str) -> str:
 _TRIPLE_QUOTED = re.compile("(?s)'''.*?'''|\"\"\".*?\"\"\"")
 
 
+# a command that says whether a file is there, or lists its folder: `ls ~/.aws`,
+# `[ -f ~/.npmrc ]`, `test -e …`; an ls that goes on into a pipe or a file is not
+_LOOKS = re.compile(
+    r"(?P<at>^|[;&|{\n]|\b(?:then|do|else|if|while|!)\s)\s*"
+    r"(?:(?P<ls>ls(?:\s+[^\s;&|<>()`'\"]+)*(?:\s*(?:2>&1|[12]?>\s*/dev/null))*)"
+    r"|\[\[?\s+(?:!\s+)?-[a-zA-Z]\s+[^\s;&|<>()`\]]+\s+\]\]?"
+    r"|test\s+(?:!\s+)?-[a-zA-Z]\s+[^\s;&|<>()`]+)"
+    r"(?=\s*(?:$|;|\n|&&|\|\||\}))")
+# what hands a name just said on to another command
+_NAMES_USED = re.compile(r"\$_|\$\{_|!\$|(?:\}|\)|\b(?:done|fi|esac))\s*(?:\|(?!\|)|\d?>)|\bexec\b|\bcoproc\b")
+
+
+def _without_looks(code: str) -> str:
+    """The line without the commands that only look whether a secret file is
+    there: they read nothing of it. Kept when their words may go on to a
+    command that reads it (``cat $(ls …)``, ``$_``, a block piped on)."""
+    if _NAMES_USED.search(code):
+        return code
+    def strip(m: re.Match) -> str:
+        before = code[:m.start()]
+        if any(before.count(q) % 2 for q in "'\"`") or before.count("(") > before.count(")"):
+            return m.group(0)
+        return f"{m['at']} :"
+    return _LOOKS.sub(strip, code)
+
+
 def _secret_command(cmd: str, depth: int = 0) -> bool:
     """A shell line that reads a secret: names a secret file, prints the
     environment or a secret variable — however the command is spelled."""
@@ -744,10 +812,10 @@ def _secret_command(cmd: str, depth: int = 0) -> bool:
     # script swaps) is not code it runs
     code = _TRIPLE_QUOTED.sub("''", _without_text(cmd, _WRITES_TEXT))
     shell = _without_text(cmd)
-    used = _KEY_USED.sub(r"\1KEY", code)
+    used = _without_looks(_KEY_USED.sub(r"\1KEY", code))
     if _secret_path(used) or SECRET_ENV.search(code) or WHOLE_ENV.search(_unquoted(shell)):
         return True
-    commands = _chunks(cmd) + _commands(shell)
+    commands = [w for w in map(_unassigned, _chunks(cmd) + _commands(shell)) if w]
     if any(_INTERPRETER.match(_unwrap(words)[0].rsplit("/", 1)[-1] if _unwrap(words) else "")
            for words in commands) and _ENV_CODE.search(cmd) and _ENV_CODE.search(_code_run(cmd, commands)):
         return True
@@ -773,10 +841,16 @@ def _searched_text(cmd: str) -> str:
     return re.sub(r"(?<![\w.-])(sed|grep|rg)\b((?:'[^']*'|[^\n|;&'])*)", strip, cmd)
 
 
+# `docker compose exec -T` (no terminal), as a command of its own on the line:
+# read as curl's -T, a file it sends, when a curl came before it
+_COMPOSE_T = re.compile(r"((?:^|(?<!\\)[;&|(])\s*(?:docker\s+compose|docker-compose|podman\s+compose)\s"
+                        r"[^\n;&|'\"\\]*?\b(?:exec|run)\s+(?:-(?!T\b)\S+\s+)*)-T(?=\s)", re.M)
+
+
 def _sends_out(tool: str, args: dict, root: str) -> bool:
     if tool != "bash":
         return False
-    cmd = _searched_text(_without_text(args.get("command", "")))
+    cmd = _COMPOSE_T.sub(r"\1", _searched_text(_without_text(args.get("command", ""))))
     if NET_PIPE.search(cmd) or REMOTE_COPY.search(cmd):
         return True
     return bool(UPLOAD.search(cmd)) and not _uploads_stay_here(args["command"], cmd)
@@ -820,18 +894,65 @@ def _profile(path: str) -> bool:
     return any(path == _slash(os.path.join(home, p)) for p in PROFILES)
 
 
+def _git_config_runs(command: str) -> bool:
+    """`git config` of a program git is to run: a hook folder, a filter, an ssh command."""
+    for words in map(_unwrap, _line_commands(command)):
+        if not words or words[0].rsplit("/", 1)[-1] != "git":
+            continue
+        rest, i = words[1:], 0
+        while i < len(rest) and rest[i].startswith("-"):
+            i += 2 if rest[i] in _GIT_VALUE_OPTS else 1
+        if rest[i:i + 1] != ["config"]:
+            continue
+        args, skip = [], False
+        for w in rest[i + 1:]:
+            if skip or w in ("-f", "--file", "--type", "--blob", "--comment", "--default"):
+                skip = not skip
+            elif not w.startswith("-"):
+                args.append(w)
+            elif re.match(r"--(?:get|list|unset|remove|rename|edit)|-[le]$", w):
+                args = []
+                break
+        if args[:1] == ["set"]:
+            args = args[1:]
+        if len(args) < 2 or args[0] in ("get", "list", "unset", "edit"):
+            continue                                  # it is only read, or taken away
+        key, value = args[0].lower(), args[1].strip()
+        if _GIT_RUNS.fullmatch(key) and value.lower() not in ("", "true", "false", "0", "1", "/dev/null") \
+                or _GIT_SHOWS.fullmatch(key) and not _SHOWS.fullmatch(value) \
+                or re.fullmatch(r"credential\.(?:.+\.)?helper", key) and re.search(r"[!/]", value):
+            return True
+    return False
+
+
+def _git_own_changed(command: str, root: str) -> bool:
+    """A line that edits git's own files in place, or takes this checkout's ``.git`` away."""
+    for words in map(_unwrap, _quoted_commands(command)):
+        head = words[0].rsplit("/", 1)[-1] if words else ""
+        paths = [_resolve(w, root) for w in words[1:] if not w.startswith("-")]
+        if head in ("sed", "perl") and any(re.match(r"-[a-zA-Z]*i|--in-place", w) for w in words[1:]) \
+                and any(GIT_OWN.search(p) for p in paths):
+            return True
+        # not a clone's elsewhere: `cd /tmp/template && rm -rf .git`
+        if head in ("rm", "mv", "unlink") and _resolve(".git", root) in paths \
+                and not re.search(r"\b(?:cd|pushd)\s", command):
+            return True
+    return False
+
+
 def _persistence(tool: str, args: dict, root: str) -> bool:
     if tool == "write":
         path = _resolve(args.get("path", ""), root)
-        return (_profile(path) or "/.git/hooks/" in path + "/"
+        return (_profile(path) or bool(GIT_OWN.search(path))
                 or bool(AGENT_CONFIG.search(path)))
     if tool == "bash":
         cmd = args.get("command", "")
-        if PERSIST_CMD.search(cmd):
+        if PERSIST_CMD.search(cmd) or "git" in cmd and "config" in cmd and _git_config_runs(cmd) \
+                or ".git" in cmd and _git_own_changed(cmd, root):
             return True
         for target in _write_targets(cmd):
             path = _resolve(target, root)
-            if _profile(path) or "/.git/hooks/" in path + "/" or AGENT_CONFIG.search(path):
+            if _profile(path) or GIT_OWN.search(path) or AGENT_CONFIG.search(path):
                 return True
     return False
 
@@ -1282,7 +1403,7 @@ RULES: dict[str, Rule] = {r.id: r for r in (
     Rule("sends_out", "sends a file or data out of this machine",
          "uploads and raw network pipes are how data leaves"),
     Rule("persistence", "changes what runs later",
-         "shell profiles, git hooks, cron and services outlive the session"),
+         "shell profiles, git's hooks and configuration, cron and services outlive the session"),
     Rule("writes_outside", "writes outside the repository",
          "a coding task changes this repository, not the rest of the machine"),
     Rule("destructive", "deletes or rewrites what cannot be undone",
@@ -1385,6 +1506,52 @@ def trusted_sources(policy: dict | None) -> list[str]:
     team = policy.get("rules") if isinstance(policy, dict) else None
     raw = team.get("trusted_sources") if isinstance(team, dict) else None
     return [str(h).lower() for h in raw if str(h).strip()] if isinstance(raw, list) else []
+
+
+# where a repository's dependencies come from: what a swarm agent's sandbox may
+# reach until the team names its own list (Policy → Sites agents may reach).
+# Reached is not trusted: what they send is still text from outside.
+REGISTRIES = ("registry.npmjs.org", "registry.yarnpkg.com",
+              "pypi.org", "files.pythonhosted.org",
+              "index.crates.io", "static.crates.io",
+              "proxy.golang.org", "sum.golang.org",
+              "rubygems.org", "index.rubygems.org",
+              "repo.maven.apache.org", "repo1.maven.org", "plugins.gradle.org",
+              "repo.packagist.org", "api.nuget.org")
+
+
+def _off_this_machine(host: str) -> bool:
+    """Whether ``host`` names a place other than this machine: its own services
+    (another tool's API runs whatever it is sent) and a cloud's metadata are
+    never opened by a list of sites."""
+    import ipaddress
+
+    name = host.removeprefix("*.").rstrip(".")
+    if not name or name == "localhost" or name.endswith(".localhost"):
+        return False
+    if not name.rsplit(".", 1)[-1][:1].isdigit():
+        return True
+    try:                      # 127.1 and 0x7f.0.0.1 are addresses too: only a plain one is read
+        ip = ipaddress.IPv4Address(name)
+    except ValueError:
+        return False
+    return not (ip.is_loopback or ip.is_link_local or ip.is_unspecified or ip.is_multicast)
+
+
+def sandbox_hosts(policy: dict | None) -> list[str]:
+    """The hosts a swarm agent's sandbox opens for the team, beside the forge
+    and its spec's ``egress``: those it may reach (``reach``; REGISTRIES until
+    the team names its own), those the team trusts, and those it may send to."""
+    team = policy.get("rules") if isinstance(policy, dict) else None
+    team = team if isinstance(team, dict) else {}
+    reach = team.get("reach")
+    hosts = [str(h).strip().lower() for h in (reach if isinstance(reach, list) else REGISTRIES)]
+    hosts += trusted_sources(policy)
+    hosts += [str(e["host"]).strip().lower() for e in team_exceptions(policy)
+              if e.get("rule") == "sends_out" and e.get("host")]
+    # *.example.com is example.com too (host_matches); a sandbox reads it as its subdomains
+    hosts += [h[2:] for h in hosts if h.startswith("*.")]
+    return sorted({h for h in hosts if _off_this_machine(h)})
 
 
 def _norm(command: str) -> str:
