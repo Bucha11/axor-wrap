@@ -24,6 +24,7 @@ import json
 import logging
 import os
 import re
+import shutil
 import subprocess
 import tempfile
 import tomllib
@@ -172,7 +173,7 @@ def _names_a_network(settings: Any) -> bool:  # noqa: ANN401 - parsed TOML
         (k == "network_proxy" and isinstance(v, dict)) or _names_a_network(v) for k, v in settings.items())
 
 
-def _claude_hooks() -> str:
+def _claude_hooks(npm_cache: str = "") -> str:
     """The axor hooks as a ``--settings`` JSON string, so a node is governed
     whether or not the workspace has them installed. On a swarm host
     (``AXOR_SANDBOX=1``, plan K1/H3) also Claude Code's own sandbox, strict,
@@ -192,7 +193,8 @@ def _claude_hooks() -> str:
         rule = "/" + folder if folder.startswith("/") else folder
         settings["sandbox"] = {"enabled": True, "autoAllowBashIfSandboxed": True,
                                "allowUnsandboxedCommands": False, "failIfUnavailable": True,
-                               "filesystem": {"denyRead": [folder, "~/.axor"]},
+                               "filesystem": {"denyRead": [folder, "~/.axor"],
+                                              **({"allowWrite": [npm_cache]} if npm_cache else {})},
                                # the forge, so a lane can push and open its PRs.
                                # Strict: any other host is refused, not asked
                                # about — a node runs in bypassPermissions, where
@@ -258,17 +260,18 @@ def default_argv(agent: str, model: str, prompt: str, *, read_only: bool,
                  last_message_file: str = "",
                  permission_mode: str = "bypassPermissions",
                  context_store: str = "", ask_file: str = "", services: bool = True,
-                 spawns: bool = True) -> list[str]:
+                 spawns: bool = True, npm_cache: str = "") -> list[str]:
     """The non-interactive command line for an agent. Approval prompts cannot
     be answered in a tree, so the CLI's own prompts are off; the axor hooks are
     the gate (Claude Code runs PreToolUse hooks in every permission mode).
     ``services=False``: without the MCP servers and connectors of the person
     whose machine this is (their mail, their tracker, their paired sessions):
     what a repository's text talks an agent into must not reach those.
-    ``spawns=False``: without the tools that start other agents."""
+    ``spawns=False``: without the tools that start other agents.
+    ``npm_cache``: a folder its sandbox may write to."""
     if agent == "claude-code":
         argv = ["claude", "-p", prompt, "--output-format", "json",
-                "--settings", _claude_hooks(), "--permission-mode", permission_mode]
+                "--settings", _claude_hooks(npm_cache), "--permission-mode", permission_mode]
         if model:
             argv += ["--model", model]
         disallowed = [*([_READ_ONLY_CLAUDE_TOOLS] if read_only else []),
@@ -623,7 +626,7 @@ class CliAgent(Invokable):
         return f"{self.agent}/{self.model}" if self.model else self.agent
 
     def _argv(self, prompt: str, last_message_file: str, agent: str = "",
-              model: str | None = None, ask_file: str = "") -> list[str]:
+              model: str | None = None, ask_file: str = "", npm_cache: str = "") -> list[str]:
         if self.command and not agent:
             return [part.replace("{prompt}", prompt).replace("{model}", self.model)
                     for part in self.command]
@@ -631,6 +634,7 @@ class CliAgent(Invokable):
                             prompt, read_only=self.read_only,
                             last_message_file=last_message_file,
                             context_store=self.context_store, ask_file=ask_file, services=self.services,
+                            npm_cache=npm_cache,
                             spawns=os.environ.get("AXOR_NO_SPAWN", "") in ("", "0"))
 
     async def _run(self, prompt: str, env: dict, agent: str = "",
@@ -647,7 +651,14 @@ class CliAgent(Invokable):
         fd, ask_file = tempfile.mkstemp(prefix="axor-ask-", suffix=".txt")
         os.close(fd)
         env = {**env, "AXOR_ASK_FILE": ask_file}
-        argv = self._argv(prompt, last_file, agent, model, ask_file)
+        npm_cache = ""
+        if env.get("AXOR_SANDBOX") == "1":
+            # its sandbox cannot write to the home folder, where npm keeps its
+            # cache, and npm fails. The run's own: another agent's is not trusted
+            npm_cache = tempfile.mkdtemp(prefix="axor-npm-")
+            env = {**{k: v for k, v in env.items() if k.lower() != "npm_config_cache"},
+                   "npm_config_cache": npm_cache}
+        argv = self._argv(prompt, last_file, agent, model, ask_file, npm_cache)
         if who == "codex" and not self.read_only and not (self.command and not agent):
             argv[2:2] = await asyncio.to_thread(codex_network, cwd or self.workspace, env)
         settings = ""
@@ -704,6 +715,8 @@ class CliAgent(Invokable):
             os.unlink(ask_file)
             if settings:
                 os.unlink(settings)
+            if npm_cache:
+                await asyncio.to_thread(shutil.rmtree, npm_cache, ignore_errors=True)
         return text, usage, why, asked
 
     async def stream(self, envelope: Any) -> AsyncIterator[ExecutorEvent]:
