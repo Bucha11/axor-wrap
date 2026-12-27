@@ -12,6 +12,7 @@
 
 ### Changed
 
+- **A swarm's and the factory's Codex agents reach the same hosts.** They had no network at all, so an install failed. Needs Codex 0.145 or newer; with an older one, or where a Codex config file (the repository's too) has `network_proxy` settings of its own, they stay without a network.
 - **The team's policy says which hosts those are**, one list for the factory and every swarm: the sites agents may reach (the public package registries until the team names its own), its trusted sources, and the hosts it may send to. A swarm's signed `egress` adds what that swarm alone needs. A machine that takes the team's rules only signed takes this list only signed too, and it never opens this machine's own addresses. The console edits it from the control plane that has "Sites agents may reach".
 
 ## 0.5.105 — 2026-12-27
