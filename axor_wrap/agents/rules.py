@@ -1517,7 +1517,7 @@ REGISTRIES = ("registry.npmjs.org", "registry.yarnpkg.com",
               "proxy.golang.org", "sum.golang.org",
               "rubygems.org", "index.rubygems.org",
               "repo.maven.apache.org", "repo1.maven.org", "plugins.gradle.org",
-              "repo.packagist.org", "api.nuget.org")
+              "repo.packagist.org", "packagist.org", "api.nuget.org")
 
 
 def _off_this_machine(host: str) -> bool:

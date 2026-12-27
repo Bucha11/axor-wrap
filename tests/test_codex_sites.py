@@ -46,7 +46,7 @@ def test_the_list_is_given_and_only_with_the_network(host):
     got = _settings(runners.codex_network(str(host[0]), host[1]))
     assert got["sandbox_workspace_write"] == {"network_access": True}
     assert got["features"]["network_proxy"] == {"enabled": True, "domains": dict.fromkeys(
-        ("github.com", "api.github.com", "*.npmjs.org", "pypi.org"), "allow")}
+        ("github.com", "api.github.com", "codeload.github.com", "*.npmjs.org", "pypi.org"), "allow")}
 
 
 def test_off_a_swarm_host_nothing_changes(host):
