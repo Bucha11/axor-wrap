@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.5.104 — 2026-12-27
 
 ### Added
 
@@ -45,6 +45,7 @@
 
 ### Changed
 
+- **It needs axor-core 0.13.15**, so an upgrade brings the kernel by which two computers of one organization trust each other's work.
 - **A plan is approved, and an issue that stopped is tried again, only by a signature on this computer.** The plane's word was enough, so whoever held the plane could start work and give an issue its whole token ceiling again. A go is now a signing request (`keys sign`, or your paired phone) that shows the plan or the stop, the issue's text and what it may take; it holds for exactly that, and the issue says that it was given. An unsigned "again" from an older console starts nothing. `@axor go` on the issue works as before.
 - **A program is posted with its org's root**, so a console that checks signatures can check it. The next console keeps only versions their org's keys signed; it refuses a program from an older axor-wrap when no swarm of that org is in the workspace.
 - **Agents of a swarm start no agents of their own.** Their CLI's subagents were still there. One agent (`single`) and a `tree` keep them.
