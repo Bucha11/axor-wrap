@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- **A swarm is one way, and one agent leads it.** `swarm` is what 0.5.104 brought as `lead`: one agent stays from start to end, cuts the work, starts others, here or on a colleague's computer you added, tells them what it learns and answers them. Another reviews the whole.
+
+### Removed
+
+- **The way `lead` and the label `axor:lead`.** Settings that name `lead` start nothing, and the page says why: choose "Swarm" there and save them once more.
+- **The swarm that was cut anew at each checkpoint**, with nobody leading. Let the issues that are worked on so finish before you update, or put the label on them again after.
+
 ## 0.5.106 — 2026-12-28
 
 ### Added

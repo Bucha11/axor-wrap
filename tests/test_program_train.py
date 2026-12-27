@@ -136,48 +136,6 @@ def test_an_agent_of_the_author_s_own_member_opens_no_other_piece(run):
 
 # ── pieces that need one another ──
 
-def _both(r: Running, **files) -> dict[str, str]:  # noqa: ANN003
-    heads = {}
-    for ws, (key, _) in r.tasks().items():
-        heads[ws] = _commit(r.repo, f"w-{ws}", {f"{DIRS[ws]}/{files.get(ws, 'on')}": "x"}, start="program/auth")
-        r.done(key, heads[ws])
-    return heads
-
-
-def test_pieces_that_need_one_another_go_in_together(run):
-    r = run()
-    heads = _both(r)
-    before = r.service.gate.head()
-    r.step()
-    assert set(r.service.merged) == {"api", "ui"} == set(r.service.reached)
-    assert len(set(r.service.merged.values())) == 1 and not r.service.trains and not r.service.refused
-    assert all(r.service.gate.has(sha) for sha in heads.values()) and r.service.gate.head() != before
-    assert not r.tasks()
-
-
-def test_pieces_that_do_not_fit_together_go_back_with_each_other_s_work(run):
-    r = run()
-    (r.repo / "check.py").write_text("import os, sys; sys.exit(os.path.exists('server/on') or os.path.exists('web/on'))\n")
-    _git(r.repo, "commit", "-qam", "a check they cannot pass")
-    _git(r.repo, "branch", "-f", "program/auth", "main")
-    heads = _both(r)
-    r.step()
-    assert not r.service.merged
-    tasks = r.tasks()
-    assert set(tasks) == {"api", "ui"}
-    _, api = tasks["api"]
-    assert api["previous"]["others"] == {"ui": heads["ui"]} and api["previous"]["head"] == heads["api"]
-    assert any("tried together with ui" in w for w in api["previous"]["why"])
-    said = brief(api)
-    assert f"git diff program/auth...{heads['ui']}" in said and "tried together with the parts below" in said
-    # over a restart too, and gone once it delivered anew
-    r.service.save()
-    assert json.loads(r.service.state_path.read_text())["mates"]["api"] == {"ui": heads["ui"]}
-    r.done(tasks["api"][0], _commit(r.repo, "n", {"server/new": "x"}, start="program/auth"))
-    r.step()
-    assert "api" not in r.service.mates and "ui" in r.service.mates
-
-
 def test_a_group_goes_in_whole_or_not_at_all(gate):
     repo, runner, _holders = gate
     before = runner.head()

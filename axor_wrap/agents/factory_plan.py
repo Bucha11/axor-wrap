@@ -1,5 +1,5 @@
 """How an issue is worked on, decided by an agent that reads it and the code
-first (agents/factory): one agent, a tree, a swarm, or a lead with agents of its own. Read-only, in Claude Code's sandbox, in a process of its own:
+first (agents/factory): one agent, a tree or a swarm. Read-only, in Claude Code's sandbox, in a process of its own:
 the issue is outside text.
 """
 from __future__ import annotations
@@ -16,11 +16,12 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
-from axor_wrap.agents import checkpoints, code_graph, safe_git
+from axor_wrap.agents import checkpoints, safe_git
+from axor_wrap.agents.factory_settings import WAYS
 from axor_wrap.agents.recipe_draft import DraftError, ask_once, forget_sessions_in, json_object
 
 _adding = threading.Lock()
-WAYS = ("single", "tree", "swarm", "lead")
+READ_S = 900.0                # it reads the issue and the code before it decides
 
 PROMPT = """\
 A GitHub issue is to be worked on in this repository. Read it and the code it is about, \
@@ -33,18 +34,16 @@ Only the ways named above may be chosen.
 - "single": one agent, nobody reviews it. A typo, a text, a small fix whose place is clear.
 - "tree": one agent plans, builds, reviews and mends its own change. Most real work: one thing \
 that touches several places, or needs thought first.
-- "swarm": agents work side by side from checkpoint to checkpoint, and another reviews the whole at the end. \
-Work of many separate places or several thousand lines; or work where a mistake is dear: security, money, data \
-that can be lost, a public interface.
-{lead}
+- "swarm": one agent stays and leads: it cuts the work, starts others when it sees what is needed and tells them \
+what it learns, and another reviews the whole at the end. Work of many separate places or several thousand lines; or \
+work where a mistake is dear: security, money, data that can be lost, a public interface; or work that cannot be cut \
+yet, because what the later parts are hangs on what the first ones find.
+
 "route": 1 to 3 checkpoints, in order. A checkpoint says what must be true of the code there, never how to get \
 there and never who does what. It comes early enough that going back is cheap. For a bug: first a test that \
 shows it, then the fix.
 For "single" one or two, for "tree" up to three: its agent stops at them while it works; the end needs none.
-For "swarm" two, three only when the work really has three stages: all its agents meet there, their work is put \
-together and checked, and only then the way to the next is cut into pieces.{lead_route} The first is reached soon and holds \
-what the rest is built on or most easily gets wrong: the shared names and formats, one whole example of what will \
-be done many times. The last is everything the issue asks. A gate:
+For "swarm" one to three, without questions: they are looked at when its lead says that all is done. A gate:
 {{"id": "<short-name>", "goal": "<what must be so there>", \
 "world": [{{"kind": "tests_pass"}} | {{"kind": "test_fails_at_base", "args": {{"test": "$out.<output>"}}}} | \
 {{"kind": "file_exists", "args": {{"path": "<path>" or "$out.<output>"}}}}, ...], \
@@ -58,25 +57,9 @@ never see them. Each is about the \
 point of the issue most easily misread at that gate (a limit, what must not change), has one exact answer \
 that follows from the issue, and cannot be answered right by someone who only guesses. None is better than \
 a doubtful one.
-{cut}
+
 {text}
 """
-
-LEAD = """- "lead": one agent stays and leads: it starts others when it sees what is needed, tells them what it learns, \
-and another reviews the whole at the end. Work that cannot be cut now, because what the later parts are hangs on \
-what the first ones find.
-"""
-LEAD_ROUTE = """
-For "lead" one to three, as for "swarm", without questions: they are looked at when its lead says that all is done."""
-
-# whoever has read the code for the way cuts it too: another would read it all again
-PIECES = """
-For "swarm" the answer has one more key, "cut": the work of the first stretch in pieces done at the same time, \
-{{"parts": [{{"id": "<short-name>", "does": "<what this piece must do>", "paths": ["<file or glob>", ...]}}, ...], \
-"outputs": {{"<output of a gate>": "<its path, and ::test where the runner names tests so>", ...}}, \
-"left": "<what of the issue is still to do after this stretch; empty when nothing is>", "why": "<two sentences>"}}
-{rules}"""
-
 
 CONFIRM = """\
 Read the GitHub issue below and the code of this repository it is about, with its docs and tests. Change \
@@ -128,31 +111,18 @@ def confirmed(got: dict[str, Any], answer: Callable[[str], str],
     return got
 
 
-def read(answer: str, ways: Sequence[str] = WAYS, most: int = 0, files: Sequence[str] = (),
-         known: code_graph.Graph | None = None) -> dict[str, Any]:
-    """{way, why, route} from the agent's answer, and a swarm's first ``cut``
-    into ``most`` pieces over ``files`` (``known``: what uses what there); one that does not hold is left to the lead."""
-    from axor_wrap.agents import factory_leg
-
+def read(answer: str, ways: Sequence[str] = WAYS) -> dict[str, Any]:
+    """{way, why, route} from the agent's answer."""
     said = json_object(answer, "decision")
     if len(ways) == 1:                                # nothing to choose: only its checkpoints are asked for
         said["way"] = ways[0]
     if said.get("way") not in ways:
         raise DraftError("the agent named no way to work that is allowed here")
     route = checkpoints.held(said.get("route"))
-    # small work is looked at and nobody is asked; one agent's copy is asked once, early, when a wrong idea
-    # is cheap to mend: it costs the whole session's tokens
-    asked = {"single": 0, "tree": 1, "lead": 0}.get(said["way"], len(route))
-    route = [g if i < asked else {**g, "questions": [], "ask": False} for i, g in enumerate(route)]
-    got = {"way": said["way"], "why": " ".join(str(said.get("why") or "").split())[:300], "route": route}
-    if most and said["way"] == "swarm":
-        try:
-            cut = factory_leg.cut(json.dumps(said.get("cut")), most, [o for g in route for o in g["outputs"]], files)
-            factory_leg.apart(known, cut["parts"])
-            got["cut"] = cut
-        except DraftError as exc:
-            print(f"the planner's pieces do not hold: {exc}", file=sys.stderr)
-    return got
+    # a tree's copy is asked once, early, when a wrong idea is cheap to mend: it costs the whole session's
+    # tokens. Small work is looked at and nobody is asked, nor who leads a swarm: it wrote none of it
+    route = [g if i < (said["way"] == "tree") else {**g, "questions": [], "ask": False} for i, g in enumerate(route)]
+    return {"way": said["way"], "why": " ".join(str(said.get("why") or "").split())[:300], "route": route}
 
 
 @contextmanager
@@ -184,9 +154,8 @@ def heard_outside(work: Path) -> bool:
 
 
 def decide(job: Mapping[str, Any]) -> dict[str, Any]:
-    """``job``: checkout, base, repo, program, agent, model, text, ways, most (a
-    swarm's agents), reader (who reads the issue a second time: another model where there is one)."""
-    from axor_wrap.agents import client, factory_leg, sources
+    """``job``: checkout, base, repo, program, agent, model, text, ways, reader (who reads the issue a second time: another model where there is one)."""
+    from axor_wrap.agents import client, sources
 
     repo = str(job["repo"])
     with worktree(str(job["checkout"]), str(job["base"]), str(job["program"])) as work:
@@ -195,8 +164,10 @@ def decide(job: Mapping[str, Any]) -> dict[str, Any]:
         by = [second]
 
         def ask(prompt: str, role: str, who: dict[str, str] = first) -> str:
-            return ask_once(who["runtime"], prompt, work, role=role, model=who["model"], within=factory_leg.LEAD_S,
-                            task_from=factory_leg.whose(job))
+            return ask_once(who["runtime"], prompt, work, role=role, model=who["model"], within=READ_S,
+                            # words from outside, for not all of the issue is by people who may write to the
+                            # repository: they name it no destination it may trust
+                            task_from=f"peer:program-{job['program']}" if job.get("outside", True) else "")
 
         def reread(asked: str) -> str:
             prompt = CONFIRM.format(questions=asked, text=text)
@@ -217,12 +188,7 @@ def decide(job: Mapping[str, Any]) -> dict[str, Any]:
 
         ways = [w for w in WAYS if w in job["ways"]]
         text = "\n\n".join(x for x in (str(job["text"]), sources.words(repo)) if x)
-        most = int(job["most"])
-        known = code_graph.seen(work) if "swarm" in ways else None
-        pieces = "\n".join((PIECES.format(rules=factory_leg.RULES.format(most=most)), factory_leg.mapped(known, text))) \
-            if "swarm" in ways else ""
-        got = read(ask(PROMPT.format(text=text, cut=pieces, lead=LEAD if "lead" in ways else "", lead_route=LEAD_ROUTE if "lead" in ways else "", ways=" | ".join(f'"{w}"' for w in ways)), "factory-plan"),
-                   ways, most, factory_leg.files_of(work), known)
+        got = read(ask(PROMPT.format(text=text, ways=" | ".join(f'"{w}"' for w in ways)), "factory-plan"), ways)
         got = confirmed(got, reread, noted, lambda: by[0] != first)
         return {**got, "outside": heard_outside(work)}
 
