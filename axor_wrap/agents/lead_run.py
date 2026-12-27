@@ -53,7 +53,7 @@ from typing import Any
 
 from axor_wrap.agents import checkpoints, exchange, limits, proc_groups, safe_git, share, swarm_run, usage
 from axor_wrap.agents.events import OWN_PROGRAM
-from axor_wrap.agents.lead_files import _below, _json, _kids, _used, folder, forget
+from axor_wrap.agents.lead_files import TEXT, _below, _json, _kids, _used, folder, forget
 from axor_wrap.agents.factory_leg import WHY, marked, review
 from axor_wrap.agents.factory_leg import seen as leg_seen
 from axor_wrap.windows import write_private
@@ -67,7 +67,7 @@ IDLE = 3                      # sessions of a lead in a row that did nothing
 REVIEWS = 3                   # of the whole, before a person is asked
 END_S = 8.0                   # an agent told to end is killed after this
 LEAF_S, PARENT_S = 3 * 3600, 10 * 3600
-DOES, SAID, TEXT = 6_000, 4_000, 14_000
+DOES, SAID = 6_000, 4_000
 LIVE = ("running", "checking")
 BETWEEN = "--"                # in a node's id, between a parent's name and its child's
 STATES = {"running": "at work", "checking": "done, being checked", "merged": "in your branch", "refused": "did not go in",
@@ -164,6 +164,7 @@ class Keeper:
     def __init__(self, job: Mapping[str, Any], work: Path, *, task: Mapping[str, Any],
                  operator: Callable[[Mapping[str, Any], int], None], spawn: Callable[..., Any] = _spawn,
                  check: Any = None, whole: Callable[[str], dict[str, Any]] | None = None,  # noqa: ANN401
+                 plan: Callable[..., Any] | None = None,
                  clock: Callable[[], float] = time.time) -> None:
         from axor_wrap.agents.program_gate import command_check
 
@@ -189,6 +190,7 @@ class Keeper:
         else:
             self._recover()
         self.nodes: dict[str, dict] = self.state["nodes"]
+        self.planning = self._plan_checkpoints(plan) if job.get("alone") and self.state.get("route") is None else None
         self.base_used = self._total()                # an attempt before this one told its host of these
 
     # ── state ──
@@ -313,6 +315,33 @@ class Keeper:
         safe_git.run(self.repo, "worktree", "prune")
         safe_git.forget(tree)
 
+    # ── the checkpoints of a swarm without the factory ──
+
+    def _plan_checkpoints(self, start: Callable[..., Any] | None) -> Any:  # noqa: ANN401
+        """Planned by an agent that sees the task and the code, not the work, while the lead begins."""
+        from axor_wrap.agents import factory_plan
+
+        who = self.job["lead"]
+        return (start or factory_plan.Deciding)({
+            "checkout": self.job["checkout"], "base": self.nodes[share.ROOT]["base"], "repo": self.job["repo"], "program": self.program,
+            "agent": who["runtime"], "model": who["model"], "text": str(self.job["text"])[:TEXT], "ways": ["lead"], "most": 1,
+            "outside": not self.own}, self.home / "plan.log")
+
+    def _planned(self) -> None:
+        if self.planning is None or self.planning.poll() is None:
+            return
+        got, self.planning = self.planning.result(), None
+        self.state["route"] = (got or {}).get("route") or []
+        if self.state["route"]:
+            self._event(share.ROOT, "checkpoints", share.ROOT, _checkpoints(self.state["route"]), outside=got.get("outside") is not False)
+        else:
+            log.warning("no checkpoints were planned: the check and the review judge the whole")
+            self._event(share.ROOT, "checkpoints", share.ROOT, "None were planned: the check and the review judge the whole.")
+        self._save()
+
+    def _route(self) -> list[dict]:
+        return self.state.get("route") or self.job.get("route") or []
+
     # ── shares ──
 
     def _chain(self, node: str) -> list[dict]:
@@ -339,6 +368,7 @@ class Keeper:
         for node in list(self.nodes):
             self._hear(node)
         self._reap()
+        self._planned()
         self._gated()
         self._looked()
         self._enforce()
@@ -354,8 +384,10 @@ class Keeper:
             node = str(_json(f).get("stop") or "")
             f.unlink(missing_ok=True)
             n = self.nodes.get(node)
-            if n is not None and node != share.ROOT and n["state"] in LIVE:
-                n["barred"] = True
+            if n is None or node == share.ROOT:
+                continue
+            n["barred"] = True                        # one that ended meanwhile does not begin again either
+            if n["state"] in LIVE:
                 self._stop(node, "its owner stopped it", tell="Its owner stopped it. Do not start it again under another name; go on "
                            "without it, or ask with finish(question).")
 
@@ -837,7 +869,7 @@ class Keeper:
         safe_git.run(tree, "checkout", "-q", "-f", "--detach", head, agents=True)
         took, may, near = taken(self.nodes, node), n["may"], self._near(node)
         led = any(int(x.get("agents") or 1) > 1 for x in near.values())
-        root, route = node == share.ROOT, (self.job.get("route") or []) if node == share.ROOT else []
+        root, route = node == share.ROOT, self._route() if node == share.ROOT else []
         outputs = [o for g in route for o in g.get("outputs") or []]
         left = self._left(node)["left"]
         n.update(sessions=n["sessions"] + 1, acted=False)
@@ -847,11 +879,11 @@ class Keeper:
             check=self.job["check"], leads=LEADS if root and not self.part else "",
             where_=WHERE.format(names=", ".join(f"{k} (up to {near[k].get('agents') or 1} agents at once)" for k in sorted(near)),
                                 led=LED if led else "") if near else "",
-            outputs=", outputs" if outputs else "", agents=may["agents"], starts=left["starts"],
+            outputs=", outputs" if outputs or root and self.planning is not None else "", agents=may["agents"], starts=left["starts"],
             tokens=f" and {left['tokens']:,} tokens for all of you" if may["tokens"] else "",
             until=time.strftime("%H:%M on %d %b", time.localtime(n["until"])),
-            route="What must be true at the end, looked at by code: " + "; ".join(str(g["goal"]) for g in route)
-            + ("".join(f" Name in finish the {o['kind']} \"{o['name']}\"." for o in outputs)) + "\n" if route else "",
+            route=_checkpoints(route) + "\n" if route else "What must be true at the end is being planned, and comes with collect.\n"
+            if root and self.planning is not None else "",
             plan=_plan(self.nodes, node, self.state["memory"] if root else [n["again"]] if n["again"] else []),
             text=str(self.job["text"])[:TEXT] + (f"\n\nYour files: {', '.join(self.part['paths'])}" if self.part else "") if root else f"The task of the whole work, for your understanding:\n{str(self.job['text'])[:TEXT]}\n\n"
             f"Your part of it, in the files {', '.join(n['paths'])}:\n{n['does']}")
@@ -987,7 +1019,7 @@ class Keeper:
 
         if self.part:                                 # what is in the branch passed the check; the rest is theirs to judge
             return {"verdict": "approve", "why": ""}
-        root, route = self.nodes[share.ROOT], self.job.get("route") or []
+        root, route = self.nodes[share.ROOT], self._route()
         job = {"checkout": self.job["checkout"], "program": self.program, "base": self.job["base"], "check": self.job["check"],
                "text": self.job["text"], "reviewer": self.job["reviewer"], "most": max(1, root["may"]["agents"] - 1),
                "route": route, "at": 0, "outputs": self.state.get("outputs") or {}, "facts": [f"its lead says: {root['summary']}"],
@@ -1005,6 +1037,8 @@ class Keeper:
         root = self.nodes[share.ROOT]
         if root["state"] != "checking":
             return
+        if self.planning is not None:
+            return                                    # what it is looked at for is not known yet
         if self.looking is None:
             self.looking = self.pool.submit(self.whole, self._head(share.ROOT))
             return
@@ -1115,6 +1149,8 @@ class Keeper:
         """Nothing of it runs any more, whatever ended it; the work is kept."""
         for node in list(self.procs):
             self._end(node)
+        if self.planning is not None:
+            swarm_run._killpg(self.planning.pid, signal.SIGKILL)
         until = time.monotonic() + END_S - 2          # its own host gives it ten seconds
         while self.ending and time.monotonic() < until:
             self._reap()
@@ -1141,6 +1177,12 @@ def _node(name: str, parent: str, kind: str, does: str, paths: list[str], now: f
             "before": {"starts": 0, "tokens": 0}, "used": 0, "grants": 0, "base": "", "head": "", "held": "", "tree": "", "trees": [], "box": "",
             "pid": 0, "began": "", "falls": 0, "aways": 0, "not_before": 0, "sessions": 0, "idle": 0, "acted": False, "barred": False,
             "marked": False, "again": "", "told": [], "events": [], "at": round(now), "ended": 0}
+
+
+def _checkpoints(route: Sequence[Mapping[str, Any]]) -> str:
+    """As the lead reads them."""
+    return "What must be true at the end, looked at by code: " + "; ".join(str(g["goal"]) for g in route) + "".join(
+        f" Name in finish the {o['kind']} \"{o['name']}\"." for g in route for o in g.get("outputs") or [])
 
 
 def _event(n: dict, what: str, who: str, text: str, *, outside: bool) -> None:
@@ -1176,7 +1218,7 @@ def main(workdir: str, task: Mapping[str, Any], result: str) -> int:
         end = Over("the one who led this before has not ended", away=True)
         state = {}
     elif not job:
-        end = Over("this computer has no job for a lead of this program: start it from the factory")
+        end = Over("this computer has no job for a lead of this program: start it again")
         state = {}
     else:
         safe_git.pin(workdir)

@@ -661,9 +661,10 @@ def _post_ceiling(call: Any, keys: dict, new: dict, yes: bool | Ask) -> bool:  #
 
 
 def _post_launch(call: Any, keys: dict, swarm: str, r: dict,  # noqa: ANN401
-                 yes: bool | Ask) -> bool:
+                 yes: bool | Ask, *, led: bool = False) -> bool:
     """Start from the console: the swarm runs a program of its own on this
-    machine. Shown in this machine's words, then signed: the swarm's spec
+    machine; under the template ``lead`` an agent cuts it and starts the others
+    (``led``: the factory prepared that one). Shown in this machine's words, then signed: the swarm's spec
     (shown against the one in force; its one peer the program's gateway,
     taking the program's tasks in every lane), the program (this machine its
     gateway), and the run kept here for the daemon."""
@@ -671,7 +672,7 @@ def _post_launch(call: Any, keys: dict, swarm: str, r: dict,  # noqa: ANN401
     from axor_core.kernel import program as pg
     from axor_core.kernel import swarm as sw
 
-    from axor_wrap.agents import base_branch, program_finish, program_gate, programs_here
+    from axor_wrap.agents import base_branch, lead_files, program_finish, program_gate, programs_here
     from axor_wrap.agents import program_run as pr
     from axor_wrap.agents.swarm_run import RUNTIMES, federation_key
 
@@ -683,6 +684,11 @@ def _post_launch(call: Any, keys: dict, swarm: str, r: dict,  # noqa: ANN401
     why = pg.single_swarm_holds(swarm, **work)
     if why:
         raise SystemExit(f"refused: {why}")
+    lead = None
+    if (spec.get("template") or {}).get("id") == "lead" and not led:
+        if list(work["workstreams"].values()) != [["**"]] or work["asks"] or len(spec.get("lanes") or {}) != 1:
+            raise SystemExit("refused: a lead takes the whole work, in one lane, and is asked no questions")
+        lead, r = lead_files.alone(spec, r, work["feature"], work["repo"]), {**r, "slots": 1}
     body = pg.single_swarm(keys["operator"], swarm, **work, egress=spec.get("egress") or ())
     alone = (spec.get("template") or {}).get("id") in ("single", "tree", "legs", "lead")
     if alone:                                # nobody of it reviews: the factory has a swarm's whole change reviewed
@@ -727,18 +733,27 @@ def _post_launch(call: Any, keys: dict, swarm: str, r: dict,  # noqa: ANN401
                  *(f"    its author is asked: {q['q']} Expected: {q['a']}"
                    for q in work["asks"].get(ws, [])))],
              f"  in {run['checkout']}, each head checked by `{run['check']}` (sandboxed), "
-             + ("NOT reviewed by another agent, " if alone else "reviewed by another agent, ")
+             + (f"the whole reviewed by another agent ({lead['reviewer']['runtime']}), " if lead else
+                "NOT reviewed by another agent, " if alone else "reviewed by another agent, ")
              + f"merged into program/{swarm}; {base.name} only by your PR",
              f"  it starts at {base.ref}" + (f" ({base.note})" if base.note else ""),
              f"  agents: {', '.join(runtimes)} (these CLIs, signed in on this machine), "
-             f"{run['slots']} at once",
+             + (f"one leads: it cuts the work and starts the others, {lead['agents']} at once with itself, "
+                f"{lead['starts']} starts and {lead['hours']} hours at most; one more plans what must be true at the end" if lead else f"{run['slots']} at once"),
+             *([f"  it may give pieces to {', '.join(sorted(lead['neighbours']))}"] if lead and lead["neighbours"] else []),
              f"swarm {swarm}:", *describe_spec(old, {**spec, "swarm": swarm}, commands),
              _mark({"spec": spec, "run": {k: v for k, v in run.items() if k != "signed_at"},
-                    "program": body})]
-    if not _confirm(lines, yes) or not _post_spec(call, keys, swarm, spec, True):
+                    "program": body, **({"lead": lead} if lead else {})})]
+    if not _confirm(lines, yes):
+        return False
+    if not _post_spec(call, keys, swarm, spec, True):
         return False
     run["seq"] = seq = max(_program_seq(call, swarm), _kept_seq(swarm)) + 1
     post_program(call, keys, pr.sign_and_keep(keys, body, seq))
+    if lead:                                 # not before: what is in force goes on with its own job
+        lead_files.prepare(keys, swarm, {"checkout": run["checkout"], "check": run["check"], "base": run["base"], "lead": lead})
+    elif not led:
+        lead_files.unled(swarm)
     programs_here.keep(run)
     print(f"started: this machine's daemon runs program {swarm} "
           "(stop it from the console)")

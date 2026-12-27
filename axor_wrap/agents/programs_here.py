@@ -22,6 +22,7 @@ from collections.abc import Callable, Collection
 from pathlib import Path
 from typing import Any
 
+from axor_wrap.agents import lead_files
 from axor_wrap.windows import read_list, write_private
 
 log = logging.getLogger(__name__)
@@ -116,6 +117,9 @@ def command(entry: dict) -> list[str]:
     return [*argv, "--runtimes", ",".join(entry.get("runtimes") or [])]
 
 
+SWEEP_S = 3600.0
+
+
 class Programs:
     """One pass at a time (:meth:`step`): start what should run, end what was
     stopped, start again what a new Start replaced."""
@@ -128,6 +132,7 @@ class Programs:
         self.taken_over: set[str] = set()    # looked at: no earlier daemon's process runs them
         self.started: dict[str, float] = {}                # program -> last start
         self.finished: dict[str, bool] = {}                # program -> all its work merged
+        self.pruned: dict[tuple, set[str]] = {}            # (program, version) -> agents its lead was told to end
 
     def _runs(self, entry: dict) -> bool | None:
         """Whether the plane lets this signed version run (None: no word).
@@ -138,6 +143,10 @@ class Programs:
             return None
         self.finished[entry["program"]] = done(entry, got, self.clock())
         seq = (got.get("program") or {}).get("seq")
+        if seq == entry.get("seq"):              # agents of its lead that its owner stops: only less runs
+            for node in {str(x) for x in got.get("prune") or []} - self.pruned.setdefault((entry["program"], seq), set()):
+                lead_files.prune(entry["program"], node)
+                self.pruned[entry["program"], seq].add(node)
         if got.get("stopped_at") is not None and seq == entry.get("seq"):
             keep({**entry, "stopped": True})     # for good: only a new Start, signed, runs again
         return got.get("stopped_at") is None and seq == entry.get("seq")
@@ -218,9 +227,13 @@ def _spawn(entry: dict) -> Any:  # noqa: ANN401
 
 
 def run(programs: Programs, stop: threading.Event) -> None:
+    swept = -SWEEP_S
     try:
         while not stop.is_set():
             try:
+                if time.monotonic() - swept > SWEEP_S:
+                    swept = time.monotonic()
+                    lead_files.sweep()
                 programs.step()
             except Exception:  # noqa: BLE001 - one bad pass does not end them
                 log.exception("a programs pass failed")

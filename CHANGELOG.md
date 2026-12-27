@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Added
+
+- **A swarm with a lead starts without the factory.** The interface asks for the task, the repository and the check; one signature starts it. The lead cuts the work and starts the others, up to 8 at once unless you name a number. What must be true at the end is planned beside the work by an agent that sees the task and the code, and the end is judged by it, by your check and by a reviewer. The swarm's page shows its agents and stops any of them. A finished swarm's files on the computer go after a week.
+
 ### Changed
 
 - **A lead starts all pieces at once whose names the code already declares.** A piece that fails the check only because another is not in yet waits for that one and is tried again after each that goes in, at the end together with the others that wait; before, it went back to the lead at once. While it waits it takes no agent's place. The lead is also told the command that checks the project. On one larger task (one run each) this took 5.8 minutes instead of 9.4, at the same quality and about the same cost.

@@ -7,6 +7,7 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import json
+import os
 import secrets
 import shutil
 import time
@@ -47,9 +48,36 @@ def prepare(keys: Mapping[str, Any], program: str, launch: Mapping[str, Any]) ->
         "grant": grant, "key": key})
 
 
+TEXT = 14_000                 # of the task, as a lead and its agents read it
+AGENTS = 8                    # at once, of a swarm whose owner named no number
+
+
+def alone(spec: Mapping[str, Any], request: Mapping[str, Any], text: str, repo: str) -> dict[str, Any]:
+    """``launch["lead"]`` of a swarm started without the factory: what its
+    owner wrote is the whole task, and the checkpoints are planned as it begins."""
+    from axor_wrap import neighbours
+    from axor_wrap.agents.swarm_run import RUNTIMES
+
+    if len(text) > TEXT:
+        raise SystemExit(f"refused: the task is {len(text)} characters, and a lead reads {TEXT} at most: put the rest in a file of the repository")
+    variants = spec.get("variants") or {}
+    [lane] = (spec.get("lanes") or {}).values()
+    replicas = lane.get("replicas")
+    who = variants.get(next(iter(replicas), "") if isinstance(replicas, Mapping) else "default") or {}
+    who, reviewer = ({"runtime": str(v.get("runtime") or ""), "model": str(v.get("model") or "")} for v in (who, variants.get("reviewer") or who))
+    for v in (who, reviewer):
+        if v["runtime"] not in RUNTIMES:
+            raise SystemExit(f"refused: a lead, its agents and its reviewer run on {' or '.join(RUNTIMES)} here, not on {v['runtime'] or 'nothing'}")
+    asked = int(request.get("slots") or 1)
+    # not what is free now: a phone signs the words it was shown, and they are made anew then
+    agents = asked if asked > 1 else max(2, min(AGENTS, os.cpu_count() or 2))
+    return {"alone": True, "agent": who, "lead": who, "reviewer": reviewer, "route": [], "text": text, "repo": repo,
+            "neighbours": neighbours.near(repo), "agents": agents, "starts": max(12, 6 * agents), "tokens": 0, "hours": 24}
+
+
 PART_S = 10 * 3600            # a lead for another computer's, at most
 PART = "far-"                 # begins the program of a piece that a lead here does for another computer's
-KEPT_S = 7 * 86_400           # what is left of one, for when it is asked for again
+KEPT_S = 7 * 86_400           # what is left of one, for when it is asked for again; and of a swarm's that is in
 
 
 def part_leads(task: Mapping[str, Any]) -> bool:
@@ -88,9 +116,16 @@ def part(keys: Mapping[str, Any], who: Mapping[str, str], checkout: str, peer: s
 
 
 def sweep(now: float | None = None) -> None:
-    """The pieces done for others that nobody asked for again go."""
-    for f in (Path.home() / ".axor" / "leads").glob(f"{PART}*.tree"):
+    """The pieces done for others that nobody asked for again go, and the
+    trees of swarms without the factory whose work is in (it forgets its own)."""
+    from axor_wrap.agents import program_run
+
+    for f in (Path.home() / ".axor" / "leads").glob("*.tree"):
         with contextlib.suppress(OSError):
+            job = _json(f / "job.json")
+            if not job.get("part") and not (job.get("alone") and _json(f / "state.json").get("phase") == "handed"
+                                            and program_run.merged_here(f.name[:-5], str(job.get("text")))):
+                continue
             if (time.time() if now is None else now) - max(p.stat().st_mtime for p in (f, *f.glob("*.json"))) > KEPT_S:
                 forget(str(_json(f / "job.json").get("checkout") or Path.home()), f.name[:-5])
                 shutil.rmtree(f.parent.with_name("swarm") / f"program-{f.name[:-5]}", ignore_errors=True)      # its lock (swarm_run.only_one)
@@ -100,10 +135,17 @@ def sweep(now: float | None = None) -> None:
 
 def shown(program: str) -> list[dict[str, Any]]:
     """The tree for the board: who started whom, what each may and took."""
-    nodes = _json(folder(program) / "state.json").get("nodes") or {}
+    nodes = (_json(folder(program) / "state.json").get("nodes") or {}) if (folder(program) / "job.json").exists() else {}
+    most = sorted(nodes, key=lambda i: bool(nodes[i]["ended"]))[:100]         # those that run can be stopped: they are not left out
     return [{"id": i, "parent": n["parent"], "kind": n["kind"], "name": n["name"], "state": n["state"], "does": n["does"][:200],
-             "paths": n["paths"][:12], "agents": n.get("there") or n["may"]["agents"], "starts": n["may"]["starts"], "tokens": n["may"]["tokens"],
-             "used": _used(nodes, i), "at": n["at"], "ended": n["ended"], "why": n["why"][:300]} for i, n in list(nodes.items())[:100]]
+             "paths": [p[:100] for p in n["paths"][:12]], "agents": n.get("there") or n["may"]["agents"], "starts": n["may"]["starts"], "tokens": n["may"]["tokens"],
+             "used": _used(nodes, i), "at": n["at"], "ended": n["ended"], "why": n["why"][:300]} for i, n in nodes.items() if i in most]
+
+
+def unled(program: str) -> None:
+    """Its name is started again without a lead: the tree of before is not this one's."""
+    if _json(folder(program) / "job.json").get("alone"):
+        (folder(program) / "job.json").unlink(missing_ok=True)
 
 
 def prune(program: str, node: str) -> None:

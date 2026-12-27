@@ -887,6 +887,8 @@ class ProgramService:
     def report(self) -> dict:
         from axor_core.kernel import program_laptop as pl
 
+        from axor_wrap.agents import lead_files
+
         now = self.clock()
         with self._lock:
             legs = [{"workstream": leg.workstream, "member": leg.member,
@@ -910,7 +912,9 @@ class ProgramService:
                 "reached": dict(self.reached),
                 "gates": {g: dict(f) for facts in self.facts.values() for g, f in facts.items()},
                 "reviews": [{"author": r["author"], "reviewer": r["reviewer"]}
-                            for r in self.reviews]}
+                            for r in self.reviews],
+                # who its lead started (agents/lead_run)
+                **({"tree": tree} if (tree := lead_files.shown(self.pgw.program.id)) else {})}
 
     # ── a restart ────────────────────────────────────────────────────────────
 
