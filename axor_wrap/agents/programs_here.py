@@ -117,6 +117,9 @@ def command(entry: dict) -> list[str]:
     return [*argv, "--runtimes", ",".join(entry.get("runtimes") or [])]
 
 
+SWEEP_S = 3600.0
+
+
 class Programs:
     """One pass at a time (:meth:`step`): start what should run, end what was
     stopped, start again what a new Start replaced."""
@@ -224,10 +227,13 @@ def _spawn(entry: dict) -> Any:  # noqa: ANN401
 
 
 def run(programs: Programs, stop: threading.Event) -> None:
-    lead_files.sweep()
+    swept = -SWEEP_S
     try:
         while not stop.is_set():
             try:
+                if time.monotonic() - swept > SWEEP_S:
+                    swept = time.monotonic()
+                    lead_files.sweep()
                 programs.step()
             except Exception:  # noqa: BLE001 - one bad pass does not end them
                 log.exception("a programs pass failed")

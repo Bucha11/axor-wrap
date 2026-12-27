@@ -686,7 +686,7 @@ def _post_launch(call: Any, keys: dict, swarm: str, r: dict,  # noqa: ANN401
         raise SystemExit(f"refused: {why}")
     lead = None
     if (spec.get("template") or {}).get("id") == "lead" and not led:
-        if len(work["workstreams"]) != 1 or work["asks"] or len(spec.get("lanes") or {}) != 1:
+        if list(work["workstreams"].values()) != [["**"]] or work["asks"] or len(spec.get("lanes") or {}) != 1:
             raise SystemExit("refused: a lead takes the whole work, in one lane, and is asked no questions")
         lead, r = lead_files.alone(spec, r, work["feature"], work["repo"]), {**r, "slots": 1}
     body = pg.single_swarm(keys["operator"], swarm, **work, egress=spec.get("egress") or ())
@@ -739,19 +739,21 @@ def _post_launch(call: Any, keys: dict, swarm: str, r: dict,  # noqa: ANN401
              f"  it starts at {base.ref}" + (f" ({base.note})" if base.note else ""),
              f"  agents: {', '.join(runtimes)} (these CLIs, signed in on this machine), "
              + (f"one leads: it cuts the work and starts the others, {lead['agents']} at once with itself, "
-                f"{lead['starts']} starts and {lead['hours']} hours at most" if lead else f"{run['slots']} at once"),
+                f"{lead['starts']} starts and {lead['hours']} hours at most; one more plans what must be true at the end" if lead else f"{run['slots']} at once"),
              *([f"  it may give pieces to {', '.join(sorted(lead['neighbours']))}"] if lead and lead["neighbours"] else []),
              f"swarm {swarm}:", *describe_spec(old, {**spec, "swarm": swarm}, commands),
              _mark({"spec": spec, "run": {k: v for k, v in run.items() if k != "signed_at"},
                     "program": body, **({"lead": lead} if lead else {})})]
     if not _confirm(lines, yes):
         return False
-    if lead:
-        lead_files.prepare(keys, swarm, {"checkout": run["checkout"], "check": run["check"], "base": run["base"], "lead": lead})
     if not _post_spec(call, keys, swarm, spec, True):
         return False
     run["seq"] = seq = max(_program_seq(call, swarm), _kept_seq(swarm)) + 1
     post_program(call, keys, pr.sign_and_keep(keys, body, seq))
+    if lead:                                 # not before: what is in force goes on with its own job
+        lead_files.prepare(keys, swarm, {"checkout": run["checkout"], "check": run["check"], "base": run["base"], "lead": lead})
+    elif not led:
+        lead_files.unled(swarm)
     programs_here.keep(run)
     print(f"started: this machine's daemon runs program {swarm} "
           "(stop it from the console)")

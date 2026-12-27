@@ -53,7 +53,7 @@ from typing import Any
 
 from axor_wrap.agents import checkpoints, exchange, limits, proc_groups, safe_git, share, swarm_run, usage
 from axor_wrap.agents.events import OWN_PROGRAM
-from axor_wrap.agents.lead_files import _below, _json, _kids, _used, folder, forget
+from axor_wrap.agents.lead_files import TEXT, _below, _json, _kids, _used, folder, forget
 from axor_wrap.agents.factory_leg import WHY, marked, review
 from axor_wrap.agents.factory_leg import seen as leg_seen
 from axor_wrap.windows import write_private
@@ -67,7 +67,7 @@ IDLE = 3                      # sessions of a lead in a row that did nothing
 REVIEWS = 3                   # of the whole, before a person is asked
 END_S = 8.0                   # an agent told to end is killed after this
 LEAF_S, PARENT_S = 3 * 3600, 10 * 3600
-DOES, SAID, TEXT = 6_000, 4_000, 14_000
+DOES, SAID = 6_000, 4_000
 LIVE = ("running", "checking")
 BETWEEN = "--"                # in a node's id, between a parent's name and its child's
 STATES = {"running": "at work", "checking": "done, being checked", "merged": "in your branch", "refused": "did not go in",
@@ -336,6 +336,7 @@ class Keeper:
             self._event(share.ROOT, "checkpoints", share.ROOT, _checkpoints(self.state["route"]), outside=got.get("outside") is not False)
         else:
             log.warning("no checkpoints were planned: the check and the review judge the whole")
+            self._event(share.ROOT, "checkpoints", share.ROOT, "None were planned: the check and the review judge the whole.")
         self._save()
 
     def _route(self) -> list[dict]:
@@ -383,8 +384,10 @@ class Keeper:
             node = str(_json(f).get("stop") or "")
             f.unlink(missing_ok=True)
             n = self.nodes.get(node)
-            if n is not None and node != share.ROOT and n["state"] in LIVE:
-                n["barred"] = True
+            if n is None or node == share.ROOT:
+                continue
+            n["barred"] = True                        # one that ended meanwhile does not begin again either
+            if n["state"] in LIVE:
                 self._stop(node, "its owner stopped it", tell="Its owner stopped it. Do not start it again under another name; go on "
                            "without it, or ask with finish(question).")
 

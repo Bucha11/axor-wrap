@@ -824,7 +824,18 @@ def test_without_the_factory_checkpoints_are_planned_beside_the_work_and_the_end
         assert "the cache holds" in said["text"] and '"proof"' in said["text"]
 
 
-def test_the_tree_of_a_swarm_that_is_in_goes_after_a_week_and_no_other(line, tmp_path):
+def test_one_stopped_as_it_ended_does_not_begin_again(line):
+    line.launch()
+    line.keeper()
+    line.start("a", ["src/a.py"])
+    line.does("a", {"src/a.py": "new\n"})
+    assert line.at("a", "merged")
+    lead_files.prune("p1", "a")
+    line.steps()
+    assert line.node("a")["barred"] and line.node("a")["state"] == "merged"
+
+
+def test_the_tree_of_a_swarm_that_is_in_goes_after_a_week_and_no_other(line, monkeypatch):
     line.launch(alone=True, repo="acme/app")
     job = lead_files.folder("p1") / "job.json"
     state = lead_files.folder("p1") / "state.json"
@@ -833,6 +844,9 @@ def test_the_tree_of_a_swarm_that_is_in_goes_after_a_week_and_no_other(line, tmp
     lead_files.sweep(late)
     assert job.exists()                                           # it waits for its owner
     write_private(state, {"phase": "handed", "nodes": {}})
+    lead_files.sweep(late)
+    assert job.exists()                                           # not merged yet
+    monkeypatch.setattr("axor_wrap.agents.program_run.merged_here", lambda *_: {"work"})
     lead_files.sweep()
     assert job.exists()
     lead_files.sweep(late)

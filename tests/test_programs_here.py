@@ -13,6 +13,7 @@ from axor_core.kernel import swarm as sw
 from axor_wrap import keys as kk
 from axor_wrap.agents import lead_files
 from axor_wrap.agents import programs_here as ph
+from axor_wrap.windows import write_private
 
 SPEC = {"lanes": {"build": {"replicas": {"claude": 1}}, "review": {"replicas": {"gpt": 1}}},
         "variants": {"claude": {"runtime": "claude-code", "provider": "anthropic"},
@@ -169,6 +170,35 @@ def test_an_agent_of_the_lead_stopped_on_the_page_is_told_to_its_keeper_once(tmp
     programs.step()
     [asked] = (lead_files.folder("bot") / "asked").glob("*.json")
     assert json.loads(asked.read_text()) == {"stop": "api"}
+
+
+def test_a_start_that_fails_or_has_no_lead_leaves_no_wrong_tree(tmp_path, monkeypatch):
+    ask = _led(tmp_path / "app")
+    _, sign = _signs(tmp_path, monkeypatch, ask)
+    assert sign() == 0
+    job = lead_files.folder("bot") / "job.json"
+    kept = job.read_text()
+    ask["program"] = {**ask["program"], "feature": "Another task"}
+    with monkeypatch.context() as m:
+        m.setattr(kk, "_post_spec", lambda *_: False)
+        sign()
+    assert job.read_text() == kept                                # what is in force keeps its job
+    write_private(job.with_name("state.json"), {"nodes": {"root": {}}})
+    ask.update(_launch(tmp_path / "app"))
+    assert sign() == 0 and lead_files.shown("bot") == []
+
+
+@pytest.mark.parametrize("change", [{"replicas": {}}, {"reviewer": "qwen-code"}, {"default": "qwen-code"}, {"feature": "x" * 14_001}])
+def test_what_a_lead_cannot_do_here_is_refused_before_it_is_signed(tmp_path, monkeypatch, change):
+    ask = _led(tmp_path / "app", **{k: v for k, v in change.items() if k == "feature"})
+    for name in {"reviewer", "default"} & set(change):
+        ask["spec"]["variants"][name]["runtime"] = change[name]
+    if "replicas" in change:
+        ask["spec"]["lanes"]["work"]["replicas"] = {}
+    posted, sign = _signs(tmp_path, monkeypatch, ask)
+    with pytest.raises(SystemExit, match="refused"):
+        sign()
+    assert "/v1/programs/bot" not in posted
 
 
 class Proc:
