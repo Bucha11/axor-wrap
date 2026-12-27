@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.5.105 — 2026-12-27
+
+### Fixed
+
+- **An open session stays in the phone's list however long nobody wrote to it.** Its record was removed after a day without a message, though its agent still ran in its terminal, and it came back only when someone typed there. A silent session now goes once its agent's process is gone (known on Windows and in WSL; elsewhere it is a day, as before).
+
 ## 0.5.104 — 2026-12-27
 
 ### Added

@@ -25,7 +25,7 @@ from typing import Any
 from axor_wrap.agents.events import HookEvent
 from axor_wrap.remote import profiles
 from axor_wrap.remote.terminal import AGENT_ANCHOR
-from axor_wrap.windows import IS_WINDOWS, agent_process, in_wsl
+from axor_wrap.windows import IS_WINDOWS, agent_process, in_wsl, process_running
 
 ENV_DIR = "AXOR_HOST_DIR"
 ENV_OFF = "AXOR_REMOTE"          # AXOR_REMOTE=0: record nothing
@@ -205,6 +205,15 @@ def end(agent: str, session_id: str, *, now: float | None = None) -> None:
     _write(path, rec)
 
 
+def _expired(rec: dict[str, Any], ts: float, max_age: float) -> bool:
+    """Silent for ``max_age`` and not running: an open session nobody wrote to
+    for days is still a session, as long as its agent's process runs."""
+    if ts - float(rec.get("updated") or 0) <= max_age:
+        return False
+    return rec.get("status") == "ended" \
+        or not process_running(str((rec.get("terminal") or {}).get(AGENT_ANCHOR) or ""))
+
+
 def load(rid: str, *, max_age: float = 24 * 3600, now: float | None = None
          ) -> dict[str, Any] | None:
     """One session's record by its id (``agent:session_id``), ended or not:
@@ -218,7 +227,7 @@ def load(rid: str, *, max_age: float = 24 * 3600, now: float | None = None
         return None
     ts = time.time() if now is None else now
     if not isinstance(rec, dict) or rec.get("id") != rid \
-            or ts - float(rec.get("updated") or 0) > max_age:
+            or _expired(rec, ts, max_age):
         return None
     return rec
 
@@ -308,9 +317,9 @@ def _write(path: Path, rec: dict[str, Any]) -> bool:
 
 def load_all(*, max_age: float = 24 * 3600,
              now: float | None = None) -> list[dict[str, Any]]:
-    """The sessions of the last day, ended ones too (the phone lists those
-    apart, to resume). Records silent for a day are removed, so the
-    directory does not grow forever."""
+    """The sessions that run, and those of the last day, ended ones too (the
+    phone lists those apart, to resume). Records silent for a day whose agent
+    no longer runs are removed, so the directory does not grow forever."""
     ts = time.time() if now is None else now
     out = []
     folder = sessions_dir()
@@ -321,8 +330,7 @@ def load_all(*, max_age: float = 24 * 3600,
             rec = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             continue
-        age = ts - float(rec.get("updated") or 0)
-        if age > max_age:
+        if _expired(rec, ts, max_age):
             with contextlib.suppress(OSError):
                 path.unlink()
             continue
