@@ -7,6 +7,7 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import json
+import os
 import secrets
 import shutil
 import time
@@ -47,9 +48,29 @@ def prepare(keys: Mapping[str, Any], program: str, launch: Mapping[str, Any]) ->
         "grant": grant, "key": key})
 
 
+AGENTS = 8                    # at once, of a swarm whose owner named no number
+
+
+def alone(spec: Mapping[str, Any], request: Mapping[str, Any], text: str, repo: str) -> dict[str, Any]:
+    """``launch["lead"]`` of a swarm started without the factory: what its
+    owner wrote is the whole task, and the checkpoints are planned as it begins."""
+    from axor_wrap import neighbours
+
+    variants = spec.get("variants") or {}
+    [lane] = (spec.get("lanes") or {}).values()
+    replicas = lane.get("replicas")
+    who = variants.get(next(iter(replicas)) if isinstance(replicas, Mapping) else "default") or {}
+    who, reviewer = ({"runtime": str(v.get("runtime") or ""), "model": str(v.get("model") or "")} for v in (who, variants.get("reviewer") or who))
+    asked = int(request.get("slots") or 1)
+    # not what is free now: a phone signs the words it was shown, and they are made anew then
+    agents = asked if asked > 1 else max(2, min(AGENTS, os.cpu_count() or 2))
+    return {"alone": True, "agent": who, "lead": who, "reviewer": reviewer, "route": [], "text": text, "repo": repo,
+            "neighbours": neighbours.near(repo), "agents": agents, "starts": max(12, 6 * agents), "tokens": 0, "hours": 24}
+
+
 PART_S = 10 * 3600            # a lead for another computer's, at most
 PART = "far-"                 # begins the program of a piece that a lead here does for another computer's
-KEPT_S = 7 * 86_400           # what is left of one, for when it is asked for again
+KEPT_S = 7 * 86_400           # what is left of one, for when it is asked for again; and of a swarm's that is in
 
 
 def part_leads(task: Mapping[str, Any]) -> bool:
@@ -88,9 +109,12 @@ def part(keys: Mapping[str, Any], who: Mapping[str, str], checkout: str, peer: s
 
 
 def sweep(now: float | None = None) -> None:
-    """The pieces done for others that nobody asked for again go."""
-    for f in (Path.home() / ".axor" / "leads").glob(f"{PART}*.tree"):
+    """The pieces done for others that nobody asked for again go, and the
+    trees of swarms without the factory whose work is in (it forgets its own)."""
+    for f in (Path.home() / ".axor" / "leads").glob("*.tree"):
         with contextlib.suppress(OSError):
+            if not f.name.startswith(PART) and not (_json(f / "job.json").get("alone") and _json(f / "state.json").get("phase") == "handed"):
+                continue
             if (time.time() if now is None else now) - max(p.stat().st_mtime for p in (f, *f.glob("*.json"))) > KEPT_S:
                 forget(str(_json(f / "job.json").get("checkout") or Path.home()), f.name[:-5])
                 shutil.rmtree(f.parent.with_name("swarm") / f"program-{f.name[:-5]}", ignore_errors=True)      # its lock (swarm_run.only_one)

@@ -483,7 +483,7 @@ def sign_and_run(call: Callable, swarm: str, launch: dict) -> None:
         keys = kk.load()
         if launch.get("lead"):
             lead_files.prepare(keys, swarm, launch)
-        kk._post_launch(call, keys, swarm, launch, lambda _lines: True)
+        kk._post_launch(call, keys, swarm, launch, lambda _lines: True, led=bool(launch.get("lead")))
 
 
 def _now() -> str:

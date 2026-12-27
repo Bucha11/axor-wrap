@@ -774,3 +774,70 @@ def test_a_piece_that_waits_leaves_its_place_to_the_one_it_needs(line):
     line.start("base", ["src/base.py"])
     line.does("base", {"src/base.py": "x"})
     assert line.at("user", "merged")
+
+
+class Planner:
+    """Stands in for the agent that plans the checkpoints."""
+
+    pid = 0
+
+    def __init__(self, route):
+        self.route, self.over = route, None
+
+    def __call__(self, job, _log):
+        self.job = job
+        return self
+
+    def poll(self):
+        return self.over
+
+    def result(self):
+        return self.route and {"route": self.route, "outside": False}
+
+
+GOAL = {"id": "all", "goal": "the cache holds", "world": [{"kind": "tests_pass"}], "outputs": [{"name": "proof", "kind": "test"}],
+        "questions": []}
+
+
+@pytest.mark.parametrize("route", [[GOAL], None])
+def test_without_the_factory_checkpoints_are_planned_beside_the_work_and_the_end_waits_for_them(line, monkeypatch, route):
+    plan, looked = Planner(route), []
+    monkeypatch.setattr("axor_wrap.agents.factory_plan.Deciding", plan)
+    line.launch(alone=True, repo="acme/app")
+    line.keeper()
+    assert plan.job["ways"] == ["lead"] and plan.job["text"] == "Issue 7: add a cache"
+    assert "is being planned" in json.loads(Path(line.started[0].argv[-1]).read_text())["prompt"]
+    line.k.whole = lambda head: looked.append(head) or {"verdict": "approve"}
+    line.start("a", ["src/a.py"])                                 # nobody waits for the plan
+    line.does("a", {"src/a.py": "new\n"})
+    assert line.at("a", "merged") and line.tell("root")
+    line.ask("root", "finish", summary="a cache")
+    for _ in range(5):
+        line.k.step()
+    assert not looked                                             # but the end does
+    plan.over = 0
+    with pytest.raises(lead_run.Over) as end:
+        line.steps()
+    assert end.value.done and looked and line.k._route() == (route or [])
+    if route:
+        [said] = [e for e in line.node("root")["events"] if e["what"] == "checkpoints"]
+        assert "the cache holds" in said["text"] and '"proof"' in said["text"]
+
+
+def test_the_tree_of_a_swarm_that_is_in_goes_after_a_week_and_no_other(line, tmp_path):
+    line.launch(alone=True, repo="acme/app")
+    job = lead_files.folder("p1") / "job.json"
+    state = lead_files.folder("p1") / "state.json"
+    write_private(state, {"phase": "asks", "nodes": {}})
+    late = time.time() + 8 * 86_400
+    lead_files.sweep(late)
+    assert job.exists()                                           # it waits for its owner
+    write_private(state, {"phase": "handed", "nodes": {}})
+    lead_files.sweep()
+    assert job.exists()
+    lead_files.sweep(late)
+    assert not job.exists()
+    line.launch()                                                 # the factory forgets its own
+    write_private(state, {"phase": "handed", "nodes": {}})
+    lead_files.sweep(late)
+    assert job.exists()
