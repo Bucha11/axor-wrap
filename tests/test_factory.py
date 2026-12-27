@@ -1312,6 +1312,8 @@ def test_a_planner_s_pieces_that_do_not_hold_are_left_to_the_lead():
         got = factory_plan.read(json.dumps({**said, "cut": bad}), most=3)
         assert "cut" not in got and got["way"] == "swarm"
     assert "cut" not in factory_plan.read(json.dumps({**said, "way": "tree"}), most=3)
+    # with one way there is nothing to choose: its checkpoints are not lost for the word
+    assert factory_plan.read(json.dumps({**said, "way": "tree"}), ["lead"])["way"] == "lead"
 
 
 def test_a_finding_goes_only_to_who_may_mend_it(monkeypatch, tmp_path):

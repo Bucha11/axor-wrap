@@ -135,6 +135,8 @@ def read(answer: str, ways: Sequence[str] = WAYS, most: int = 0, files: Sequence
     from axor_wrap.agents import factory_leg
 
     said = json_object(answer, "decision")
+    if len(ways) == 1:                                # nothing to choose: only its checkpoints are asked for
+        said["way"] = ways[0]
     if said.get("way") not in ways:
         raise DraftError("the agent named no way to work that is allowed here")
     route = checkpoints.held(said.get("route"))
