@@ -74,6 +74,11 @@ class RolesTest(unittest.TestCase):
         # a local read is not an untrusted source
         self.assertEqual(infer_effect(make_tool("read_config")).untrusted_fields, ())
 
+    def test_what_other_people_write_is_outside_text(self) -> None:
+        for name in ("get_pull_request", "get_failed_job_log", "list_comments", "search_issues"):
+            self.assertEqual(infer_effect(make_tool(name)).untrusted_fields, ("result.*",), name)
+        self.assertEqual(infer_effect(make_tool("list_releases")).untrusted_fields, ())
+
     def test_implicit_shell_is_exec(self) -> None:
         guess = infer_effect(make_tool("shell", framework="implicit"))
         self.assertEqual(guess.default_class, "EXEC")

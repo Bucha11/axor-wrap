@@ -17,6 +17,16 @@
 - **A swarm's and the factory's Codex agents reach the same hosts.** They had no network at all, so an install failed. Needs Codex 0.145 or newer; with an older one, or where a Codex config file (the repository's too) has `network_proxy` settings of its own, they stay without a network.
 - **The team's policy says which hosts those are**, one list for the factory and every swarm: the sites agents may reach (the public package registries until the team names its own), its trusted sources, and the hosts it may send to. A swarm's signed `egress` adds what that swarm alone needs. A machine that takes the team's rules only signed takes this list only signed too, and it never opens this machine's own addresses. The console edits it from the control plane that has "Sites agents may reach".
 
+## 0.5.106 — 2026-12-28
+
+### Added
+
+- **The scanner finds tool definitions a helper function builds.** An agent on the Claude API usually writes its tools as `_tool("create_issue", "…", {...}, [...])`, a function that returns the `{name, description, input_schema}` dict from its parameters. Each call is now a tool, with its description and its schema, the module's constants read into it; a schema it cannot read stays `{"type": "object"}` and says so.
+
+### Changed
+
+- **What other people write is outside text.** A read tool named for pull requests, issues, comments, reviews or logs is guessed to bring in outside text, as one named for the web or mail was: a pull request's body and a failed job's log are written by whoever opened it.
+
 ## 0.5.105 — 2026-12-27
 
 ### Fixed

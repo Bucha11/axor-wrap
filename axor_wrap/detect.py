@@ -9,7 +9,9 @@ definitions without executing anything:
 - **MCP (FastMCP)**: ``@mcp.tool()`` / ``@server.tool()`` decorators — including any
   name bound via ``x = FastMCP(...)``;
 - **Anthropic-style registries**: dict literals with the ``{name, description,
-  input_schema}`` key triple;
+  input_schema}`` key triple — and the calls of a module function that returns
+  such a dict built from its parameters (``_tool("create_issue", "…", {...})``),
+  the usual way to write many tool definitions for the Claude API;
 - **plain Python**: the ``{"name": function}`` dict handed to axor-wrap's own
   ``WrappedToolset(...)`` / ``wrap_callables(...)`` — literal or a module-level
   name bound to one — each value resolved to the module's function; and, before
@@ -106,7 +108,7 @@ def _scan_module(tree: ast.Module, rel: str) -> list[DetectedTool]:
                 out.extend(t for t in plain if t.id not in wrapped)
                 wrapped.update(t.id for t in plain)
                 continue
-            tool = _from_call(node, ctx, rel)
+            tool = _from_call(node, ctx, rel) or _from_builder_call(node, ctx, rel)
             if tool is not None:
                 out.append(tool)
             elif subprocess_hit is None:
@@ -174,6 +176,10 @@ class _ModuleContext:
     subprocess_aliases: set[str] = field(default_factory=set)     # `from subprocess import run as r`
     functions: dict[str, ast.FunctionDef | ast.AsyncFunctionDef] = field(default_factory=dict)
     dicts: dict[str, ast.Dict] = field(default_factory=dict)  # module-level NAME = {...}
+    values: dict[str, ast.expr] = field(default_factory=dict)  # module-level NAME = <expr>
+    # functions that return a {name, description, input_schema} dict made of
+    # their parameters: the dict, and the parameters in order
+    builders: dict[str, tuple[ast.Dict, list[str]]] = field(default_factory=dict)
 
     @classmethod
     def collect(cls, tree: ast.Module) -> "_ModuleContext":
@@ -207,6 +213,16 @@ class _ModuleContext:
                             ctx.mcp_objects.add(target.id)
             elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 ctx.functions.setdefault(node.name, node)
+                built = _tool_builder(node)
+                if built is not None:
+                    ctx.builders.setdefault(node.name, built)
+        for node in tree.body:
+            if isinstance(node, ast.Assign) and len(node.targets) == 1 \
+                    and isinstance(node.targets[0], ast.Name):
+                ctx.values.setdefault(node.targets[0].id, node.value)
+            elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) \
+                    and node.value is not None:
+                ctx.values.setdefault(node.target.id, node.value)
         # lenient defaults: StructuredTool.from_function is distinctive even unimported
         ctx.structured_tool_names.add("StructuredTool")
         return ctx
@@ -352,6 +368,83 @@ def _from_registry_dict(node: ast.Dict, rel: str) -> DetectedTool | None:
         description=description, args_schema=schema,
         framework=FRAMEWORK_ANTHROPIC, schema_confidence=confidence,
     )
+
+
+def _tool_builder(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> tuple[ast.Dict, list[str]] | None:
+    """A function whose return is a tool definition made of its parameters:
+    ``def _tool(name, description, properties, required): return {"name": name, ...}``."""
+    params = [a.arg for a in [*fn.args.posonlyargs, *fn.args.args, *fn.args.kwonlyargs]]
+    for node in ast.walk(fn):
+        if not (isinstance(node, ast.Return) and isinstance(node.value, ast.Dict)):
+            continue
+        entries = {k.value: v for k, v in zip(node.value.keys, node.value.values)
+                   if isinstance(k, ast.Constant) and isinstance(k.value, str)}
+        name = entries.get("name")
+        if _ANTHROPIC_KEYS <= set(entries) and isinstance(name, ast.Name) and name.id in params:
+            return node.value, params
+    return None
+
+
+def _from_builder_call(call: ast.Call, ctx: _ModuleContext, rel: str) -> DetectedTool | None:
+    if not (isinstance(call.func, ast.Name) and call.func.id in ctx.builders):
+        return None
+    template, params = ctx.builders[call.func.id]
+    bound: dict[str, ast.expr] = dict(zip(params, call.args))
+    bound.update({k.arg: k.value for k in call.keywords if k.arg})
+    entries = {k.value: v for k, v in zip(template.keys, template.values)
+               if isinstance(k, ast.Constant) and isinstance(k.value, str)}
+
+    def value(key: str) -> object:
+        try:
+            return _literal(entries[key], bound, ctx, 0)
+        except ValueError:
+            return None
+
+    name, description, schema = value("name"), value("description"), value("input_schema")
+    if not isinstance(name, str) or not name:
+        return None
+    good = isinstance(schema, dict) and bool(schema.get("properties"))
+    return DetectedTool(
+        id=name, source=f"{rel}:{call.lineno} anthropic:{call.func.id}()",
+        description=description if isinstance(description, str) else "",
+        args_schema=schema if good else {"type": "object"},  # type: ignore[arg-type]
+        framework=FRAMEWORK_ANTHROPIC,
+        schema_confidence=CONFIDENCE_HIGH if good else CONFIDENCE_LOW,
+    )
+
+
+def _literal(node: ast.expr, bound: dict[str, ast.expr], ctx: _ModuleContext, depth: int) -> object:
+    """The value of a literal expression whose names are the call's arguments
+    or the module's own constants; ``ValueError`` for anything else."""
+    if depth > 20:
+        raise ValueError("too deep")
+    if isinstance(node, ast.Name):
+        if node.id in bound:
+            # an argument is read where the call is: its names are the module's
+            return _literal(bound[node.id], {}, ctx, depth + 1)
+        if node.id in ctx.values:
+            return _literal(ctx.values[node.id], {}, ctx, depth + 1)
+        if node.id in ("True", "False", "None"):
+            return {"True": True, "False": False, "None": None}[node.id]
+        raise ValueError(node.id)
+    if isinstance(node, ast.Dict):
+        out: dict[object, object] = {}
+        for k, v in zip(node.keys, node.values):
+            if k is None:  # {**other}
+                spread = _literal(v, bound, ctx, depth + 1)
+                if not isinstance(spread, dict):
+                    raise ValueError("spread")
+                out.update(spread)
+            else:
+                out[_literal(k, bound, ctx, depth + 1)] = _literal(v, bound, ctx, depth + 1)
+        return out
+    if isinstance(node, (ast.List, ast.Tuple)):
+        items = [_literal(e, bound, ctx, depth + 1) for e in node.elts]
+        return items if isinstance(node, ast.List) else tuple(items)
+    try:
+        return ast.literal_eval(node)
+    except (ValueError, SyntaxError, TypeError) as exc:
+        raise ValueError("not a literal") from exc
 
 
 # ── subprocess heuristic ─────────────────────────────────────────────────────────

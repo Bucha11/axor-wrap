@@ -169,6 +169,43 @@ class DetectTest(unittest.TestCase):
         self.assertEqual(tools["fetch_page"].description, "Fetch a web page's text.")
         self.assertEqual(tools["send_report"].framework, "python")
 
+    def test_tool_definitions_made_by_a_helper(self) -> None:
+        """The usual way to write many tools for the Claude API: a helper that
+        returns the definition from its parameters, called once per tool."""
+        src = (
+            "_REPO = {\"type\": \"string\", \"description\": \"owner/name\"}\n"
+            "def _tool(name, description, properties, required):\n"
+            "    return {\"name\": name, \"description\": description, \"strict\": True,\n"
+            "            \"input_schema\": {\"type\": \"object\", \"properties\": properties,\n"
+            "                             \"required\": required}}\n"
+            "TOOLS = sorted([\n"
+            "    _tool(\"get_job_log\", \"The last lines \"\n"
+            "          \"of a failed job's log.\", {\"repo\": _REPO, \"run_id\": {\"type\": \"integer\"}},\n"
+            "          [\"repo\", \"run_id\"]),\n"
+            "    _tool(name=\"post_summary\", description=\"Post the summary to the webhook.\",\n"
+            "          properties={\"text\": {\"type\": \"string\"}}, required=[\"text\"]),\n"
+            "    _tool(\"opaque\", \"Built elsewhere.\", make_props(), []),\n"
+            "    _tool(some_name, \"No literal name.\", {}, []),\n"
+            "], key=lambda t: t[\"name\"])\n"
+        )
+        root = fixtures.write_project({"tools.py": src})
+        try:
+            tools = {t.id: t for t in scan_project(root)}
+        finally:
+            shutil.rmtree(root, ignore_errors=True)
+        self.assertEqual(sorted(tools), ["get_job_log", "opaque", "post_summary"])
+        log = tools["get_job_log"]
+        self.assertEqual(log.framework, "anthropic")
+        self.assertRegex(log.source, r"^tools\.py:7 anthropic:_tool\(\)$")
+        self.assertEqual(log.description, "The last lines of a failed job's log.")
+        self.assertEqual(log.args_schema["properties"]["repo"]["description"], "owner/name")
+        self.assertEqual(log.args_schema["required"], ["repo", "run_id"])
+        self.assertEqual(log.schema_confidence, "high")
+        self.assertEqual(tools["post_summary"].args_schema["required"], ["text"])
+        # a schema it cannot read is said, not invented
+        self.assertEqual(tools["opaque"].args_schema, {"type": "object"})
+        self.assertEqual(tools["opaque"].schema_confidence, "low")
+
 
 if __name__ == "__main__":
     unittest.main()
