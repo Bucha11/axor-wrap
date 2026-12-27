@@ -8,6 +8,15 @@
 - **What you had goes on.** Settings that say `lead` are read as `swarm`, the label `axor:lead` still starts one, and issues in work end the way they began. A repository whose settings allow `swarm` gets the led one with this update, under the same signed limits; choose `cut` to keep the one it had.
 - **The swarm as it was is a setting, `swarm: cut`**: nobody leads, and an agent cuts the work anew at each checkpoint. It stays until both have been compared on large tasks; so far they were on small ones only (`scripts/compare_ways.py`, now `tree,swarm,cut`). Questions to agents at checkpoints are asked in such a swarm only: in a led one the code is checked, and its agents ask the one who leads.
 - Where the planner may choose a swarm, it no longer cuts it into pieces first: the one who leads does.
+## 0.5.106 — 2026-12-28
+
+### Added
+
+- **The scanner finds tool definitions a helper function builds.** An agent on the Claude API usually writes its tools as `_tool("create_issue", "…", {...}, [...])`, a function that returns the `{name, description, input_schema}` dict from its parameters. Each call is now a tool, with its description and its schema, the module's constants read into it; a schema it cannot read stays `{"type": "object"}` and says so.
+
+### Changed
+
+- **What other people write is outside text.** A read tool named for pull requests, issues, comments, reviews or logs is guessed to bring in outside text, as one named for the web or mail was: a pull request's body and a failed job's log are written by whoever opened it.
 
 ## 0.5.105 — 2026-12-27
 
