@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- **A swarm is one way again, and one agent leads it.** 0.5.104 brought a leading agent as a way of its own, `lead`, that had to be allowed. Now it is how a swarm works: `swarm` in the settings, the label `axor:swarm`. The one who leads stays from start to end, cuts the work, starts others, tells them what it learns, and may give a piece to a colleague's computer you added. Nothing has to be turned on for that.
+- **What you had goes on.** Settings that say `lead` are read as `swarm`, the label `axor:lead` still starts one, and issues in work end the way they began. A repository whose settings allow `swarm` gets the led one with this update, under the same signed limits; choose `cut` to keep the one it had.
+- **The swarm as it was is a setting, `swarm: cut`**: nobody leads, and an agent cuts the work anew at each checkpoint. It stays until both have been compared on large tasks; so far they were on small ones only (`scripts/compare_ways.py`, now `tree,swarm,cut`). Questions to agents at checkpoints are asked in such a swarm only: in a led one the code is checked, and its agents ask the one who leads.
+- Where the planner may choose a swarm, it no longer cuts it into pieces first: the one who leads does.
+
 ## 0.5.105 — 2026-12-27
 
 ### Fixed

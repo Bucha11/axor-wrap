@@ -23,7 +23,7 @@ ENTRY = {"repo": "acme/app", "checkout": "/w/app", "check": "pytest -q"}
 
 
 def _settings(**more):
-    return factory_settings.read({"mode": "single", **more})
+    return factory_settings.read({"mode": "single", "swarm": "cut", **more})     # most of these are of a swarm that is cut
 
 
 @pytest.fixture(autouse=True)
@@ -64,7 +64,7 @@ class GH:
     def issues(self, _repo, _label):
         return list(self.listed)
 
-    def labels(self, repo, _ready, _lead=False):
+    def labels(self, repo, _ready):
         self.made = [*getattr(self, "made", []), repo]
 
     def branch(self, _checkout, _branch, base=""):
@@ -1290,7 +1290,7 @@ def test_the_issue_is_read_again_by_another_model_where_there_is_one(monkeypatch
     monkeypatch.setattr(factory_plan, "worktree", lambda *_a: nullcontext(tmp_path))
     monkeypatch.setattr(factory_plan, "heard_outside", lambda _w: False)
     job = {"checkout": "c", "base": "main", "repo": "a/b", "program": "p", "agent": "claude-code", "model": "m", "text": "t",
-           "ways": ["tree"], "most": 1}
+           "ways": ["tree"], "swarm": "led", "most": 1}
 
     def question(**more):
         asked.clear()
@@ -2184,23 +2184,63 @@ def test_no_agent_s_change_of_its_own_guard_is_merged(home, monkeypatch):
     assert not rules.matches("src/axor/rules.json", AGENT_GUARD) and not rules.matches(".claude/skills/a/SKILL.md", AGENT_GUARD)
 
 
-# ── the way "lead" (agents/lead_run) ──
+# ── a swarm that is led (agents/lead_run) ──
 
-def test_a_lead_works_only_where_its_owner_said_so(home, monkeypatch):
-    assert "lead" not in factory_settings.DEFAULTS["ways"]
-    labels = ["axor:ready", "axor:lead"]
-    line = Line(home, monkeypatch, _issue(1, labels=labels), mode="tree")
+@pytest.mark.parametrize("label", ["axor:swarm", "axor:lead"])
+@pytest.mark.parametrize("swarm, template", [("led", "lead"), ("cut", "legs")])
+def test_a_swarm_is_led_unless_its_owner_has_it_cut(home, monkeypatch, label, swarm, template):
+    assert factory_settings.read({})["swarm"] == "led"
+    line = Line(home, monkeypatch, _issue(1, labels=["axor:ready", label]), mode="tree", swarm=swarm)
     line.f.step()
-    assert [b["spec"]["template"]["id"] for _, b in line.started] == ["tree"]
-    assert not any("lead" in w for w in factory_settings.words(_settings()))
-    prompts = []
+    line.f.step()                                     # one that is cut is cut first
+    assert [b["spec"]["template"]["id"] for _, b in line.started] == [template]
+    line.f.step()
+    [issue] = line.board["issues"]
+    assert (issue["way"], issue["swarm"]) == ("swarm", swarm)
+
+
+def test_what_a_released_version_was_told_of_a_lead_is_a_swarm(home, monkeypatch):
+    was = {"mode": "lead", "ways": ["tree", "lead"]}
+    now = factory_settings.read(was)
+    assert (now["mode"], now["ways"], now["swarm"]) == ("swarm", ["tree", "swarm"], "led")
+    assert factory_settings.read({"ways": ["swarm", "lead"]})["ways"] == ["swarm"]
+    with pytest.raises(ValueError, match="names a way to work"):
+        _settings(label="axor:lead")
+    # as 0.5.105 wrote it down, with an issue in work each way: both go on as they began
+    line = Line(home, monkeypatch, _issue(1), _issue(2), _issue(3, labels=["axor:lead"]), at_once=5)
+    kept = json.loads(factory.path().read_text())
+    old = {k: v for k, v in {**kept[0]["settings"], **was, "at_once": 5}.items() if k != "swarm"}
+    kept[0]["settings"] = old
+    factory.path().write_text(json.dumps(kept))
+    line.f.step()
+    assert [b["spec"]["template"]["id"] for _, b in line.started] == ["lead"] * 3
+    assert "lead" not in json.dumps(factory.entries()[0]["settings"]["ways"]) and factory.entries()[0]["settings"]["swarm"] == "led"
+    kept = json.loads(factory.path().read_text())
+    kept[0]["open"]["2"]["mode"] = "swarm"
+    factory.path().write_text(json.dumps(kept))
+    line.f.step()
+    assert [(i["way"], i["swarm"]) for i in line.board["issues"]] == [("swarm", "led"), ("swarm", "cut"), ("swarm", "led")]
+
+
+def test_the_planner_is_offered_one_swarm_the_way_it_works_here(home, monkeypatch):
+    line, prompts = Line(home, monkeypatch), []
     monkeypatch.setattr(factory_plan, "ask_once", lambda _r, prompt, *_a, **_k: prompts.append(prompt) or (_ for _ in ()).throw(ValueError))
     job = {"repo": "a/b", "checkout": str(line.repo), "base": "HEAD", "program": "p", "agent": "claude-code", "text": "t", "most": 3}
     subprocess.run(["git", "-C", str(line.repo), "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "x"], check=True)
-    for ways in (factory_settings.DEFAULTS["ways"], ["tree", "lead"]):
+    for ways, swarm in ((["tree", "swarm"], "led"), (["tree", "swarm"], "cut"), (["tree"], "led")):
         with pytest.raises(ValueError):
-            factory_plan.decide({**job, "ways": ways})
-    assert '"lead"' not in prompts[0] and '- "lead":' in prompts[1] and '"tree" | "lead"' in prompts[1]
+            factory_plan.decide({**job, "ways": ways, "swarm": swarm})
+    led, cut, none = prompts
+    assert all('"lead"' not in p for p in prompts) and all(p.count('- "swarm":') == 1 and '"tree" | "swarm"' in p for p in (led, cut))
+    assert "one agent stays and leads" in led and '"cut":' not in led        # its lead cuts it
+    assert "from checkpoint to checkpoint" in cut and '"cut":' in cut
+    assert '"swarm"' not in none and "\nA gate:" in none
+
+
+def test_a_led_swarm_is_planned_without_questions_and_without_pieces():
+    said = json.dumps({"way": "swarm", "why": "w", "route": GATES, "cut": {"parts": PIECES, "outputs": {}}})
+    got = factory_plan.read(said, most=3, files=["src/a.py"], led=True)
+    assert "cut" not in got and [g["id"] for g in got["route"]] == [g["id"] for g in GATES] and not any(g["questions"] for g in got["route"])
 
 
 def test_a_lead_gets_what_is_left_to_the_issue_and_its_tree_is_on_the_page(home, monkeypatch):
@@ -2208,7 +2248,7 @@ def test_a_lead_gets_what_is_left_to_the_issue_and_its_tree_is_on_the_page(home,
     from axor_wrap import keys as kk
     from axor_wrap.agents import lead_files
 
-    line = Line(home, monkeypatch, _issue(1, labels=["axor:lead"]), ways=["tree", "lead"], agents=4, tokens_issue=1000)
+    line = Line(home, monkeypatch, _issue(1, labels=["axor:swarm"]), swarm="led", agents=4, tokens_issue=1000)
     line.tokens = 300
     line.f.step()
     [(program, launch)] = line.started
@@ -2237,16 +2277,19 @@ def test_a_lead_gets_what_is_left_to_the_issue_and_its_tree_is_on_the_page(home,
     assert line.open[0]["did"]["agents"] == 3 and line.open[0]["did"]["fixes"] == 1
 
 
-def test_a_plan_for_a_lead_waits_like_one_for_a_swarm(home, monkeypatch):
-    line = Line(home, monkeypatch, _issue(1, labels=["axor:lead"]), ways=["lead"], approve="big")
+@pytest.mark.parametrize("swarm", ["led", "cut"])
+def test_a_plan_for_a_swarm_waits_however_it_works(home, monkeypatch, swarm):
+    line = Line(home, monkeypatch, _issue(1, labels=["axor:swarm"]), swarm=swarm, approve="big")
     line.f.step()
     assert line.stage == "plan" and not line.started
+    assert line.open[0]["why"].startswith("The plan: a swarm: ")
 
 
 def test_a_neighbour_is_no_setting_but_added_at_the_computer():
-    assert any("neighbour list" in w for w in factory_settings.words(_settings(ways=["lead"])))
+    said = {swarm: " ".join(factory_settings.words(_settings(swarm=swarm))) for swarm in ("led", "cut")}
+    assert "neighbour list" in said["led"] and "neighbour list" not in said["cut"]
     with pytest.raises(ValueError, match="does not know neighbours"):
-        _settings(ways=["lead"], neighbours={"berlin": {}})
+        _settings(neighbours={"berlin": {}})
 
 
 def test_what_an_issue_took_is_kept_to_compare_the_ways_by(home, monkeypatch):

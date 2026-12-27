@@ -212,7 +212,7 @@ def test_a_planner_that_cuts_what_belongs_together_leaves_it_to_the_lead(made, m
     monkeypatch.setattr(factory_plan, "ask_once", ask)
     monkeypatch.setattr(factory_plan, "worktree", lambda *_a: nullcontext(made.repo))
     monkeypatch.setattr(factory_plan, "heard_outside", lambda _w: False)
-    job = {"checkout": "c", "base": "main", "repo": "a/b", "program": "p", "agent": "claude-code", "text": "t", "most": 3}
+    job = {"checkout": "c", "base": "main", "repo": "a/b", "program": "p", "agent": "claude-code", "text": "t", "swarm": "cut", "most": 3}
     for cut, kept in ((APART, False), (ONE, True)):
         got = factory_plan.decide({**job, "ways": ["swarm"]})
         assert ("cut" in got) is kept and "a/x.py declares" in asked[-1]

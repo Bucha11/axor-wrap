@@ -73,11 +73,13 @@ from axor_wrap.windows import read_list, write_private
 
 log = logging.getLogger(__name__)
 AUTO = "auto"
+# what an issue in work goes by: a swarm that is led, and one cut at its checkpoints (factory_settings.kind)
 MODES = {"single": "one agent, no reviewer", "tree": "one agent plans, builds, reviews and mends",
-         "swarm": "agents side by side from checkpoint to checkpoint, another reviews the whole",
-         "lead": "an agent leads others it starts as the work goes; another reviews the whole"}
+         "lead": "a swarm: one agent leads others it starts as the work goes; another reviews the whole",
+         "swarm": "a swarm: agents side by side from checkpoint to checkpoint, another reviews the whole"}
 BIG = ("swarm", "lead")                                 # several agents: what "approve: big" waits for
-LABELS = {f"axor:{m}": m for m in reversed(MODES)}      # of several, the most careful
+MADE = {"single": "one agent, no reviewer", "tree": "one agent plans, builds, reviews and mends", "swarm": "several agents, another reviews the whole"}
+LABELS = {f"axor:{w}": fs.way(w) for w in ("lead", *reversed(fs.WAYS))}      # of several, the most careful
 BOARD_CHARS, BOARD_ISSUES = 950_000, 200               # the plane takes a million characters, and shows 200
 PASS_S = 60.0
 DECIDING_S = 10.0                     # a way is chosen in half a minute
@@ -109,7 +111,8 @@ def path() -> Path:
 
 
 def entries() -> list[dict]:
-    return [e for e in read_list(path()) if isinstance(e, dict) and e.get("repo") and e.get("checkout")]
+    return [{**e, "settings": fs.today(e["settings"])} if isinstance(e.get("settings"), dict) else e
+            for e in read_list(path()) if isinstance(e, dict) and e.get("repo") and e.get("checkout")]
 
 
 _lock = threading.Lock()              # the daemon's pass and a signature write the same file
@@ -292,7 +295,7 @@ def stretch(gate: dict, parts: list[dict], facts: list[str], outputs: dict[str, 
 def mode_of(issue: dict, settings: dict) -> str | None:
     """The way its labels say, or None when they say nothing."""
     names = {str(x.get("name", "")).lower() for x in issue.get("labels") or [] if isinstance(x, dict)}
-    return next((m for label, m in LABELS.items() if label in names and (m != "lead" or fs.leads(settings))),
+    return next((m for label, m in LABELS.items() if label in names),
                 settings["mode"] if settings["label"].lower() in names else None)
 
 
@@ -352,12 +355,12 @@ class GitHub:
                                "--json", "number,title,body,url,labels,updatedAt"]))
         return [i for i in got if isinstance(i, dict) and isinstance(i.get("number"), int)]
 
-    def labels(self, repo: str, ready: str, lead: bool = False) -> None:
-        """The labels, in a repository that has not got them yet; that of a ``lead`` only where one may work."""
+    def labels(self, repo: str, ready: str) -> None:
+        """The labels, in a repository that has not got them yet."""
         have = {x["name"].lower() for x in json.loads(_run(
             ["gh", "label", "list", "--repo", repo, "--limit", "5000", "--json", "name"]))}
         for label, words in ((ready, "axor: lead this to a pull request"),
-                             *((f"axor:{m}", f"axor: {w}") for m, w in MODES.items() if m != "lead" or lead)):
+                             *((f"axor:{m}", f"axor: {w}") for m, w in MADE.items())):
             if label.lower() not in have:
                 _run(["gh", "label", "create", label, "--repo", repo, "--description", words])
 
@@ -555,7 +558,7 @@ class Factory:
 
         try:
             if e.get("labels") != s["label"]:
-                self.gh.labels(repo, s["label"], fs.leads(s))
+                self.gh.labels(repo, s["label"])
                 _note(repo, labels=s["label"])
             if not e["check"] and not e.get("off"):
                 failed += self._find(e)
@@ -581,7 +584,7 @@ class Factory:
                 failed.append(why)
                 continue
             time_ = int(times.get(n, 0)) + 1
-            it = {"mode": mode, "program": name(repo, issue["number"], time_), "round": 0, "since": _now(),
+            it = {"mode": fs.kind(mode, s), "program": name(repo, issue["number"], time_), "round": 0, "since": _now(),
                   "seen": [], **_text_of(issue),
                   "at": round(time.time()), "log": [], "tokens": 0, "did": {"chosen": "planner" if mode == AUTO else "you"}, "label": s["label"], "at_gate": 0, "facts": []}
 
@@ -718,7 +721,7 @@ class Factory:
             {"checkout": e["checkout"], "base": base, "repo": e["repo"], "program": it["program"],
              "agent": s["agent"]["runtime"], "model": s["planner"]["model"] or s["agent"].get("model") or "",
              "reader": self._reviewer(e, it),
-             "ways": s["ways"], "most": s["agents"] or limits.agents_fit(),
+             "ways": s["ways"], "swarm": s["swarm"], "most": s["agents"] or limits.agents_fit(),
              "text": task(e["repo"], {"number": n, "title": it["title"], "body": it["body"]}),
              "outside": not it.get("ours", False)},
             programs_here.path().with_name(f"program-{it['program']}.log"))
@@ -740,12 +743,13 @@ class Factory:
         if got["way"] == "single" and "swarm" in s["ways"] and any(
                 x["level"] == "FLAGGED" for x in sources.levels(e["repo"])):
             got = {**got, "way": "swarm", "why": got["why"] + " Reviewed all the same: a source here misled agents twice."}
-        plan = f"{MODES[got['way']]}. {got['why']}"
-        it.update(mode=got["way"], route=got.get("route") or [], cut=got.get("cut"), unclear=got.get("unclear") or [], at_gate=0, facts=[],
+        mode = fs.kind(got["way"], s)
+        plan = f"{MODES[mode]}. {got['why']}"
+        it.update(mode=mode, route=got.get("route") or [], cut=got.get("cut"), unclear=got.get("unclear") or [], at_gate=0, facts=[],
                   ours=it.get("ours", False) and got.get("outside") is False)
         it.pop("gates", None)
         _event(it, "decided", f"{got['way']}: {got['why']}")
-        if (anew := it.pop("anew", "")) or s["approve"] == "always" or (s["approve"] == "big" and got["way"] in BIG):
+        if (anew := it.pop("anew", "")) or s["approve"] == "always" or (s["approve"] == "big" and mode in BIG):
             self._wait(e, n, it, "plan", f"{anew}The plan: {plan}")
         else:
             self._start(e, n, it, it.pop("word", ""))
@@ -1402,7 +1406,7 @@ def board_id(repo: str) -> str:
 
 
 def _line(n: Any, it: dict) -> dict:  # noqa: ANN401
-    return {"issue": int(n), "title": it["title"], "way": it["mode"], "round": it["round"], "program": it["program"],
+    return {"issue": int(n), "title": it["title"], "way": fs.way(it["mode"]), **({"swarm": "led" if it["mode"] == "lead" else "cut"} if it["mode"] in BIG else {}), "round": it["round"], "program": it["program"],
             "pr": it.get("pr") or "", "tokens": it.get("tokens", 0), "at": it.get("at", 0),
             "back": max(_did(it).get("back", 0), sum(x["what"] in BACK for x in it.get("log", []))), "did": _did(it)}
 

@@ -805,7 +805,7 @@ def test_without_the_factory_checkpoints_are_planned_beside_the_work_and_the_end
     monkeypatch.setattr("axor_wrap.agents.factory_plan.Deciding", plan)
     line.launch(alone=True, repo="acme/app")
     line.keeper()
-    assert plan.job["ways"] == ["lead"] and plan.job["text"] == "Issue 7: add a cache"
+    assert (plan.job["ways"], plan.job["swarm"]) == (["swarm"], "led") and plan.job["text"] == "Issue 7: add a cache"
     assert "is being planned" in json.loads(Path(line.started[0].argv[-1]).read_text())["prompt"]
     line.k.whole = lambda head: looked.append(head) or {"verdict": "approve"}
     line.start("a", ["src/a.py"])                                 # nobody waits for the plan

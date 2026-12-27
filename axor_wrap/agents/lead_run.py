@@ -324,7 +324,7 @@ class Keeper:
         who = self.job["lead"]
         return (start or factory_plan.Deciding)({
             "checkout": self.job["checkout"], "base": self.nodes[share.ROOT]["base"], "repo": self.job["repo"], "program": self.program,
-            "agent": who["runtime"], "model": who["model"], "text": str(self.job["text"])[:TEXT], "ways": ["lead"], "most": 1,
+            "agent": who["runtime"], "model": who["model"], "text": str(self.job["text"])[:TEXT], "ways": ["swarm"], "swarm": "led", "most": 1,
             "outside": not self.own}, self.home / "plan.log")
 
     def _planned(self) -> None:
