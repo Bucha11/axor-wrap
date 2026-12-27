@@ -102,7 +102,7 @@ def taken(nodes: Mapping[str, dict], of: str) -> share.Taken:
 LEAD = """\
 You lead work in this repository{where}. You plan it, start agents that do it, and see that what they made holds together. \
 You only read: you change no file, and nothing you can call merges. Ordinary code checks what you ask for, starts the \
-agents, runs the project's check on what comes back, and merges what passes into your branch. This folder shows your \
+agents, runs the project's check (`{check}`) on what comes back, and merges what passes into your branch. This folder shows your \
 branch and moves on with it.
 
 How you work, with the axor_context tools:
@@ -110,7 +110,9 @@ How you work, with the axor_context tools:
 where they are independent. For small work one agent is enough: each has to read the code before it begins.
 - An agent knows the task and what you write in "does". Say there every name, type and format it shares with others. No two \
 that run may change the same file; "paths" are all the files it may change, its tests too.
-- What the others build on, or what is easiest to get wrong, comes first and alone.
+- What the code or its documents already declare (names, signatures, stubs) is enough to build against: start all such pieces at \
+once, as many as you have agents. A piece that fails the check only because another is not in yet waits for it, and is tried again \
+by itself. Only what others build on and nothing declares yet comes first and alone.
 - Then collect() and wait. Act on what comes: when one agent finds what another needs, tell that one with send_context; \
 answer a question the same way; stop what has become pointless; start the next piece on what is merged.
 - What did not go in comes with the reason. Start the same name again to go on from its work, and say what to mend; or cut \
@@ -177,7 +179,7 @@ class Keeper:
         self.ending: list[tuple[str, Any, float]] = []         # (node, process, when it is killed)
         self.waits: dict[str, tuple[str, Path, float]] = {}      # lead -> (collect | finish, where it is answered, until when)
         self.gates: dict[str, Any] = {}               # lead -> its branch's gate
-        self.gating: dict[str, tuple[Future, str]] = {}        # lead -> (what its gate does, for which child)
+        self.gating: dict[str, tuple[Future, list[str]]] = {}  # lead -> (what its gate does, for which children)
         self.looking: Future | None = None            # the look at the whole
         self.pool = ThreadPoolExecutor(6, thread_name_prefix="axor-gate")
         self.counted = float("-inf")
@@ -479,7 +481,7 @@ class Keeper:
 
     def _busy(self, node: str) -> bool:
         """Whether something of it has not ended yet."""
-        return any(i in self.procs or any(i == x for x, _, _ in self.ending) or any(i == x for _, x in self.gating.values())
+        return any(i in self.procs or any(i == x for x, _, _ in self.ending) or any(i in x for _, x in self.gating.values())
                    for i in _below(self.nodes, node))
 
     def _files(self, node: str) -> list[str]:
@@ -794,7 +796,8 @@ class Keeper:
         told = [x["text"] for x in n["told"]]
         task = {"program": self.program, "workstream": n["name"], "paths": n["paths"], "check": self.job["check"], "into": into,
                 "feature": f"{str(self.job['text'])[:TEXT]}\n\nThe lead of this work gives you one piece of it. Others may do the rest "
-                f"beside you. Your piece:\n{n['does']}" + ("\n\nThe lead said since: " + "\n".join(told) if told else ""),
+                "beside you: what you call of theirs may not work yet. Write against what it declares; your piece is checked again once "
+                f"theirs is in. Your piece:\n{n['does']}" + ("\n\nThe lead said since: " + "\n".join(told) if told else ""),
                 **({"previous": previous} if previous else {})}
         write_private(self._result(node), {"asks": []})
         who = self.job["agent"]
@@ -841,7 +844,7 @@ class Keeper:
         text = LEAD.format(
             where=f": one part of a larger work, {self.part['name']}. Who leads the whole is on another computer, gave you this part, and hears "
             "from you when you finish, not before" if self.part else "" if root else f": one part of a larger work, {n['name']}. Another agent leads the whole, and gave you this part",
-            leads=LEADS if root and not self.part else "",
+            check=self.job["check"], leads=LEADS if root and not self.part else "",
             where_=WHERE.format(names=", ".join(f"{k} (up to {near[k].get('agents') or 1} agents at once)" for k in sorted(near)),
                                 led=LED if led else "") if near else "",
             outputs=", outputs" if outputs else "", agents=may["agents"], starts=left["starts"],
@@ -864,57 +867,72 @@ class Keeper:
     # ── gates ──
 
     def _gated(self) -> None:
-        """One change at a time into each lead's branch."""
-        for lead, (job, node) in list(self.gating.items()):
+        """One change at a time into each lead's branch; those that may only pass together, together."""
+        for lead, (job, nodes) in list(self.gating.items()):
             if not job.done():
                 continue
             del self.gating[lead]
-            n = self.nodes[node]
             try:
-                out = job.result()
-                merged, why = out.merged, "; ".join(out.reasons) or out.waits
+                outs = [(out.merged, "; ".join(out.reasons) or out.waits, out.wrong) for out in job.result()]
             except Exception as exc:  # noqa: BLE001 - its lead decides what comes of it
-                log.exception("the gate of %s failed on %s", lead, node)
-                merged, why = False, f"the gate failed: {str(exc)[:300]}"
-            if merged:
-                self._merged(lead, node)
-            elif n["state"] == "checking" and n["kind"] == "parent":
-                self._came_back(node, why)
-            elif n["state"] == "checking":
-                self._ended(node, "refused", why[:SAID] + (f"\nIts agent said: {n['summary'][:600]}" if n["summary"] else ""),
-                            outside=True)
+                log.exception("the gate of %s failed on %s", lead, nodes)
+                outs = [(False, f"the gate failed: {str(exc)[:300]}", False)] * len(nodes)
+            for node, (merged, why, wrong) in zip(nodes, outs, strict=True):
+                n = self.nodes[node]
+                if merged:
+                    self._merged(lead, node)
+                elif n["state"] != "checking":
+                    continue
+                elif n["kind"] == "parent":
+                    self._came_back(node, why)
+                elif len(nodes) == 1 and wrong and any(self.nodes[k]["state"] in LIVE for k in _kids(self.nodes, lead) if k != node):
+                    # it may call what another is still making: tried again after each that goes in
+                    n.update(held=self._head(lead), why=f"waits for the others; alone: {why}"[:SAID])
+                elif not any(m for m, _, _ in outs):      # else the others are in now: tried again on them
+                    self._ended(node, "refused", why[:SAID] + (f"\nIts agent said: {n['summary'][:600]}" if n["summary"] else ""),
+                                outside=True)
             self._save()
-        for node, n in self.nodes.items():
-            if n["state"] == "checking" and n["parent"] and n["parent"] not in self.gating:
-                self.gating[n["parent"]] = self.pool.submit(self._gate, n["parent"], node), node
+        for lead in {n["parent"] for n in self.nodes.values() if n["state"] == "checking" and n["parent"]} - set(self.gating):
+            if nodes := self._next(lead):
+                self.gating[lead] = self.pool.submit(self._gate, lead, nodes), nodes
 
-    def _gate(self, lead: str, node: str) -> Any:  # noqa: ANN401
-        """The program's own gate runner, over the one piece, onto the lead's branch."""
+    def _next(self, lead: str) -> list[str]:
+        """What its gate tries now: one that was not tried on what is in, or,
+        when nobody is at work any more, all that wait for one another."""
+        checking = [k for k in _kids(self.nodes, lead) if self.nodes[k]["state"] == "checking"]
+        head = self._head(lead) if any(self.nodes[k]["held"] for k in checking) else ""
+        if fresh := [k for k in checking if not self.nodes[k]["held"] or self.nodes[k]["held"] != head]:
+            return fresh[:1]
+        return [] if any(self.nodes[k]["state"] == "running" for k in _kids(self.nodes, lead)) else checking
+
+    def _gate(self, lead: str, nodes: list[str]) -> list[Any]:
+        """The program's own gate runner, over the pieces, onto the lead's branch: all go in or none."""
         from axor_core.kernel import program as pg
 
         from axor_wrap.agents.program_finish import AGENT_GUARD
         from axor_wrap.agents.program_gate import Candidate, Outcome, ProgramGateRunner
 
-        n = self.nodes[node]
-        who = Candidate(n["name"], n["name"], n["head"])
+        by = {self.nodes[k]["name"]: k for k in nodes}
+        who = [Candidate(name, name, self.nodes[k]["head"]) for name, k in by.items()]
         try:
-            digest = self._share(node).digest
+            digests = {name: self._share(k).digest for name, k in by.items()}
         except share.Refused as exc:
-            return Outcome(who, False, self._head(lead), [str(exc)])
-        body = pg.single_swarm("operator", self.program, feature="a piece of it", repo="a/r", workstreams={n["name"]: n["paths"]})
+            return [Outcome(c, False, self._head(lead), [str(exc)]) for c in who]
+        body = pg.single_swarm("operator", self.program, feature="a piece of it", repo="a/r",
+                               workstreams={name: self.nodes[k]["paths"] for name, k in by.items()})
         program = pg.parse_program({**body, "ceiling": {"protected_paths": list(AGENT_GUARD)}, "kind": "program", "org": "org",
                                     "doc_id": f"program/{self.program}", "seq": 1, "issued_at": 0, "not_after": 1,
                                     "namespace": f"program/{self.program}", "scope": {"program": self.program}})
         if isinstance(program, pg.Refusal):
-            return Outcome(who, False, self._head(lead), [program.reason])
+            return [Outcome(c, False, self._head(lead), [program.reason]) for c in who]
         gate = self.gates.get(lead)
         if gate is None:
             gate = self.gates[lead] = ProgramGateRunner(program, self.repo, self.check, holder=lambda ws: ws, admitted=lambda _m: None)
             gate.branch = self._branch(lead)
-        gate.program, gate.admitted = program, lambda _m: digest
+        gate.program, gate.admitted = program, digests.get
         # it may be stopped, or its share end, while the check runs
-        gate.halted = lambda _c: self._may_go_in(node)
-        return gate.one(Candidate(n["name"], n["name"], n["head"], spawn_digests=(digest,)))
+        gate.halted = lambda c: self._may_go_in(by[c.workstream])
+        return gate.group([Candidate(c.member, c.workstream, c.sha, spawn_digests=(digests[c.member],)) for c in who])
 
     def _may_go_in(self, node: str) -> str:
         """Why the work of ``node`` does not merge now, asked once its check has run."""
@@ -1111,7 +1129,7 @@ class Keeper:
 def _node(name: str, parent: str, kind: str, does: str, paths: list[str], now: float) -> dict[str, Any]:
     return {"name": name, "parent": parent, "kind": kind, "does": does, "paths": paths, "state": "running", "why": "", "summary": "",
             "share": None, "key": "", "may": {"agents": 1, "starts": 0, "tokens": 0}, "until": 0, "where": "", "there": 0, "start": None, "outside": False,
-            "before": {"starts": 0, "tokens": 0}, "used": 0, "grants": 0, "base": "", "head": "", "tree": "", "trees": [], "box": "",
+            "before": {"starts": 0, "tokens": 0}, "used": 0, "grants": 0, "base": "", "head": "", "held": "", "tree": "", "trees": [], "box": "",
             "pid": 0, "began": "", "falls": 0, "aways": 0, "not_before": 0, "sessions": 0, "idle": 0, "acted": False, "barred": False,
             "marked": False, "again": "", "told": [], "events": [], "at": round(now), "ended": 0}
 

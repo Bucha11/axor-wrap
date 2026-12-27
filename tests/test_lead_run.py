@@ -674,3 +674,50 @@ def test_a_leaf_s_question_waits_for_its_lead_and_a_late_answer_still_comes(line
     leaf.unbox()
     leaf.unbox()
     assert [t.rpartition(": ")[2] for t in leaf.told] == ["the url", "a page says so"] and leaf.outside == {1}
+
+
+def _needs(line, **needs):
+    """The check is red while a file is there without the one it needs."""
+    def check(tree, _gate, _report=None):
+        missing = [f for f, other in needs.items() if (Path(tree) / f"src/{f}.py").exists() and not (Path(tree) / f"src/{other}.py").exists()]
+        return (False, f"red: {missing}") if missing else (True, "green")
+    line.check = check
+
+
+def test_a_piece_that_needs_one_still_at_work_waits_and_goes_in_after_it(line):
+    _needs(line, user="base")
+    line.keeper()
+    line.start("user", ["src/user.py"])
+    line.start("base", ["src/base.py"])
+    line.does("user", {"src/user.py": "x"})
+    assert line.steps(lambda: line.node("user")["held"])
+    assert line.node("user")["state"] == "checking" and "came" in line.tell("root") and "refused" not in line.tell("root")
+    line.does("base", {"src/base.py": "x"})
+    assert line.at("base", "merged") and line.at("user", "merged")
+    assert len([p for p in line.started if p.kind == "leaf"]) == 2            # nobody wrote anything twice
+
+
+def test_pieces_that_need_each_other_go_in_together(line):
+    _needs(line, a1="b1", b1="a1")
+    line.keeper()
+    line.start("one", ["src/a1.py"])
+    line.start("two", ["src/b1.py"])
+    line.does("one", {"src/a1.py": "x"})
+    line.does("two", {"src/b1.py": "x"})
+    assert line.at("one", "merged") and line.at("two", "merged")
+
+
+def test_a_piece_nobody_can_help_goes_back_once_the_others_are_done(line):
+    _needs(line, user="nowhere")
+    line.keeper()
+    line.start("user", ["src/user.py"])
+    line.start("other", ["src/other.py"])
+    line.does("user", {"src/user.py": "x"})
+    assert line.steps(lambda: line.node("user")["held"])
+    line.does("other", {"src/other.py": "x"})
+    assert line.at("other", "merged") and line.at("user", "refused") and "red: ['user']" in line.tell("root")
+
+
+def test_a_lead_is_told_the_command_that_checks_the_project(line):
+    line.keeper()
+    assert "(`true`)" in json.loads(Path(line.started[0].argv[-1]).read_text())["prompt"]
