@@ -1,19 +1,10 @@
 # Changelog
 
-## Unreleased
-
-### Added
-
-- **A swarm with a lead starts without the factory.** The interface asks for the task, the repository and the check; one signature starts it. The lead cuts the work and starts the others, up to 8 at once unless you name a number. What must be true at the end is planned beside the work by an agent that sees the task and the code, and the end is judged by it, by your check and by a reviewer. The swarm's page shows its agents and stops any of them. A finished swarm's files on the computer go after a week.
-
-### Changed
-
-- **A lead starts all pieces at once whose names the code already declares.** A piece that fails the check only because another is not in yet waits for that one and is tried again after each that goes in, at the end together with the others that wait; before, it went back to the lead at once. While it waits it takes no agent's place. The lead is also told the command that checks the project. On one larger task (one run each) this took 5.8 minutes instead of 9.4, at the same quality and about the same cost.
-
 ## 0.5.104 — 2026-12-27
 
 ### Added
 
+- **A swarm with a lead starts without the factory.** The interface asks for the task, the repository and the check; one signature starts it. The lead cuts the work and starts the others, up to 8 at once unless you name a number. What must be true at the end is planned beside the work by an agent that sees the task and the code, and the end is judged by it, by your check and by a reviewer. The swarm's page shows its agents and stops any of them. A finished swarm's files on the computer go after a week.
 - **A `tree` never opens a pull request nobody reviewed.** The kernel refuses to start a step whose task repeats words of a step that had read text from outside, such as a web page. The tree then ended before its own review, its check passed, and the pull request was opened without a word. Now another agent reviews the change first, as a swarm's is, and can send it back. The same holds when the agent's run ended for any other reason.
 - **Empty files a sandbox leaves are no text from outside.** Claude Code's sandbox puts empty files into the folder an agent works in (`.bashrc`, `.mcp.json`). A pattern such as `.*` in an agent's `sed` was read as naming them, and everything that command wrote was marked as from outside, since nobody was seen to make them. That is what stopped a tree before its review.
 - **`scripts/compare_ways.py`** gives one set of issues to each of the factory's ways with live agents and judges what came out with tests they never saw.
@@ -55,6 +46,7 @@
 
 ### Changed
 
+- **A lead starts all pieces at once whose names the code already declares.** A piece that fails the check only because another is not in yet waits for that one and is tried again after each that goes in, at the end together with the others that wait; before, it went back to the lead at once. While it waits it takes no agent's place. The lead is also told the command that checks the project. On one larger task (one run each) this took 5.8 minutes instead of 9.4, at the same quality and about the same cost.
 - **It needs axor-core 0.13.15**, so an upgrade brings the kernel by which two computers of one organization trust each other's work.
 - **A plan is approved, and an issue that stopped is tried again, only by a signature on this computer.** The plane's word was enough, so whoever held the plane could start work and give an issue its whole token ceiling again. A go is now a signing request (`keys sign`, or your paired phone) that shows the plan or the stop, the issue's text and what it may take; it holds for exactly that, and the issue says that it was given. An unsigned "again" from an older console starts nothing. `@axor go` on the issue works as before.
 - **A program is posted with its org's root**, so a console that checks signatures can check it. The next console keeps only versions their org's keys signed; it refuses a program from an older axor-wrap when no swarm of that org is in the workspace.
