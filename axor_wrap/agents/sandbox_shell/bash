@@ -1,0 +1,3 @@
+# BASH_ENV of a sandboxed agent: the sandbox's proxy, then the person's own file
+. "${BASH_SOURCE[0]%/*}/proxy"
+if [ -r "${AXOR_BASH_ENV:-}" ]; then . "$AXOR_BASH_ENV"; fi

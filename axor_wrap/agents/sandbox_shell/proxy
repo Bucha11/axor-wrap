@@ -1,0 +1,33 @@
+# Java reads no HTTPS_PROXY, and the sandbox's own proxy, the one way out of it,
+# is known only inside: so each shell started there tells Gradle and Maven
+# (3.9 or newer; its settings take from the environment all but a port)
+axor_p=${HTTPS_PROXY:-${https_proxy:-}}
+axor_p=${axor_p#*://}
+axor_p=${axor_p%%/*}
+axor_at=${axor_p##*@}
+# only inside: Codex starts a shell before its sandbox and keeps what that one set
+axor_in=${CODEX_NETWORK_PROXY_ACTIVE:-}${SANDBOX_RUNTIME:-}
+case "${axor_in:+in}|${AXOR_PROXY_PORT:-}|$axor_at" in
+"in||127.0.0.1:"*|"in||localhost:"*)
+  # neither Node's own requests nor yarn 2 go by it until told to
+  export NODE_USE_ENV_PROXY=1 YARN_HTTP_PROXY="${HTTP_PROXY:-$HTTPS_PROXY}" YARN_HTTPS_PROXY="$HTTPS_PROXY"
+  export AXOR_PROXY_HOST="${axor_at%:*}" AXOR_PROXY_PORT="${axor_at##*:}"
+  axor_m= axor_o=-Djdk.http.auth.tunneling.disabledSchemes=
+  case "$axor_p" in *@*)
+    axor_c=${axor_p%@*}
+    export AXOR_PROXY_USER="${axor_c%%:*}" AXOR_PROXY_PASSWORD="${axor_c#*:}"
+    axor_m='<username>${env.AXOR_PROXY_USER}</username><password>${env.AXOR_PROXY_PASSWORD}</password>'
+  esac
+  for axor_s in http https; do
+    axor_o="$axor_o -D$axor_s.proxyHost=$AXOR_PROXY_HOST -D$axor_s.proxyPort=$AXOR_PROXY_PORT"
+    [ -z "$axor_m" ] || axor_o="$axor_o -D$axor_s.proxyUser=$AXOR_PROXY_USER -D$axor_s.proxyPassword=$AXOR_PROXY_PASSWORD"
+  done
+  axor_f=$AXOR_CACHES/maven-$AXOR_PROXY_PORT.xml
+  [ -f "$axor_f" ] || { printf '%s\n' '<settings><proxies><proxy><id>axor</id><active>true</active>' \
+    '<protocol>http</protocol><nonProxyHosts>localhost|127.*</nonProxyHosts><host>${env.AXOR_PROXY_HOST}</host>' \
+    "<port>$AXOR_PROXY_PORT</port>$axor_m</proxy></proxies></settings>" > "$axor_f.$$" && mv "$axor_f.$$" "$axor_f"; }
+  export GRADLE_OPTS="${GRADLE_OPTS:-} $axor_o" MAVEN_ARGS="${MAVEN_ARGS:-} --global-settings $axor_f"
+  # two downloads at once, and Maven forgets the proxy's password
+  [ -z "$axor_m" ] || MAVEN_ARGS="$MAVEN_ARGS -Daether.connector.basic.threads=1"
+esac
+unset axor_in axor_p axor_at axor_m axor_o axor_s axor_c axor_f

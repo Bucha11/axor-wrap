@@ -1373,6 +1373,13 @@ def _touches_config(cmd: str, root: str, depth: int = 0) -> bool:
     return False
 
 
+def _unsandboxed(tool: str, args: dict, root: str) -> bool:
+    """Claude Code's own way out of its sandbox, asked for by the call itself:
+    outside it a command reaches this machine's local services — another
+    tool's API runs whatever it is sent, where no hook sees it."""
+    return args.get("dangerouslyDisableSandbox", "").strip().lower() not in ("", "false", "none")
+
+
 _MATCH: dict[str, Callable[[str, dict, str], bool]] = {
     "download_and_run": _download_and_run,
     "agent_config": lambda t, a, r: (t == "write" and bool(AGENT_CONFIG.search(_resolve(a.get("path", ""), r))))
@@ -1383,6 +1390,7 @@ _MATCH: dict[str, Callable[[str, dict, str], bool]] = {
     "writes_outside": _writes_outside,
     "destructive": _destructive,
     "privilege": _privilege,
+    "unsandboxed": _unsandboxed,
 }
 
 RULES: dict[str, Rule] = {r.id: r for r in (
@@ -1402,6 +1410,9 @@ RULES: dict[str, Rule] = {r.id: r for r in (
          "a recursive delete outside the repository, a force push, a disk write"),
     Rule("privilege", "asks for root",
          "a coding task does not need to become root"),
+    Rule("unsandboxed", "asks to run outside the sandbox (dangerouslyDisableSandbox)",
+         "outside it a command reaches every file and local service of this machine; "
+         "run it again without that flag"),
     # not a pattern on the call: the script a skill ships is read before it
     # runs (axor_wrap.agents.skills.dangerous_script)
     Rule("skill_scripts", "runs a skill's script that does something dangerous",
@@ -1495,6 +1506,52 @@ def trusted_sources(policy: dict | None) -> list[str]:
     team = policy.get("rules") if isinstance(policy, dict) else None
     raw = team.get("trusted_sources") if isinstance(team, dict) else None
     return [str(h).lower() for h in raw if str(h).strip()] if isinstance(raw, list) else []
+
+
+# where a repository's dependencies come from: what a swarm agent's sandbox may
+# reach until the team names its own list (Policy → Sites agents may reach).
+# Reached is not trusted: what they send is still text from outside.
+REGISTRIES = ("registry.npmjs.org", "registry.yarnpkg.com",
+              "pypi.org", "files.pythonhosted.org",
+              "index.crates.io", "static.crates.io",
+              "proxy.golang.org", "sum.golang.org",
+              "rubygems.org", "index.rubygems.org",
+              "repo.maven.apache.org", "repo1.maven.org", "plugins.gradle.org",
+              "repo.packagist.org", "packagist.org", "api.nuget.org")
+
+
+def _off_this_machine(host: str) -> bool:
+    """Whether ``host`` names a place other than this machine: its own services
+    (another tool's API runs whatever it is sent) and a cloud's metadata are
+    never opened by a list of sites."""
+    import ipaddress
+
+    name = host.removeprefix("*.").rstrip(".")
+    if not name or name == "localhost" or name.endswith(".localhost"):
+        return False
+    if not name.rsplit(".", 1)[-1][:1].isdigit():
+        return True
+    try:                      # 127.1 and 0x7f.0.0.1 are addresses too: only a plain one is read
+        ip = ipaddress.IPv4Address(name)
+    except ValueError:
+        return False
+    return not (ip.is_loopback or ip.is_link_local or ip.is_unspecified or ip.is_multicast)
+
+
+def sandbox_hosts(policy: dict | None) -> list[str]:
+    """The hosts a swarm agent's sandbox opens for the team, beside the forge
+    and its spec's ``egress``: those it may reach (``reach``; REGISTRIES until
+    the team names its own), those the team trusts, and those it may send to."""
+    team = policy.get("rules") if isinstance(policy, dict) else None
+    team = team if isinstance(team, dict) else {}
+    reach = team.get("reach")
+    hosts = [str(h).strip().lower() for h in (reach if isinstance(reach, list) else REGISTRIES)]
+    hosts += trusted_sources(policy)
+    hosts += [str(e["host"]).strip().lower() for e in team_exceptions(policy)
+              if e.get("rule") == "sends_out" and e.get("host")]
+    # *.example.com is example.com too (host_matches); a sandbox reads it as its subdomains
+    hosts += [h[2:] for h in hosts if h.startswith("*.")]
+    return sorted({h for h in hosts if _off_this_machine(h)})
 
 
 def _norm(command: str) -> str:

@@ -48,6 +48,7 @@ from typing import Any
 from axor_wrap.agents import base_branch, exchange, lead_files, live, open_prs, proc_groups, safe_git, usage
 from axor_wrap.agents.events import OWN_PROGRAM
 from axor_wrap.agents.factory import OURS, OUTSIDE
+from axor_wrap.agents.operator_keys import MachinePolicy
 from axor_wrap.windows import read_list, write_private
 
 log = logging.getLogger("axor.swarm")
@@ -372,6 +373,8 @@ class SwarmHost:
         self.task_lanes: set[str] = set()
         self._dying: list[tuple[Any, float]] = []
         self._fresh = True           # until the plane heard that this host started
+        self._machine = MachinePolicy()
+        self._hosts: list[str] = []  # what the team's policy opened when last read
         self.effective: Any = None   # the spec with its commands, under the org ceiling
         self.programs: dict[str, set[str]] = {}     # lane -> the programs that give it tasks
         self.meter = usage.Meter()   # the tokens its agents took
@@ -776,6 +779,21 @@ class SwarmHost:
             if now <= a.until:
                 self._run(slot, a)
 
+    def _team_hosts(self) -> list[str]:
+        """The hosts the team's policy opens to an agent that starts now, taken
+        as this machine takes every rule that widens. One that cannot be read
+        leaves what was read last, at first nothing."""
+        from axor_wrap.agents.rules import sandbox_hosts
+
+        try:
+            answer = self.call("GET", "/v1/coding/policy", None)
+            if not isinstance(answer, dict):
+                raise TypeError("the plane's answer is not a policy")
+            self._hosts = sandbox_hosts(self._machine.take(answer))
+        except Exception as exc:  # noqa: BLE001 - the plane's input never stops a pass
+            log.warning("the team's list of sites could not be read: %s", exc)
+        return self._hosts
+
     def _run(self, slot: str, a: _Agent) -> None:
         """Start the slot's agent on the next task its lane holds, in a
         worktree of its own (off git: in the checkout). With none, a task lane
@@ -894,6 +912,8 @@ class SwarmHost:
                     program, a.agents = self.led(peer[1]["peer"], a.task, free)
                     log.info("%s is led here, with %d agents", peer[0], a.agents)
                     env.update({"AXOR_TEMPLATE": f"{LED}1", "AXOR_TASK": json.dumps({**a.task, "program": program}, sort_keys=True)})
+            env["AXOR_EGRESS"] = ",".join(sorted({*filter(None, env.get("AXOR_EGRESS", "").split(",")),
+                                                  *self._team_hosts()}))
             a.proc = self.start(env)
         except CannotRun as exc:
             log.warning("not starting %s: %s", slot, exc)

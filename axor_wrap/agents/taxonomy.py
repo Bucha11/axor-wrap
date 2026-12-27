@@ -63,6 +63,16 @@ def heredoc_write(command: str) -> tuple[str, str] | None:
     return path, m["body"]
 
 
+_UNSANDBOXED = "dangerouslyDisableSandbox"
+
+
+def _shell(args: dict, out: dict) -> dict:
+    """A shell call's canonical ``out``, with its request to leave the agent's
+    sandbox kept when it makes one (rules: ``unsandboxed``). Absent otherwise,
+    so an ordinary call's hash — what an allow-once names — does not change."""
+    return {**out, _UNSANDBOXED: args[_UNSANDBOXED]} if args.get(_UNSANDBOXED) else out
+
+
 def canonical(agent: str, tool: str, args: dict) -> tuple[str, dict]:
     """(tool, args) as the governor should see them. The raw call is what the
     trace records; this is only what the gates read."""
@@ -81,8 +91,8 @@ def canonical(agent: str, tool: str, args: dict) -> tuple[str, dict]:
         # a note written with `cat >> notes.md <<'EOF'`: a file write, whatever
         # its text says (a URL in it is no network call, nor its text a command)
         if (wrote := heredoc_write(str(cmd))) is not None:
-            return "write", {"path": _drive(wrote[0]), "content": wrote[1]}
-        return "bash", {"command": str(cmd)}
+            return "write", _shell(args, {"path": _drive(wrote[0]), "content": wrote[1]})
+        return "bash", _shell(args, {"command": str(cmd)})
     if low == "apply_patch":
         patch = str(args.get("command") or args.get("input") or args.get("patch") or "")
         files = [_drive(f.strip()) for f in _PATCH_FILE.findall(patch)]

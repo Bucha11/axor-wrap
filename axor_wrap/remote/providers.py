@@ -39,6 +39,8 @@ import urllib.request
 from collections.abc import Callable, MutableMapping
 from typing import Any
 
+from axor_wrap.agents.operator_keys import MachinePolicy
+
 AUTH_TOKEN, API_KEY = "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_API_KEY"
 # slot -> the variable Claude Code reads it from
 SLOTS = {"model": "ANTHROPIC_MODEL", "opus": "ANTHROPIC_DEFAULT_OPUS_MODEL",
@@ -483,7 +485,7 @@ class Accounts:
         # the team's coding policy (its `providers` rule), asked of the plane
         # at most every POLICY_TTL seconds; an outage keeps the last answer
         self._policy: tuple[float, dict | None] = (0.0, None)
-        self._policy_seq = 0
+        self._machine = MachinePolicy()
 
     def configure(self, http: Callable[[str, str, dict | None], dict], machine: str,
                   private: Callable[[], Any]) -> None:
@@ -504,21 +506,7 @@ class Accounts:
         except Exception:  # noqa: BLE001 - an outage keeps the last answer
             answer = None
         if isinstance(answer, dict):
-            from axor_wrap.agents import operator_keys as operators
-            from axor_wrap.agents.signed import (
-                OrgTrust,
-                org_root,
-                policy_namespace,
-                trusted_policy,
-            )
-
-            pinned = org_root()
-            policy = answer
-            if pinned:
-                policy, _ = trusted_policy(
-                    OrgTrust(pinned, policy_namespace=policy_namespace()), answer)
-            elif keys := operators.operator_keys():
-                policy, self._policy_seq, _ = operators.trusted_policy(keys, answer, self._policy_seq)
+            policy = self._machine.take(answer)
         self._policy = (time.time(), policy)
         return policy
 

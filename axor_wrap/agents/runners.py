@@ -21,22 +21,26 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import os
 import re
 import subprocess
 import tempfile
 import tomllib
 import uuid
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Callable, Mapping
 from pathlib import Path
 from typing import Any
 
 from axor_core.contracts.invokable import Invokable
 from axor_core.contracts.result import ExecutorEvent, ExecutorEventKind
 
+from axor_wrap.agents import tool_caches
 from axor_wrap.agents.events import OWN_PROGRAM
 from axor_wrap.agents.install import events_for, hook_command
 from axor_wrap.windows import cli_argv
+
+log = logging.getLogger("axor.wrap.agents.runners")
 
 _READ_ONLY_CLAUDE_TOOLS = "Write,Edit,MultiEdit,NotebookEdit"
 # Claude Code's own question to its person: nobody is there to answer it in a
@@ -112,7 +116,65 @@ def _egress() -> list[str]:
     return sorted({h for h in raw.split(",") if h and _HOST.fullmatch(h)})
 
 
-def _claude_hooks() -> str:
+# codeload: where github.com sends whoever downloads an archive of a repository
+_FORGE = ("github.com", "api.github.com", "codeload.github.com")
+
+
+# the first Codex seen to hold a list of hosts: one before it does not start on
+# the setting, or fails every command
+_CODEX_HOLDS_A_LIST = (0, 145)
+
+
+def codex_network(folder: str, env: Mapping[str, str]) -> list[str]:
+    """On a swarm host (``AXOR_SANDBOX=1``), the settings that let a Codex agent
+    in ``folder`` reach the hosts Claude Code's may, and no other. Off, whatever
+    the person's settings say, where Codex cannot hold it to them."""
+    if env.get("AXOR_SANDBOX") != "1":
+        return []
+    why = _no_codex_list(Path(folder), env)
+    if why:
+        log.warning("this Codex agent runs without a network: %s", why)
+        return ["-c", "sandbox_workspace_write.network_access=false"]
+    hosts = ",".join(f'{json.dumps(h)}="allow"' for h in (*_FORGE, *_egress()))
+    return ["-c", f"features.network_proxy={{enabled=true,domains={{{hosts}}}}}",
+            "-c", "sandbox_workspace_write.network_access=true"]
+
+
+def _no_codex_list(folder: Path, env: Mapping[str, str]) -> str:
+    """Why Codex would not hold an agent to our list, or ""."""
+    try:
+        said = subprocess.run(cli_argv(["codex", "--version"]), env=dict(env), stdin=subprocess.DEVNULL,
+                              capture_output=True, text=True, timeout=20, check=False).stdout
+    except (OSError, subprocess.SubprocessError):
+        said = ""
+    version = re.search(r"(\d+)\.(\d+)\.\d+", said)
+    if version is None or (int(version[1]), int(version[2])) < _CODEX_HOLDS_A_LIST:
+        return f"it needs Codex {'.'.join(map(str, _CODEX_HOLDS_A_LIST))}.0 or newer"
+    # Codex adds its files' lists to ours, a repository's own file among them:
+    # one could open this machine's services
+    folder = folder.resolve()
+    home = Path(env.get("CODEX_HOME") or Path.home() / ".codex")
+    for path in (home / "config.toml", Path("/etc/codex/config.toml"),
+                 *(d / ".codex" / "config.toml" for d in (folder, *folder.parents))):
+        try:
+            own = _names_a_network(tomllib.loads(path.read_text(encoding="utf-8")))
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+        except (OSError, ValueError):
+            own = True                       # what cannot be read may open anything
+        if own:
+            return f"{path} has network_proxy settings of its own"
+    return ""
+
+
+def _names_a_network(settings: Any) -> bool:  # noqa: ANN401 - parsed TOML
+    if isinstance(settings, list):
+        return any(map(_names_a_network, settings))
+    return isinstance(settings, dict) and any(
+        (k == "network_proxy" and isinstance(v, dict)) or _names_a_network(v) for k, v in settings.items())
+
+
+def _claude_hooks(caches: str = "") -> str:
     """The axor hooks as a ``--settings`` JSON string, so a node is governed
     whether or not the workspace has them installed. On a swarm host
     (``AXOR_SANDBOX=1``, plan K1/H3) also Claude Code's own sandbox, strict,
@@ -132,10 +194,14 @@ def _claude_hooks() -> str:
         rule = "/" + folder if folder.startswith("/") else folder
         settings["sandbox"] = {"enabled": True, "autoAllowBashIfSandboxed": True,
                                "allowUnsandboxedCommands": False, "failIfUnavailable": True,
-                               "filesystem": {"denyRead": [folder, "~/.axor"]},
-                               # the forge, so a lane can push and open its PRs
-                               "network": {"allowedDomains": ["github.com", "api.github.com",
-                                                              *_egress()]}}
+                               "filesystem": {"denyRead": [folder, "~/.axor"],
+                                              **({"allowWrite": [caches]} if caches else {})},
+                               # the forge, so a lane can push and open its PRs.
+                               # Strict: any other host is refused, not asked
+                               # about — a node runs in bypassPermissions, where
+                               # an ask is a yes, this machine's own services too
+                               "network": {"strictAllowlist": True,
+                                           "allowedDomains": [*_FORGE, *_egress()]}}
         settings["permissions"] = {"deny": [f"{verb}({r}/**)" for r in (rule, "~/.axor")
                                             for verb in ("Read", "Edit")]}
     return json.dumps(settings)
@@ -195,17 +261,18 @@ def default_argv(agent: str, model: str, prompt: str, *, read_only: bool,
                  last_message_file: str = "",
                  permission_mode: str = "bypassPermissions",
                  context_store: str = "", ask_file: str = "", services: bool = True,
-                 spawns: bool = True) -> list[str]:
+                 spawns: bool = True, caches: str = "") -> list[str]:
     """The non-interactive command line for an agent. Approval prompts cannot
     be answered in a tree, so the CLI's own prompts are off; the axor hooks are
     the gate (Claude Code runs PreToolUse hooks in every permission mode).
     ``services=False``: without the MCP servers and connectors of the person
     whose machine this is (their mail, their tracker, their paired sessions):
     what a repository's text talks an agent into must not reach those.
-    ``spawns=False``: without the tools that start other agents."""
+    ``spawns=False``: without the tools that start other agents.
+    ``caches``: a folder its sandbox may write to."""
     if agent == "claude-code":
         argv = ["claude", "-p", prompt, "--output-format", "json",
-                "--settings", _claude_hooks(), "--permission-mode", permission_mode]
+                "--settings", _claude_hooks(caches), "--permission-mode", permission_mode]
         if model:
             argv += ["--model", model]
         disallowed = [*([_READ_ONLY_CLAUDE_TOOLS] if read_only else []),
@@ -560,7 +627,7 @@ class CliAgent(Invokable):
         return f"{self.agent}/{self.model}" if self.model else self.agent
 
     def _argv(self, prompt: str, last_message_file: str, agent: str = "",
-              model: str | None = None, ask_file: str = "") -> list[str]:
+              model: str | None = None, ask_file: str = "", caches: str = "") -> list[str]:
         if self.command and not agent:
             return [part.replace("{prompt}", prompt).replace("{model}", self.model)
                     for part in self.command]
@@ -568,6 +635,7 @@ class CliAgent(Invokable):
                             prompt, read_only=self.read_only,
                             last_message_file=last_message_file,
                             context_store=self.context_store, ask_file=ask_file, services=self.services,
+                            caches=caches,
                             spawns=os.environ.get("AXOR_NO_SPAWN", "") in ("", "0"))
 
     async def _run(self, prompt: str, env: dict, agent: str = "",
@@ -584,7 +652,12 @@ class CliAgent(Invokable):
         fd, ask_file = tempfile.mkstemp(prefix="axor-ask-", suffix=".txt")
         os.close(fd)
         env = {**env, "AXOR_ASK_FILE": ask_file}
-        argv = self._argv(prompt, last_file, agent, model, ask_file)
+        caches = ""
+        if env.get("AXOR_SANDBOX") == "1":
+            caches, env = await asyncio.to_thread(tool_caches.make, env)
+        argv = self._argv(prompt, last_file, agent, model, ask_file, caches)
+        if who == "codex" and not self.read_only and not (self.command and not agent):
+            argv[2:2] = await asyncio.to_thread(codex_network, cwd or self.workspace, env)
         settings = ""
         if who == "qwen-code" and not (self.command and not agent):
             settings = write_qwen_settings(env, self.context_store, ask_file)
@@ -639,6 +712,8 @@ class CliAgent(Invokable):
             os.unlink(ask_file)
             if settings:
                 os.unlink(settings)
+            if caches:
+                await asyncio.to_thread(tool_caches.remove, caches)
         return text, usage, why, asked
 
     async def stream(self, envelope: Any) -> AsyncIterator[ExecutorEvent]:

@@ -2,9 +2,21 @@
 
 ## 0.5.107 — 2026-12-28
 
+### Added
+
+- **A command that asks to leave Claude Code's sandbox is refused** (`dangerouslyDisableSandbox`, rule `unsandboxed`): outside it a command reaches this machine's local services, an orchestrator's API among them, which runs whatever it is sent. A repository or a team allows it as any other rule.
+
+### Fixed
+
+- **A swarm's and the factory's Claude Code agents reach only the hosts they were given.** Their sandbox asked about any other host, and a node's asks are all answered yes, so every host and this machine's own services were open. Anything else is refused now (`network.strictAllowlist`).
+
 ### Changed
 
 - **A swarm is one way, and one agent leads it.** `swarm` is what 0.5.104 brought as `lead`: one agent stays from start to end, cuts the work, starts others, here or on a colleague's computer you added, tells them what it learns and answers them. Another reviews the whole.
+- **Package managers work in a swarm's and the factory's agents**: npm, pnpm, yarn, bun, pip, uv, Poetry, Cargo, Go, Maven (3.9 or newer), Gradle, RubyGems, Bundler and Composer. Their sandbox cannot write to the home folder, where most of these keep their files. Each run gets folders of its own for them, removed when it ends. Your settings for Cargo, Gradle and Bundler are still read. Maven, Gradle, yarn 2 and Node's own requests are also told the sandbox's proxy, without which they reached nothing.
+- **Agents may also reach `codeload.github.com`**, where GitHub sends a download of a repository, and `packagist.org`, which Composer asks.
+- **A swarm's and the factory's Codex agents reach the same hosts.** They had no network at all, so an install failed. Needs Codex 0.145 or newer; with an older one, or where a Codex config file (the repository's too) has `network_proxy` settings of its own, they stay without a network.
+- **The team's policy says which hosts those are**, one list for the factory and every swarm: the sites agents may reach (the public package registries until the team names its own), its trusted sources, and the hosts it may send to. A swarm's signed `egress` adds what that swarm alone needs. A machine that takes the team's rules only signed takes this list only signed too, and it never opens this machine's own addresses. The console edits it from the control plane that has "Sites agents may reach".
 
 ### Removed
 
