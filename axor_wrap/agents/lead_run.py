@@ -89,7 +89,7 @@ def taken(nodes: Mapping[str, dict], of: str) -> share.Taken:
         kid = nodes[k]
         starts += kid["grants"] + _starts(nodes, k)
         if kid["state"] in LIVE:
-            agents += kid["may"]["agents"]
+            agents += 0 if kid.get("held") else kid["may"]["agents"]      # its agent has ended: it waits for others' work
             starts += max(0, kid["may"]["starts"] - (_starts(nodes, k) - kid["before"]["starts"]))
             tokens += max(_used(nodes, k), kid["before"]["tokens"] + kid["may"]["tokens"])
         else:
@@ -112,7 +112,7 @@ where they are independent. For small work one agent is enough: each has to read
 that run may change the same file; "paths" are all the files it may change, its tests too.
 - What the code or its documents already declare (names, signatures, stubs) is enough to build against: start all such pieces at \
 once, as many as you have agents. A piece that fails the check only because another is not in yet waits for it, and is tried again \
-by itself. Only what others build on and nothing declares yet comes first and alone.
+by itself (not one that leads others: start that when what it needs is in). Only what others build on and nothing declares yet comes first and alone.
 - Then collect() and wait. Act on what comes: when one agent finds what another needs, tell that one with send_context; \
 answer a question the same way; stop what has become pointless; start the next piece on what is merged.
 - What did not go in comes with the reason. Start the same name again to go on from its work, and say what to mend; or cut \
@@ -873,11 +873,13 @@ class Keeper:
                 continue
             del self.gating[lead]
             try:
-                outs = [(out.merged, "; ".join(out.reasons) or out.waits, out.wrong) for out in job.result()]
+                outs = [(out.merged, "; ".join(out.reasons) or out.waits, out.wrong, out.waits) for out in job.result()]
             except Exception as exc:  # noqa: BLE001 - its lead decides what comes of it
                 log.exception("the gate of %s failed on %s", lead, nodes)
-                outs = [(False, f"the gate failed: {str(exc)[:300]}", False)] * len(nodes)
-            for node, (merged, why, wrong) in zip(nodes, outs, strict=True):
+                outs = [(False, f"the gate failed: {str(exc)[:300]}", False, "")] * len(nodes)
+            together, some = len(nodes) > 1, any(out[0] for out in outs)
+            others = any(self.nodes[k]["state"] in LIVE for k in _kids(self.nodes, lead) if k not in nodes)
+            for node, (merged, why, wrong, waits) in zip(nodes, outs, strict=True):
                 n = self.nodes[node]
                 if merged:
                     self._merged(lead, node)
@@ -885,10 +887,12 @@ class Keeper:
                     continue
                 elif n["kind"] == "parent":
                     self._came_back(node, why)
-                elif len(nodes) == 1 and wrong and any(self.nodes[k]["state"] in LIVE for k in _kids(self.nodes, lead) if k != node):
+                elif together and (some or others or waits):
+                    continue                          # it waits on: some are in now, one began meanwhile, or one of them was stopped
+                elif wrong and others and not together:
                     # it may call what another is still making: tried again after each that goes in
-                    n.update(held=self._head(lead), why=f"waits for the others; alone: {why}"[:SAID])
-                elif not any(m for m, _, _ in outs):      # else the others are in now: tried again on them
+                    n.update(held=self._head(lead), marked=True, why=f"waits for the others; alone: {why}"[:SAID])
+                else:
                     self._ended(node, "refused", why[:SAID] + (f"\nIts agent said: {n['summary'][:600]}" if n["summary"] else ""),
                                 outside=True)
             self._save()
@@ -900,8 +904,8 @@ class Keeper:
         """What its gate tries now: one that was not tried on what is in, or,
         when nobody is at work any more, all that wait for one another."""
         checking = [k for k in _kids(self.nodes, lead) if self.nodes[k]["state"] == "checking"]
-        head = self._head(lead) if any(self.nodes[k]["held"] for k in checking) else ""
-        if fresh := [k for k in checking if not self.nodes[k]["held"] or self.nodes[k]["held"] != head]:
+        head = self._head(lead) if any(self.nodes[k].get("held") for k in checking) else ""
+        if fresh := [k for k in checking if not (held := self.nodes[k].get("held")) or held != head]:
             return fresh[:1]
         return [] if any(self.nodes[k]["state"] == "running" for k in _kids(self.nodes, lead)) else checking
 
@@ -914,10 +918,15 @@ class Keeper:
 
         by = {self.nodes[k]["name"]: k for k in nodes}
         who = [Candidate(name, name, self.nodes[k]["head"]) for name, k in by.items()]
-        try:
-            digests = {name: self._share(k).digest for name, k in by.items()}
-        except share.Refused as exc:
-            return [Outcome(c, False, self._head(lead), [str(exc)]) for c in who]
+        digests, over = {}, {}
+        for name, k in by.items():
+            try:
+                digests[name] = self._share(k).digest
+            except share.Refused as exc:
+                over[name] = [str(exc)]
+        if over:
+            return [Outcome(c, False, self._head(lead), over.get(c.member, []), waits="" if c.member in over else "tried again without another")
+                    for c in who]
         body = pg.single_swarm("operator", self.program, feature="a piece of it", repo="a/r",
                                workstreams={name: self.nodes[k]["paths"] for name, k in by.items()})
         program = pg.parse_program({**body, "ceiling": {"protected_paths": list(AGENT_GUARD)}, "kind": "program", "org": "org",

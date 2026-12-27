@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- **A lead starts all pieces at once whose names the code already declares.** A piece that fails the check only because another is not in yet waits for that one and is tried again after each that goes in, at the end together with the others that wait; before, it went back to the lead at once. While it waits it takes no agent's place. The lead is also told the command that checks the project. On one larger task (one run each) this took 5.8 minutes instead of 9.4, at the same quality and about the same cost.
+
 ## 0.5.104 — 2026-12-27
 
 ### Added

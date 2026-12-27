@@ -691,7 +691,9 @@ def test_a_piece_that_needs_one_still_at_work_waits_and_goes_in_after_it(line):
     line.start("base", ["src/base.py"])
     line.does("user", {"src/user.py": "x"})
     assert line.steps(lambda: line.node("user")["held"])
-    assert line.node("user")["state"] == "checking" and "came" in line.tell("root") and "refused" not in line.tell("root")
+    got = line.ask("root", "collect", wait=False)
+    assert line.node("user")["state"] == "checking" and "red: ['user']" in json.dumps(got["now"])
+    assert got["provenance"]["untrusted"]                        # what the check printed is no word of the owner
     line.does("base", {"src/base.py": "x"})
     assert line.at("base", "merged") and line.at("user", "merged")
     assert len([p for p in line.started if p.kind == "leaf"]) == 2            # nobody wrote anything twice
@@ -721,3 +723,54 @@ def test_a_piece_nobody_can_help_goes_back_once_the_others_are_done(line):
 def test_a_lead_is_told_the_command_that_checks_the_project(line):
     line.keeper()
     assert "(`true`)" in json.loads(Path(line.started[0].argv[-1]).read_text())["prompt"]
+
+
+def _held(line, *names, needs):
+    """Pieces whose agents are done and that wait, with ``other`` at work."""
+    _needs(line, **needs)
+    line.keeper()
+    line.start("other", ["src/other.py"])
+    for name in names:
+        line.start(name, [f"src/{name}.py"])
+        line.does(name, {f"src/{name}.py": "x"})
+        assert line.steps(lambda n=name: line.node(n)["held"])
+
+
+def _in_the_group(line, act):
+    """``act`` is done while the check runs on all that wait."""
+    check, done = line.check, []
+
+    def slow(tree, gate, report=None):
+        if len([k for k in line.k.gating.values() if len(k[1]) > 1]) and not done:
+            done.append(1)
+            time.sleep(1)
+        return check(tree, gate, report)
+    line.k.check = slow
+    for gate in line.k.gates.values():
+        gate.check = slow
+    line.does("other", {"src/other.py": "x"})
+    assert line.steps(lambda: any(len(nodes) > 1 for _, nodes in line.k.gating.values()))
+    act()
+
+
+def test_stopping_one_that_waits_does_not_send_the_others_back(line):
+    _held(line, "a1", "b1", "c1", needs={"a1": "b1", "b1": "a1", "c1": "a1"})
+    line.red = ""
+    _in_the_group(line, lambda: line.ask("root", "stop_agent", name="c1", why="not needed"))
+    assert line.at("a1", "merged") and line.at("b1", "merged") and line.node("c1")["state"] == "stopped"
+
+
+def test_those_that_wait_go_on_waiting_for_one_that_began_while_they_were_checked(line):
+    _held(line, "a1", "b1", needs={"a1": "base", "b1": "base"})
+    _in_the_group(line, lambda: line.start("base", ["src/base.py"]))
+    assert line.steps(lambda: not line.k.gating) and {line.node(n)["state"] for n in ("a1", "b1")} == {"checking"}
+    line.does("base", {"src/base.py": "x"})
+    assert line.at("a1", "merged") and line.at("b1", "merged")
+
+
+def test_a_piece_that_waits_leaves_its_place_to_the_one_it_needs(line):
+    line.launch(agents=3)
+    _held(line, "user", needs={"user": "base"})
+    line.start("base", ["src/base.py"])
+    line.does("base", {"src/base.py": "x"})
+    assert line.at("user", "merged")
