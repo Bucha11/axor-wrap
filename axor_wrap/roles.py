@@ -66,6 +66,8 @@ _EXPORT_CARRIER_ARGS = frozenset({
 _UNTRUSTED_HINTS = frozenset({
     "web", "search", "fetch", "http", "https", "browse", "scrape", "inbox",
     "mail", "email", "download", "crawl", "url", "feed", "news", "messages", "page",
+    # text other people write: a pull request, an issue, a comment, a job's log
+    "pull", "issue", "issues", "comment", "comments", "review", "reviews", "log", "logs",
 })
 _COARSE_UNTRUSTED_FIELD = "result.*"  # coarse whole-result fallback, field-level is human work
 

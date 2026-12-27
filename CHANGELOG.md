@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.5.106 — 2026-12-28
+
+### Added
+
+- **The scanner finds tool definitions a helper function builds.** An agent on the Claude API usually writes its tools as `_tool("create_issue", "…", {...}, [...])`, a function that returns the `{name, description, input_schema}` dict from its parameters. Each call is now a tool, with its description and its schema, the module's constants read into it; a schema it cannot read stays `{"type": "object"}` and says so.
+
+### Changed
+
+- **What other people write is outside text.** A read tool named for pull requests, issues, comments, reviews or logs is guessed to bring in outside text, as one named for the web or mail was: a pull request's body and a failed job's log are written by whoever opened it.
+
 ## 0.5.105 — 2026-12-27
 
 ### Fixed
