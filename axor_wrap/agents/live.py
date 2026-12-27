@@ -7,19 +7,14 @@ It runs in the agent's runner (``swarm_run agent``), next to the agent's CLI:
   reaches the agent with its next tool call, or keeps it from ending on what is
   no longer so. Nobody writes it and no agent reads it first.
 * **ask_lead**: a question about the others' parts. Code answers from what is
-  declared on that branch; what it does not know, the lead does: an agent that
-  reads the code, what the pieces are, why they were cut so and what it
-  answered before. It changes nothing. How often is limited.
+  declared on that branch; what it does not know, the lead does (agents/lead_run):
+  the question goes to it through a folder of the keeper's (``box``), and what it
+  writes to the agent, asked or not, comes the way news do. How often is limited.
 * **need_help**: the piece is too large. The agent leaves what it has in a
-  state that holds, and the lead gives the rest out anew at the next cut, with
-  the files and the agents there are.
+  state that holds, and the lead gives the rest out anew.
 
-Under a lead that stays (agents/lead_run) the answer is the lead's own: the
-question goes to it through a folder of the keeper's (``box``), and what it
-writes to the agent, asked or not, comes the way news do.
-
-Words keep their mark: an answer is outside text when the question was, when
-the lead read some, or when an earlier answer it was given was (``sources``).
+Words keep their mark: an answer is outside text when the lead read some or the
+question was (``sources``).
 
 The tool server is another process (agents/context_mcp): they talk by files in
 a folder of this run, as a checkpoint's report does.
@@ -31,8 +26,6 @@ import json
 import logging
 import os
 import re
-import subprocess
-import sys
 import tempfile
 import threading
 import time
@@ -46,65 +39,10 @@ from axor_wrap.windows import write_private
 log = logging.getLogger(__name__)
 LOOK_S = 0.5
 NEWS_S = 5.0                  # between two looks at the branch
-QUESTIONS, OF_LEAD = 8, 3     # of one agent's run; those the lead is asked
-STRETCH = 20                  # the lead's answers in one stretch, to all its agents
-TURN_S, ANSWER_S = 120.0, 420.0          # another's question goes first; the lead reads and answers
+QUESTIONS = 8                 # of one agent's run
 LONGEST = 2_000
 BOX_S = 240.0                 # a question waits so long for a lead that stays; its answer may come later
 PLAIN = re.compile(r"[\w./@+-]{1,200}")
-
-ASK = """\
-Several agents work on a GitHub issue in this repository, side by side, each on its own piece. You lead them, and one \
-of them asks you something about how the pieces meet. Read what it needs of the code, which has what is merged so far. \
-Change nothing. Answer only with one JSON object, nothing before or after it:
-
-{{"answer": "<what it is to do or to rely on, at most five sentences>", "settled": true | false}}
-
-- Decide what the pieces need to fit: a name, a signature, a format, who does what. Keep to what you decided before.
-- What the issue leaves open is not yours to decide: "settled" is false then, and the answer says what is open.
-- Nobody may change files of another's piece, and no piece gets more than it has.
-
-{facts}
-
-{text}
-"""
-
-
-def path(program: str) -> Path:
-    return Path.home() / ".axor" / "leads" / f"{program}.json"
-
-
-def keep(program: str, lead: Mapping[str, Any]) -> None:
-    """Who answers for the pieces of this stretch, and from what: {agent, model,
-    checkout, text, parts, memory, outside: not all of it is the team's}; {}: nobody does."""
-    path(program).parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    write_private(path(program), dict(lead))
-    write_private(_said(program), [])
-
-
-def lead_of(program: str) -> dict[str, Any]:
-    try:
-        got = json.loads(path(program).read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return {}
-    return got if isinstance(got, dict) and got.get("agent") else {}
-
-
-def _said(program: str) -> Path:
-    return path(program).with_suffix(".said")
-
-
-def said(program: str) -> list[dict[str, Any]]:
-    """What the lead answered in this stretch: {who, question, answer, sources}."""
-    try:
-        got = json.loads(_said(program).read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return []
-    return [x for x in got if isinstance(x, dict)] if isinstance(got, list) else []
-
-
-def answered(items: list[dict[str, Any]]) -> list[str]:
-    return [f"{x.get('who')} asked: {x.get('question')} You answered: {x.get('answer')}" for x in items]
 
 
 def words(lead: bool) -> str:
@@ -124,7 +62,7 @@ def news(repo: Path, old: str, new: str, mine: str, paths: list[str], *, named: 
     and what is declared otherwise at ``new`` than at ``old``; "": nothing.
     ``named``: say how it is declared now, as marked data; else, in a task all
     of which is the owner's, only which files to look at."""
-    from axor_wrap.agents.factory_leg import marked
+    from axor_wrap.agents.factory_review import marked
 
     found = program_context.moved(repo, old, new, mine, paths)
     if not found:
@@ -155,7 +93,7 @@ class Live(threading.Thread):
     """Beside one agent, from before its CLI starts until it ended."""
 
     def __init__(self, worktree: str, task: Mapping[str, Any], *, tell: Callable[[int, str], None],
-                 labels: Callable[[], list[str]], ask: Callable[[dict[str, Any]], dict[str, Any]] | None = None, box: str = "") -> None:
+                 labels: Callable[[], list[str]], box: str = "") -> None:
         from axor_wrap.agents.factory import OUTSIDE
 
         super().__init__(name="axor-live", daemon=True)
@@ -164,8 +102,8 @@ class Live(threading.Thread):
         self.ref = f"refs/heads/{branch_of(task)}"
         # the repository itself, not through a folder the agent writes to
         self.repo = Path((safe_git.pinned(worktree) or safe_git.pin(worktree)).common)
-        self.tell, self.labels, self.ask = tell, labels, ask or _ask
-        self.lead, self.box = {"box": box} if box else lead_of(self.program), box
+        self.tell, self.labels = tell, labels
+        self.box = box                                # of the lead that gave it this work
         self.led = str(task.get("feature")).startswith(OUTSIDE)
         self.folder = tempfile.mkdtemp(prefix="axor-live-")
         self.over = threading.Event()
@@ -176,7 +114,7 @@ class Live(threading.Thread):
         self.waiting: list[dict[str, Any]] | None = None       # what came for a question that waits
         self.lock = threading.Lock()
         self.help: dict[str, str] = {}
-        self.asked = self.of_lead = 0
+        self.asked = 0
 
     def run(self) -> None:
         done: set[str] = set()
@@ -260,9 +198,9 @@ class Live(threading.Thread):
         known = self._declared(question)
         if known and asked.get("to_lead") is not True:
             return {"declared": known, "answer": "This is how it is declared in what is merged so far."
-                    + (" If that does not settle it, ask again with to_lead: true." if self.lead else ""),
+                    + (" If that does not settle it, ask again with to_lead: true." if self.box else ""),
                     **({"provenance": _from(["child_agent"])} if self.led else {})}
-        if not self.lead:
+        if not self.box:
             return {"answer": "Nothing that is merged so far declares what you name, and nobody leads this work from here. Go by "
                               "your task; if you cannot go on without an answer, ask the person (ask)."}
         return self._lead_says(question)
@@ -278,41 +216,6 @@ class Live(threading.Thread):
         return said_[:24]
 
     def _lead_says(self, question: str) -> dict[str, Any]:
-        from axor_wrap.agents.signed import _locked
-
-        if self.box:
-            return self._box_says(question)
-        self.of_lead += 1
-        if self.of_lead > OF_LEAD:
-            return {"answer": f"You asked the lead {OF_LEAD} times: go on by your task and what it said."}
-        until = time.monotonic() + TURN_S
-        while True:                                   # one at a time: each knows what was answered before
-            with contextlib.suppress(OSError), _turn(self.program) as mine:
-                if mine:
-                    before = said(self.program)
-                    if len(before) >= STRETCH:
-                        return {"answer": "The lead answered enough in this stretch: go on by your task."}
-                    marks = set(self.labels())
-                    got = self.ask({**self.lead, "program": self.program, "who": self.piece, "question": question,
-                                    "said": before, "outside": bool(marks or self.lead.get("outside"))})
-                    marks |= set(got.get("sources") or []) | {s for x in before for s in x.get("sources") or []}
-                    answer = str(got.get("answer") or "")[:LONGEST]
-                    if not answer:
-                        self.of_lead -= 1             # away: it may be asked again
-                        return {"answer": "The lead could not be asked now: go on by your task, or ask again later."}
-                    with _locked(_said(self.program)):
-                        write_private(_said(self.program), [*said(self.program), {
-                            "at": round(time.time()), "who": self.piece, "question": question[:600], "answer": answer,
-                            "sources": sorted(marks)}])
-                    return {"answer": answer, **({} if got.get("settled") is not False else {
-                        "open": "The task leaves this open and the lead does not decide it. If you cannot go on without it, ask the "
-                                "person (ask); else keep what is there."}), "provenance": _from(sorted(marks))}
-            if time.monotonic() > until or self.over.is_set():
-                self.of_lead -= 1
-                return {"answer": "The lead is busy with another's question: go on with something else and ask again later."}
-            time.sleep(1.0)
-
-    def _box_says(self, question: str) -> dict[str, Any]:
         """The lead is at work itself: asked through its keeper."""
         with self.lock:
             if self.waiting is not None:
@@ -333,7 +236,7 @@ class Live(threading.Thread):
 
     def _needs(self, asked: Mapping[str, Any]) -> dict[str, Any]:
         why, left = (" ".join(str(asked.get(k) or "").split())[:n] for k, n in (("why", 600), ("left", 1_500)))
-        if not self.lead:
+        if not self.box:
             return {"answer": "Nobody here can divide this work: do what you can of it, and say at the end what is left."}
         if not why or not left:
             return {"error": "need_help needs why the piece is too large, and what is left of it"}
@@ -345,64 +248,3 @@ class Live(threading.Thread):
 
 def _from(sources: list[str]) -> dict[str, Any]:
     return {"untrusted": bool(sources), "sources": sources}
-
-
-@contextlib.contextmanager
-def _turn(program: str) -> Any:  # noqa: ANN401
-    """Whether the lead is free, and ours until this ends."""
-    with open(path(program).with_suffix(".turn"), "a+", encoding="utf-8") as fh:
-        try:
-            import fcntl
-
-            fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except ImportError:                           # Windows runs no programs
-            pass
-        except OSError:
-            yield False
-            return
-        yield True
-
-
-# ── the lead, in a process of its own: its sessions are not the agent's ──
-
-def _ask(job: dict[str, Any]) -> dict[str, Any]:
-    env = {k: v for k, v in os.environ.items() if not k.startswith(("AXOR_GATE_", "AXOR_LIVE_"))}
-    if job["outside"]:                                # the question is somebody else's words then
-        env["AXOR_TASK_FROM"] = f"peer:program-{job['program']}"
-    try:
-        got = subprocess.run([sys.executable, "-P", "-m", "axor_wrap.agents.live"], input=json.dumps(job), env=env, text=True,
-                             stdout=subprocess.PIPE, timeout=ANSWER_S + 60, check=True).stdout
-        return json.loads(got)
-    except (OSError, ValueError, subprocess.SubprocessError) as exc:
-        log.warning("the lead gave no answer: %s", exc)
-        return {}
-
-
-def answer(job: Mapping[str, Any]) -> dict[str, Any]:
-    from axor_wrap.agents import client
-    from axor_wrap.agents.factory_leg import marked
-    from axor_wrap.agents.factory_plan import worktree
-    from axor_wrap.agents.recipe_draft import ask_once, json_object
-
-    program = str(job["program"])
-    facts = [*(f"piece {p['id']} ({', '.join(p['paths'])}): {p['does']}" for p in job.get("parts") or []),
-             *(job.get("memory") or []), *answered(job.get("said") or []), f"now {job['who']} asks: {job['question']}"]
-    with worktree(str(job["checkout"]), f"program/{program}", program) as work:
-        got = json_object(ask_once(str(job["agent"]), ASK.format(facts=marked(facts), text=job["text"]), work, role="factory-lead",
-                                   model=str(job.get("model") or ""), within=ANSWER_S), "an answer")
-        root = client.workspace_root(str(work))
-        reports = [client.node_report(root, node) for node in list(client._TOKENS)]
-        sources = {str(s) for r in reports for s in r.get("sources") or []}
-        if any(r.get("outside") is not False for r in reports):
-            sources = sources or {"child_agent"}
-        else:                                         # its own run's scripts and files are no outside text
-            sources = set()
-        return {"answer": " ".join(str(got.get("answer") or "").split()), "settled": got.get("settled") is not False,
-                "sources": sorted(sources)}
-
-
-if __name__ == "__main__":
-    from axor_wrap.agents import limits
-
-    limits.guard()
-    print(json.dumps(answer(json.loads(sys.stdin.read()))))

@@ -1,6 +1,6 @@
 """A lead that stays, and the agents it starts: root, parents, leaves.
 
-In the factory's mode ``lead`` the one slot of an issue's program runs no
+In the factory's way ``swarm`` the one slot of an issue's program runs no
 agent. It runs the **keeper**, this module's ordinary code, and the keeper
 runs a tree of them. (A large piece that a colleague's lead gives to this
 computer is run the same way, as a program of its own: ``part`` in the job.)
@@ -54,8 +54,7 @@ from typing import Any
 from axor_wrap.agents import checkpoints, exchange, limits, proc_groups, safe_git, share, swarm_run, usage
 from axor_wrap.agents.events import OWN_PROGRAM
 from axor_wrap.agents.lead_files import TEXT, _below, _json, _kids, _used, folder, forget
-from axor_wrap.agents.factory_leg import WHY, marked, review
-from axor_wrap.agents.factory_leg import seen as leg_seen
+from axor_wrap.agents.factory_review import WHY, marked, review, seen
 from axor_wrap.windows import write_private
 
 log = logging.getLogger("axor.lead")
@@ -324,7 +323,7 @@ class Keeper:
         who = self.job["lead"]
         return (start or factory_plan.Deciding)({
             "checkout": self.job["checkout"], "base": self.nodes[share.ROOT]["base"], "repo": self.job["repo"], "program": self.program,
-            "agent": who["runtime"], "model": who["model"], "text": str(self.job["text"])[:TEXT], "ways": ["swarm"], "swarm": "led", "most": 1,
+            "agent": who["runtime"], "model": who["model"], "text": str(self.job["text"])[:TEXT], "ways": ["swarm"],
             "outside": not self.own}, self.home / "plan.log")
 
     def _planned(self) -> None:
@@ -1022,14 +1021,14 @@ class Keeper:
         root, route = self.nodes[share.ROOT], self._route()
         job = {"checkout": self.job["checkout"], "program": self.program, "base": self.job["base"], "check": self.job["check"],
                "text": self.job["text"], "reviewer": self.job["reviewer"], "most": max(1, root["may"]["agents"] - 1),
-               "route": route, "at": 0, "outputs": self.state.get("outputs") or {}, "facts": [f"its lead says: {root['summary']}"],
+               "route": route, "outputs": self.state.get("outputs") or {}, "facts": [f"its lead says: {root['summary']}"],
                "reviewed": self.state["reviewed"], "mend": self.state.get("mend") or "", "found": self.state.get("found") or []}
         with worktree(str(self.job["checkout"]), head, self.program) as tree:
-            seen = leg_seen(job, tree) if route else []
-            for gate, got in zip(route, seen, strict=False):
+            saw = seen(job, tree) if route else []
+            for gate, got in zip(route, saw, strict=False):
                 checkpoints.walked(self.program, "work", {"gate": gate["id"], "verdict": "reached" if got["there"] else "not_yet",
                                                           "at": round(time.time()), "saw": got["saw"][:500], "wrong": []})
-            if missing := [f"{gate['id']} ({gate['goal']}): {got['saw']}" for gate, got in zip(route, seen, strict=False) if not got["there"]]:
+            if missing := [f"{gate['id']} ({gate['goal']}): {got['saw']}" for gate, got in zip(route, saw, strict=False) if not got["there"]]:
                 return {"missing": "; ".join(missing)}
             return review(job, tree)
 

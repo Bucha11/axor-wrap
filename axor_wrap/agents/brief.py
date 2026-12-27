@@ -94,10 +94,6 @@ def brief(task: dict, focus: str = "", runtime: str = "") -> str:
                  "ends. Your verdict is about these files."
                + (" You, the first of them, also see whether anything the feature asks for is missing altogether."
                   if review.get("first") else "")] if review.get("files") else []),
-            *([f"The rest of the change was reviewed while it was made, piece by piece. You also see to the whole, "
-               f"`git diff --stat {review['whole']}...HEAD`: that where one piece calls or imports another, both mean "
-               "the same, and that nothing the feature asks for is missing. Do not review the pieces again."]
-              if review.get("whole") else []),
             *(["An earlier review asked for what follows. Ask for changes again if any of it was not dealt with, "
                f"whichever file it is in:\n{review['asked']}"] if review.get("asked") else []),
             *(["Look closely at these: code around the tests can hide one that fails.\n"
@@ -138,15 +134,10 @@ def brief(task: dict, focus: str = "", runtime: str = "") -> str:
     route = checkpoints.of(str(task["program"]), str(task.get("workstream") or ""))
     if route and runtime != "codex":                 # nobody checks them there (swarm_run)
         parts.append(checkpoints.words(route))
-    if isinstance(task.get("context"), list) and task["context"]:
-        from axor_wrap.agents.factory_leg import marked
-
-        parts.append("How your part meets the others', read from the code by a program. Hold to it. "
-                     + marked([str(c) for c in task["context"]]))
     if task.get("misleading"):
         parts.append(str(task["misleading"]))
     if left := [x for x in task.get("left") or [] if isinstance(x, dict)]:
-        from axor_wrap.agents.factory_leg import marked
+        from axor_wrap.agents.factory_review import marked
 
         parts.append("Work done before on files of yours did not go in, and is not in this worktree. Look at it before "
                      f"you begin (`git diff program/{task['program']}...<commit>`, where this repository has it), "
@@ -168,12 +159,6 @@ def brief(task: dict, focus: str = "", runtime: str = "") -> str:
         if facts:
             parts.append("What the gate itself saw (checked facts, whatever the earlier "
                          "attempt believed):\n" + "\n".join(facts))
-        others = previous.get("others")
-        if isinstance(others, dict) and others:
-            parts.append("It was also tried together with the parts below, which did not go in either: yours may need "
-                         "one of them, or one of them yours. See what they changed, and fit yours to it; the next "
-                         "time they are tried together again, as they are then.\n"
-                         + "\n".join(f"- {w}: `git diff program/{task['program']}...{sha}`" for w, sha in sorted(others.items())))
     return "\n\n".join(parts)
 
 

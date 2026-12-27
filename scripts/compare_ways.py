@@ -1,6 +1,6 @@
 """The factory's ways to work on one set of issues, with live agents.
 
-    python scripts/compare_ways.py OUT --plane http://127.0.0.1:8400 [--ways tree,swarm,cut]
+    python scripts/compare_ways.py OUT --plane http://127.0.0.1:8400 [--ways tree,swarm]
         [--issues small,parts,spread] [--times 1] [--model sonnet] [--at-once 2] [--seed DIR]
 
 Each issue (scripts/ways/issues) is given to each way through the factory
@@ -56,7 +56,7 @@ class Played:
         from axor_wrap.agents import factory
 
         title, _, body = (HERE / "issues" / f"{issue}.md").read_text(encoding="utf-8").partition("\n")
-        self.issue = {"number": 1, "title": title, "body": body.strip(), "labels": [{"name": f"axor:{'swarm' if way == 'cut' else way}"}], "updatedAt": "1",
+        self.issue = {"number": 1, "title": title, "body": body.strip(), "labels": [{"name": f"axor:{way}"}], "updatedAt": "1",
                       "url": "https://github.com/acme/ledger/issues/1"}
         self.words: list[dict] = []
         self.state, self.said_there = "OPEN", []
@@ -103,7 +103,7 @@ def one(run: Path, issue: str, way: str, a: argparse.Namespace) -> None:
     keys.init("acme", "owner")
     repo = f"acme/{run.name}-{secrets.token_hex(2)}"    # the plane remembers names: none is used twice
     factory.keep({"repo": repo, "checkout": str(app), "check": CHECK, "settings": factory_settings.read({
-        "swarm": "cut" if way == "cut" else "led", "agents": a.agents, "agent": who, "reviewer": who, "planner": {"model": a.model},
+        "agents": a.agents, "agent": who, "reviewer": who, "planner": {"model": a.model},
         "tokens_issue": a.tokens, "at_once": 1})})
     call, github, stop = http_client(a.plane, os.environ["AXOR_INGEST_KEY"]), Played(issue, way), threading.Event()
     running = threading.Thread(target=programs_here.run, args=(programs_here.Programs(call), stop))
@@ -189,7 +189,7 @@ def main() -> int:
     p.add_argument("out", type=Path)
     p.add_argument("--plane", required=True)
     p.add_argument("--key", default="none", help="the plane's ingest key, where it asks for one")
-    p.add_argument("--ways", default="tree,swarm,cut", help="cut: a swarm that nobody leads, cut anew at each checkpoint")
+    p.add_argument("--ways", default="tree,swarm")
     p.add_argument("--issues", default="small,parts,spread")
     p.add_argument("--times", type=int, default=1)
     p.add_argument("--model", default="sonnet")
