@@ -17,6 +17,9 @@ from tests.test_session_link import FakeLink, links  # noqa: F401 - the fixture
     ({"ORCA_TERMINAL_HANDLE": "term-2"}, "orca"),
     ({"BB_THREAD_ID": "th_1"}, "bb"),
     ({"GNOMISH_TASK_ID": "task-9"}, "gnomish"),
+    # T3 Code: its agents carry the thread; Codex's app-server only the mark connect sets
+    ({"T3CODE_THREAD_ID": "thr_4"}, "t3code"),
+    ({"AXOR_LAUNCHER": "t3code"}, "t3code"),
     ({"AXOR_LAUNCHER": "legion"}, "legion"),
     ({"AXOR_LAUNCHER": "Orca"}, "orca"),
     # axor's own plugin says so outright: that holds over another tool's mark

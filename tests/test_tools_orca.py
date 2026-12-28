@@ -170,7 +170,7 @@ def test_the_cli_lists_connects_and_checks(machine, capsys) -> None:  # noqa: AN
     capsys.readouterr()
     assert main(["tools", "list", "--json"]) == 0
     listed = json.loads(capsys.readouterr().out)["tools"]
-    assert [(t["name"], t["level"]) for t in listed] == [("orca", "per_call"), ("bb", "none")]
+    assert [(t["name"], t["level"]) for t in listed] == [("orca", "per_call"), ("bb", "none"), ("t3code", "none")]
     assert main(["tools", "check", "orca", "--json", "--runtime", "claude-code"]) == 0
     got = json.loads(capsys.readouterr().out)
     assert got == {"tool": "orca", "level": "per_call", "runtimes": {"claude-code": {"level": "per_call"}}}

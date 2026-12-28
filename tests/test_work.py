@@ -872,3 +872,50 @@ def test_the_go_lines_name_the_item(home, monkeypatch):
     assert w.it(item)["stage"] == "working" and w.it(item)["ours"]
     with pytest.raises(SystemExit, match="by its id"):
         kk._post_go({"operator": "op"}, {"repo": "acme/app", "item": "nope"}, True)
+
+
+@pytest.mark.parametrize("allowed", [["cli", "mcp", "acp"], ["t3code"]])
+def test_t3_code_s_mcp_server_and_acp_agent_submit_as_t3code(home, monkeypatch, served, allowed):
+    """T3 Code starts both with `--from t3code` (axor_wrap.tools.t3code): what
+    they hand over is from t3code, taken only when the settings name it."""
+    w = Work(home, monkeypatch, outside={"from": allowed})
+    env = {**os.environ, client.ENV_SOCKET: served(w.api)}
+    mcp = _stdio([sys.executable, "-m", "axor_wrap.cli", "work", "mcp", "--from", "t3code"], env)
+    acp = _stdio([sys.executable, "-m", "axor_wrap.cli", "work", "acp", "--from", "t3code"], env)
+    try:
+        mcp.stdin.write(json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
+            "name": "axor_submit", "arguments": {"text": "Fix login", "way": "single",
+                                                 "checkout": str(w.repo)}}}) + "\n")
+        mcp.stdin.flush()
+        got = json.loads(json.loads(mcp.stdout.readline())["result"]["content"][0]["text"])
+        for message in ({"id": 1, "method": "initialize", "params": {}},
+                        {"id": 2, "method": "session/new", "params": {"cwd": str(w.repo)}}):
+            acp.stdin.write(json.dumps({"jsonrpc": "2.0", **message}) + "\n")
+            acp.stdin.flush()
+            answer = json.loads(acp.stdout.readline())
+        acp.stdin.write(json.dumps({"jsonrpc": "2.0", "id": 3, "method": "session/prompt", "params": {
+            "sessionId": answer["result"]["sessionId"], "prompt": [{"type": "text", "text": "Fix signup"}]}}) + "\n")
+        acp.stdin.flush()
+        said = json.loads(acp.stdout.readline())["params"]["update"]["content"]["text"]
+    finally:
+        for proc in (mcp, acp):
+            proc.stdin.close()
+            proc.kill()
+            proc.wait(30)
+    if allowed == ["t3code"]:
+        assert "id" in got, got
+        assert "axor took it as" in said
+        assert {i["from"] for i in items.every()} == {"t3code"} and len(items.every()) == 2
+    else:
+        assert got["code"] == "not_allowed" and "t3code may not hand work" in got["error"]
+        assert "t3code may not hand work" in said
+        assert items.every() == []
+
+
+def test_from_is_the_name_of_a_tool(capsys):
+    from axor_wrap.cli import main
+
+    for sub in ("mcp", "acp"):
+        with pytest.raises(SystemExit):
+            main(["work", sub, "--from", "Not A Tool"])
+    assert "--from is the name of a tool" in capsys.readouterr().err

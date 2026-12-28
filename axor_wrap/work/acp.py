@@ -4,7 +4,8 @@ protocol's own clients speak it. A tool that offers ACP agents gets "axor"
 as one of them (outside-tools §5.3).
 
 A session is a checkout; its modes are the ways the factory of its repository
-takes from a tool. A prompt is submitted with the caller ``acp`` and waited
+takes from a tool. A prompt is submitted with the caller ``acp`` (or the tool
+that started it, ``--from t3code``: T3 Code's provider for axor) and waited
 for: each change is an agent message; a go or an allow is a permission
 request, and a question ends the turn (the next prompt is its answer). A
 permission answer here is the caller's, not the person's: it lets nothing go,
@@ -36,12 +37,19 @@ def _sessions_path() -> Path:
 
 
 class Agent:
-    def __init__(self, out: Any = None, ask: Callable[..., dict] = client.call) -> None:  # noqa: ANN401
-        self.out, self.ask = out or sys.stdout, ask
+    def __init__(self, out: Any = None, ask: Callable[..., dict] = client.call,  # noqa: ANN401
+                 caller: str = "acp") -> None:
+        self.out, self.caller = out or sys.stdout, caller
+        self._ask = ask
         self.lock = threading.Lock()
         self.sessions: dict[str, dict] = {}
         self.pending: dict[int, tuple[threading.Event, list]] = {}
         self.next_id = 0
+
+    def ask(self, op: str, **body: Any) -> dict:  # noqa: ANN401
+        """A call of the work API as this agent's caller (acp, or the tool
+        that started it)."""
+        return self._ask(op, self.caller, **body)
 
     # ── the wire ──
 
@@ -106,7 +114,7 @@ class Agent:
                 "authMethods": []}
 
     def _modes(self, cwd: str, current: str = "") -> tuple[dict, str]:
-        got = self.ask("ways", "acp", checkout=cwd)
+        got = self.ask("ways", checkout=cwd)
         ways = got.get("ways") if got.get("ok") else []
         ways = ways or ["auto"]
         mode = current if current in ways else ways[0]
@@ -126,7 +134,7 @@ class Agent:
     def load(self, params: dict) -> dict:
         sid = str(params.get("sessionId") or "")
         item_id = sid if items.valid(sid) else _remembered().get(sid, "")
-        got = self.ask("status", "acp", id=item_id) if item_id else {"ok": False}
+        got = self.ask("status", id=item_id) if item_id else {"ok": False}
         if not got.get("ok"):
             raise ValueError(f"no item of session {sid} is here")
         cwd = str(params.get("cwd") or got.get("checkout") or "")
@@ -169,12 +177,12 @@ class Agent:
         s["cancel"].clear()
         text = "\n".join(str(b.get("text") or "") for b in params.get("prompt") or []
                          if isinstance(b, dict) and b.get("type") == "text").strip()
-        item = self.ask("status", "acp", id=s["item"]) if s["item"] else {}
+        item = self.ask("status", id=s["item"]) if s["item"] else {}
         answered = set()
         if item.get("ok") and item["state"] not in items.ENDED:
             question = next((a for a in item.get("asks") or [] if a["kind"] == "question"), None)
             if question and text:
-                got = self.ask("answer", "acp", id=item["id"], ask=question["id"], text=text)
+                got = self.ask("answer", id=item["id"], ask=question["id"], text=text)
                 answered.add(question["id"])               # it is asked until its agents start again
                 self.say(sid, "Your answer went to its agents." if got.get("ok")
                          else f"The answer was not taken: {(got.get('error') or {}).get('message')}")
@@ -184,7 +192,7 @@ class Agent:
             if not text:
                 self.say(sid, "Say what is to be done.")
                 return "end_turn"
-            got = self.ask("submit", "acp", checkout=s["cwd"], text=text, way=s["mode"])
+            got = self.ask("submit", checkout=s["cwd"], text=text, way=s["mode"])
             if not got.get("ok"):
                 self.say(sid, f"axor did not take it: {(got.get('error') or {}).get('message')}")
                 return "end_turn"
@@ -198,7 +206,7 @@ class Agent:
         while True:
             if s["cancel"].is_set():
                 return self._cancel(sid, item_id)
-            got = self.ask("status", "acp", id=item_id)
+            got = self.ask("status", id=item_id)
             if not got.get("ok"):
                 self.say(sid, f"{item_id}: {(got.get('error') or {}).get('message')}")
                 return "end_turn"
@@ -208,7 +216,7 @@ class Agent:
                 self.say(sid, _state(got))
             if got["state"] in items.ENDED:
                 if got["state"] == "done":
-                    self.say(sid, _done(self.ask("result", "acp", id=item_id)))
+                    self.say(sid, _done(self.ask("result", id=item_id)))
                 return "end_turn"
             for ask in got.get("asks") or []:
                 if ask["kind"] == "question" and ask["id"] not in asked:
@@ -232,11 +240,11 @@ class Agent:
                 self.say(sid, "It waits for the person's go; nothing here gives it.")
             if got["state"] == "stuck" and got.get("asks"):
                 return "end_turn"                    # it waits for the person; the next prompt looks again
-            self.ask("wait", "acp", timeout=POLL_S + 30, id=item_id, until="any", timeout_s=POLL_S)
+            self.ask("wait", timeout=POLL_S + 30, id=item_id, until="any", timeout_s=POLL_S)
 
     def _cancel(self, sid: str, item_id: str) -> str:
-        self.ask("cancel", "acp", id=item_id, why="cancelled in the tool that asked")
-        got = self.ask("wait", "acp", timeout=90, id=item_id, until="done", timeout_s=60)
+        self.ask("cancel", id=item_id, why="cancelled in the tool that asked")
+        got = self.ask("wait", timeout=90, id=item_id, until="done", timeout_s=60)
         self.say(sid, f"{item_id} is {got.get('state') or 'being cancelled'}.")
         return "cancelled"
 
@@ -274,8 +282,8 @@ def _remember(sid: str, item_id: str) -> None:
     write_private(_sessions_path(), dict(list(kept.items())[-500:]))
 
 
-def main() -> int:
-    agent = Agent()
+def main(caller: str = "acp") -> int:
+    agent = Agent(caller=caller)
     for line in sys.stdin:
         line = line.strip()
         if not line:

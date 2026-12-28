@@ -1,8 +1,9 @@
-"""Stand-ins for Orca's and bb's CLIs (neither is installed in tests), and for
-the agents they start.
+"""Stand-ins for Orca's, bb's and T3 Code's CLIs (none is installed in
+tests), and for the agents they start.
 
 Each fake records its arguments as one JSON line in ``$FAKE_LOG`` and answers
-as the real CLI does (the JSON shapes of Orca 1.4.214 and bb 0.52.0). A
+as the real CLI does (the JSON shapes of Orca 1.4.214, bb 0.52.0 and T3 Code
+0.1.17's ``t3``). A
 worker or thread it starts is a stand-in agent (:func:`agent`): it makes a
 worktree of the scratch repository and leaves what the guard would have seen
 — the sidecar's lines (axor_wrap.tools.witness) and the journal's mark — as
@@ -211,6 +212,68 @@ def bb(argv: list[str]) -> int:
         data.setdefault("deleted", []).append(argv[2])
         _save(data)
         print(json.dumps({"ok": True}))
+        return 0
+    print(f"error: not faked: {argv}", file=sys.stderr)
+    return 1
+
+
+# ── T3 Code's t3 ─────────────────────────────────────────────────────────────
+T3_DRIVERS = {"claudeAgent": "claude-code", "codex": "codex"}
+
+
+def _t3_settings() -> dict:
+    home = os.environ.get("T3CODE_HOME") or os.path.join(os.environ["HOME"], ".t3")
+    path = Path(home) / "userdata" / "settings.json"
+    return json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+
+
+def _t3_launcher(provider: str) -> str:
+    """What the agent's session would say started it: Claude Code carries
+    T3CODE_THREAD_ID; Codex's app-server only what its provider's environment
+    sets (connect's AXOR_LAUNCHER)."""
+    if provider == "claudeAgent":
+        return "t3code"
+    instance = (_t3_settings().get("providerInstances") or {}).get(provider) or {}
+    marked = any(v.get("name") == "AXOR_LAUNCHER" and v.get("value") == "t3code"
+                 for v in instance.get("environment") or [])
+    return "t3code" if marked else ""
+
+
+def t3(argv: list[str]) -> int:
+    _record(argv)
+    data = _state()
+    if argv == ["--version"]:
+        print(f"t3 v{os.environ.get('FAKE_VERSION', '0.1.17')}")
+        return 0
+    if argv[:2] == ["project", "add"]:
+        if os.environ.get("FAKE_T3") == "off":
+            print("No running T3 Code server uses ~/.t3. Start T3 Code, then retry.", file=sys.stderr)
+            return 1
+        data["repo"] = argv[2]
+        _save(data)
+        print(f"Added project proj-1 ({_flag(argv, '--title')}) at {argv[2]}.")
+        return 0
+    if argv[:2] == ["thread", "start"]:
+        n = str(len(data.get("threads", [])) + 1)
+        data.setdefault("threads", []).append(n)
+        _save(data)
+        task = sys.stdin.read() if argv[3] == "-" else argv[3]
+        provider = _flag(argv, "--provider")
+        agent(Path(data["repo"]), n, task, T3_DRIVERS[provider], _t3_launcher(provider))
+        print(json.dumps({"threadId": f"thread-{n}", "projectId": argv[2], "runId": f"run-{n}"}))
+        return 0
+    if argv[:2] == ["thread", "show"]:
+        mode = os.environ.get("FAKE_T3", "")
+        busy = mode in ("asks", "busy")
+        print(json.dumps({"thread": {"threadId": argv[2], "status": "running" if busy else "completed",
+                                     "activeRunId": "run-1" if busy else None,
+                                     "pendingRequestCount": 1 if mode == "asks" else 0},
+                          "messages": [], "error": None}))
+        return 0
+    if argv[:2] == ["project", "remove"]:
+        data.setdefault("deleted", []).append(argv[2])
+        _save(data)
+        print(f"Removed project {argv[2]}.")
         return 0
     print(f"error: not faked: {argv}", file=sys.stderr)
     return 1

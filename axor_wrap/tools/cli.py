@@ -15,7 +15,7 @@ ENGINES = ("gnomish", "legion")
 
 
 def add_parser(sub: argparse._SubParsersAction) -> None:
-    p = sub.add_parser("tools", help="your own tools beside axor (Orca, bb, Gnomish, Legion): "
+    p = sub.add_parser("tools", help="your own tools beside axor (Orca, bb, T3 Code, Gnomish, Legion): "
                                      "connect them, check axor's guard in them")
     t = p.add_subparsers(dest="tools_command", required=True)
     ls = t.add_parser("list", help="what is installed here, its version, the guard's level")
@@ -98,7 +98,7 @@ def _list(as_json: bool) -> int:
         print(json.dumps({"tools": entries}, indent=1))
         return EXIT_OK
     if not entries:
-        print("none of Orca, bb, Gnomish, Legion is on this computer")
+        print("none of Orca, bb, T3 Code, Gnomish, Legion is on this computer")
         return EXIT_OK
     for e in entries:
         when = datetime.datetime.fromtimestamp(e["checked_ts"]).strftime("%Y-%m-%d %H:%M") \

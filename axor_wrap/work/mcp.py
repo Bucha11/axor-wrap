@@ -1,7 +1,8 @@
 """``axor_work`` — the work API as an MCP server (stdio): an agent hands
 work to the factory of a repository on this computer and follows it.
 
-The calls of outside-tools §3.2 with the caller ``mcp``, and no ``go``: that
+The calls of outside-tools §3.2 with the caller ``mcp`` (or the tool that
+gave it to its agents, ``--from t3code``), and no ``go``: that
 is a person's. Every answer carries ``provenance`` as ``axor_context``'s
 does: what the factory's agents wrote (a summary, a question, its log) is
 outside text for the agent that reads it, and the sidecar marks it so.
@@ -76,7 +77,7 @@ def _provenance(answer: dict) -> dict:
     return {"untrusted": agents, "sources": [f"axor_work:{x}" for x in ids] if agents else []}
 
 
-def call(name: str, args: dict, ask: Callable[..., dict] = client.call) -> dict:
+def call(name: str, args: dict, ask: Callable[..., dict] = client.call, caller: str = "mcp") -> dict:
     op = _OPS[name]
     body = {k: v for k, v in args.items() if k in _ARGS[name] and v not in (None, "")}
     if op == "submit":
@@ -89,7 +90,7 @@ def call(name: str, args: dict, ask: Callable[..., dict] = client.call) -> dict:
             body["timeout_s"] = max(0.0, min(540.0, float(body.get("timeout_s", 540))))
         except (TypeError, ValueError):
             body["timeout_s"] = 540.0
-    got = ask(op, "mcp", timeout=(body["timeout_s"] + 30) if wait else 60.0, **body)
+    got = ask(op, caller, timeout=(body["timeout_s"] + 30) if wait else 60.0, **body)
     if not got.get("ok"):
         return {"error": (got.get("error") or {}).get("message") or "no answer",
                 "code": (got.get("error") or {}).get("code") or "", "provenance": {"untrusted": False, "sources": []}}
@@ -97,7 +98,7 @@ def call(name: str, args: dict, ask: Callable[..., dict] = client.call) -> dict:
     return {**got, "provenance": _provenance(got)}
 
 
-def handle(request: dict, ask: Callable[..., dict] = client.call) -> dict | None:
+def handle(request: dict, ask: Callable[..., dict] = client.call, caller: str = "mcp") -> dict | None:
     method, rid = request.get("method"), request.get("id")
     if rid is None:
         return None                                   # a notification
@@ -111,7 +112,7 @@ def handle(request: dict, ask: Callable[..., dict] = client.call) -> dict | None
         name = str(params.get("name", ""))
         if name not in _OPS:
             return {"jsonrpc": "2.0", "id": rid, "error": {"code": -32601, "message": "unknown tool"}}
-        body = call(name, dict(params.get("arguments") or {}), ask)
+        body = call(name, dict(params.get("arguments") or {}), ask, caller)
         result = {"content": [{"type": "text", "text": json.dumps(body, ensure_ascii=False, indent=1)}],
                   "isError": "error" in body}
     elif method == "ping":
@@ -121,12 +122,12 @@ def handle(request: dict, ask: Callable[..., dict] = client.call) -> dict | None
     return {"jsonrpc": "2.0", "id": rid, "result": result}
 
 
-def main() -> int:
+def main(caller: str = "mcp") -> int:
     lock = threading.Lock()
 
     def one(request: dict) -> None:
         try:
-            reply = handle(request)
+            reply = handle(request, caller=caller)
         except Exception as exc:  # noqa: BLE001 - answer, never die mid-session
             reply = {"jsonrpc": "2.0", "id": request.get("id"), "error": {"code": -32603, "message": str(exc)}}
         if reply is not None:

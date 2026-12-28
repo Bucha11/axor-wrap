@@ -1,5 +1,5 @@
 """What every adapter of a tool that runs the person's own agent CLIs does
-(Orca, bb): connect, disconnect, check and say its level.
+(Orca, bb, T3 Code): connect, disconnect, check and say its level.
 
 ``connect`` asks before each step that changes the person's files or settings
 (``--yes`` asks nothing) and says what it did, one line a step. ``disconnect``
@@ -222,7 +222,8 @@ def _passed_at(entry: Mapping[str, Any], version: str) -> bool:
                for c in (entry.get("checks") or {}).values())
 
 
-ADAPTERS = {"orca": "axor_wrap.tools.orca", "bb": "axor_wrap.tools.bb"}   # Gnomish, Legion: engine.py
+ADAPTERS = {"orca": "axor_wrap.tools.orca", "bb": "axor_wrap.tools.bb",
+            "t3code": "axor_wrap.tools.t3code"}   # Gnomish, Legion: engine.py
 
 
 def adapter(name: str, env: Mapping[str, str] | None = None) -> Adapter | None:

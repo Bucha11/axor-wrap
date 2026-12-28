@@ -73,10 +73,11 @@ def test_the_heartbeat_says_each_tool_and_its_level(machine, tmp_path, monkeypat
     body = next(b for m, p, b in plane.calls if p.endswith("/heartbeat"))
     assert "tool_check" in body["jobs"]
     tools = {t["name"]: t for t in body["tools"]}
-    assert set(tools) == {"orca", "bb", "gnomish"}
+    assert set(tools) == {"orca", "bb", "t3code", "gnomish"}
     assert tools["gnomish"] == {"name": "gnomish", "version": "0.2.0", "tested": True, "level": "none",
                                 "checked_ts": None, "connected": [], "note": "not checked yet"}
     assert tools["orca"]["tested"] is False and tools["orca"]["level"] == "none"   # 0.2.0 is no Orca of ours
+    assert tools["t3code"]["version"] == "0.2.0" and tools["t3code"]["tested"] is False
     for t in body["tools"]:
         assert set(t) <= {"name", "version", "tested", "level", "checked_ts", "connected", "note"}
         assert t["level"] in levels.LEVELS and len(t.get("note", "")) <= 300

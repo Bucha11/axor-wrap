@@ -1,7 +1,8 @@
 """Which of the person's tools are on this computer, and at what version.
 
-Asked of the tool's own CLI (``orca --version``, ``bb --version``, ``gnomish
---version``, ``legion --version``) and, for Legion, of its Python package.
+Asked of the tool's own CLI (``orca --version``, ``bb --version``, ``t3
+--version``, ``gnomish --version``, ``legion --version``) and, for Legion, of
+its Python package.
 Nothing here runs a tool's agents or changes anything: it is what ``tools
 list`` and the heartbeat say. A version outside the adapter's tested ones is
 reported as such (``tested: false``); it runs nothing until a check passed on
@@ -17,13 +18,13 @@ import sys
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 
-TOOLS = ("orca", "bb", "gnomish", "legion")
-WORDS = {"orca": "Orca", "bb": "bb", "gnomish": "Gnomish", "legion": "Legion"}
+TOOLS = ("orca", "bb", "t3code", "gnomish", "legion")
+WORDS = {"orca": "Orca", "bb": "bb", "t3code": "T3 Code", "gnomish": "Gnomish", "legion": "Legion"}
 # what each adapter was tested with (docs/outside-tools-v0.1.md, its head):
-# Orca 1.4.214 at 10f03d37, bb 0.52.0 at 12ebafd, gnomish-factory 0.2.0,
-# legion 0.0.1 at 0a195b7
+# Orca 1.4.214 at 10f03d37, bb 0.52.0 at 12ebafd, T3 Code 0.1.17 at a9964d7d,
+# gnomish-factory 0.2.0, legion 0.0.1 at 0a195b7
 # the versions each adapter was tried with; Gnomish's and Legion's are their engines' (tools/gnomish.py, legion.py)
-TESTED = {"orca": ("1.4.214",), "bb": ("0.52.0",), "gnomish": ("0.2.0",), "legion": ("0a195b7",)}
+TESTED = {"orca": ("1.4.214",), "bb": ("0.52.0",), "t3code": ("0.1.17",), "gnomish": ("0.2.0",), "legion": ("0a195b7",)}
 _VERSION = re.compile(r"\b(\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?)\b")
 _PLANE_VERSION = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]{0,39}$")
 TIMEOUT_S = 10.0
@@ -113,6 +114,40 @@ def bb(env: Mapping[str, str] | None = None) -> Found | None:
     return _cli("bb", "bb", os.environ if env is None else env)
 
 
+def t3_command(env: Mapping[str, str] | None = None) -> tuple[str, ...]:
+    """T3 Code's CLI ``t3``: on PATH, else where ``t3 install`` puts it
+    (``$T3CODE_INSTALL_BIN_DIR``, else ``~/.local/bin``). () when none is."""
+    env = os.environ if env is None else env
+    found = _which("t3", env)
+    if found:
+        return (found,)
+    folder = (env.get("T3CODE_INSTALL_BIN_DIR") or "").strip() or os.path.join(
+        env.get("HOME") or os.path.expanduser("~"), ".local", "bin")
+    for name in ("t3", "t3.exe"):
+        path = os.path.join(folder, name)
+        if os.path.isfile(path) and os.access(path, os.X_OK):
+            return (path,)
+    return ()
+
+
+_ANSI = re.compile(r"\x1b\[[0-9;]*m")
+
+
+def t3code(env: Mapping[str, str] | None = None) -> Found | None:
+    """T3 Code says ``t3 v0.1.17``; another program named ``t3`` is not it."""
+    env = os.environ if env is None else env
+    command = t3_command(env)
+    if not command:
+        return None
+    code, out, err = run([*command, "--version"], env={**env, "NO_COLOR": "1"})
+    said = _ANSI.sub("", out or err).strip()
+    if code != 0 or not said.startswith("t3 "):
+        return None
+    version = version_in(re.sub(r"\bv(?=\d)", "", said))
+    note = "" if version else f"T3 Code did not say its version ({said.splitlines()[0][:120]})"
+    return Found("t3code", command, version, version in TESTED["t3code"], note)
+
+
 def gnomish(env: Mapping[str, str] | None = None) -> Found | None:
     return _cli("gnomish", "gnomish", os.environ if env is None else env)
 
@@ -132,7 +167,7 @@ def legion(env: Mapping[str, str] | None = None) -> Found | None:
     return Found("legion", (exe,), at, at in TESTED["legion"])
 
 
-FINDERS = {"orca": orca, "bb": bb, "gnomish": gnomish, "legion": legion}
+FINDERS = {"orca": orca, "bb": bb, "t3code": t3code, "gnomish": gnomish, "legion": legion}
 
 
 def find(name: str, env: Mapping[str, str] | None = None) -> Found | None:

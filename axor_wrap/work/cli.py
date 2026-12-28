@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import sys
 from pathlib import Path
 from typing import Any
@@ -62,8 +63,11 @@ def add(sub: Any) -> None:  # noqa: ANN401 - argparse's subparsers
     ls.add_argument("--checkout", type=Path, default=None)
     ls.add_argument("--limit", type=int, default=50)
     ls.add_argument("--json", action="store_true")
-    w.add_parser("mcp", help="the work API as an MCP server (stdio), for an agent")
-    w.add_parser("acp", help="axor as an ACP agent (stdio), for a tool that offers ACP agents")
+    for name, words, default in (("mcp", "the work API as an MCP server (stdio), for an agent", "mcp"),
+                                 ("acp", "axor as an ACP agent (stdio), for a tool that offers ACP agents", "acp")):
+        m = w.add_parser(name, help=words)
+        # the tool that starts it, when it says so (T3 Code's settings: --from t3code)
+        m.add_argument("--from", dest="from_", type=_caller, default=default, help=argparse.SUPPRESS)
     gn = w.add_parser("gnomish", help="a Gnomish program executor: a stage's work goes to the factory here")
     gn.add_argument("operation", choices=["describe", "start", "poll"], help="what Gnomish asks (it adds the word)")
 
@@ -73,11 +77,11 @@ def run(args: argparse.Namespace) -> int:
     if cmd == "mcp":
         from axor_wrap.work import mcp
 
-        return mcp.main()
+        return mcp.main(args.from_)
     if cmd == "acp":
         from axor_wrap.work import acp
 
-        return acp.main()
+        return acp.main(args.from_)
     if cmd == "gnomish":
         from axor_wrap.work import gnomish
 
@@ -118,6 +122,12 @@ def run(args: argparse.Namespace) -> int:
         print(f"{got['state']}: no result" + (f" ({why})" if (why := _why(args.id)) else ""), file=sys.stderr)
         return NO_RESULT
     return 0
+
+
+def _caller(value: str) -> str:
+    if not re.fullmatch(r"[a-z][a-z0-9-]{0,30}", value):
+        raise argparse.ArgumentTypeError("--from is the name of a tool, such as t3code")
+    return value
 
 
 def _text(args: argparse.Namespace) -> str:

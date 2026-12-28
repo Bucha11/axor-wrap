@@ -34,13 +34,13 @@ DEFAULTS: dict[str, Any] = {
     "outside": {},             # what your own tools may hand over (axor_wrap.work): OUTSIDE, as said
     "engines": {},             # the tools a lead may hand work to (outside-tools §11): ENGINES, as said
 }
-# work handed over by another tool on this computer (Orca, bb, Gnomish, a CLI):
+# work handed over by another tool on this computer (Orca, bb, T3 Code, Gnomish, a CLI):
 # an agent may have read a page telling it to, so a swarm waits for a person
 OUTSIDE_WAYS = ("single", "tree", "swarm", "engine")
 DELIVER = ("branch", "pr", "into")          # into: the working copy of the Gnomish stage that asked
 INTO_FROM = "gnomish"                       # the one tool that may ask for into
 OUTSIDE: dict[str, Any] = {
-    "from": [],                # tools whose submissions are taken: orca, bb, gnomish, cli, mcp, acp; none: nothing
+    "from": [],                # tools whose submissions are taken: orca, bb, t3code, gnomish, cli, mcp, acp; none: nothing
     "ways": ["single", "tree"],                              # what they may ask for; auto when it chooses among these only
     "go": {"single": "never", "tree": "never", "swarm": "always", "engine": "always"},   # a person's go first
     "at_once": 2,              # items from outside worked on at once, within at_once

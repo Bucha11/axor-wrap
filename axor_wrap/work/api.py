@@ -36,7 +36,7 @@ from axor_wrap.work.client import MAX_LINE, socket_path
 
 log = logging.getLogger(__name__)
 CODES = ("no_repo", "not_allowed", "over_limit", "bad_request", "not_found", "gone", "busy", "off")
-TOOLS = ("orca", "bb", "gnomish", "cli", "mcp", "acp")
+TOOLS = ("orca", "bb", "t3code", "gnomish", "cli", "mcp", "acp")
 WAIT_S = 540                       # as a lead's collect: a caller that needs longer asks again
 LIST_MOST = 200
 WAITING_MOST = 10                  # items of one repository that wait for a go at once
@@ -165,7 +165,7 @@ class Api:
                 raise Refused("bad_request", "a request is one JSON object")
             tool = str(request.get("tool") or "")
             if not _TOOL.fullmatch(tool):
-                raise Refused("bad_request", "a request names its tool: orca, bb, gnomish, cli, mcp, acp or another name")
+                raise Refused("bad_request", "a request names its tool: orca, bb, t3code, gnomish, cli, mcp, acp or another name")
             do = {"submit": self.submit, "status": self.status, "wait": self.wait, "answer": self.answer,
                   "go": self.go, "cancel": self.cancel, "result": self.result, "list": self.list,
                   "ways": self.ways}.get(str(request.get("op") or ""))
