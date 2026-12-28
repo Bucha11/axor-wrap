@@ -141,6 +141,8 @@ def record(event: HookEvent, env: dict[str, str], *, message: str = "",
         "asked_tool": _asked_tool(message) if status == "permission"
         else ("" if status != old.get("status") else old.get("asked_tool", "")),
         "terminal": _anchors(env) or old.get("terminal", {}),
+        # the tool that started it (Orca, bb, …): the phone's list says "via Orca"
+        **({"launcher": launcher} if (launcher := event.launcher or old.get("launcher", "")) else {}),
         "profile_inputs": profiles.inputs(env) if event.kind in (
             "session_start", "prompt", "pre_tool") or not old.get("profile_inputs")
         else old["profile_inputs"],

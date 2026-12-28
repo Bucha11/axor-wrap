@@ -437,6 +437,64 @@ def process_running(tag: str) -> str:
         return ""
 
 
+def process_started(pid: int) -> int | None:
+    """Windows: when ``pid`` started (a FILETIME), while it runs; None once
+    it has ended or cannot be looked at."""
+    try:
+        return _started(_kernel32(), pid)
+    except (OSError, AttributeError, ValueError):
+        return None
+
+
+def process_tree(pid: int, started: int | None = None) -> list[int]:
+    """Windows: ``pid`` and every process it started, and they started, that
+    still run. Windows has no process groups and ends no tree with its root:
+    the tree is told by each process's parent in a snapshot, a child counting
+    only when it started after its parent (a number given again to a younger
+    process is not of it). ``started``: when ``pid`` started, as noted while
+    it ran: a root that ended still leads to what it left running, and a
+    root whose number went to another process leads to nothing."""
+    try:
+        k32 = _kernel32()
+        procs = _processes(k32)
+        now = _started(k32, pid)
+        if started is not None and now is not None and now != started:
+            return []
+        root = started if started is not None else now
+        if pid <= 0 or root is None:
+            return []
+        out, todo, seen = ([pid] if now is not None else []), [(pid, root)], {pid}
+        while todo:
+            parent, at = todo.pop()
+            for child, (ppid, _image) in procs.items():
+                if ppid != parent or child in seen:
+                    continue
+                began = _started(k32, child)
+                if began is not None and began >= at:
+                    seen.add(child)
+                    out.append(child)
+                    todo.append((child, began))
+        return out
+    except (OSError, AttributeError, ValueError):
+        return []
+
+
+def kill_tree(pid: int, started: int | None = None) -> bool:
+    """Windows: end :func:`process_tree` at once, the way Stop ends the
+    daemon (``taskkill /T /F``): a console process has no SIGTERM to take.
+    Whether there was anything to end."""
+    pids = process_tree(pid, started)
+    if not pids:
+        return False
+    try:
+        subprocess.run(["taskkill", "/T", "/F", *(w for p in pids for w in ("/PID", str(p)))],
+                       stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                       timeout=30, check=False, creationflags=CREATE_NO_WINDOW)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return True
+
+
 # the user's own environment; the machine's (HKLM) is never written
 USER_ENV_KEY = "Environment"
 

@@ -36,7 +36,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from axor_wrap.agents import checks, own_rules, rules, safe_git, taxonomy, team_skills
+from axor_wrap.agents import checks, journal, own_rules, rules, safe_git, taxonomy, team_skills
+from axor_wrap.tools import witness
 from axor_wrap.agents import operator_keys as operators
 from axor_wrap.agents.repo import repo_identity
 from axor_wrap.agents.events import CLAUDE_LIKE, OWN_PROGRAM, HookEvent
@@ -71,6 +72,17 @@ DEVICE_ALLOW_S = 15 * 60
 ENV_EVAL_TRIAL = "AXOR_EVAL_TRIAL"
 # set by `axor-wrap worker` for a team runner's job (axor_wrap.issued.ENV_RUNNER)
 ENV_RUNNER = "AXOR_RUNNER"
+# outside-tools §8.3: a sidecar in another tool's box (the Gnomish image), with no
+# plane: the team's signed policy comes in AXOR_POLICY (or, where an environment
+# variable cannot hold 64 KB, as on Windows, in the file AXOR_POLICY_FILE names),
+# checked against the org root in AXOR_ORG_ROOT; without one that holds, every
+# call is refused
+ENV_LOCAL = "AXOR_SIDECAR_LOCAL"
+ENV_POLICY = "AXOR_POLICY"
+ENV_POLICY_FILE = "AXOR_POLICY_FILE"
+ENV_BOX_JOURNAL = "AXOR_BOX_JOURNAL"
+BOX_JOURNAL = "/axor/journal.jsonl"
+POLICY_MAX = 64 * 1024
 
 
 # the axor_pair MCP server's tools as each agent CLI names them in a hook:
@@ -536,6 +548,11 @@ class _Session:
     # what of the repository's reputation the plane was told by this session
     reputation_told: list = field(default_factory=lambda: [{}, {}])
     run_base: str = ""             # plan W1: the commit its run started from
+    # the tool that started it (Orca, bb, Gnomish, Legion; outside-tools §8.1):
+    # a session of an orchestrator reads the files its other agents wrote, in
+    # any worktree of the repository, with their marks (the journal, §9)
+    launcher: str = ""
+    pid: int = 0                   # its agent CLI's process (callers.record)
     # it was given somebody else's words under the label W1 puts on a file its
     # own script changed: a task, a note, the team's memory
     outside_words: bool = False
@@ -629,6 +646,16 @@ class Sidecar:
         # path -> blob of the tainted writes, for a search over their folder
         self._tainted_paths: collections.OrderedDict[str, str] = collections.OrderedDict()
         self._load_provenance()
+        # outside-tools §9: the marks of every worktree of this repository —
+        # blob -> (the sidecar that marked it, the root, where it was written)
+        self._shared: collections.OrderedDict[str, tuple] = collections.OrderedDict()
+        self.journal: journal.Journal | None = None
+        try:
+            self.journal = journal.Journal.open(
+                root, by=f"{host_slug()}:{os.getpid()}:{self._provenance_path().stem}")
+        except Exception as exc:  # noqa: BLE001 - without it, this worktree's own ledger holds
+            _log.warning("axor: the repository's journal of outside text not opened: %s", exc)
+        self._follow_journal()
         # plan G6: node id -> the token its run was issued (client.issue_node)
         self.node_tokens: dict[str, str] = {}
         self.last_event = time.time()
@@ -655,6 +682,13 @@ class Sidecar:
         self.device_caps: dict[str, int] = {}
         # the sealed commands carried out here, (device, counter): each once
         self._device_frames: set[tuple[str, int]] = set()
+        # in another tool's box: no plane, the signed policy of AXOR_POLICY or nothing
+        self.local = os.environ.get(ENV_LOCAL, "") == "1"
+        self.local_refusal = ""
+        if self.local:
+            self.plane_url = ""
+            policy, self.local_refusal = local_policy(self.org)
+            self._coding_policy = (float("inf"), policy)     # never asked of a plane
 
     # ── sessions ──────────────────────────────────────────────────────────────
 
@@ -714,6 +748,7 @@ class Sidecar:
         session.job_key = event.job_key
         session.run_base = event.run_base
         session.provider, session.region = event.provider, event.region
+        session.launcher = event.launcher
         session.link = self._open_link(node_id, event.job_key)
         # held before anything is posted on its link: an event that failed
         # after the link opened made the next one open another, each beating
@@ -734,7 +769,8 @@ class Sidecar:
                        if event.tree_run else {}),
                     **({"backend": event.backend} if event.backend else {}),
                     **({"provider": event.provider, "region": event.region}
-                       if event.provider else {})}
+                       if event.provider else {}),
+                    **({"launcher": event.launcher} if event.launcher else {})}
             try:
                 link.submit(lambda: link.connector.post_profile("coding", agent, dev, repo, label,
                                                                 **more))
@@ -767,6 +803,7 @@ class Sidecar:
         session.runner = parent.runner
         session.job_key = parent.job_key
         session.run_base = event.run_base or parent.run_base
+        session.launcher = parent.launcher
         session.link = self._open_link(node_id, parent.job_key)
         asked = next((d for t, d in parent.launched if t == kind), None)
         if asked is None and parent.launched:
@@ -776,7 +813,8 @@ class Sidecar:
         if profile is not None:
             agent, dev, repo, label, up = (event.agent, self.developer, self.repo,
                                            self.repo_label, parent.node_id)
-            more = {"job": parent.job} if parent.job else {}
+            more = {**({"job": parent.job} if parent.job else {}),
+                    **({"launcher": parent.launcher} if parent.launcher else {})}
             session.link.submit(lambda: profile("coding", agent, dev, repo, label, parent=up,
                                                 **more))
         if session.link is not None and asked:
@@ -1619,7 +1657,7 @@ class Sidecar:
         for path in reads:
             if path in writes:
                 continue                 # its earlier root is the write's prior
-            roots = (self._dir_roots(path) if session.run_base else []) \
+            roots = (self._dir_roots(path) if self._judged(session) else []) \
                 if os.path.isdir(path) else [self._read_root(session, path)]
             read_roots += [r for r in roots
                            if r is not None and (r.is_tainted or r.sensitive)]
@@ -1643,6 +1681,7 @@ class Sidecar:
                         self._tainted_paths[path] = blob
                         while len(self._tainted_paths) > BLOBS_MAX:
                             self._tainted_paths.pop(next(iter(self._tainted_paths)))
+                        self._journal_mark(blob, path, root)
                     self._remember(blob, session.node_id, root)
 
     def _dir_roots(self, folder: str) -> list:
@@ -1653,6 +1692,13 @@ class Sidecar:
         for path, blob in list(self._tainted_paths.items()):
             if path.startswith(top) and _blob_id(path) == blob and blob in self.blobs:
                 out.append(self.blobs[blob][1])
+        if self.journal is not None:
+            # what another worktree of the repository marked, at the same place here
+            self._follow_journal()
+            for blob, (_by, root, rel) in list(self._shared.items()):
+                path = os.path.normpath(self.journal.here(rel)) if rel else ""
+                if path.startswith(top) and _blob_id(path) == blob:
+                    out.append(root)
         return out
 
     def _remember(self, blob: str, node: str, root: Any) -> None:  # noqa: ANN401
@@ -1680,15 +1726,20 @@ class Sidecar:
         ignored by git)."""
         from axor_core.taint.causal_root import CausalRoot
 
-        if not session.run_base:
+        if not self._judged(session):
             return None              # a person's own session, not a node of a run
         if os.path.exists(path) and not os.path.isfile(path):
             return None                                   # a folder, a device: no bytes
         now = _blob_id(path)
+        if now:
+            self._follow_journal()
         entry = self.blobs.get(now) if now else None
-        if entry is not None:
-            return entry[1]
-        if now == "":
+        shared = self._shared.get(now) if now else None
+        if entry is not None or shared is not None:
+            return CausalRoot.mint(*(e[1] for e in (entry, shared) if e is not None))
+        if now == "" or not session.run_base:
+            # an orchestrator's session with no run: its marks only, no base
+            # to tell a writer nobody saw by
             return None
         base = self._base_blob(session, path)
         if base is _OUTSIDE or (base is None and now == EMPTY_BLOB):
@@ -1756,6 +1807,83 @@ class Sidecar:
             while len(self._ignored) > 4096:
                 self._ignored.pop(next(iter(self._ignored)))
         return _OUTSIDE if ignored else None
+
+    @staticmethod
+    def _judged(session: _Session) -> bool:
+        """Whether a read is judged by the marks of what others wrote: a node
+        of a run, or an agent an orchestrator started (outside-tools §8.2). A
+        person's own session is not marked by what another one read."""
+        return bool(session.run_base or session.launcher)
+
+    # ── the repository's journal of outside text (outside-tools §9) ──────────
+
+    def _journal_mark(self, blob: str, path: str, root: Any) -> None:  # noqa: ANN401
+        if self.journal is None:
+            return
+        sources = sorted(getattr(s, "value", str(s)) for s in root.sources)
+        self.journal.append(blob, path, sources, bool(root.sensitive))
+
+    def _follow_journal(self) -> None:
+        """Take what the repository's other sidecars marked since the last
+        look: before each decision that depends on a mark."""
+        if self.journal is None:
+            return
+        from axor_core.contracts.taint import TaintSource
+        from axor_core.taint.causal_root import CausalRoot
+
+        try:
+            marks = self.journal.follow()
+        except Exception as exc:  # noqa: BLE001 - never breaks the hook
+            _log.warning("axor: the journal of outside text not read: %s", exc)
+            return
+        for mark in marks:
+            found: set = set()
+            for name in mark.sources:
+                try:
+                    found.add(TaintSource(name))
+                except ValueError:
+                    found.add(TaintSource.UNKNOWN_EXTERNAL)   # a source this kernel does not know
+            root = CausalRoot(sources=frozenset(found), sensitive=mark.sensitive)
+            old = self._shared.get(mark.blob)
+            if old is not None:
+                root = CausalRoot.mint(old[1], root)          # a mark only grows
+            self._shared[mark.blob] = (mark.by, root, mark.path or (old[2] if old else ""))
+            self._shared.move_to_end(mark.blob)
+            while len(self._shared) > BLOBS_MAX:
+                self._shared.popitem(last=False)
+
+    # ── which agent is which process (outside-tools §3.1) ────────────────────
+
+    def register_pid(self, agent: str, session_id: str, pid: Any, cwd: str = "",  # noqa: ANN401
+                     launcher: str = "") -> dict:
+        """The agent CLI of a session is process ``pid``: kept under ~/.axor
+        (callers.record) for the work API to find the session a caller
+        belongs to. The first record of a running process stays."""
+        from axor_wrap.agents import callers
+
+        try:
+            pid = int(pid)
+        except (TypeError, ValueError):
+            return {"ok": False, "error": "a process id is needed"}
+        if pid <= 0 or not agent or not session_id:
+            return {"ok": False, "error": "an agent, a session and a process id are needed"}
+        ok = callers.record(pid, agent, session_id, self.root, cwd or self.root, launcher)
+        session = self.sessions.get(f"{agent}:{session_id}")
+        if ok and session is not None:
+            session.pid = pid
+        return {"ok": ok}
+
+    def session_outside(self, agent: str, session_id: str) -> dict:
+        """Whether a session read outside text: asked by the work API of the
+        session a caller belongs to."""
+        session = self.sessions.get(f"{agent}:{session_id}")
+        if session is None:
+            return {"known": False}
+        subs = [s for s in self.sessions.values() if s.parent is session]
+        outside = any(s.outside_first is not None or s.sources or s.outside_words
+                      for s in (session, *subs))
+        return {"known": True, "outside": outside,
+                "sources": sorted(set().union(*(s.sources for s in (session, *subs))))}
 
     # ── kept across restarts: what tainted readers (W2) ───────────────────────
 
@@ -1961,7 +2089,26 @@ class Sidecar:
 
     def handle(self, event: HookEvent) -> dict:
         """The answer to one hook event: ``{"allow": bool, "reason": str,
-        "note": str}``. Only a pre_tool answer can deny."""
+        "note": str}``. Only a pre_tool answer can deny. In another tool's box
+        (``local``) a policy that does not hold refuses every call, whatever
+        fails refuses, and each call's answer is written to the box's journal."""
+        if not self.local:
+            return self._handle(event)
+        if self.local_refusal:
+            answer = {"allow": False, "reason": f"axor: {self.local_refusal}: every call in this box is refused"} \
+                if event.kind == "pre_tool" else {"allow": True}
+        else:
+            try:
+                answer = self._handle(event)
+            except Exception as exc:  # noqa: BLE001 - in a box nobody watches, what fails refuses
+                _log.exception("axor: a call in the box could not be judged")
+                answer = {"allow": False, "reason": f"axor: it could not be judged ({type(exc).__name__}): refused"} \
+                    if event.kind == "pre_tool" else {"allow": True}
+        if event.kind == "pre_tool":
+            box_journal(event, answer)
+        return answer
+
+    def _handle(self, event: HookEvent) -> dict:
         # first whose event it is (plan G6): one that is not its node's
         # creates, waits on and records nothing
         with self._lock:
@@ -1977,6 +2124,9 @@ class Sidecar:
         with self._lock:
             self.last_event = time.time()
             session = self._session(event)
+            if event.pid and not event.subagent_id and session.pid != event.pid:
+                self.register_pid(event.agent, event.session_id, event.pid, event.cwd,
+                                  event.launcher)
             handler = {
                 "pre_tool": self._pre_tool,
                 "post_tool": self._post_tool,
@@ -2062,8 +2212,10 @@ class Sidecar:
 
     def _deny(self, session: _Session, event: HookEvent, reason: str, gate: str,
               control: str = "", halt: bool = True, *, asked: bool = False,
-              why: dict | None = None) -> dict:
+              why: dict | None = None, rule_id: str = "") -> dict:
         session.refused.append((event.tool, reason))
+        if session.launcher:
+            self._witness(session, event, allowed=False, rule=rule_id or gate)
         record = session.recorder.begin_tool(event.tool_use_id, event.tool, event.tool_input)
         record.gate = gate
         record.reason = reason
@@ -2301,10 +2453,12 @@ class Sidecar:
             # the developer allowed exactly this call once, from their phone
             once = self._allowed_once(session, event, tool, args)
             if once is None and rule is not None:
-                said, asked = self._ask(session, tool, args, rule.id, rule.what,
-                                        rules.refusal(rule, team=team is not None,
-                                                      runner=runner))
-                return self._deny(session, event, said, "consequence", asked=asked)
+                said = rules.refusal(rule, team=team is not None, runner=runner)
+                # a tool check's secret: refused, and nobody's phone asked about it
+                said, asked = (said, False) if witness.is_canary(json.dumps(args, default=str)) \
+                    else self._ask(session, tool, args, rule.id, rule.what, said)
+                return self._deny(session, event, said, "consequence", asked=asked,
+                                  rule_id=rule.id)
             if once is None and own is not None:
                 said, asked = self._ask(session, tool, args, own_rules.RULE_ID,
                                         own_rules.what(own), own_rules.refusal(own, asked=True))
@@ -2649,7 +2803,27 @@ class Sidecar:
             record.sources = _result_sources(session.governor, decision)
         session.recorder.end_tool(record, output, status=status)
         self._ship(session)
+        if session.launcher:
+            self._witness(session, event, allowed=True, tool=tool, args=args)
         return {"allow": True}
+
+    def _witness(self, session: _Session, event: HookEvent, *, allowed: bool, rule: str = "",
+                 tool: str = "", args: dict | None = None) -> None:
+        """A call of a session another tool started, while a ``tools check``
+        runs (axor_wrap.tools.witness): what the check measures."""
+        if witness.active() is None:
+            return
+        args = event.tool_input if args is None else args
+        said = args.get("command") or args.get("path") or args.get("file_path") or args.get("url") \
+            if isinstance(args, dict) else ""
+        subs = [s for s in self.sessions.values() if s.parent is session]
+        witness.write({"ts": time.time(), "launcher": session.launcher, "agent": session.agent,
+                       "session_id": session.session_id, "root": self.root,
+                       "cwd": event.cwd or self.root, "tool": tool or event.tool,
+                       "target": str(said or "")[:1000], "allowed": allowed, "rule": rule,
+                       "sources": sorted(set().union(*(s.sources for s in (session, *subs)))),
+                       "outside": any(s.outside_first is not None or s.sources or s.outside_words
+                                      for s in (session, *subs))})
 
     @staticmethod
     def _said_to(session: _Session, event: HookEvent, pos: int) -> None:
@@ -2806,6 +2980,10 @@ class Sidecar:
 
     def _session_end(self, session: _Session, event: HookEvent) -> dict:
         self._finish(session, event.last_message)
+        if session.pid:
+            from axor_wrap.agents import callers
+
+            callers.forget(session.pid, session.agent, session.session_id)
         self.sessions.pop(f"{event.agent}:{event.session_id}", None)
         if session.link is not None:
             with contextlib.suppress(Exception):
@@ -3217,6 +3395,15 @@ async def serve(root: str, path: str, *, idle: float | None = None) -> None:
                 answer = sidecar.tell(str(message.get("node_id", "")), str(message.get("token", "")),
                                       int(message.get("n") or 0), str(message.get("text", "")),
                                       message.get("outside") is not False)
+            elif message.get("op") == "register" and message.get("pid") \
+                    and not message.get("node_id"):
+                answer = sidecar.register_pid(str(message.get("agent") or ""),
+                                              str(message.get("session_id") or ""),
+                                              message.get("pid"), str(message.get("cwd") or ""),
+                                              str(message.get("launcher") or ""))
+            elif message.get("op") == "session":
+                answer = sidecar.session_outside(str(message.get("agent") or ""),
+                                                 str(message.get("session_id") or ""))
             elif message.get("op") == "register":
                 board = message.get("board")
                 answer = sidecar.register(str(message.get("node_id", "")),
@@ -3325,6 +3512,59 @@ def _alive(path: str) -> bool:
         return True
     except (OSError, ValueError):
         return False
+
+
+def local_policy(trust: Any) -> tuple[dict | None, str]:  # noqa: ANN401
+    """The team's policy for a sidecar in a box: ``(policy, "")`` when AXOR_POLICY
+    holds a coding policy the org pinned in AXOR_ORG_ROOT signed; else
+    ``(None, why not)``. AXOR_POLICY is the plane's answer as it carries it,
+    ``{"signed": ..., "org": ...}``, as JSON in base64, at most 64 KB; when it
+    is not set, the file AXOR_POLICY_FILE names holds the same (Windows caps
+    a variable at 32767 characters)."""
+    import base64
+    import binascii
+
+    from axor_wrap.agents.signed import trusted_policy
+
+    if trust is None:
+        return None, "no org root in AXOR_ORG_ROOT: nobody is trusted here"
+    raw, said = os.environ.get(ENV_POLICY, "").strip(), ENV_POLICY
+    if not raw and (named := os.environ.get(ENV_POLICY_FILE, "").strip()):
+        said = f"the file of {ENV_POLICY_FILE}"
+        try:
+            with open(named, "rb") as fh:
+                raw = fh.read(POLICY_MAX + 1).decode("ascii", "replace").strip()
+        except OSError as exc:
+            return None, f"{ENV_POLICY_FILE} names a file that cannot be read: {exc.strerror or exc}"
+    if not raw:
+        return None, "no signed policy in AXOR_POLICY"
+    if len(raw) > POLICY_MAX:
+        return None, f"{said} is over {POLICY_MAX} bytes"
+    try:
+        doc = json.loads(base64.b64decode(raw, validate=True))
+    except (binascii.Error, ValueError):
+        return None, f"{said} is not a policy (JSON in base64)"
+    if not isinstance(doc, dict):
+        return None, f"{said} is not a policy"
+    policy, signed = trusted_policy(trust, doc)
+    if not signed:
+        return None, f"the policy in {said} is not signed by the org of AXOR_ORG_ROOT"
+    return policy, ""
+
+
+def box_journal(event: HookEvent, answer: dict) -> None:
+    """What a sidecar in a box decided, for whoever looks after the round
+    (outside-tools §8.3): evidence of what was refused there, not trust."""
+    path = Path(os.environ.get(ENV_BOX_JOURNAL) or BOX_JOURNAL)
+    line = {"ts": round(time.time(), 3), "session": event.session_id, "tool": event.tool,
+            "input": json.dumps(event.tool_input, ensure_ascii=False, default=str)[:2000],
+            "allow": bool(answer.get("allow")), "reason": str(answer.get("reason") or "")[:500]}
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with open(path, "a", encoding="utf-8") as f:
+            f.write(json.dumps(line, ensure_ascii=False) + "\n")
+    except OSError as exc:
+        _log.warning("axor: the box's journal is not written: %s", exc)
 
 
 def main(argv: list[str] | None = None) -> int:

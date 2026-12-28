@@ -1,0 +1,96 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>axor</title>
+<style>
+  body { font-family: var(--orca-font-sans); color: var(--orca-foreground); background: var(--orca-background); margin: 0; padding: 10px; font-size: 13px; }
+  h1 { font-size: 13px; margin: 0 0 8px; font-weight: 600; }
+  .muted { color: var(--orca-muted-foreground); }
+  .item { background: var(--orca-card); color: var(--orca-card-foreground); border: 1px solid var(--orca-border); border-radius: var(--orca-radius); padding: 8px; margin: 6px 0; }
+  .row { display: flex; justify-content: space-between; gap: 6px; align-items: baseline; }
+  .state { font-family: var(--orca-font-mono); font-size: 12px; }
+  .ask { margin-top: 4px; padding-left: 8px; border-left: 2px solid var(--orca-border); }
+  textarea { width: 100%; box-sizing: border-box; min-height: 64px; background: var(--orca-background); color: var(--orca-foreground); border: 1px solid var(--orca-input); border-radius: var(--orca-radius); font: inherit; }
+  button, select { background: var(--orca-secondary); color: var(--orca-secondary-foreground); border: 1px solid var(--orca-border); border-radius: var(--orca-radius); padding: 3px 8px; font: inherit; cursor: pointer; }
+  button.primary { background: var(--orca-primary); color: var(--orca-primary-foreground); }
+  form { margin-bottom: 10px; }
+  .actions { display: flex; gap: 6px; margin-top: 6px; }
+</style>
+</head>
+<body>
+<h1>axor <span id="where" class="muted"></span></h1>
+<form id="give">
+  <textarea id="text" placeholder="A task for this repository's axor factory"></textarea>
+  <div class="actions">
+    <select id="way"><option value="tree">tree</option><option value="swarm">swarm</option><option value="auto">auto</option></select>
+    <button class="primary" type="submit">Give to axor</button>
+  </div>
+  <div id="said" class="muted"></div>
+</form>
+<div id="items"></div>
+<script>
+  const list = document.getElementById('items')
+  const said = document.getElementById('said')
+
+  function el(tag, text, cls) {
+    const node = document.createElement(tag)
+    if (text !== undefined) node.textContent = text
+    if (cls) node.className = cls
+    return node
+  }
+
+  function show(got) {
+    list.replaceChildren()
+    document.getElementById('where').textContent = got.workspace ? '· ' + got.workspace : ''
+    if (got.said) list.append(el('div', got.said, 'muted'))
+    for (const item of got.items || []) {
+      const box = el('div', undefined, 'item')
+      const head = el('div', undefined, 'row')
+      head.append(el('span', item.title || item.id), el('span', item.state, 'state'))
+      box.append(head)
+      box.append(el('div', [item.way, item.branch || '', item.level ? 'guard: ' + item.level : ''].filter(Boolean).join(' · '), 'muted'))
+      for (const ask of item.asks || []) {
+        box.append(el('div', (ask.kind === 'go' ? 'waits for your go: ' : 'asks: ') + String(ask.text || '').slice(0, 300), 'ask'))
+      }
+      if (item.url) {
+        const open = el('button', 'Open in the console')
+        // the console's page of the item; opening it needs this click
+        open.addEventListener('click', () => orca.shell.openExternal(item.url))
+        const row = el('div', undefined, 'actions')
+        row.append(open)
+        box.append(row)
+      }
+      list.append(box)
+    }
+  }
+
+  async function refresh() {
+    try {
+      const got = await orca.plugin.request('items', {})
+      show(got && got.output !== undefined ? got.output : got)
+    } catch (error) {
+      show({ items: [], said: 'axor did not answer: ' + (error && error.message ? error.message : error) })
+    }
+  }
+
+  document.getElementById('give').addEventListener('submit', async (event) => {
+    event.preventDefault()
+    said.textContent = 'giving…'
+    try {
+      const got = await orca.plugin.request('give', { text: document.getElementById('text').value, way: document.getElementById('way').value })
+      const answer = got && got.output !== undefined ? got.output : got
+      said.textContent = answer.said
+      if (answer.ok) document.getElementById('text').value = ''
+    } catch (error) {
+      said.textContent = 'not given: ' + (error && error.message ? error.message : error)
+    }
+    refresh()
+  })
+
+  refresh()
+  // every 10 s while the panel is shown: a hidden panel's page is closed
+  setInterval(refresh, 10000)
+</script>
+</body>
+</html>

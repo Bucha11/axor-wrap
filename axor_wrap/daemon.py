@@ -238,8 +238,24 @@ def main() -> int:
     # the pieces this computer does for colleagues' leads
     theirs = threading.Thread(target=neighbours.Serving(call=http).run, name="axor-neighbours", daemon=True, args=(stop,))
     theirs.start()
-    threading.Thread(target=factory.run, name="axor-factory", daemon=True,
-                     args=(factory.Factory(http), stop)).start()
+    line = factory.Factory(http)
+    threading.Thread(target=factory.run, name="axor-factory", daemon=True, args=(line, stop)).start()
+    # what a tool on this computer hands to it (axor_wrap.work): ~/.axor/work.sock
+    from axor_wrap.work import api as work_api
+
+    try:
+        work = work_api.serve(line)
+    except (OSError, RuntimeError) as exc:
+        work = None
+        _say(f"work from your tools is not taken: {exc}")
+    from axor_wrap.agents import journal
+
+    # each repository's journal of outside text, compacted once a day
+    threading.Thread(target=journal.run, name="axor-journal", daemon=True, args=(stop,)).start()
+    from axor_wrap.tools import report
+
+    # the person's tools checked again when their version changed, once a day at most
+    threading.Thread(target=report.run, name="axor-tools", daemon=True, args=(stop,)).start()
     # the console's "Pair a phone", for the browser on this machine only
     from axor_wrap.remote import local
 
@@ -262,4 +278,6 @@ def main() -> int:
         theirs.join(timeout=40)
         if api is not None:
             api.close()
+        if work is not None:
+            work.close()
     return 0

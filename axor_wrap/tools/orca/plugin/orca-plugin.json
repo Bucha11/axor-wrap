@@ -1,0 +1,32 @@
+{
+  "manifestVersion": 2,
+  "execution": "trusted-worker",
+  "id": "axor",
+  "name": "axor",
+  "version": "0.1.0",
+  "description": "Hand a task to your repository's axor factory, see what it does, and keep axor's guard on the agents Orca starts.",
+  "author": {"name": "axor"},
+  "license": "Apache-2.0",
+  "engines": {"orca": ">=1.4.276"},
+  "main": "main.mjs",
+  "capabilities": [
+    {"kind": "workspace:read"},
+    {"kind": "agent:read"},
+    {"kind": "notifications:show"}
+  ],
+  "contributes": {
+    "panels": [{"id": "work", "title": "axor", "icon": "layers", "entry": "panel.html"}],
+    "commands": [
+      {"id": "axor.give.tree", "title": "Give to axor: tree", "when": "workspace"},
+      {"id": "axor.give.swarm", "title": "Give to axor: swarm", "when": "workspace"}
+    ],
+    "events": [{"on": "workspace.created"}],
+    "hooks": [{"event": "agent.launch.before", "onError": "deny"}],
+    "mcpServers": [{"name": "axor_work", "command": "axor-wrap", "args": ["work", "mcp"]}],
+    "agentHarnesses": [],
+    "skills": [],
+    "taskSources": [],
+    "connections": [],
+    "sidebarCards": []
+  }
+}

@@ -151,11 +151,20 @@ def agent_on_path(agent: str) -> bool:
 # ── axor_pair: the MCP server agents of a pair write to each other through ────
 
 MCP_NAME = "axor_pair"
-_TOML_OPEN = f"# >>> {MCP_NAME} (axor-wrap)"
-_TOML_CLOSE = f"# <<< {MCP_NAME} (axor-wrap)"
+WORK_NAME = "axor_work"               # the work API (axor_wrap.work.mcp): hand work to this computer's factory
 
 
-def mcp_command() -> tuple[str, list[str]]:
+def _open(name: str) -> str:
+    return f"# >>> {name} (axor-wrap)"
+
+
+def _close(name: str) -> str:
+    return f"# <<< {name} (axor-wrap)"
+
+
+def mcp_command(name: str = MCP_NAME) -> tuple[str, list[str]]:
+    if name == WORK_NAME:
+        return sys.executable, ["-P", "-m", "axor_wrap.cli", "work", "mcp"]
     return sys.executable, ["-P", "-m", "axor_wrap.agents.pair_mcp"]
 
 
@@ -177,55 +186,55 @@ def mcp_config_path(agent: str, project: Path, user: bool,
     raise ValueError(f"unknown agent {agent!r}")
 
 
-def _strip_toml_block(text: str) -> str:
-    start = text.find(_TOML_OPEN)
-    end = text.find(_TOML_CLOSE)
+def _strip_toml_block(text: str, name: str = MCP_NAME) -> str:
+    start = text.find(_open(name))
+    end = text.find(_close(name))
     if start == -1 or end == -1 or end < start:
         return text
-    return (text[:start].rstrip("\n") + "\n" + text[end + len(_TOML_CLOSE):].lstrip("\n")
+    return (text[:start].rstrip("\n") + "\n" + text[end + len(_close(name)):].lstrip("\n")
             ).lstrip("\n")
 
 
 def install_mcp(agent: str, project: Path, *, user: bool = False,
-                config_dir: Path | None = None) -> Path:
-    """Register axor_pair with the agent CLI. Idempotent; every other server
-    is kept. A Codex config that already names ``mcp_servers.axor_pair`` by
-    hand is left alone."""
+                config_dir: Path | None = None, name: str = MCP_NAME) -> Path:
+    """Register axor_pair (or ``name``: axor_work) with the agent CLI.
+    Idempotent; every other server is kept. A Codex config that already names
+    ``mcp_servers.<name>`` by hand is left alone."""
     path = mcp_config_path(agent, project, user, config_dir)
-    command, args = mcp_command()
+    command, args = mcp_command(name)
     path.parent.mkdir(parents=True, exist_ok=True)
     if agent in ("claude-code", "qwen-code"):
         data = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
-        data.setdefault("mcpServers", {})[MCP_NAME] = {
+        data.setdefault("mcpServers", {})[name] = {
             "type": "stdio", "command": command, "args": args} if agent == "claude-code" \
             else {"command": command, "args": args}
         path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
         return path
-    text = _strip_toml_block(path.read_text(encoding="utf-8")) if path.exists() else ""
-    if f"[mcp_servers.{MCP_NAME}]" in text:
+    text = _strip_toml_block(path.read_text(encoding="utf-8"), name) if path.exists() else ""
+    if f"[mcp_servers.{name}]" in text:
         return path
-    block = "\n".join([_TOML_OPEN, f"[mcp_servers.{MCP_NAME}]",
+    block = "\n".join([_open(name), f"[mcp_servers.{name}]",
                        f"command = {json.dumps(command)}",
-                       f"args = {json.dumps(args)}", _TOML_CLOSE, ""])
+                       f"args = {json.dumps(args)}", _close(name), ""])
     path.write_text((text.rstrip("\n") + "\n\n" if text.strip() else "") + block,
                     encoding="utf-8")
     return path
 
 
-def uninstall_mcp(agent: str, project: Path, *, user: bool = False) -> Path | None:
+def uninstall_mcp(agent: str, project: Path, *, user: bool = False, name: str = MCP_NAME) -> Path | None:
     path = mcp_config_path(agent, project, user)
     if not path.exists():
         return None
     if agent in ("claude-code", "qwen-code"):
         data = json.loads(path.read_text(encoding="utf-8"))
         servers = data.get("mcpServers") or {}
-        if MCP_NAME not in servers:
+        if name not in servers:
             return None
-        del servers[MCP_NAME]
+        del servers[name]
         path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
         return path
     text = path.read_text(encoding="utf-8")
-    stripped = _strip_toml_block(text)
+    stripped = _strip_toml_block(text, name)
     if stripped == text:
         return None
     path.write_text(stripped, encoding="utf-8")

@@ -190,7 +190,8 @@ def device(cwd: str, message: dict) -> dict:
 
 
 def _fail_closed() -> bool:
-    return os.environ.get(ENV_FAIL_CLOSED, "") not in ("", "0", "false")
+    # a sidecar in another tool's box (outside-tools §8.3) is never open
+    return os.environ.get(ENV_FAIL_CLOSED, "") not in ("", "0", "false") or os.environ.get("AXOR_SIDECAR_LOCAL") == "1"
 
 
 def decide(event: HookEvent, *, autostart: bool = True, timeout: float = 30.0) -> dict:
@@ -287,6 +288,13 @@ def hook_main(agent: str) -> int:
         return 2 if _fail_closed() else 0            # 2: the call is refused
     if not _first_run(event, raw):
         return 0        # the same event, already in another axor hook's hands
+    if event.kind in ("session_start", "prompt"):
+        # which process is the agent (outside-tools §3.1): its start, and each
+        # prompt — Codex has no SessionStart, and a sidecar may have restarted
+        with contextlib.suppress(Exception):
+            from axor_wrap.agents.callers import agent_cli_pid
+
+            event.pid = agent_cli_pid()
     _remember(event, raw)
     if event.kind == "notification":
         return 0        # nothing to govern: it only tells the phone

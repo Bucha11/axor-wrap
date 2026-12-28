@@ -70,6 +70,11 @@ def alone(spec: Mapping[str, Any], text: str, repo: str) -> dict[str, Any]:
         c = comp.parse(spec)
     except ValueError as exc:
         raise SystemExit(f"refused: {exc}") from None
+    from axor_wrap.tools import engine
+
+    if tools := sorted(k for k, r in c.lanes.items() if engine.of_template(r.template)):
+        raise SystemExit(f"refused: lane {tools[0]} is run by {engine.of_template(c.lanes[tools[0]].template)}, and an engine's lane is the "
+                         "factory's: its settings say how the engine runs and how much it must be guarded (outside-tools §11.1)")
     return {"alone": True, "route": [], "text": text, "composition": comp.body_of(c), "hours": 24, **placed(c, repo)}
 
 
@@ -215,7 +220,10 @@ def shown(program: str) -> list[dict[str, Any]]:
     most = sorted(nodes, key=lambda i: bool(nodes[i]["ended"]))[:100]         # those that run can be stopped: they are not left out
     return [{"id": i, "parent": n["parent"], "kind": n["kind"], "name": n["name"], "state": n["state"], "does": n["does"][:200],
              "paths": [p[:100] for p in n["paths"][:12]], "lane": n["lane"], "host": n["host"], "agents": 1 + sum(a for a, _ in n["aside"].values()),
-             "tokens": n["slice"], "runs": n["runs"], "used": _used(nodes, i), "at": n["at"], "ended": n["ended"], "why": n["why"][:300]}
+             "tokens": n["slice"], "runs": n["runs"], "used": _used(nodes, i), "at": n["at"], "ended": n["ended"], "why": n["why"][:300],
+             # who did it and what held while it worked (outside-tools §11): an engine's tokens are counted where it says them
+             "engine": n.get("engine") or "", "level": n.get("level") or "per_call", "counted": n.get("counted", True) is not False,
+             "paid": n.get("paid") or "subscription"}
             for i, n in nodes.items() if i in most]
 
 

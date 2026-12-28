@@ -226,7 +226,7 @@ class PlaneClient:
     async def post_profile(self, kind: str, agent: str = "", developer: str = "",
                            repo: str = "", repo_label: str = "", parent: str = "",
                            job: str = "", backend: str = "", provider: str = "",
-                           region: str = "") -> bool:
+                           region: str = "", launcher: str = "") -> bool:
         """Say what this node is — ``agent`` (production), ``coding`` (a coding
         agent session) or ``tree`` (a tree run) — once. The plane meters coding
         sessions by developer instead of counting them as governed nodes."""
@@ -245,6 +245,8 @@ class PlaneClient:
                           **({"backend": backend} if backend else {}),
                           # the provider it talks to and its region (data residency)
                           **({"provider": provider, "region": region} if provider else {}),
+                          # the tool that started it (Orca, bb, …): Sessions says "via Orca"
+                          **({"launcher": launcher} if launcher else {}),
                           # a production agent says whether it is a test bench, so
                           # the plane offers to break its tools only when it is
                           **({"test_bench": bool(self.session.test_bench)} if kind == "agent" else {})},

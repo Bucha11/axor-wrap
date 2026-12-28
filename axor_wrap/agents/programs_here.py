@@ -10,8 +10,10 @@ takes a new signature (a new version, which the plane runs).
 """
 from __future__ import annotations
 
+import json
 import logging
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -90,6 +92,7 @@ def finish(entry: dict, head: str) -> subprocess.Popen:
             *(["--base", entry["base"]] if entry.get("base") else []),
             *(["--title", entry["title"]] if entry.get("title") else []),
             *(["--draft"] if entry.get("draft") else []),
+            *(["--into", entry["into"]] if entry.get("into") else []),
             *(x for p, blob in (entry.get("allow") or {}).items() for x in ("--allow", f"{blob}:{p}"))]
     with open(Path.home() / ".axor" / f"program-{entry['program']}.log", "a", encoding="utf-8") as out:
         return subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT,
@@ -114,6 +117,9 @@ def command(entry: dict) -> list[str]:
             *(["--branch-from", entry["base"]] if entry.get("base") else [])]
     if entry.get("agent"):
         return [*argv, "--agent", entry["agent"]]
+    if isinstance(engine := entry.get("engine"), dict):      # another tool does it; an axor CLI reviews
+        argv += ["--engine", str(engine["name"]), "--engine-settings",
+                 json.dumps({"engines": engine.get("engines") or {}, "level": engine.get("level") or ""})]
     return [*argv, "--runtimes", ",".join(entry.get("runtimes") or [])]
 
 
@@ -270,5 +276,10 @@ def entry(swarm: str, request: dict, *, runtimes: list[str], now: float) -> dict
             # "base": where its branch starts and its pull request goes; the rest the
             # factory's own launch says, the console's never does
             **{k: str(request[k]) for k in ("base", "title") if request.get(k)},
-            **({"draft": True} if request.get("draft") is True and request.get("issue") else {})}
+            **({"draft": True} if request.get("draft") is True and request.get("issue") else {}),
+            # work handed over on this computer (axor_wrap.work): its branch here, and no pull request
+            **({"into": str(request["into"])} if INTO.fullmatch(str(request.get("into") or "")) else {})}
+
+
+INTO = re.compile(r"axor/work/w-[0-9a-f]{6,16}")
 

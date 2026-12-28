@@ -1,0 +1,16 @@
+{
+  "name": "@axor/bb",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Hand work to your repository's axor factory from any bb thread.",
+  "license": "Apache-2.0",
+  "engines": {"bb": ">=0.52.0"},
+  "bb": {
+    "name": "axor",
+    "description": "Hand a task to your repository's axor factory and follow it, from any agent or `bb axor`.",
+    "branding": {"icon": "Layers"},
+    "server": "./server.js",
+    "skills": []
+  }
+}

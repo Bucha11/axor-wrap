@@ -445,8 +445,13 @@ def _composed(c: Any) -> dict[str, list[str]]:  # noqa: ANN401
     change stands at a place of its own."""
     from axor_core.kernel import composition as comp
 
+    from axor_wrap.tools import engine
+
     def runs(name: str) -> str:
-        return " ".join(x for x in (c.templates[name].get("runtime", ""), c.templates[name].get("model", "")) if x)
+        said = " ".join(x for x in (c.templates[name].get("runtime", ""), c.templates[name].get("model", "")) if x)
+        if tool := engine.of_template(name):          # outside-tools §11.1
+            return f"{tool}, a tool outside axor, does each piece whole (what it says is outside text); it drives {said}"
+        return said
 
     caps = comp.lane_caps(c)
     where = {comp.SELF: "this computer"}
@@ -788,6 +793,16 @@ def _post_launch(call: Any, keys: dict, swarm: str, r: dict,  # noqa: ANN401
         r = {**r, "issue": held.get("issue"),
              **({"base": held["base"]} if held.get("issue") and held.get("base") else {})}
     run = programs_here.entry(swarm, r, runtimes=runtimes, now=time.time())
+    if (engine := r.get("engine")) is not None:      # another tool does the whole issue (outside-tools §11.1)
+        from axor_wrap.tools import engine as engines
+
+        name = str(engine.get("name") or "") if isinstance(engine, dict) else ""
+        if not name or (spec.get("template") or {}).get("id") != "single":
+            raise SystemExit("refused: an engine does one issue whole, in the way single")
+        said = {"engines": engine.get("engines") or {}, "outside": {"level": engine.get("level")}}
+        if why := engines.refusal(name, said, run["checkout"], ready=False):
+            raise SystemExit(f"refused: {why}")
+        run["engine"] = {"name": name, "engines": said["engines"], "level": engines.needed(said)}
     try:
         base = base_branch.look(run["checkout"], run.get("base", ""))
     except ValueError as exc:
@@ -806,6 +821,8 @@ def _post_launch(call: Any, keys: dict, swarm: str, r: dict,  # noqa: ANN401
     lines = [f"start: swarm {swarm} works on {task.get('repo')}: {title}",
              *(f"  | {line}" for line in more if line.strip()),
              *([f"  its pull request closes issue #{run['issue']}"] if run.get("issue") else []),
+             *([f"  work handed over on this computer: it goes to the branch {run['into']} here, and no pull request opens"]
+               if run.get("into") else []),
              *[line for ws, paths in work["workstreams"].items() for line in (
                  f"  workstream {ws}: {', '.join(paths)}"
                  + "".join(f" ({p} is not in the repository yet)" for p in paths
@@ -817,8 +834,11 @@ def _post_launch(call: Any, keys: dict, swarm: str, r: dict,  # noqa: ANN401
                    for q in work["asks"].get(ws, [])))],
              f"  in {run['checkout']}, each head checked by `{run['check']}` (sandboxed), "
              + ("the whole reviewed by another agent, " if lead else
+                f"written by {run['engine']['name']}, a tool outside axor (what it says is outside text), and then "
+                f"reviewed by an agent of axor's ({', '.join(runtimes)}), " if run.get("engine") else
                 "NOT reviewed by another agent, " if alone else "reviewed by another agent, ")
-             + f"merged into program/{swarm}; {base.name} only by your PR",
+             + f"merged into program/{swarm}; {base.name} only by "
+             + ("your merge of that branch" if run.get("into") else "your PR"),
              f"  it starts at {base.ref}" + (f" ({base.note})" if base.note else ""),
              f"  agents: {', '.join(runtimes)} (these CLIs, signed in on this machine), "
              + (f"one leads: it cuts the work and says in which of the lanes below each piece is done, for {lead['hours']} hours at most; "
@@ -859,7 +879,9 @@ def _post_factory(r: dict, yes: bool | Ask) -> bool:
         settings = factory_settings.read(r.get("settings"))
     except ValueError as exc:
         raise SystemExit(f"refused: {exc}") from None
-    used = sorted({x["runtime"] for x in (settings["agent"], settings["reviewer"], *settings["others"])})
+    from axor_wrap.agents.factory import cli_of
+
+    used = sorted({x["runtime"] for x in (cli_of(settings), settings["reviewer"], *settings["others"])})
     run = programs_here.entry("factory", r, runtimes=used, now=time.time())
     why = run["check"] and program_gate.cannot_start(shlex.split(run["check"]), Path(run["checkout"]))
     if why:
@@ -884,28 +906,36 @@ def _post_go(keys: dict, r: dict, yes: bool | Ask) -> bool:
     stopped is tried again (agents/factory). The yes is for exactly the plan
     and the text shown; the factory's next look takes it."""
     from axor_wrap.agents import factory
+    from axor_wrap.work import items
 
     repo, n = str(r.get("repo") or ""), r.get("issue")
-    if not isinstance(n, int) or isinstance(n, bool):
+    if r.get("item") is not None:                # work a tool on this computer handed over (axor_wrap.work)
+        n = str(r["item"])
+        if not items.valid(n):
+            raise SystemExit("refused: a go names an item by its id, w-…")
+    elif not isinstance(n, int) or isinstance(n, bool):
         raise SystemExit("refused: a go names an issue by its number")
+    at = f"{repo} item {n}" if isinstance(n, str) else f"{repo}#{n}"
     try:
         e, it = factory.asked_go(repo, n)
     except ValueError as exc:
         raise SystemExit(f"refused: {exc}") from None
-    wanted, most = factory.mark(it), e["settings"]["tokens_issue"]
+    wanted, most = factory.mark(it), factory._most(e, it)
     why, text = (factory.plain(x).splitlines() for x in (it.get("why"), it["body"]))
-    if not _confirm([(f"approve the plan of {repo}#{n}" if it["stage"] == "plan" else f"let {repo}#{n} go on")
+    if not _confirm([(f"approve the plan of {at}" if it["stage"] == "plan" else
+                      f"let {at} begin: it came from {it.get('from')}, and its text becomes your words" if it["stage"] == "waiting"
+                      else f"let {at} go on")
                      + f": {factory.plain(it['title'])}",
                      "  the plan:" if it["stage"] == "plan" else "  it had stopped:", *(f"    {line}" for line in why),
                      f"  it took {it.get('tokens', 0):,} tokens; it may take "
                      + (f"{most:,} more" if most else "as many more as it needs")
                      + f", in {e['settings']['rounds']} more rounds",
                      "  the text it works on:", *(f"    {line}" for line in text[:GO_LINES]),
-                     *([f"    ... {len(text) - GO_LINES} more lines: read them on the issue"] if len(text) > GO_LINES else []),
-                     _mark({"repo": repo, "issue": n, "go": wanted, "tokens": most})], yes):
+                     *([f"    ... {len(text) - GO_LINES} more lines: read them on the {'item' if isinstance(n, str) else 'issue'}"] if len(text) > GO_LINES else []),
+                     _mark({"repo": repo, ("item" if isinstance(n, str) else "issue"): n, "go": wanted, "tokens": most})], yes):
         return False
     factory.go(e["repo"], n, wanted, keys["operator"])
-    print(f"{repo}#{n} goes on within a minute")
+    print(f"{at} goes on within a minute")
     return True
 
 
@@ -1128,7 +1158,8 @@ def run(args: Any) -> int:  # noqa: ANN401
                     what = ("spec version" if r["kind"] == "spec" else
                             "start on this machine" if r["kind"] == "launch" else
                             "check the work, open its PR" if r["kind"] == "finish" else
-                            f"let {r.get('repo')}#{r.get('issue')} go on" if r["kind"] == "go" else
+                            (f"let {r.get('repo')} item {r['item']} begin" if r.get("item") else
+                             f"let {r.get('repo')}#{r.get('issue')} go on") if r["kind"] == "go" else
                             f"{'take' if r.get('on') else 'stop taking'} the issues of {r.get('repo')}"
                             if r["kind"] == "factory" else
                             f"{r['action']} {json.dumps(r.get('selector'))}")

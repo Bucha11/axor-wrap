@@ -39,6 +39,13 @@ that no agent's sandbox may read: the tool server writes ``ask-*``, the lead's
 runner adds what the lead has read from outside (``call-*``), the keeper
 answers (``answer-*``). A leaf's questions (``say-*``) and what it is told
 (``tell-*``) go the same way.
+
+A leaf may be done by another tool, an **engine** (:mod:`axor_wrap.tools.engine`):
+Gnomish, Legion or a command the factory's settings name. A lane whose template
+is ``engine-<name>@<version>`` is run by it, and a lead starts such a leaf by
+choosing that lane. It is a leaf like any other: a worktree, a share, Stop, its
+lane's tokens, and the gate on its one commit. What it says is outside text, and
+it hears from its lead only an answer to its question.
 """
 from __future__ import annotations
 
@@ -77,6 +84,8 @@ FALLS = 2                     # times a leaf that fell over is started again
 IDLE = 3                      # sessions of a lead in a row that did nothing
 REVIEWS = 3                   # of the whole, before a person is asked
 END_S = 8.0                   # an agent told to end is killed after this
+ENGINE_END_S = 40.0           # one an engine does: its tool's group ends first, and its boxes go
+READY_S = 600.0               # how long an engine's word that it is ready holds here
 LEAF_S, PARENT_S = 3 * 3600, 10 * 3600
 DOES, SAID = 6_000, 4_000
 LIVE = ("running", "checking")
@@ -198,6 +207,7 @@ class Keeper:
         self.looking: Future | None = None            # the look at the whole
         self.pool = ThreadPoolExecutor(6, thread_name_prefix="axor-gate")
         self.counted = float("-inf")
+        self.ready_seen: dict[str, tuple[float, str]] = {}     # engine -> (when it was asked, why it is not ready)
         self.state = _json(self.path)
         if self.state.get("job") != job["id"]:
             self._anew()
@@ -405,6 +415,8 @@ class Keeper:
 
     def _composed(self) -> dict[str, Any]:
         """The lanes as the page shows them."""
+        from axor_wrap.tools import engine as engines
+
         c, state, caps = self.comp, self._state(), comp.lane_caps(self.comp)
         took = _add({}, state.used)
         for i, n in self.nodes.items():
@@ -416,7 +428,7 @@ class Keeper:
                 "lanes": [{"name": k, "template": r.template, "runs": c.templates[r.template].get("runtime", ""), "model": c.templates[r.template].get("model", ""),
                            "cap": caps[k], "live": comp.in_lane(state, k), "used": took.get(k, 0), "tokens": comp.lane_tokens(c, k),
                            "hosts": list(r.hosts), "paths": list(r.paths[:12]), "into": list(r.spawn_into), "reads": k == c.review,
-                           "held": k in self.held} for k, r in c.lanes.items()],
+                           "held": k in self.held, "engine": engines.of_template(r.template)} for k, r in c.lanes.items()],
                 "decided": self.state["decided"]}
 
     def _trace(self, events: Sequence[Mapping[str, Any]]) -> None:
@@ -531,6 +543,7 @@ class Keeper:
             said = _json(f)
             f.unlink(missing_ok=True)
             if n["state"] in LIVE and n["parent"] and (question := str(said.get("question") or "")[:SAID]):
+                n["asking"] = n["asking"] or bool(n.get("engine"))
                 self._event(n["parent"], "question", node, question, outside=said.get("outside") is not False)
 
     def _answer(self, path: Path, got: dict[str, Any], *, outside: bool = False) -> None:
@@ -584,6 +597,8 @@ class Keeper:
             raise share.Refused(f"the owner of this repository stopped {name}: it does not start again")
         if why := pg.single_swarm_holds("p", feature="f", repo="a/r", workstreams={name: paths}):
             raise share.Refused(why)
+        # a lane another tool runs (outside-tools §11.1): set up, on, and holding what the settings ask, before anything is signed
+        how = self._engine(lane)
         above, now, state = self._share(node), int(self.clock()), self._state()
         req = comp.SpawnRequest(node, self.nodes[node]["lane"], lane, tuple(paths), child, 1 + (old["grants"] if old else 0))
         got = comp.admit_spawn(state, req, self.comp)
@@ -607,13 +622,43 @@ class Keeper:
                 n["again"] = ""
         self.nodes[child] = n
         n.update(grants=n["grants"] + 1, key=key, share=doc, outside=outside, head="", until=held.not_after, reads=lane == self.comp.review,
-                 lane=held.lane, host=held.host, slice=held.tokens, aside={k: list(v) for k, v in held.aside.items()}, runs=self._who(lane)["runtime"])
+                 lane=held.lane, host=held.host, slice=held.tokens, aside={k: list(v) for k, v in held.aside.items()}, runs=self._who(lane)["runtime"],
+                 **how, asking=False)
         self.state["starts"] += 1 + sum(a for a, _ in held.aside.values())
         if leads:
             self._begin_branch(child, node)
         log.info("%s starts %s (%s, %s on %s): %s", node, child, kind, lane, held.host, ", ".join(paths))
         self._save()
         return {"started": name, **self._left(node)}
+
+    def _settings(self) -> dict[str, Any]:
+        return {"engines": self.job.get("engines") or {}, "outside": self.job.get("outside") or {}}
+
+    def _engine(self, lane: str) -> dict[str, Any]:
+        """What runs a node of ``lane``: an agent of axor's, or the engine its
+        template names (outside-tools §11.1). For an engine, why it may not:
+        a lane that leads or runs elsewhere, not set up, not on, below the
+        settings' outside.level, not ready (asked once in READY_S)."""
+        from axor_wrap.tools import engine as eng
+
+        rule = self.comp.lanes.get(lane)
+        name = eng.of_template(rule.template) if rule is not None else ""
+        if not name:
+            return {"engine": "", "level": "per_call", "paid": "subscription", "counted": True}
+        if rule.spawn_into or rule.hosts != (comp.SELF,):
+            raise share.Refused(f"lane {lane} is run by {name}, which does a piece whole by itself on this computer: its lane may neither "
+                                "start others nor name another computer")
+        checkout = str(self.job.get("checkout") or self.repo)
+        if why := eng.refusal(name, self._settings(), checkout, ready=False):
+            raise share.Refused(why)
+        tool = eng.of(name, self._settings(), checkout)
+        at, why = self.ready_seen.get(name, (float("-inf"), ""))
+        if self.clock() - at >= READY_S or why:
+            why = tool.ready(Path(checkout)) or ""
+            self.ready_seen[name] = (self.clock(), why)
+        if why:
+            raise share.Refused(f"{name} is not ready: {why}")
+        return {"engine": name, "level": tool.level, "paid": tool.paid, "counted": False}
 
     def _busy(self, node: str) -> bool:
         """Whether something of it has not ended yet."""
@@ -647,12 +692,15 @@ class Keeper:
             raise share.Refused(f"{n['name']} is not at work ({STATES[n['state']]}): start it again and say it there")
         if n["kind"] == "neighbour":
             raise share.Refused("a neighbour hears nothing before it is done")
+        if n.get("engine") and not n.get("asking"):
+            raise share.Refused(f"{n['name']} is done by {n['engine']}: it hears only an answer to its question")
         if n["kind"] == "parent":
             self._event(child, "context", node, text, outside=outside)
         else:
             n["told"] = [*n["told"], {"text": text, "outside": outside}][-20:]
             if n["box"] and child in self.procs:
                 write_private(Path(n["box"]) / f"tell-{time.time_ns()}.json", n["told"][-1])
+                n["asking"] = False
         return {"told": n["name"]}
 
     def _child(self, node: str, args: Mapping[str, Any]) -> str:
@@ -722,7 +770,7 @@ class Keeper:
     def _end(self, node: str) -> None:
         if (proc := self.procs.pop(node, None)) is not None:
             proc.terminate()
-            self.ending.append((node, proc, self.clock() + END_S))
+            self.ending.append((node, proc, self.clock() + (ENGINE_END_S if self.nodes[node].get("engine") else END_S)))
         elif not any(node == x for x, _, _ in self.ending):
             self._put_away(node)
 
@@ -768,6 +816,12 @@ class Keeper:
                 head = self._keep_work(node, n)
             self._gone(Path(n["tree"]))
         if n["box"]:
+            if n.get("engine"):                       # its tool's group, should its leaf have been killed
+                from axor_wrap.tools import engine as eng
+
+                with contextlib.suppress(OSError, subprocess.SubprocessError):
+                    self._engine_used(n)
+                    eng.left(Path(n["box"]))
             shutil.rmtree(n["box"], ignore_errors=True)
         exchange.drop(self.repo, n.get("start"))          # killed before it did so itself
         n.update(pid=0, began="", tree="", box="", start=None)
@@ -796,6 +850,8 @@ class Keeper:
     def _leaf_over(self, node: str, code: int) -> None:
         n, said = self.nodes[node], self._said(node)
         why, outside = " ".join(str(said.get("why") or "").split())[:SAID], said.get("outside") is not False
+        if isinstance(tokens := said.get("tokens"), int) and not isinstance(tokens, bool):
+            n.update(used=max(n["used"], sum(n["past"].values()) + tokens), counted=True)
         if n["kind"] == "neighbour":
             n["start"] = None                         # its process took it away
             n["said"] = {str(k): v for k, v in said["used"].items() if isinstance(v, int) and v >= 0} if isinstance(said.get("used"), dict) else \
@@ -823,6 +879,8 @@ class Keeper:
             self._away(node, why)
         elif code and why.startswith("asks you:"):
             self._ended(node, "asks", why[9:].strip(), outside=outside)
+        elif code and said.get("final") is True:      # an engine's: trying again changes nothing
+            self._ended(node, "failed", why or f"exit {code}", outside=outside)
         elif code:
             n["falls"] += 1
             n["again"] = f"its agent fell over: {why or f'exit {code}'}"
@@ -944,7 +1002,18 @@ class Keeper:
         self._begin(node, _python("axor_wrap.agents.swarm_run", "agent"), tree, {
             **_runtime(who), "AXOR_TEMPLATE": "leaf@1", "AXOR_WORKTREE": str(tree), "AXOR_TASK": json.dumps(task), "AXOR_LEAD_BOX": self._box(node),
             "AXOR_RESULT": str(self._result(node)), "AXOR_FOCUS": brief(task, "", who["runtime"]),
-            "AXOR_TASK_FROM": self._from(n["outside"], *(x["outside"] for x in n["told"]))})
+            "AXOR_TASK_FROM": self._from(n["outside"], *(x["outside"] for x in n["told"])), **self._engine_env(node)})
+
+    def _engine_env(self, node: str) -> dict[str, str]:
+        """What the leaf's process needs to hand its piece to its engine."""
+        n = self.nodes[node]
+        if not n.get("engine"):
+            return {}
+        settings = {"engines": self._settings()["engines"], "level": self._settings()["outside"].get("level") or "contained",
+                    "checkout": str(self.job.get("checkout") or self.repo), "minutes": max(1, round((n["until"] - self.clock()) / 60)),
+                    "tokens": n["slice"], "agents": 1}
+        does = f"{n['does']}\n\nThe task of the whole work, for your understanding:\n{str(self.job['text'])[:TEXT]}"
+        return {"AXOR_ENGINE": n["engine"], "AXOR_ENGINE_SETTINGS": json.dumps(settings), "AXOR_ENGINE_DOES": does}
 
     def _ask_neighbour(self, node: str) -> None:
         """It begins from the branch of the lead above as it is now, with what an
@@ -982,14 +1051,19 @@ class Keeper:
                 **({"reads": True} if lane == self.comp.review else {})}
 
     def _lane_lines(self, node: str) -> str:
+        from axor_wrap.tools import engine as engines
+
         c, caps, out = self.comp, comp.lane_caps(self.comp), []
         for k in self._lanes(node):
-            r, who = c.lanes[k], self._who(k)
+            r, who, eng = c.lanes[k], self._who(k), engines.of_template(c.lanes[k].template)
             where = " or ".join("this computer" if h == comp.SELF else h for h in r.hosts)
-            out.append(f"  - {k}: up to {caps[k]} at once, {who['runtime']}{' ' + who['model'] if who['model'] else ''}, on {where}, in {', '.join(r.paths[:12])}"
+            runs = eng or f"{who['runtime']}{' ' + who['model'] if who['model'] else ''}"
+            out.append(f"  - {k}: up to {caps[k]} at once, {runs}, on {where}, in {', '.join(r.paths[:12])}"
                        + (f"; an agent of it changes nothing itself, it starts others in {', '.join(r.spawn_into)} and hands up one change: give it a "
                           "part too large for one, whole and with all its files" if r.spawn_into else "")
-                       + ("; its agents only read, and tell you what they found" if k == c.review else ""))
+                       + ("; its agents only read, and tell you what they found" if k == c.review else "")
+                       + (f"; {eng} is another tool: it does a piece whole by itself and hears from you only when it asks, and what it "
+                          "says is a report like an agent's" if eng else ""))
         rules = [f"  - {', '.join(paths)}: only in lane {lane}" for paths, lane in c.assign]
         return "\n".join([*out, *(["  Files whose lane is fixed:", *rules] if rules else [])])
 
@@ -1205,18 +1279,27 @@ class Keeper:
 
     # ── limits ──
 
+    def _engine_used(self, n: dict[str, Any]) -> None:
+        """What an engine said it took so far, where it says it."""
+        got = _json(Path(n["box"]) / "engine-usage.json") if n["box"] else {}
+        if isinstance(tokens := got.get("tokens"), int) and not isinstance(tokens, bool):
+            n.update(used=max(n["used"], sum(n["past"].values()) + tokens), counted=True)
+
     def _count(self) -> None:
         """What each took; its host is told what all of them did."""
         for n in self.nodes.values():
             with contextlib.suppress(OSError):
                 n["used"] = max(n["used"], n["far"] + sum(usage.of_folder(Path(t))[1] for t in n["trees"]))
+                if n.get("engine"):
+                    self._engine_used(n)
         if told := os.environ.get("AXOR_USAGE"):
             turns, tokens = self._total()
             write_private(Path(told), {"turns": turns - self.base_used[0], "tokens": tokens - self.base_used[1]})
 
     def _total(self) -> tuple[int, int]:
         got = [usage.of_folder(Path(t)) for n in self.state["nodes"].values() for t in n["trees"]]
-        return sum(t for t, _ in got), sum(n for _, n in got)
+        engines = sum(n["used"] for n in self.state["nodes"].values() if n.get("engine"))      # its tool's own count
+        return sum(t for t, _ in got), sum(n for _, n in got) + engines
 
     def _enforce(self) -> None:
         """A share holds while it is used: who is over it ends, with what is below."""
@@ -1337,7 +1420,8 @@ def _node(name: str, parent: str, kind: str, does: str, paths: list[str], now: f
             "lane": "", "host": comp.SELF, "runs": "", "slice": 0, "aside": {}, "reads": False,        # as they are signed in its share
             "share": None, "key": "", "until": 0, "start": None, "outside": False, "past": {}, "said": None, "far": 0, "used": 0, "grants": 0, "base": "", "head": "", "held": "", "tree": "", "trees": [], "box": "",
             "pid": 0, "began": "", "falls": 0, "aways": 0, "not_before": 0, "sessions": 0, "idle": 0, "acted": False, "barred": False,
-            "marked": False, "again": "", "told": [], "events": [], "at": round(now), "ended": 0}
+            "marked": False, "again": "", "told": [], "events": [], "at": round(now), "ended": 0,
+            "engine": "", "level": "per_call", "paid": "subscription", "counted": True, "asking": False}
 
 
 def _checkpoints(route: Sequence[Mapping[str, Any]]) -> str:

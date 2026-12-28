@@ -47,7 +47,7 @@ from typing import Any
 
 from axor_wrap.agents import base_branch, exchange, lead_files, live, open_prs, proc_groups, safe_git, usage
 from axor_wrap.agents.events import OWN_PROGRAM
-from axor_wrap.agents.factory import OURS, OUTSIDE
+from axor_wrap.agents.factory import OURS_ALL, OUTSIDE_ALL
 from axor_wrap.agents.operator_keys import MachinePolicy
 from axor_wrap.windows import read_list, write_private
 
@@ -885,7 +885,7 @@ class SwarmHost:
                 clean = peer[1].get("clean") is True
                 own = (peer[1]["peer"] == self.own_peer or clean) and a.task \
                     and not a.task.get("read_outside") \
-                    and (feature.startswith(OURS) or not feature.startswith(OUTSIDE)) and not any(
+                    and (feature.startswith(OURS_ALL) or not feature.startswith(OUTSIDE_ALL)) and not any(
                     isinstance(a.task.get(k), dict) and a.task[k].get("outside")
                     for k in ("previous", "review"))
                 # or for another swarm of this operator's, or of one an org admin
@@ -1034,6 +1034,16 @@ def variant_agent(runtimes: tuple[str, ...], workdir: Path) -> Callable[[dict], 
     return start
 
 
+def engine_agent(name: str, settings: str, runtimes: tuple[str, ...], workdir: Path) -> Callable[[dict], Any]:
+    """The whole issue done by an engine (``single`` with ``engine:<name>``):
+    a variant's process that hands it to the tool (axor_wrap.tools.engine)."""
+    start = variant_agent(runtimes, workdir)
+
+    def go(env: dict) -> Any:  # noqa: ANN401
+        return start({**env, "AXOR_ENGINE": name, "AXOR_ENGINE_SETTINGS": settings})
+    return go
+
+
 def with_keeper() -> None:
     """An agent of a lead's tree ends when the keeper it was started by is
     gone, with all it started: nobody would take in what it does."""
@@ -1088,6 +1098,10 @@ def _agent_main(workdir: str) -> int:
         return lead_run.main(workdir, task, result)
     asks = json.loads(Path(result).read_text(encoding="utf-8"))["asks"] if result else []
     with_keeper()
+    if os.environ.get("AXOR_ENGINE"):                # another tool does it (outside-tools §11)
+        from axor_wrap.tools import engine
+
+        return engine.leaf_main(workdir, task, result)
     runtime = os.environ["AXOR_RUNTIME"]
     if runtime not in RUNTIMES:
         return 2
