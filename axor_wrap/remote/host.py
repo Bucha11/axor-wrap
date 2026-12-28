@@ -321,6 +321,8 @@ class Host:
                 # the id its agent resumes it by: the conversation it went on in
                 "session_id": rec.get("resume_id") or rec.get("session_id", ""),
                 "cwd": rec.get("cwd", ""),
+                # the tool that started it (Orca, bb, …): "via Orca" on the phone
+                **({"launcher": rec["launcher"]} if rec.get("launcher") else {}),
                 # its folder: where it started, not where its agent went with cd —
                 # a name that stays the same from one look to the next
                 "title": rec.get("name") or os.path.basename(self._home(rec).rstrip("/\\")) or sid,

@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- **A page read in one worktree is still outside text in the others.** Every worktree of a repository, wherever on disk (Orca's, bb's, a swarm's lanes), writes what it marked to one journal, `~/.axor/provenance/repo-<key>.jsonl`, and reads what the others wrote before it decides. An agent that Orca, bb, Gnomish or Legion started, or a node of a run, that reads a file an agent in another worktree wrote after reading a page, is judged as having read that page. A session you started yourself is still not marked by what another one read. The daemon trims the journal once a day of files no worktree has any more.
+- **Sessions say which tool started them**: Orca, bb, Gnomish or Legion. The session's profile on the control plane and the phone's list carry it ("via Orca").
+- **axor knows which agent a process belongs to.** At a session's start and each prompt the hook records the agent's process; a command the agent runs is found to be that session through its parent processes, also when it cleared its environment. This is what the work API will use to tell an agent's request from yours.
+
 ## 0.5.107 — 2026-12-28
 
 ### Added

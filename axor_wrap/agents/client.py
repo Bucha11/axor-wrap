@@ -287,6 +287,13 @@ def hook_main(agent: str) -> int:
         return 2 if _fail_closed() else 0            # 2: the call is refused
     if not _first_run(event, raw):
         return 0        # the same event, already in another axor hook's hands
+    if event.kind in ("session_start", "prompt"):
+        # which process is the agent (outside-tools §3.1): its start, and each
+        # prompt — Codex has no SessionStart, and a sidecar may have restarted
+        with contextlib.suppress(Exception):
+            from axor_wrap.agents.callers import agent_cli_pid
+
+            event.pid = agent_cli_pid()
     _remember(event, raw)
     if event.kind == "notification":
         return 0        # nothing to govern: it only tells the phone

@@ -39,6 +39,22 @@ _KINDS = {
 }
 
 
+# the tools that start agents a person works with (outside-tools §8.1): a
+# session one of them started says which, by the tool's own mark in its
+# environment, or AXOR_LAUNCHER (set by axor's plugin for the tool)
+LAUNCHERS = ("orca", "bb", "gnomish", "legion")
+_LAUNCHER_ENV = (("ORCA_WORKTREE_ID", "orca"), ("ORCA_TERMINAL_HANDLE", "orca"),
+                 ("BB_THREAD_ID", "bb"), ("GNOMISH_TASK_ID", "gnomish"))
+
+
+def launcher_of(env: dict) -> str:
+    """Which tool started this agent: one of :data:`LAUNCHERS`, or ""."""
+    said = str(env.get("AXOR_LAUNCHER") or "").strip().lower()
+    if said in LAUNCHERS:
+        return said
+    return next((name for var, name in _LAUNCHER_ENV if env.get(var)), "")
+
+
 # AXOR_TASK_FROM of a program one owner signed and runs on their own machine:
 # its task is not outside text, nor the user's words (it carries what their
 # agents answered) — it names no trusted destination. Any other mark is a peer's.
@@ -106,6 +122,11 @@ class HookEvent:
     # where it says how long the one who gave the task stands behind it
     # (AXOR_LEASE): past that nothing goes out of here for it
     lease: str = ""
+    # the tool that started this agent (launcher_of): Sessions says "via Orca"
+    launcher: str = ""
+    # the agent CLI's process id (callers.agent_cli_pid), set by the hook at a
+    # session's start and each prompt: what the work API finds the agent by
+    pid: int = 0
 
     def to_wire(self) -> dict:
         return dict(self.__dict__)
@@ -164,6 +185,7 @@ def parse_event(agent: str, raw: str | dict, env: dict | None = None) -> HookEve
         task_from=env.get("AXOR_TASK_FROM", "")[:128],
         no_spawn=env.get("AXOR_NO_SPAWN", "") not in ("", "0"),
         lease=env.get("AXOR_LEASE", ""),
+        launcher=launcher_of(env),
     )
 
 

@@ -240,6 +240,10 @@ def main() -> int:
     theirs.start()
     threading.Thread(target=factory.run, name="axor-factory", daemon=True,
                      args=(factory.Factory(http), stop)).start()
+    from axor_wrap.agents import journal
+
+    # each repository's journal of outside text, compacted once a day
+    threading.Thread(target=journal.run, name="axor-journal", daemon=True, args=(stop,)).start()
     # the console's "Pair a phone", for the browser on this machine only
     from axor_wrap.remote import local
 
