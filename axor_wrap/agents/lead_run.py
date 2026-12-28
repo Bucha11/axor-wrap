@@ -413,7 +413,7 @@ class Keeper:
         return {"agents": c.agents, "live": sum(n["state"] in LIVE and not n["held"] for n in self.nodes.values()) + sum(
                     a for x in state.live for a, _ in x.aside.values()),
                 "starts": state.spawns, "spawns_total": c.spawns_total, "used": state.lead_used + sum(took.values()), "run_tokens": c.run_tokens,
-                "lanes": [{"name": k, "template": r.template, "runs": c.templates[r.template].get("runtime", ""),
+                "lanes": [{"name": k, "template": r.template, "runs": c.templates[r.template].get("runtime", ""), "model": c.templates[r.template].get("model", ""),
                            "cap": caps[k], "live": comp.in_lane(state, k), "used": took.get(k, 0), "tokens": comp.lane_tokens(c, k),
                            "hosts": list(r.hosts), "paths": list(r.paths[:12]), "into": list(r.spawn_into), "reads": k == c.review,
                            "held": k in self.held} for k, r in c.lanes.items()],
