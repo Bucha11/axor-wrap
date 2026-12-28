@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- **Claude Squad hands work to axor, and axor guards the agents it starts.** `axor-wrap tools connect claudesquad` adds axor's work tools to the Claude and Codex programs in `~/.claude-squad/config.json`, points them at axor's shim, and installs the guard; `tools check claudesquad` runs a real task through Claude Squad itself; its sessions say "via Claude Squad".
+
 ## 0.5.111 — 2026-12-28
 
 ### Added

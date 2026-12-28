@@ -18,13 +18,13 @@ import sys
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 
-TOOLS = ("orca", "bb", "t3code", "gnomish", "legion")
-WORDS = {"orca": "Orca", "bb": "bb", "t3code": "T3 Code", "gnomish": "Gnomish", "legion": "Legion"}
+TOOLS = ("orca", "bb", "t3code", "claudesquad", "gnomish", "legion")
+WORDS = {"orca": "Orca", "bb": "bb", "t3code": "T3 Code", "claudesquad": "Claude Squad", "gnomish": "Gnomish", "legion": "Legion"}
 # what each adapter was tested with (docs/outside-tools-v0.1.md, its head):
-# Orca 1.4.214 at 10f03d37, bb 0.52.0 at 12ebafd, T3 Code 0.1.17 at a9964d7d,
+# Orca 1.4.214 at 10f03d37, bb 0.52.0 at 12ebafd, T3 Code 0.1.17 at a9964d7d, Claude Squad 1.0.20 at 070eb938,
 # gnomish-factory 0.2.0, legion 0.0.1 at 0a195b7
 # the versions each adapter was tried with; Gnomish's and Legion's are their engines' (tools/gnomish.py, legion.py)
-TESTED = {"orca": ("1.4.214",), "bb": ("0.52.0",), "t3code": ("0.1.17",), "gnomish": ("0.2.0",), "legion": ("0a195b7",)}
+TESTED = {"orca": ("1.4.214",), "bb": ("0.52.0",), "t3code": ("0.1.17",), "claudesquad": ("1.0.20",), "gnomish": ("0.2.0",), "legion": ("0a195b7",)}
 _VERSION = re.compile(r"\b(\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?)\b")
 _PLANE_VERSION = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]{0,39}$")
 TIMEOUT_S = 10.0
@@ -148,6 +148,13 @@ def t3code(env: Mapping[str, str] | None = None) -> Found | None:
     return Found("t3code", command, version, version in TESTED["t3code"], note)
 
 
+def claudesquad(env: Mapping[str, str] | None = None) -> Found | None:
+    """Claude Squad's ``cs`` or ``claude-squad`` (axor_wrap.tools.claudesquad)."""
+    from axor_wrap.tools import claudesquad as tool
+
+    return tool.find(env)
+
+
 def gnomish(env: Mapping[str, str] | None = None) -> Found | None:
     return _cli("gnomish", "gnomish", os.environ if env is None else env)
 
@@ -167,7 +174,7 @@ def legion(env: Mapping[str, str] | None = None) -> Found | None:
     return Found("legion", (exe,), at, at in TESTED["legion"])
 
 
-FINDERS = {"orca": orca, "bb": bb, "t3code": t3code, "gnomish": gnomish, "legion": legion}
+FINDERS = {"orca": orca, "bb": bb, "t3code": t3code, "claudesquad": claudesquad, "gnomish": gnomish, "legion": legion}
 
 
 def find(name: str, env: Mapping[str, str] | None = None) -> Found | None:
