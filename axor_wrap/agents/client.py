@@ -190,7 +190,8 @@ def device(cwd: str, message: dict) -> dict:
 
 
 def _fail_closed() -> bool:
-    return os.environ.get(ENV_FAIL_CLOSED, "") not in ("", "0", "false")
+    # a sidecar in another tool's box (outside-tools §8.3) is never open
+    return os.environ.get(ENV_FAIL_CLOSED, "") not in ("", "0", "false") or os.environ.get("AXOR_SIDECAR_LOCAL") == "1"
 
 
 def decide(event: HookEvent, *, autostart: bool = True, timeout: float = 30.0) -> dict:

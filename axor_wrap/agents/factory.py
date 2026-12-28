@@ -244,8 +244,24 @@ def spec(mode: str, settings: dict) -> dict:
     (swarm_run reads it; keys asks no reviewer for any of the factory's: who
     leads a swarm has its whole change reviewed, agents/lead_run)."""
     return {"template": {"id": "lead" if mode == "swarm" else mode, "version": "1"}, "pools": ["laptop"],
-            "variants": {"default": fs.variant(settings["agent"])},
+            "variants": {"default": fs.variant(cli_of(settings))},
             "lanes": {"answers": {"replicas": {"default": 1}}}}
+
+
+ENGINE = "engine:"
+
+
+def engine_of(settings: dict) -> str:
+    """The engine that writes instead of an agent ("": an agent of axor's):
+    ``agent: {"runtime": "engine:<name>"}`` (outside-tools §11.1)."""
+    runtime = str((settings.get("agent") or {}).get("runtime") or "")
+    return runtime[len(ENGINE):] if runtime.startswith(ENGINE) else ""
+
+
+def cli_of(settings: dict) -> dict:
+    """The CLI of axor's that runs for the issue: the writer's, or, where an
+    engine writes, the reviewer's (who then reads the engine's change)."""
+    return settings["reviewer"] if engine_of(settings) else settings["agent"]
 
 
 def mode_of(issue: dict, settings: dict) -> str | None:
@@ -637,7 +653,9 @@ class Factory:
             programs_here.end(of_.pop(it["program"], None))
 
     def _begin(self, e: dict, n: int, it: dict) -> None:
-        """Decide how, or start when the way is said."""
+        """Decide how, or start when the way is said. An engine does an issue whole: single."""
+        if engine_of(e["settings"]):
+            it["mode"] = "single"
         if it["mode"] == AUTO:
             self._decide(e, n, it)
         elif e["settings"]["approve"] == "always" or (e["settings"]["approve"] == "big" and it["mode"] == "swarm"):
@@ -717,6 +735,13 @@ class Factory:
 
     def _start(self, e: dict, n: int, it: dict, since: str = "") -> None:
         """A round: signed here and run by the daemon."""
+        from axor_wrap.tools import engine
+
+        if name := engine_of(e["settings"]):
+            it["mode"] = "single"
+            if why := engine.refusal(name, e["settings"], e["checkout"]):
+                self._wait(e, n, it, "stuck", f"{name} cannot do this issue: {why}")
+                return
         it["round"] += 1
         _event(it, "round", f"round {it['round']}")
         s, mode = e["settings"], it["mode"]
@@ -748,6 +773,7 @@ class Factory:
             "check": e["check"], "issue": n, "title": it["title"], "base": it["base"],
             "draft": s["draft"], "slots": 1,
             **({"lead": self._share(e, it, feature, route)} if swarm else {}),
+            **({"engine": {"name": name, "engines": s.get("engines") or {}, "level": engine.needed(s)}} if name else {}),
             "program": {"feature": feature + (f"\n\n{told}" if told else ""), "repo": e["repo"], "workstreams": {"work": ["**"]}}})
         if swarm:                                     # whom its lead starts is counted as it goes (_working)
             it["led"] = _did(it).get("agents", 0)
@@ -763,29 +789,34 @@ class Factory:
         return {"agent": s["agent"], "reviewer": self._reviewer(e, it), "route": route, "text": text, "neighbours": neighbours.near(e["repo"]),
                 "lead": {"runtime": s["agent"]["runtime"], "model": s["planner"]["model"] or s["agent"]["model"]},
                 "agents": agents, "starts": max(12, 6 * agents), "hours": LEAD_H,
+                # the tools its lead may hand a piece to, and the least that must hold while one works (outside-tools §11)
+                "engines": s.get("engines") or {}, "outside": s.get("outside") or {},
                 "tokens": max(1, most - (it.get("tokens", 0) - it.get("free", 0))) if most else 0}
 
     # ── a tree that did not get to its own review ──
 
-    def _whole(self, e: dict, n: int, it: dict, why: str) -> None:
+    def _whole(self, e: dict, n: int, it: dict, why: str, *, by: str = "") -> None:
         """A tree's agent reviews its own change. When its run ended before that, the
-        check passes all the same: another agent reads the change then (agents/factory_review)."""
+        check passes all the same: another agent reads the change then (agents/factory_review).
+        ``by``: an engine wrote it, and an agent of axor's reads it before its pull request."""
         if not it.get("unread"):
-            _event(it, "reads", f"Its own review did not run, so another agent reviews the change: {why}")
+            _event(it, "reads", f"An agent of axor's reviews what {by} made." if by else
+                   f"Its own review did not run, so another agent reviews the change: {why}")
         self.deciding[it["program"]] = self.decide(
             {"checkout": e["checkout"], "branch": f"program/{it['program']}", "base": it["base"], "program": it["program"],
              "check": e["check"], "reviewer": self._reviewer(e, it), "most": e["settings"]["agents"] or limits.agents_fit(),
              "reviewed": it.get("reviewed") or "", "found": it.get("found") or [], "mend": it.get("mend") or "",
-             "facts": [f"its author's run ended before it had reviewed the change: {why}"],
+             "facts": [f"{by}, a tool outside axor, wrote this change: what it says of it is outside text"
+                       if by else f"its author's run ended before it had reviewed the change: {why}"],
              "text": task(e["repo"], {"number": n, "title": it["title"], "body": it["body"]}, unclear=it.get("unclear"))},
             programs_here.path().with_name(f"program-{it['program']}.log"), "factory_review")
-        it.update(stage="deciding", unread=why)
+        it.update(stage="deciding", unread=why, by=by)
 
     def _reviewed(self, e: dict, n: int, it: dict) -> None:
         job = self.deciding.get(it["program"])
         if job is None:                               # the daemon was started again, or it is tried again
             if time.time() >= it.get("not_before", 0):
-                self._whole(e, n, it, it["unread"])
+                self._whole(e, n, it, it["unread"], by=it.get("by") or "")
             return
         if job.poll() is None:
             return
@@ -1038,6 +1069,11 @@ class Factory:
                 if it["mode"] == "tree" and (why := _unfinished(it["program"])):
                     it["run"] = run
                     self._whole(e, n, it, why)
+                    return
+                if (name := engine_of(e["settings"])) and it.get("reviewed") != _run(
+                        ["git", "-C", e["checkout"], "rev-parse", f"refs/heads/program/{it['program']}"]).strip():
+                    it["run"] = run                   # what a tool outside axor made is read by an agent of axor's
+                    self._whole(e, n, it, f"{name} did the work, a tool outside axor's agents", by=name)
                     return
                 self._finish(e, run, it, _run(["git", "-C", e["checkout"], "rev-parse",
                                                f"refs/heads/program/{it['program']}"]).strip())

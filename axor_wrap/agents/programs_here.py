@@ -10,6 +10,7 @@ takes a new signature (a new version, which the plane runs).
 """
 from __future__ import annotations
 
+import json
 import logging
 import os
 import shutil
@@ -114,6 +115,9 @@ def command(entry: dict) -> list[str]:
             *(["--branch-from", entry["base"]] if entry.get("base") else [])]
     if entry.get("agent"):
         return [*argv, "--agent", entry["agent"]]
+    if isinstance(engine := entry.get("engine"), dict):      # another tool does it; an axor CLI reviews
+        argv += ["--engine", str(engine["name"]), "--engine-settings",
+                 json.dumps({"engines": engine.get("engines") or {}, "level": engine.get("level") or ""})]
     return [*argv, "--runtimes", ",".join(entry.get("runtimes") or [])]
 
 

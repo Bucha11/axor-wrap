@@ -999,6 +999,16 @@ def variant_agent(runtimes: tuple[str, ...], workdir: Path) -> Callable[[dict], 
     return start
 
 
+def engine_agent(name: str, settings: str, runtimes: tuple[str, ...], workdir: Path) -> Callable[[dict], Any]:
+    """The whole issue done by an engine (``single`` with ``engine:<name>``):
+    a variant's process that hands it to the tool (axor_wrap.tools.engine)."""
+    start = variant_agent(runtimes, workdir)
+
+    def go(env: dict) -> Any:  # noqa: ANN401
+        return start({**env, "AXOR_ENGINE": name, "AXOR_ENGINE_SETTINGS": settings})
+    return go
+
+
 def with_keeper() -> None:
     """An agent of a lead's tree ends when the keeper it was started by is
     gone, with all it started: nobody would take in what it does."""
@@ -1052,6 +1062,10 @@ def _agent_main(workdir: str) -> int:
         return lead_run.main(workdir, task, result)
     asks = json.loads(Path(result).read_text(encoding="utf-8"))["asks"] if result else []
     with_keeper()
+    if os.environ.get("AXOR_ENGINE"):                # another tool does it (outside-tools §11)
+        from axor_wrap.tools import engine
+
+        return engine.leaf_main(workdir, task, result)
     runtime = os.environ["AXOR_RUNTIME"]
     if runtime not in RUNTIMES:
         return 2

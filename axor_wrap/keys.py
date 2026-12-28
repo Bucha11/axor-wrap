@@ -705,6 +705,16 @@ def _post_launch(call: Any, keys: dict, swarm: str, r: dict,  # noqa: ANN401
         r = {**r, "issue": held.get("issue"),
              **({"base": held["base"]} if held.get("issue") and held.get("base") else {})}
     run = programs_here.entry(swarm, r, runtimes=runtimes, now=time.time())
+    if (engine := r.get("engine")) is not None:      # another tool does the whole issue (outside-tools §11.1)
+        from axor_wrap.tools import engine as engines
+
+        name = str(engine.get("name") or "") if isinstance(engine, dict) else ""
+        if not name or (spec.get("template") or {}).get("id") != "single":
+            raise SystemExit("refused: an engine does one issue whole, in the way single")
+        said = {"engines": engine.get("engines") or {}, "outside": {"level": engine.get("level")}}
+        if why := engines.refusal(name, said, run["checkout"], ready=False):
+            raise SystemExit(f"refused: {why}")
+        run["engine"] = {"name": name, "engines": said["engines"], "level": engines.needed(said)}
     try:
         base = base_branch.look(run["checkout"], run.get("base", ""))
     except ValueError as exc:
@@ -734,6 +744,8 @@ def _post_launch(call: Any, keys: dict, swarm: str, r: dict,  # noqa: ANN401
                    for q in work["asks"].get(ws, [])))],
              f"  in {run['checkout']}, each head checked by `{run['check']}` (sandboxed), "
              + (f"the whole reviewed by another agent ({lead['reviewer']['runtime']}), " if lead else
+                f"written by {run['engine']['name']}, a tool outside axor (what it says is outside text), and then "
+                f"reviewed by an agent of axor's ({', '.join(runtimes)}), " if run.get("engine") else
                 "NOT reviewed by another agent, " if alone else "reviewed by another agent, ")
              + f"merged into program/{swarm}; {base.name} only by your PR",
              f"  it starts at {base.ref}" + (f" ({base.note})" if base.note else ""),
@@ -776,7 +788,9 @@ def _post_factory(r: dict, yes: bool | Ask) -> bool:
         settings = factory_settings.read(r.get("settings"))
     except ValueError as exc:
         raise SystemExit(f"refused: {exc}") from None
-    used = sorted({settings["agent"]["runtime"], settings["reviewer"]["runtime"]})
+    from axor_wrap.agents.factory import cli_of
+
+    used = sorted({cli_of(settings)["runtime"], settings["reviewer"]["runtime"]})
     run = programs_here.entry("factory", r, runtimes=used, now=time.time())
     why = run["check"] and program_gate.cannot_start(shlex.split(run["check"]), Path(run["checkout"]))
     if why:

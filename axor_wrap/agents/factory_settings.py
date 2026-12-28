@@ -38,6 +38,7 @@ _LABEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9 :._/-]{0,48}")
 _LOGIN = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})")
 _MODEL = re.compile(r"[A-Za-z0-9._:/\[\]-]{0,80}")
 _BRANCH = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/-]{0,100}")
+_ENGINE = re.compile(r"engine:[a-z0-9][a-z0-9-]{0,30}")    # another tool writes (outside-tools §11.1)
 
 
 def read(said: Any) -> dict[str, Any]:  # noqa: ANN401 - a console's JSON
@@ -70,7 +71,8 @@ def read(said: Any) -> dict[str, Any]:  # noqa: ANN401 - a console's JSON
         if k == "planner":
             out[k] = {"model": str(got.get("model") or "")}
             continue
-        _that(got.get("runtime") in RUNTIMES, f"{k} runs {' or '.join(RUNTIMES)}")
+        _that(got.get("runtime") in RUNTIMES or (k == "agent" and isinstance(got.get("runtime"), str) and _ENGINE.fullmatch(got["runtime"])),
+              f"{k} runs {' or '.join(RUNTIMES)}" + (", or engine:<a name of the settings' engines>" if k == "agent" else ""))
         out[k] = {"runtime": got["runtime"], "model": str(got.get("model") or "")}
     _that(isinstance(out["base"], str) and (not out["base"] or (
         _BRANCH.fullmatch(out["base"]) and ".." not in out["base"])), "base is a branch")
@@ -110,6 +112,8 @@ def words(s: Mapping) -> list[str]:
     """What is signed, as a person reads it."""
     who = f"by {', '.join(s['who'])} only" if s["who"] else "by whoever may label an issue there"
     agent = " ".join(x for x in (s["agent"]["runtime"], s["agent"]["model"]) if x)
+    if s["agent"]["runtime"].startswith("engine:"):
+        agent = f"{s['agent']['runtime'][7:]}, a tool outside axor, does each issue whole; an agent of axor's reviews it"
     other = " ".join(x for x in (s["reviewer"]["runtime"], s["reviewer"]["model"]) if x)
     ways = f"an agent reads the issue and the code and chooses: {', '.join(s['ways'])}" if s["mode"] == "auto" \
         else f"always {s['mode']}"
