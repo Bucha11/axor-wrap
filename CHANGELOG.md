@@ -1,5 +1,21 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- **A colleague's computer is reached through the control plane: no VPN, no open port.** `neighbour join` used to need an address the other computer could reach. Now both hold a connection out to the control plane, and what they say to each other is sealed for the other one: the plane sees which computers talk, when and how much, and not what. `--at HOST:PORT` still has them talk directly.
+- **It is added from the console, with a yes on each computer.** New swarm → "Add a colleague's computer". Each of the two computers shows in its own words what its owner agrees to, in `axor-wrap neighbour sign <id>` or on a paired phone, and signs with its own keys. The numbers to compare are shown as before. Either ends it from the console too. A swarm gives pieces only to the computers ticked for it.
+- **Claude Code and Codex work in one swarm.** The lead says for each piece what runs it, among those its owner ticked. A colleague may give both as well (`--runtime claude-code,codex`). The factory's settings have `others` for the same; there, no piece goes to Codex while its limit is spent.
+
+### Fixed
+
+- **A short break of the network no longer fails a piece a colleague's computer has.** The lead waits up to 15 minutes for it to be back.
+
+### Removed
+
+- **The `program_plan` job**, which proposed checks for parts cut by hand. The console asks for none any more.
+
 ## 0.5.107 — 2026-12-28
 
 ### Added
