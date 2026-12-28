@@ -7,8 +7,8 @@ the plane's, owner-checked there; it is still read here as data only: a spec
 outside the contract below is refused before anything runs, and nothing in
 it is ever run as a command.
 
-``tool_connect``: ``{tool: orca|bb|t3code|gnomish|legion, runtimes?:
-[claude-code|codex] (orca, bb, t3code), image?: str (gnomish), write?: bool (gnomish), approve?:
+``tool_connect``: ``{tool: orca|bb|t3code|paseo|vibekanban|symphony|gastown|claudesquad|gnomish|legion, runtimes?:
+[claude-code|codex] (orca, bb, t3code, paseo, vibekanban, gastown, claudesquad; symphony: codex), image?: str (gnomish), write?: bool (gnomish), approve?:
 str (orca), read_words?: true (legion)}``. ``tool_disconnect``: ``{tool}``.
 
 Done: ``{level, steps: [{what, done}], ask?, why?}``. Orca's approval of its
@@ -28,13 +28,15 @@ from axor_wrap.tools.steps import StepFailed, Steps, short
 
 KINDS = ("tool_connect", "tool_disconnect")
 # what each tool's connect may be given, beside ``tool``
-_KEYS = {"orca": {"runtimes", "approve"}, "bb": {"runtimes"}, "t3code": {"runtimes"}, "gnomish": {"image", "write"},
-         "legion": {"read_words"}}
+_CODEX_ONLY = {"symphony": "Symphony"}     # tools that start Codex and no other agent
+_KEYS = {"orca": {"runtimes", "approve"}, "bb": {"runtimes"}, "t3code": {"runtimes"}, "paseo": {"runtimes"},
+         "vibekanban": {"runtimes"}, "symphony": {"runtimes"}, "gastown": {"runtimes"}, "claudesquad": {"runtimes"},
+         "gnomish": {"image", "write"}, "legion": {"read_words"}}
 # a container image's name as docker takes it: registry/path:tag, no option, no space
 _IMAGE = re.compile(r"^[a-z0-9][a-z0-9._-]*(?::[0-9]{1,5})?(?:/[a-z0-9][a-z0-9._-]*)*(?::[A-Za-z0-9_][A-Za-z0-9_.-]{0,127})?$")
 _FINGERPRINT = re.compile(r"^[A-Za-z0-9][A-Za-z0-9:_+/=.-]{0,199}$")
 OnStep = Callable[[dict[str, Any]], None]
-ADAPTED = ("orca", "bb", "t3code")         # the tools with an adapter (axor_wrap.tools.adapter)
+ADAPTED = ("orca", "bb", "t3code", "paseo", "vibekanban", "symphony", "gastown", "claudesquad")         # the tools with an adapter (axor_wrap.tools.adapter)
 
 
 class Refused(Exception):  # noqa: N818 - said to the owner as it is
@@ -62,6 +64,8 @@ def connect_spec(spec: Any) -> dict[str, Any]:  # noqa: ANN401
         runtimes = spec["runtimes"]
         if not isinstance(runtimes, list) or not runtimes or not all(r in guard.RUNTIMES for r in runtimes):
             raise Refused(f"runtimes is a list of {' and '.join(guard.RUNTIMES)}")
+        if tool in _CODEX_ONLY and runtimes != ["codex"] * len(runtimes):
+            raise Refused(f"{_CODEX_ONLY[tool]} starts Codex only")
         out["runtimes"] = list(dict.fromkeys(runtimes))
     if "approve" in spec:
         approve = spec["approve"]
@@ -136,7 +140,7 @@ def run_connect(job: dict[str, Any], *, folders: Iterable[Path] = (), on_step: O
     run = _runner(on_step, say, spec.get("approve", ""))
     try:
         if tool in ADAPTED:
-            _connect_adapter(tool, spec, run)
+            _connect_adapter(tool, spec, run, folders)
         elif tool == "gnomish":
             from axor_wrap.tools import gnomish
 
@@ -152,12 +156,14 @@ def run_connect(job: dict[str, Any], *, folders: Iterable[Path] = (), on_step: O
     return _done(tool, run)
 
 
-def _connect_adapter(tool: str, spec: dict[str, Any], run: Steps) -> None:
+def _connect_adapter(tool: str, spec: dict[str, Any], run: Steps, folders: Iterable[Path] = ()) -> None:
     from axor_wrap.tools import adapter
 
     one = adapter.adapter(tool)
     if one is None:
         raise Refused(f"this axor-wrap cannot connect {detect.WORDS[tool]} yet — update axor-wrap")
+    if hasattr(one, "look_in"):             # Symphony: the served repositories' WORKFLOW.md
+        one.look_in(folders)
     here = guard.runtimes_here()
     runtimes = spec.get("runtimes") or here
     if not runtimes:

@@ -249,3 +249,10 @@ def test_the_cli_and_the_job_share_one_step_runner(machine, capsys) -> None:  # 
     out = capsys.readouterr().out
     assert all(s["what"] in out for s in run.result())
     assert json.dumps(run.result())
+
+
+def test_symphony_is_connected_for_codex_only() -> None:
+    from axor_wrap.tools import jobs
+    assert jobs.connect_spec({"tool": "symphony", "runtimes": ["codex"]})["runtimes"] == ["codex"]
+    with pytest.raises(jobs.Refused, match="Symphony starts Codex only"):
+        jobs.connect_spec({"tool": "symphony", "runtimes": ["claude-code", "codex"]})

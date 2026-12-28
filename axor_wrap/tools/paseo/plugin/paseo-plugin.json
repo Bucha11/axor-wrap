@@ -1,0 +1,6 @@
+{
+  "id": "axor",
+  "name": "axor",
+  "description": "Hand work to axor's factory on this computer, and say to axor which agents Paseo started.",
+  "requirements": { "paseo": ">=0.23.0" }
+}
