@@ -173,7 +173,7 @@ def test_what_takes_an_agent_past_the_guard_is_said_by_name(town, data, rig, run
 def test_a_path_of_its_own_and_its_agents_path_are_read(town, tmp_path) -> None:  # noqa: ANN001
     elsewhere = gastown_stand.write_cli(tmp_path / "opt", "codex", "tmux")
     _settings(town, {"agents": {"cx": {"command": "codex", "env": {"PATH": str(elsewhere.parent)}}}})
-    assert f"finds codex at {elsewhere}" in " ".join(gt_tool.GasTown().overrides("codex"))
+    assert f"finds codex at {elsewhere}".lower() in " ".join(gt_tool.GasTown().overrides("codex")).lower()   # Windows: .CMD
     agents = [{"GT_ROLE": "app/polecats/Toast", "PATH": str(elsewhere.parent), "what": "x"},
               {"GT_ROLE": "app/polecats/Nux", "PATH": str(elsewhere.parent), "what": "y"}]
     _settings(town, {})
@@ -189,7 +189,7 @@ def test_its_daemon_s_path_puts_local_bin_first(town, tmp_path) -> None:  # noqa
     gastown_stand.write_cli(shim, "claude", "tmux")
     daemon = [{"PATH": os.pathsep.join([str(shim), "/usr/bin"]), "what": "Gas Town's daemon", "daemon": "1"}]
     said = " ".join(gt_tool.GasTown(environs=lambda: daemon).overrides("claude-code"))
-    assert f"Gas Town's daemon finds claude at {real}" in said and "gt daemon stop" in said
+    assert f"Gas Town's daemon finds claude at {real}".lower() in said.lower() and "gt daemon stop" in said   # Windows: .CMD
     # with ~/.local/bin on its PATH after the shim, nothing is put before it
     daemon[0]["PATH"] = os.pathsep.join([str(shim), str(real.parent), "/usr/bin"])
     assert "daemon" not in " ".join(gt_tool.GasTown(environs=lambda: daemon).overrides("claude-code"))

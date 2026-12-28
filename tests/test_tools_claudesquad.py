@@ -63,7 +63,8 @@ def _shim(machine: tools_machine.Machine, name: str) -> str:
     return str(machine.home / ".axor" / "bin" / name)
 
 
-# ── a program as Claude Squad runs it (works on every system) ──
+# ── a program as Claude Squad runs it, through tmux's shell ──
+@posix
 def test_a_program_is_read_and_made_as_the_shell_would_run_it(tmp_path, monkeypatch) -> None:  # noqa: ANN001
     monkeypatch.setenv("HOME", str(tmp_path))
     assert cs_tool.parts("CLAUDE_CONFIG_DIR=~/.c env claude -p 'a b'") == (

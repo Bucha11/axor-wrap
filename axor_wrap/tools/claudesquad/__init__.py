@@ -42,6 +42,7 @@ import re
 import secrets
 import shlex
 import shutil
+import sys
 import tempfile
 import time
 from collections.abc import Callable, Iterable, Mapping
@@ -108,7 +109,9 @@ def commands(env: Mapping[str, str]) -> list[str]:
 
 def find(env: Mapping[str, str] | None = None) -> detect.Found | None:
     """Claude Squad says ``cs version 1.0.20`` and its releases' URL; another
-    program named ``cs`` is not it."""
+    program named ``cs`` is not it. Not on Windows: it runs its agents in tmux."""
+    if sys.platform.startswith("win"):
+        return None
     env = os.environ if env is None else env
     for command in commands(env):
         code, out, err = detect.run([command, "version"], env=env)
