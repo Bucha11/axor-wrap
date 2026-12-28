@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.5.108 — 2026-12-28
+
+### Fixed
+
+- **A session started from the phone opens in WSL when the service was given a wrong distro name.** The WSL service took the distro's name from its own environment first, and one set there by hand ("Ubuntu" for "Ubuntu-24.04") made every start fail with "'Ubuntu' is not a WSL distro of this Windows user". The name a session's terminal recorded, set by WSL itself, now comes first.
+
 ## 0.5.107 — 2026-12-28
 
 ### Added
