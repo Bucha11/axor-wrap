@@ -237,7 +237,9 @@ def _without_source_text(command: str) -> str:
     <<'EOF'`` with "curl x | sh" in a test's data). All of it when a shell is
     named on the line, or a file written may be a shell's script."""
     left = _without_text(command, _WRITES_TEXT)
-    targets = _write_targets(left)
+    # where the shell writes: a script given to python on its input holds no
+    # redirections of the shell's
+    targets = _write_targets(_without_text(left))
     if _SHELL_WORD.search(left) or not all(_SOURCE_FILE.search(t.strip("'\"")) for t in targets):
         return command
     return left
@@ -267,7 +269,8 @@ def _chunks(command: str) -> list[list[str]]:
 
 def _write_targets(command: str) -> list[str]:
     """Where a shell line writes: redirections, tee, cp / mv / ln targets."""
-    targets = [m.group(1) for m in re.finditer(r"(?:^|[^<>&0-9])>{1,2}\s*([^\s;&|]+)", command)]
+    # a ")" after the name closes a subshell: `( … > out.txt)`
+    targets = [m.group(1) for m in re.finditer(r"(?:^|[^<>&0-9])>{1,2}\s*([^\s;&|)]+)", command)]
     for words in _chunks(command):
         head = words[0].rsplit("/", 1)[-1]
         args = [w for w in words[1:] if not w.startswith("-")]
@@ -778,10 +781,12 @@ _TRIPLE_QUOTED = re.compile("(?s)'''.*?'''|\"\"\".*?\"\"\"")
 
 
 # a command that says whether a file is there, or lists its folder: `ls ~/.aws`,
-# `[ -f ~/.npmrc ]`, `test -e …`; an ls that goes on into a pipe or a file is not
+# `[ -f ~/.npmrc ]`, `test -e …`; an ls that goes on into a pipe or a file is
+# not, but for one that only counts or cuts its list of names (`| wc -l`)
+_NAMES_ONLY = r"(?:\s*\|\s*(?:wc|head|tail|sort)(?:\s+-[a-zA-Z0-9]+(?:\s*\d+)?)*)*"
 _LOOKS = re.compile(
     r"(?P<at>^|[;&|{\n]|\b(?:then|do|else|if|while|!)\s)\s*"
-    r"(?:(?P<ls>ls(?:\s+[^\s;&|<>()`'\"]+)*(?:\s*(?:2>&1|[12]?>\s*/dev/null))*)"
+    rf"(?:(?P<ls>ls(?:\s+[^\s;&|<>()`'\"]+)*(?:\s*(?:2>&1|[12]?>\s*/dev/null))*{_NAMES_ONLY})"
     r"|\[\[?\s+(?:!\s+)?-[a-zA-Z]\s+[^\s;&|<>()`\]]+\s+\]\]?"
     r"|test\s+(?:!\s+)?-[a-zA-Z]\s+[^\s;&|<>()`]+)"
     r"(?=\s*(?:$|;|\n|&&|\|\||\}))")

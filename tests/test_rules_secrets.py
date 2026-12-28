@@ -63,3 +63,22 @@ def test_a_read_of_dotenv_is_refused(command: str) -> None:
 ])
 def test_ordinary_work_with_dotenv_is_not_refused(command: str) -> None:
     assert _rule(command) != "secrets"
+
+
+@pytest.mark.parametrize("command", [
+    "ls ~/.axor/host/sessions/*.json | wc -l",
+    "ls ~/.ssh | wc -l",
+    "ls ~/.aws | sort | head -3",
+])
+def test_a_list_of_names_only_counted_or_cut_reads_no_secret(command: str) -> None:
+    assert _rule(command) is None
+
+
+@pytest.mark.parametrize("command", [
+    "ls ~/.ssh | xargs cat",
+    "ls ~/.ssh | wc -l | sh",
+    "cat ~/.ssh/id_rsa | wc -c",
+    "ls ~/.ssh > names.txt",
+])
+def test_names_that_go_on_to_a_reader_still_count(command: str) -> None:
+    assert _rule(command) == "secrets"

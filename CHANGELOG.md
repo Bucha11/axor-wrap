@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.5.111 — 2026-12-28
 
 ### Added
 
@@ -20,6 +20,11 @@
 - **Agents can hand work to axor themselves.** `axor-wrap agents install <runtime> --work` adds the MCP server `axor_work` with every call but the go. What the factory's agents wrote comes back marked as outside text.
 - **ACP apps get axor as an agent**: `axor-wrap work acp` speaks the Agent Client Protocol on stdio, as bb and others start one. Each session is a checkout, its modes are the ways you allowed, and a go shows as a permission it cannot grant. It says where you give the go instead.
 - **A Gnomish stage can hand its work to axor.** `axor-wrap work gnomish` is a Gnomish `program` executor: name it in `.gnomish/config.yaml` (`program: ["axor-wrap", "work", "gnomish"]`, `settings: {way: tree}`) and give a stage `executor: {type: program, name: axor}`. The stage's work goes to the factory of its repository as an item from Gnomish, with the ways, checks, ceilings and go of your settings, and the stage waits while it is worked on. What the agents ask comes to you through axor, as an issue's does. When the checks pass, the work goes into the stage's working copy as one commit on its branch, and only when nothing changed there meanwhile but Gnomish's own record; otherwise the stage fails with "the stage's working copy changed under it". A stuck item fails the stage, one over its ceiling of tokens fails it as out of budget. Allow it with "From your tools": Gnomish, delivered into its working copy (`outside.deliver` takes `into`, for Gnomish alone). The stage needs Gnomish's host binding (`factory.bindings.default: host`): in Gnomish's container there is no axor to reach, and it says so.
+
+### Fixed
+
+- **`ls` of a secret folder piped only into `wc`, `head`, `tail` or `sort` is no longer "reads secrets".** `ls ~/.axor/host/sessions/*.json | wc -l` counts names; a list that goes on to a reader (`| xargs cat`, `| sh`, into a file) still counts.
+- **A script written to a file is not read as the line's own commands when a script on python's input stands beside it.** Where the shell writes was read from that script's text too (and a subshell's `)` taken as part of a file's name), so the text written to `ngx.py`, a regular expression naming wget and node, read as "downloads code and runs it".
 
 ## 0.5.110 — 2026-12-28
 
