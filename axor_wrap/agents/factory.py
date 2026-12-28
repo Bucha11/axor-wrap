@@ -909,6 +909,8 @@ class Factory:
             issue["body"] = _cut(it["body"], min(len(it["body"]), MAX_TEXT - 1000) - more)
             feature = words()
         lead = self._share(e, it, feature, route) if swarm else {}
+        if swarm and first and not route and s["checkpoints"] != "off":
+            lead["plan"] = s["checkpoints"]           # a way named, so nobody planned them: its keeper does, as the lead begins
         self.start(self.call, it["program"], {
             "kind": "launch", "spec": spec(mode, s, lead.get("composition")), "checkout": e["checkout"],
             "check": e["check"], **({"item": n} if _tool(it) else {"issue": n}), "title": it["title"], "base": it["base"],

@@ -1743,6 +1743,8 @@ def test_a_lead_gets_what_is_left_to_the_issue_and_its_tree_is_on_the_page(home,
     line.f.step()
     [(program, launch)] = line.started
     said = launch["lead"]
+    # its way was named, so nobody planned its checkpoints: its keeper does
+    assert said["route"] == [] and said["plan"] == "ask"
     c = comp.parse(said["composition"])
     assert launch["slots"] == 1 and launch["spec"] == {"pools": ["laptop"], **said["composition"]}
     assert (c.agents, c.spawns_total, c.run_tokens, comp.lane_caps(c)) == (4, 24, 500_000, {"claude-code": 4, "parts": 1, "review": 1})

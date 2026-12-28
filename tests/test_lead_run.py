@@ -1242,3 +1242,51 @@ def test_a_lead_between_two_sessions_is_asked_in_its_next(line):
     write_private(box / "probed-one.json", {"answers": {"one.q0": "yes", "one.q1": "no"}})
     assert line.steps(lambda: not line.k.state.get("probes"))
     assert "by the task it is no" in line.tell("root")
+
+
+def _tangled_code(line):
+    (line.repo / "src/a.py").write_text("from src.b import x1, x2, x3\n\n\ndef y1():\n    return x1()\n\n\ndef y2():\n    return x2()\n\n\n"
+                                        "def y3():\n    return x3()\n")
+    (line.repo / "src/b.py").write_text("from src.a import y1, y2, y3\n\n\ndef x1():\n    return y1\n\n\ndef x2():\n    return y2\n\n\n"
+                                        "def x3():\n    return y3\n")
+    _git(line.repo, "commit", "-qam", "code")
+    _git(line.repo, "branch", "-f", "program/p1", "main")
+
+
+def test_the_lead_reads_which_file_uses_which_and_hears_of_two_pieces_hard_to_do_apart(line):
+    _tangled_code(line)
+    line.keeper()
+    prompt = json.loads(Path(line.started[0].argv[-1]).read_text())["prompt"]
+    assert "BEGIN MAP-" in prompt and "src/a.py declares" in prompt and "uses src/b.py (which uses it too)" in prompt
+    got = line.ask("root", "start_agent", name="a", task="do a", lane="work", paths=["src/a.py"])
+    assert got["started"] == "a" and "warning" not in got
+    got = line.ask("root", "start_agent", name="b", task="do b", lane="work", paths=["src/b.py"])
+    assert got["started"] == "b" and "hard to do apart" in got["warning"] and "x1" in got["warning"] and "y1" in got["warning"]
+
+
+def test_an_agent_is_told_where_its_piece_meets_the_others_and_the_whole_is_looked_at_there(line):
+    _tangled_code(line)
+    line.keeper()
+    line.start("a", ["src/a.py"])
+    line.start("b", ["src/b.py"])
+    task = json.loads(line.k.procs["b"].env["AXOR_TASK"])["feature"]
+    assert "Where your piece meets the others'" in task and "BEGIN FACTS-" in task and "src/a.py (piece a)" in task
+    assert "y1 of your src/b.py" not in task and "x1 of your src/b.py is used in src/a.py" in task
+    line.does("a", {"src/a.py": (line.repo / "src/a.py").read_text() + "\n"})
+    assert line.at("a", "merged")
+    line.does("b", {"src/b.py": (line.repo / "src/b.py").read_text() + "\n"})
+    assert line.at("b", "merged")
+    seams = line.k._seams(line.k._head("root"))
+    assert "where pieces meet: a's src/a.py uses x1, x2, x3 of b's src/b.py" in seams
+    assert "where pieces meet: b's src/b.py uses y1, y2, y3 of a's src/a.py" in seams
+
+
+def test_a_factory_s_swarm_whose_way_was_named_has_its_checkpoints_planned_and_looked_only_where_so_set(line, monkeypatch):
+    plan = Planner([ASKED])
+    monkeypatch.setattr("axor_wrap.agents.factory_plan.Deciding", plan)
+    line.launch(plan="look", repo="acme/app")
+    line.keeper()
+    assert plan.job["ways"] == ["swarm"]
+    plan.over = 0
+    assert line.steps(lambda: line.k.state.get("route"))
+    assert line.k._route()[0]["ask"] is False and line.k._questions() == []
