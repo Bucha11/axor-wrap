@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- **Gas Town hands work to axor, and axor guards the agents it starts.** `axor-wrap tools connect gastown` tells its Mayor and crew how to give work to axor (a few lines in the town's directives), puts axor's guard on Claude Code and Codex, also in each Claude account Gas Town uses, and says by name what would take its agents past it. The check runs two polecats in a scratch rig, removed after. Tested with Gas Town 1.2.1.
+
 ## 0.5.111 — 2026-12-28
 
 ### Added

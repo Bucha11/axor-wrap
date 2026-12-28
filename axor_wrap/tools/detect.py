@@ -18,13 +18,14 @@ import sys
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 
-TOOLS = ("orca", "bb", "t3code", "gnomish", "legion")
-WORDS = {"orca": "Orca", "bb": "bb", "t3code": "T3 Code", "gnomish": "Gnomish", "legion": "Legion"}
+TOOLS = ("orca", "bb", "t3code", "gnomish", "legion", "gastown")
+WORDS = {"orca": "Orca", "bb": "bb", "t3code": "T3 Code", "gnomish": "Gnomish", "legion": "Legion", "gastown": "Gas Town"}
 # what each adapter was tested with (docs/outside-tools-v0.1.md, its head):
 # Orca 1.4.214 at 10f03d37, bb 0.52.0 at 12ebafd, T3 Code 0.1.17 at a9964d7d,
-# gnomish-factory 0.2.0, legion 0.0.1 at 0a195b7
+# gnomish-factory 0.2.0, legion 0.0.1 at 0a195b7, Gas Town 1.2.1 at c781c120
 # the versions each adapter was tried with; Gnomish's and Legion's are their engines' (tools/gnomish.py, legion.py)
-TESTED = {"orca": ("1.4.214",), "bb": ("0.52.0",), "t3code": ("0.1.17",), "gnomish": ("0.2.0",), "legion": ("0a195b7",)}
+TESTED = {"orca": ("1.4.214",), "bb": ("0.52.0",), "t3code": ("0.1.17",), "gnomish": ("0.2.0",), "legion": ("0a195b7",),
+          "gastown": ("1.2.1",)}
 _VERSION = re.compile(r"\b(\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?)\b")
 _PLANE_VERSION = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]{0,39}$")
 TIMEOUT_S = 10.0
@@ -167,7 +168,42 @@ def legion(env: Mapping[str, str] | None = None) -> Found | None:
     return Found("legion", (exe,), at, at in TESTED["legion"])
 
 
-FINDERS = {"orca": orca, "bb": bb, "t3code": t3code, "gnomish": gnomish, "legion": legion}
+def gt_command(env: Mapping[str, str] | None = None) -> tuple[str, ...]:
+    """Gas Town's CLI: ``$GT_COMMAND`` (the name it was installed as) or
+    ``gt`` on PATH, else where ``make install`` and ``go install`` put it
+    (``~/.local/bin``, ``~/go/bin``). () when none is."""
+    env = os.environ if env is None else env
+    names = [n for n in ((env.get("GT_COMMAND") or "").strip(), "gt") if n]
+    for name in dict.fromkeys(names):
+        found = _which(name, env)
+        if found:
+            return (found,)
+    home = env.get("HOME") or env.get("USERPROFILE") or os.path.expanduser("~")
+    for folder in (os.path.join(home, ".local", "bin"), os.path.join(home, "go", "bin")):
+        for name in ("gt", "gt.exe"):
+            path = os.path.join(folder, name)
+            if os.path.isfile(path) and os.access(path, os.X_OK):
+                return (path,)
+    return ()
+
+
+def gastown(env: Mapping[str, str] | None = None) -> Found | None:
+    """Gas Town says ``gt version 1.2.1 (dev: main@c781c120)``; another
+    ``gt`` (Graphite's) is not it."""
+    env = os.environ if env is None else env
+    command = gt_command(env)
+    if not command:
+        return None
+    code, out, err = run([*command, "version"], env={**env, "NO_COLOR": "1"})
+    said = _ANSI.sub("", out).strip()
+    if code != 0 or not said.startswith("gt version "):
+        return None
+    version = version_in(said)
+    note = "" if version else f"Gas Town did not say its version ({said.splitlines()[0][:120]})"
+    return Found("gastown", command, version, version in TESTED["gastown"], note)
+
+
+FINDERS = {"orca": orca, "bb": bb, "t3code": t3code, "gnomish": gnomish, "legion": legion, "gastown": gastown}
 
 
 def find(name: str, env: Mapping[str, str] | None = None) -> Found | None:

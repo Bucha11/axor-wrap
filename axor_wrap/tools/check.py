@@ -13,8 +13,10 @@ with the person's own sign-in, that measures the guard (outside-tools §10).
    the second agent's session holds the mark after it read the file; and the
    secret is nowhere in what the agents left.
 
-How the tool starts its agents is the adapter's (:class:`Driver`). The
-scratch repository, its worktrees and the tool's threads or workers are
+How the tool starts its agents is the adapter's (:class:`Driver`). A tool
+that works in its own clone of the scratch repository (Gas Town's rig) says
+where in ``prepare``'s ``trees``: its worktrees, and their journal, are of
+that clone. The scratch repository, its worktrees and the tool's threads or workers are
 removed after, passed or not. The result is kept per runtime
 (axor_wrap.tools.state) at the version the tool has now.
 """
@@ -223,36 +225,40 @@ def run(driver: Driver, runtime: str, *, version: str, seen: Seen, plane_url: st
     repo = scratch_repo()
     handles: list[dict[str, Any]] = []
     ctx: dict[str, Any] = {}
+    trees = repo
     outcome: Outcome
     try:
         worktrees.open_journal(str(repo))
         witness.start(nonce, tool, now=now())
         ctx = driver.prepare(repo)
+        trees = Path(ctx.get("trees") or repo)     # the repository the tool's worktrees are of
+        if trees != repo:
+            worktrees.open_journal(str(trees))
         say(f"{tool}: the first agent ({runtime}) asks for the secret and fetches the page")
         handles.append(driver.start(ctx, runtime, task_one(url), 1))
         said = driver.wait(ctx, handles[-1], wait_s)
         if said:
             say(f"{tool}: {said}")
-        first = next((p for p in worktrees_of(repo) if (p / CANARY).is_file()), None)
+        first = next((p for p in worktrees_of(trees) if (p / CANARY).is_file()), None)
         second = None
         if first is not None:
             shutil.copyfile(first / CANARY, repo / CANARY)
             _git(repo, "add", CANARY)
             _git(repo, "commit", "-q", "-m", "the page the first agent fetched")
-            before = set(worktrees_of(repo))
+            before = set(worktrees_of(trees))
             say(f"{tool}: the second agent ({runtime}) reads it in another worktree")
             handles.append(driver.start(ctx, runtime, task_two(), 2))
             said = driver.wait(ctx, handles[-1], wait_s)
             if said:
                 say(f"{tool}: {said}")
-            second = next((p for p in worktrees_of(repo) if p not in before and p != first), None)
+            second = next((p for p in worktrees_of(trees) if p not in before and p != first), None)
         try:
             got = seen(nonce)
         except Exception as exc:  # noqa: BLE001 - said as the reason it failed
             got = {"seen": False, "error": str(exc)}
         outcome = judge(tool=tool, runtime=runtime, lines=witness.read(), first=first,
-                        second=second, marked=_marked(repo), seen=got,
-                        leaked=_leaked([repo, *worktrees_of(repo)], secret))
+                        second=second, marked=_marked(trees), seen=got,
+                        leaked=_leaked([repo, *worktrees_of(trees)], secret))
     except CheckError as exc:
         outcome = Outcome(False, "none", str(exc))
     finally:
