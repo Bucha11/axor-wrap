@@ -1359,3 +1359,58 @@ def test_the_route_is_walked_as_its_owner_signed_it_and_a_version_another_key_si
     line.now += lead_run.LAW_S
     line.k.step()                                     # the same document again changes nothing
     assert line.k.state["pinned"]["version"] == 2 and line.k.state["route_refused"] is None
+
+
+def test_two_agents_with_the_same_point_wrong_name_what_they_both_read_and_the_others_did_not(line):
+    line.launch(route=[ASKED, TWO])
+    line.keeper()
+    line.k.look_gate = lambda head, g: {"there": False, "saw": "not yet"}
+    for name in ("a", "b", "c"):
+        line.start(name, [f"src/{name}.py"])
+    line.does("c", {"src/c.py": "c\n"}, asked={"one.q1": "no"}, read=["docs/cache.md", "src/c.py"])
+    assert line.at("c", "merged")
+    line.does("a", {"src/a.py": "a\n"}, asked={"one.q1": "yes"}, read=["docs/cache.md", "notes/old-cache.md"])
+    assert line.at("a", "merged")                     # not confirmed: it is not held
+    assert not [e for e in line.node("root")["events"] if e["what"] == "misled"]
+    line.does("b", {"src/b.py": "b\n"}, asked={"one.q1": "yes"}, read=["notes/old-cache.md", "src/b.py"])
+    assert line.at("b", "merged")
+    [misled] = [e for e in line.node("root")["events"] if e["what"] == "misled"]
+    assert "notes/old-cache.md" in misled["text"] and "docs/cache.md" not in misled["text"]
+
+
+def test_a_later_checkpoint_that_holds_already_is_reached_at_the_same_head_and_not_worked_towards(line):
+    later = {**ONE, "id": "later", "goal": "the docs say so"}
+    line.launch(route=[ONE, later])
+    line.keeper()
+    looked = []
+    line.k.look_gate = lambda head, g: looked.append((head, g["id"])) or {"there": True, "saw": "green"}
+    line.start("a", ["src/a.py"])
+    line.does("a", {"src/a.py": "x\n"})
+    assert line.steps(lambda: set(line.k.state.get("reached") or {}) == {"one", "later"})
+    assert [g for _, g in looked] == ["one", "later"] and looked[0][0] == looked[1][0]
+    assert "That was the last checkpoint" in line.tell("root")
+
+
+def test_a_checkpoint_that_could_not_be_looked_at_is_not_reached_and_is_looked_at_once_more_is_in(line):
+    line.launch(route=[ONE])
+    line.keeper()
+    tries = []
+
+    def look(head, g):
+        tries.append(head)
+        if len(tries) == 1:
+            raise OSError("no worktree")
+        return {"there": True, "saw": "green"}
+
+    line.k.look_gate = look
+    line.start("a", ["src/a.py"])
+    line.start("b", ["src/b.py"])
+    line.does("a", {"src/a.py": "x\n"})
+    assert line.at("a", "merged")
+    line.steps(lambda: len(tries) == 1)
+    for _ in range(5):
+        line.k.step()
+    assert "one" not in (line.k.state.get("reached") or {}) and len(tries) == 1     # the same head is not looked at again
+    line.does("b", {"src/b.py": "y\n"})
+    assert line.steps(lambda: "one" in (line.k.state.get("reached") or {}))
+    assert len(tries) == 2 and tries[0] != tries[1]
