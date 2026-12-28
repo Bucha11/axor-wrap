@@ -48,11 +48,14 @@ _KINDS = {
 # (Vibe Kanban: VK_WORKSPACE_ID, which it puts into every agent process it starts)
 # Symphony puts nothing of its own in its agents' environment: connect puts
 # AXOR_LAUNCHER=symphony in its codex.command
-LAUNCHERS = ("orca", "bb", "t3code", "paseo", "vibekanban", "symphony", "gnomish", "legion")
+# (Gas Town: GT_ROLE, which it sets on each agent it starts and its shell
+# integration does not)
+LAUNCHERS = ("orca", "bb", "t3code", "paseo", "vibekanban", "symphony", "gastown", "gnomish", "legion")
 _LAUNCHER_ENV = (("ORCA_WORKTREE_ID", "orca"), ("ORCA_TERMINAL_HANDLE", "orca"),
                  ("BB_THREAD_ID", "bb"), ("T3CODE_THREAD_ID", "t3code"),
                  ("PASEO_AGENT_ID", "paseo"),      # Paseo: on every agent it starts, Codex's app-server too
                  ("VK_WORKSPACE_ID", "vibekanban"),
+                 ("GT_ROLE", "gastown"),
                  ("GNOMISH_TASK_ID", "gnomish"))
 
 

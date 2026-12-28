@@ -7,8 +7,8 @@ the plane's, owner-checked there; it is still read here as data only: a spec
 outside the contract below is refused before anything runs, and nothing in
 it is ever run as a command.
 
-``tool_connect``: ``{tool: orca|bb|t3code|paseo|vibekanban|symphony|gnomish|legion, runtimes?:
-[claude-code|codex] (orca, bb, t3code, paseo, vibekanban; symphony: codex), image?: str (gnomish), write?: bool (gnomish), approve?:
+``tool_connect``: ``{tool: orca|bb|t3code|paseo|vibekanban|symphony|gastown|gnomish|legion, runtimes?:
+[claude-code|codex] (orca, bb, t3code, paseo, vibekanban, gastown; symphony: codex), image?: str (gnomish), write?: bool (gnomish), approve?:
 str (orca), read_words?: true (legion)}``. ``tool_disconnect``: ``{tool}``.
 
 Done: ``{level, steps: [{what, done}], ask?, why?}``. Orca's approval of its
@@ -29,12 +29,13 @@ from axor_wrap.tools.steps import StepFailed, Steps, short
 KINDS = ("tool_connect", "tool_disconnect")
 # what each tool's connect may be given, beside ``tool``
 _KEYS = {"orca": {"runtimes", "approve"}, "bb": {"runtimes"}, "t3code": {"runtimes"}, "paseo": {"runtimes"},
-         "vibekanban": {"runtimes"}, "symphony": {"runtimes"}, "gnomish": {"image", "write"}, "legion": {"read_words"}}
+         "vibekanban": {"runtimes"}, "symphony": {"runtimes"}, "gastown": {"runtimes"},
+         "gnomish": {"image", "write"}, "legion": {"read_words"}}
 # a container image's name as docker takes it: registry/path:tag, no option, no space
 _IMAGE = re.compile(r"^[a-z0-9][a-z0-9._-]*(?::[0-9]{1,5})?(?:/[a-z0-9][a-z0-9._-]*)*(?::[A-Za-z0-9_][A-Za-z0-9_.-]{0,127})?$")
 _FINGERPRINT = re.compile(r"^[A-Za-z0-9][A-Za-z0-9:_+/=.-]{0,199}$")
 OnStep = Callable[[dict[str, Any]], None]
-ADAPTED = ("orca", "bb", "t3code", "paseo", "vibekanban", "symphony")         # the tools with an adapter (axor_wrap.tools.adapter)
+ADAPTED = ("orca", "bb", "t3code", "paseo", "vibekanban", "symphony", "gastown")         # the tools with an adapter (axor_wrap.tools.adapter)
 
 
 class Refused(Exception):  # noqa: N818 - said to the owner as it is
