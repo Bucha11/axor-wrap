@@ -98,7 +98,7 @@ def machine_traits() -> dict[str, Any]:
 
     return {"platform": platform.system().lower() or "unknown",
             "capabilities": ["remote_sessions", "tree_worktrees", "step_accounts",
-                             "github_writers"]}
+                             "github_writers", "neighbours"]}
 
 
 def runtime_dir() -> str:

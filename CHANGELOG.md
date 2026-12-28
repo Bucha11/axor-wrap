@@ -1,5 +1,33 @@
 # Changelog
 
+## 0.5.110 — 2026-12-28
+
+### Added
+
+- **You sign who does what in a swarm; its lead only says what is done.** A swarm is signed as **lanes**. Each has a template (what runs, on which model), a share of the agents, a part of the tokens, the files its agents may write and the computers they may run on. The lead starts an agent with a name, a task, a lane and files, and has no word for a model, a computer or a budget. Ordinary code picks the computer from the lane, and refuses what is over. Rules may fix the lane of some files (`assign`), whatever the lead asks for.
+- **What is refused is refused twice.** The keeper asks the one function in axor-core that admits an agent, and the signer of its share asks it again from what was signed. Every decision is written down (`~/.axor/leads/<swarm>.tree/trace.jsonl`) and can be replayed.
+- **Tokens hold.** A swarm has a number of tokens for the whole run, and each lane a part of it. They are counted every 20 seconds: a lane that used up its own is stopped, and the others go on. A colleague's computer holds each piece to what was set aside for it and says what it took.
+- **A swarm at work can be changed.** A command lowers the agents, tokens, computers or files of a lane, or holds or stops one lane. A new version of the spec may raise them and may add lanes. Neither starts the work anew, and a lower number ends nobody.
+- **A lane whose agents only read** (`review`): the lead may start one to look at something, and one of them reviews the whole.
+- **A colleague's computer is reached through the control plane: no VPN, no open port.** `neighbour join` used to need an address the other computer could reach. Now both hold a connection out to the control plane, and what they say to each other is sealed for the other one: the plane sees which computers talk, when and how much, and not what. `--at HOST:PORT` still has them talk directly.
+- **It is added from the console, with a yes on each computer.** New swarm → "Add a colleague's computer". Each of the two computers shows in its own words what its owner agrees to, in `axor-wrap neighbour sign <id>` or on a paired phone, and signs with its own keys. The numbers to compare are shown as before. Either ends it from the console too. A swarm gives pieces only to the computers its lanes name.
+- **Claude Code and Codex work in one swarm**, each in a lane of its own. A colleague may give both as well (`--runtime claude-code,codex`). The factory's settings have `others` for the same; there, the Codex lane is left out while its limit is spent.
+
+### Changed
+
+- **A factory's issue may take 5,000,000 tokens unless you say otherwise** (`tokens_issue`; there was no limit). A swarm needs a number of 100,000 or more; with less left, the issue waits for you.
+- **A swarm that an earlier version started has to be started again.** Its branch and its work stay.
+- **It needs axor-core 0.13.16**, so an upgrade brings the kernel that reads lanes.
+- **A colleague's computer, and the factory's swarm, may have up to 64 agents at once**, as a swarm of your own. It was 20.
+
+### Fixed
+
+- **A short break of the network no longer fails a piece a colleague's computer has.** The lead waits up to 15 minutes for it to be back.
+
+### Removed
+
+- **The `program_plan` job**, which proposed checks for parts cut by hand. The console asks for none any more.
+
 ## 0.5.109 — 2026-12-28
 
 ### Fixed
@@ -552,7 +580,6 @@
 - **Fewer refusals for research.** A link a web page or a search showed is opened as it stands — following a link is reading; an address built from a page's words is still refused, and a read secret still never leaves. A subagent started with a page's words is started: each of its own calls is checked as before.
 - **A here-document a line writes is not read as commands.** `cat > check.sh <<'EOF'` with `sudo` in the script, or Python fed to `python3 -` that names it, was refused as asking for root. A here-document fed to a shell (`bash <<EOF`) is still read.
 
-
 ## 0.5.45 — 2026-12-14
 
 ### Fixed
@@ -691,7 +718,6 @@
 - **WSL: the daemon reaches Windows programs when systemd starts it at boot.** With lingering on, the service starts with no terminal behind it and no `WSL_INTEROP`, so it could not run `wezterm.exe`: every WezTerm session turned read-only, messages were taken but never typed, and Resume fell back to a tmux nobody sees. The daemon now finds a working interop socket itself (init's, else the newest).
 - **Claude Code may keep its notes on the project it works in.** The rule "writes outside the repository" refused Claude Code's own auto-memory (`<config folder>/projects/<project>/memory/*.md`, the config folder being `CLAUDE_CONFIG_DIR` or `~/.claude`). A note in the current project's memory folder now passes; another project's memory, the config folder's settings and hooks, anything else under it, and a path that climbs out with `..` or through a link are still refused.
 - **`axor-wrap connect` keeps the daemon running after a reboot.** On Linux and WSL the systemd user service starts only when the user manager does, which without lingering is at a login, so after a reboot or a WSL restart neither the daemon nor `/run/user/<uid>` was there. Connect now turns lingering on (`loginctl enable-linger`, no sudo). When this user may not, it prints `sudo loginctl enable-linger <user>` and why. `axor-wrap host doctor` shows whether lingering is on.
-
 
 ## 0.5.25 — 2026-12-09
 
@@ -1273,7 +1299,6 @@
   (`~/.claude/plugins/…/skills/<name>`) and Windows paths
   (`C:\Users\…\.claude\skills\<name>`) are refused too now.
 
-
 ## 0.5.8 — 2026-12-04
 
 ### Added
@@ -1311,7 +1336,6 @@
   answer: a spawn there (or at the root of a drive) is refused with "pick a
   project folder". Each session `host` reports now says whether its folder is
   the home folder (`home_folder`), so New session on the phone leaves it out.
-
 
 ## 0.5.6 — 2026-12-04
 
@@ -1470,7 +1494,6 @@ Pair a phone from the console: no terminal. Trees queued from the console's reci
   Now it is said in the log and tried again five seconds later; the sessions
   keep flowing meanwhile.
 
-
 ## 0.5.0 — 2026-12-03
 
 Native Windows: one line in PowerShell, then the console — and the phone.
@@ -1540,7 +1563,6 @@ Native Windows: one line in PowerShell, then the console — and the phone.
 - On Windows the rules read Windows paths (`C:\…`, Git Bash's `/c/…`, any
   case): a write inside the repository is not "outside", `.claude\settings.json`
   is agent config, `.env` a secret.
-
 
 ## 0.4.7 — 2026-12-02
 

@@ -29,7 +29,7 @@ class Two:
     """ada, whose lead gives pieces, and bob, whose computer does them."""
 
     def __init__(self, tmp_path, monkeypatch):
-        self.tmp, self.env, self.docs, self.shown = tmp_path, monkeypatch, {}, []
+        self.tmp, self.env, self.docs, self.asks, self.shown = tmp_path, monkeypatch, {}, {}, []
         (tmp_path / "acme").mkdir()
         _git(tmp_path, "init", "-q", "--bare", "-b", "main", "acme/api.git")
         self.clone = tmp_path / "clone"
@@ -47,6 +47,8 @@ class Two:
 
     def call(self, method, path, body):
         swarm = path.split("/")[3]
+        if path.startswith("/v1/neighbours/"):
+            return self.console(method, swarm, path.split("/")[4:], body)
         if method == "GET":
             if swarm not in self.docs:
                 raise WorkerError("HTTP 404", status=404)
@@ -56,6 +58,25 @@ class Two:
         elif path.endswith("/commands"):
             self.docs[swarm]["commands"].append(body)
         return {}
+
+    def console(self, method, rid, what, body):
+        """A request about a neighbour as the plane carries it."""
+        r = self.asks.get(rid)
+        if r is None:
+            raise WorkerError("HTTP 404", status=404)
+        if method == "POST":
+            r.update({"offer": {"offer": body.get("code"), "state": "offered"}, "answer": {"answer": body.get("code"), "state": "answered"},
+                      "again": {"state": "again", "why": body.get("why")}, "joined": {"state": "joined"}, "close": {"state": "closed"}}[what[0]])
+        return r
+
+    def asked(self):
+        """ada, in the console, asks for bob's computer."""
+        self.env.setattr("axor_wrap.machine.machine_id", lambda: f"h-{os.environ['HOME'].rsplit(os.sep, 1)[1]}")
+        self.at("ada")
+        self.env.setattr("axor_wrap.daemon.known_repos", lambda: [self.clone])
+        self.env.setattr(nb, "_runtime", lambda said: said or "claude-code")
+        self.asks["r1"] = {"id": "r1", "state": "asked", "machine_id": "h-bob", "host": "bobs-mac", "repo": "Acme/api", "who": "ada@acme.dev",
+                           "name": "bob"}
 
     def yes(self, lines):
         self.shown = lines
@@ -89,7 +110,7 @@ class Two:
                 m.setenv("USERPROFILE", str(home))
                 return sg.card_of(swarm, docs, endpoint=e["url"])
 
-        host, port = nb._split(e["listen"])
+        host, port = nb._split(e["listen"] or "127.0.0.1:0")
         return sg.GatewayService(sg.make_gateway(swarm, body, trust.org(body)), sg.Inbox(home / "inbox.json"), host=host, port=port, card=card)
 
 
@@ -360,3 +381,111 @@ def test_the_command_asks_and_prints_the_codes(two, monkeypatch, capsys):
     assert main(["neighbour", "join", code, "--yes"]) == 0
     assert "does pieces of acme/api for ada" in capsys.readouterr().out
     assert main(["neighbour", "list"]) == 0 and "for ada" in capsys.readouterr().out
+
+
+def _member(two):
+    """bob, of ada's organization already."""
+    two.at("bob")
+    req = kk.request("acme", "bob")
+    two.at("ada")
+    inv = kk.invite(two.ada, req)
+    two.at("bob")
+    kk.accept(inv, two.ada["pinned"])
+
+
+def test_a_colleague_of_the_organization_is_added_in_the_console_with_one_yes_each(two):
+    _member(two)
+    two.asked()
+    with pytest.raises(SystemExit, match="waits for bobs-mac"):
+        nb.sign(two.call, "r1", two.yes)
+    two.at("bob")
+    how = {"agents": 6, "runtimes": ["claude-code", "codex"]}
+    words = nb.shown(two.call, "r1", how)
+    assert "ada@acme.dev" in words[0] and "up to 6 agents" in words[1] and "claude-code and codex" in words[1] and not nb._kept()["offers"]
+    said = nb.sign(two.call, "r1", two.yes, how)
+    assert two.shown == words and two.asks["r1"]["state"] == "offered"
+    two.at("ada")
+    nb.sign(two.call, "r1", two.yes)
+    assert said.split(": ")[1].split(".")[0] in two.shown[-1] and any("codex" in x for x in two.shown)       # one number on both
+    two.at("bob")
+    nb.settle(two.call)                                       # nobody is asked again
+    assert two.asks["r1"]["state"] == "joined" and not nb._kept()["offers"]
+    [e] = nb._kept()["mine"].values()
+    assert (e["agents"], e["runtime"], e["others"], e["askers"][0]["operator"]) == (6, "claude-code", ["codex"], "ada")
+    two.at("ada")
+    assert nb.told("acme/api") == [{"name": "bob", "operator": "bob", "agents": 6, "runs": ["claude-code", "codex"],
+                                    "box": nb.near("acme/api")["bob"]["public_key"]}]
+    with pytest.raises(SystemExit, match="done"):
+        nb.sign(two.call, "r1", two.yes)
+
+
+def test_who_has_no_keys_yet_says_yes_again_before_they_join_an_organization(two):
+    two.asked()
+    two.at("bob")
+    assert "keys are made on this computer, in the name bob" in nb.shown(two.call, "r1") and not kk.path().exists()
+    nb.sign(two.call, "r1", two.yes)
+    two.at("ada")
+    answered = nb.sign(two.call, "r1", two.yes)
+    two.at("bob")
+    nb.settle(two.call)
+    assert two.asks["r1"]["state"] == "again" and "join their organization" in two.asks["r1"]["why"] and kk.load(pending=True)["pending"]
+    nb.sign(two.call, "r1", two.yes)
+    assert answered.split(": ")[1].split(".")[0] in two.shown[-1]
+    assert two.asks["r1"]["state"] == "joined" and kk.load()["org"] == "acme" and nb._kept()["mine"]
+
+
+@pytest.mark.parametrize("wrong", ["chain", "key", "promotion"])
+def test_an_answer_that_does_not_prove_whose_it_is_is_shown_again(two, wrong):
+    """The console could put a swarm of its own in place of ada's."""
+    _member(two)
+    two.asked()
+    two.at("bob")
+    nb.sign(two.call, "r1", two.yes)
+    two.at("ada")
+    nb.sign(two.call, "r1", two.yes)
+    said = nb.unpack(two.asks["r1"]["answer"], "neighbour_answer")
+    if wrong == "key":
+        said["asker"]["public_key"] = "0" * 64
+    else:
+        said[wrong] = None
+    two.asks["r1"]["answer"] = nb.pack(said)
+    two.at("bob")
+    nb.settle(two.call)
+    assert two.asks["r1"]["state"] == "again" and not nb._kept()["mine"]
+
+
+def test_a_no_ends_the_request_and_one_taken_back_is_forgotten(two):
+    two.asked()
+    two.at("bob")
+    assert nb.sign(two.call, "r1", lambda _l: False) is None and two.asks["r1"]["state"] == "closed" and not kk.path().exists()
+    two.asked()
+    two.at("bob")
+    nb.sign(two.call, "r1", two.yes)
+    del two.asks["r1"]
+    nb.settle(two.call)
+    assert not nb._kept()["offers"]
+    two.env.setattr("axor_wrap.daemon.known_repos", lambda: [])
+    two.asked()
+    two.env.setattr("axor_wrap.daemon.known_repos", lambda: [])
+    two.at("bob")
+    with pytest.raises(SystemExit, match="no clone of Acme/api"):
+        nb.sign(two.call, "r1", two.yes)
+
+
+def test_either_ends_it_from_the_console(two):
+    got = two.connect()
+    two.asked()
+    two.at("bob")
+    assert nb.told_for("Acme/api") == ["ada"] and nb.told_for("acme/web") == []
+    two.asks["r1"].update(state="ending", name="ada")
+    assert nb.sign(two.call, "r1", lambda _l: False) is None and nb._kept()["mine"]
+    two.asks["r1"].update(state="ending")
+    assert "no pieces" in nb.sign(two.call, "r1", two.yes) and not nb._kept()["mine"]
+    assert two.docs[got["swarm"]]["commands"][-1]["doc"]["body"]["action"] == "stop" and two.asks["r1"]["state"] == "closed"
+
+
+def test_a_computer_gives_as_many_agents_as_a_swarm_of_its_own_may_have(two):
+    two.asked()
+    two.at("bob")
+    assert "up to 64 agents" in "\n".join(nb.shown(two.call, "r1", {"agents": 64}))
+    assert "up to 2 agents" in "\n".join(nb.shown(two.call, "r1", {"agents": 65}))       # no such number: the usual one

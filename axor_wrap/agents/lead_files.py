@@ -7,7 +7,7 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import json
-import os
+import re
 import secrets
 import shutil
 import time
@@ -33,46 +33,73 @@ def _json(path: Path) -> dict[str, Any]:
 
 def prepare(keys: Mapping[str, Any], program: str, launch: Mapping[str, Any]) -> None:
     """Before an issue's program is signed: its root share, by the operator's
-    key, and the job its keeper will find. ``launch["lead"]``: agent, lead,
-    reviewer (each a runtime and a model), route, text, neighbours,
-    and the root's agents, starts, tokens, hours."""
+    key, and the job its keeper will find. ``launch["lead"]``: composition
+    (whom its lead may start: axor_core.kernel.composition), route, text,
+    neighbours (the computers its lanes name, as this one keeps them), hours."""
     from axor_core.federation import org as fo
 
     said, now = dict(launch["lead"]), int(time.time())
     key, public = fo.new_key()
-    grant = share.root(keys, program, to=public, paths=["**"], agents=said.pop("agents"), starts=said.pop("starts"),
-                       tokens=said.pop("tokens"), lasts_s=int(said.pop("hours") * 3600), now=now, neighbours=said["neighbours"])
+    grant = share.root(keys, program, to=public, paths=["**"], composition=said.pop("composition"), lasts_s=int(said.pop("hours") * 3600), now=now)
+    (folder(program) / SIGNED).unlink(missing_ok=True)      # of the start before this one
     write_private(folder(program) / "job.json", {
         **said, "id": secrets.token_hex(8), "program": program, "checkout": launch["checkout"], "check": launch["check"],
         "base": launch["base"], "namespace": grant["doc"]["body"]["namespace"], "pinned": keys["pinned"], "genesis": keys["genesis"],
-        "grant": grant, "key": key})
+        "owner": keys["operator"], "grant": grant, "key": key})
 
 
+SIGNED = "signed.json"        # the swarm's spec, commands and ceiling, as its host was given them last
 TEXT = 14_000                 # of the task, as a lead and its agents read it
-AGENTS = 8                    # at once, of a swarm whose owner named no number
 
 
-def alone(spec: Mapping[str, Any], request: Mapping[str, Any], text: str, repo: str) -> dict[str, Any]:
+def tell(program: str, docs: Mapping[str, Any]) -> None:
+    """What its owner signed since, for the keeper: it checks the signatures itself."""
+    path, now = folder(program) / SIGNED, {k: docs.get(k) for k in ("spec", "commands", "ceiling")}
+    if path.parent.is_dir() and _json(path) != now:
+        write_private(path, now)
+
+
+def alone(spec: Mapping[str, Any], text: str, repo: str) -> dict[str, Any]:
     """``launch["lead"]`` of a swarm started without the factory: what its
     owner wrote is the whole task, and the checkpoints are planned as it begins."""
-    from axor_wrap import neighbours
-    from axor_wrap.agents.swarm_run import RUNTIMES
+    from axor_core.kernel import composition as comp
 
     if len(text) > TEXT:
         raise SystemExit(f"refused: the task is {len(text)} characters, and a lead reads {TEXT} at most: put the rest in a file of the repository")
-    variants = spec.get("variants") or {}
-    [lane] = (spec.get("lanes") or {}).values()
-    replicas = lane.get("replicas")
-    who = variants.get(next(iter(replicas), "") if isinstance(replicas, Mapping) else "default") or {}
-    who, reviewer = ({"runtime": str(v.get("runtime") or ""), "model": str(v.get("model") or "")} for v in (who, variants.get("reviewer") or who))
-    for v in (who, reviewer):
-        if v["runtime"] not in RUNTIMES:
-            raise SystemExit(f"refused: a lead, its agents and its reviewer run on {' or '.join(RUNTIMES)} here, not on {v['runtime'] or 'nothing'}")
-    asked = int(request.get("slots") or 1)
-    # not what is free now: a phone signs the words it was shown, and they are made anew then
-    agents = asked if asked > 1 else max(2, min(AGENTS, os.cpu_count() or 2))
-    return {"alone": True, "agent": who, "lead": who, "reviewer": reviewer, "route": [], "text": text, "repo": repo,
-            "neighbours": neighbours.near(repo), "agents": agents, "starts": max(12, 6 * agents), "tokens": 0, "hours": 24}
+    try:
+        c = comp.parse(spec)
+    except ValueError as exc:
+        raise SystemExit(f"refused: {exc}") from None
+    return {"alone": True, "route": [], "text": text, "composition": comp.body_of(c), "hours": 24, **placed(c, repo)}
+
+
+def placed(c: Any, repo: str) -> dict[str, Any]:  # noqa: ANN401
+    """The computers its lanes name, as this one keeps them; SystemExit when
+    one of them, or what runs here, is not to be had."""
+    from axor_core.kernel import composition as comp
+
+    from axor_wrap import neighbours
+    from axor_wrap.agents.swarm_run import RUNTIMES
+
+    near = neighbours.near(repo)
+    named = {h for r in c.lanes.values() for h in r.hosts} - {comp.SELF}
+    if gone := sorted(named - set(near)):
+        raise SystemExit(f"refused: {', '.join(gone)} is no neighbour of this computer for {repo}: axor-wrap neighbour list")
+    for name in sorted({c.lead} | {r.template for r in c.lanes.values()}):
+        if (runs := c.templates[name].get("runtime")) not in RUNTIMES:
+            raise SystemExit(f"refused: template {name} runs on {' or '.join(RUNTIMES)} here, not on {runs or 'nothing'}")
+    for name, r in sorted(c.lanes.items()):
+        runs = c.templates[r.template]["runtime"]
+        if comp.SELF not in r.hosts and not any(runs in near[h].get("runs", [runs]) for h in r.hosts):
+            raise SystemExit(f"refused: lane {name}: {runs} runs on none of {', '.join(r.hosts)}")
+    return {"repo": repo, "neighbours": {k: near[k] for k in sorted(named)}}
+
+
+def runtimes_here(c: Any) -> list[str]:  # noqa: ANN401
+    """What this computer has to run for a composition: its lead, and the lanes that may run here."""
+    from axor_core.kernel import composition as comp
+
+    return sorted({c.templates[x].get("runtime", "") for x in (c.lead, *(r.template for r in c.lanes.values() if comp.SELF in r.hosts))})
 
 
 PART_S = 10 * 3600            # a lead for another computer's, at most
@@ -82,37 +109,86 @@ KEPT_S = 7 * 86_400           # what is left of one, for when it is asked for ag
 
 def part_leads(task: Mapping[str, Any]) -> bool:
     """Whether a colleague's lead asks for a lead of our own on this piece."""
-    return task.get("leads") is True and isinstance(task.get("start"), dict) and bool(task.get("workstream"))
+    return isinstance(task.get("lanes"), dict) and bool(task["lanes"]) and isinstance(task.get("start"), dict) and bool(task.get("workstream"))
 
 
-def part(keys: Mapping[str, Any], who: Mapping[str, str], checkout: str, peer: str, task: Mapping[str, Any], free: int) -> tuple[str, int]:
+def part(keys: Mapping[str, Any], here: Mapping[str, str], checkout: str, peer: str, task: Mapping[str, Any], free: int) -> tuple[str, int]:
     """The job of a lead here for a piece of a colleague's, and its share, by
-    this computer's owner: their key, their agents, ``free`` at most. The
-    program it is, and how many agents it has. Asked for again, it is the same
-    program: its lead goes on from what the one before left."""
+    this computer's owner: their key, what they let run (``here``: runtime ->
+    its model, "" for whatever is asked), ``free`` agents at most. The program
+    it is, and how many agents it has. Asked for again, it is the same program:
+    its lead goes on from what the one before left. ValueError: what is asked
+    for cannot be done here."""
     from axor_core.federation import org as fo
 
-    now, asked, lasts = int(time.time()), task.get("agents"), task.get("lasts_s")
+    now, lasts = int(time.time()), task.get("lasts_s")
     program = PART + hashlib.sha256(json.dumps([peer, task.get("program"), task.get("into"), task["workstream"]]).encode()).hexdigest()[:16]
     had = _json(folder(program) / "job.json")
     if had.get("mark") == task["start"].get("made") and had["agents"] <= free and had["until"] > now + 60:
         return program, had["agents"]                 # this computer was begun again under it
-    agents = max(2, min(free, asked if isinstance(asked, int) and not isinstance(asked, bool) else free))
     until = now + max(60, min(PART_S, int(lasts) if isinstance(lasts, int | float) and not isinstance(lasts, bool) else PART_S))
     paths = [str(p) for p in task.get("paths") or []]
+    composition = part_lanes(task, here, free)
     previous = task.get("previous")
     why = [str(w) for w in (previous.get("why") if isinstance(previous, dict) else None) or []]
     key, public = fo.new_key()
-    grant = share.root(keys, program, to=public, paths=paths, agents=agents, starts=max(12, 6 * agents), tokens=0, lasts_s=until - now, now=now,
-                       levels=1)
+    grant = share.root(keys, program, to=public, paths=paths, composition=composition, lasts_s=until - now, now=now)
     write_private(folder(program) / "job.json", {
         "id": secrets.token_hex(8), "program": program, "checkout": checkout, "check": str(task.get("check") or "true"), "base": "",
-        "namespace": grant["doc"]["body"]["namespace"], "pinned": keys["pinned"], "genesis": keys["genesis"], "grant": grant, "key": key,
-        "agent": dict(who), "lead": dict(who), "route": [], "part": {"name": str(task["workstream"])[:60], "paths": paths},
+        "namespace": grant["doc"]["body"]["namespace"], "pinned": keys["pinned"], "genesis": keys["genesis"], "owner": keys["operator"],
+        "grant": grant, "key": key, "route": [], "neighbours": {}, "part": {"name": str(task["workstream"])[:60], "paths": paths},
         "text": str(task.get("feature") or "") + ("\n\nIt was tried before. What was made then is in your branch, and did not go in:\n"
                                                   + "\n".join(why)[:4000] if why else ""),
-        "mark": task["start"].get("made"), "agents": agents, "until": until})
-    return program, agents
+        "mark": task["start"].get("made"), "agents": composition["agents"], "until": until})
+    return program, composition["agents"]
+
+
+_MODEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/\[\]-]{0,79}")
+
+
+def runs_here(task: Mapping[str, Any], here: Mapping[str, str]) -> dict[str, str]:
+    """What a colleague's piece runs on here: what their lane says, when this
+    computer's owner lets that run; with the owner's model for it, where they
+    named one."""
+    runs, model = str(task.get("runs") or next(iter(here))), str(task.get("model") or "")
+    if runs not in here:
+        raise ValueError(f"this computer runs {' and '.join(here)} for others, not {runs[:40]}")
+    if model and not _MODEL.fullmatch(model):
+        raise ValueError("the model asked for is no name of one")
+    return {"runtime": runs, "model": here[runs] or model}
+
+
+def part_lanes(task: Mapping[str, Any], here: Mapping[str, str], free: int) -> dict[str, Any]:
+    """Whom a lead here may start for a colleague's: the lanes they set aside
+    for it, as many as are ``free`` here, on what may run here."""
+    from axor_core.kernel import composition as comp
+
+    def count(value: Any, low: int, high: int) -> int:  # noqa: ANN401
+        return max(low, min(high, value)) if isinstance(value, int) and not isinstance(value, bool) else low
+
+    lanes: dict[str, dict[str, Any]] = {}
+    for name, said in list(task["lanes"].items())[:comp.MAX_LANES]:
+        with contextlib.suppress(ValueError):         # what does not run here is left out
+            lanes[str(name)] = {**said, "as": runs_here(said, here)}
+    if not lanes:
+        raise ValueError(f"nothing of what the piece needs runs on this computer: it has {' and '.join(here)}")
+    wants = {k: count(v.get("agents"), 1, comp.MAX_AGENTS) for k, v in lanes.items()}
+    aside = {k: count(v.get("tokens"), comp.MIN_SLICE, comp.MAX_TOKENS // 100) for k, v in lanes.items()}
+    agents, own = max(2, min(free, 1 + sum(wants.values()))), count(task.get("tokens"), comp.MIN_SLICE, comp.MAX_TOKENS // 100)
+    # whole percents, none of them below what was set aside, and 100 at most
+    run = max(own + sum(aside.values()), -(-sum(aside.values()) * 100 // (100 - len(aside))))
+    lead = runs_here(task, here)
+    return {"agents": agents, "run_tokens": run, "lead": "lead@1", "templates": {
+        "lead@1": _template(lead), **{f"{k}@1": _template(v["as"]) for k, v in lanes.items()}},
+        **({"review": reads[0]} if (reads := [k for k, v in lanes.items() if v.get("reads") is True]) else {}),
+        "lanes": {k: {"template": f"{k}@1", "share": min(100, -(-100 * min(wants[k], agents - 1) // agents)), "min": 1,
+                      "tokens": -(-100 * aside[k] // run), "paths": v.get("paths") or ["**"]} for k, v in lanes.items()}}
+
+
+def _template(who: Mapping[str, str]) -> dict[str, str]:
+    from axor_wrap.agents.factory_settings import variant
+
+    return variant(who)
 
 
 def sweep(now: float | None = None) -> None:
@@ -134,12 +210,19 @@ def sweep(now: float | None = None) -> None:
 # ── the page's side ──
 
 def shown(program: str) -> list[dict[str, Any]]:
-    """The tree for the board: who started whom, what each may and took."""
+    """The tree for the board: who started whom, in which lane, and what each took."""
     nodes = (_json(folder(program) / "state.json").get("nodes") or {}) if (folder(program) / "job.json").exists() else {}
     most = sorted(nodes, key=lambda i: bool(nodes[i]["ended"]))[:100]         # those that run can be stopped: they are not left out
     return [{"id": i, "parent": n["parent"], "kind": n["kind"], "name": n["name"], "state": n["state"], "does": n["does"][:200],
-             "paths": [p[:100] for p in n["paths"][:12]], "agents": n.get("there") or n["may"]["agents"], "starts": n["may"]["starts"], "tokens": n["may"]["tokens"],
-             "used": _used(nodes, i), "at": n["at"], "ended": n["ended"], "why": n["why"][:300]} for i, n in nodes.items() if i in most]
+             "paths": [p[:100] for p in n["paths"][:12]], "lane": n["lane"], "host": n["host"], "agents": 1 + sum(a for a, _ in n["aside"].values()),
+             "tokens": n["slice"], "runs": n["runs"], "used": _used(nodes, i), "at": n["at"], "ended": n["ended"], "why": n["why"][:300]}
+            for i, n in nodes.items() if i in most]
+
+
+def composed(program: str) -> dict[str, Any] | None:
+    """The lanes for the board, as they are now: how many run and may, what
+    was taken; and what was asked of them last (lead_run.Keeper._composed)."""
+    return _json(folder(program) / "state.json").get("lanes") if (folder(program) / "job.json").exists() else None
 
 
 def unled(program: str) -> None:
