@@ -48,6 +48,7 @@ class Adapter:
     name = ""
     words = ""
     orca = False                  # Codex's hooks also go into the Codex home Orca keeps
+    starts: tuple[str, ...] = guard.RUNTIMES      # the agent CLIs the tool starts
 
     def __init__(self, env: Mapping[str, str] | None = None) -> None:
         self.env = dict(os.environ if env is None else env)
@@ -55,6 +56,10 @@ class Adapter:
     # ── what the tool is here ──────────────────────────────────────────────
     def found(self) -> detect.Found | None:
         return detect.find(self.name, self.env)
+
+    def runtimes_here(self) -> list[str]:
+        """The agent CLIs here that this tool starts."""
+        return [r for r in guard.runtimes_here() if r in self.starts]
 
     def plugin_source(self) -> Path:
         return Path(str(resources.files(f"axor_wrap.tools.{self.name}") / "plugin"))
@@ -92,7 +97,7 @@ class Adapter:
 
     # ── level ────────────────────────────────────────────────────────────────
     def level(self, found: detect.Found, runtimes: list[str] | None = None) -> tuple[str, str]:
-        runtimes = guard.runtimes_here() if runtimes is None else runtimes
+        runtimes = [r for r in (self.runtimes_here() if runtimes is None else runtimes) if r in self.starts]
         entry = state.tool(self.name)
         level, note = levels.computed(
             version=found.version, guard={r: self.guard_missing(r) for r in runtimes},
@@ -157,7 +162,7 @@ class Adapter:
         return 0 if all(o.ok for o in outcomes.values()) else 1
 
     def connect_guard(self, run: Steps, runtimes: list[str] | None = None) -> None:
-        runtimes = guard.runtimes_here() if runtimes is None else runtimes
+        runtimes = self.runtimes_here() if runtimes is None else runtimes
         if not runtimes:
             run.not_done("neither claude nor codex is on PATH: no guard to install, and nothing to check")
             return
@@ -224,7 +229,7 @@ def _passed_at(entry: Mapping[str, Any], version: str) -> bool:
 
 ADAPTERS = {"orca": "axor_wrap.tools.orca", "bb": "axor_wrap.tools.bb",
             "t3code": "axor_wrap.tools.t3code", "paseo": "axor_wrap.tools.paseo",
-            "vibekanban": "axor_wrap.tools.vibekanban"}   # Gnomish, Legion: engine.py
+            "vibekanban": "axor_wrap.tools.vibekanban", "symphony": "axor_wrap.tools.symphony"}   # Gnomish, Legion: engine.py
 
 
 def adapter(name: str, env: Mapping[str, str] | None = None) -> Adapter | None:
@@ -278,7 +283,7 @@ def check_tool(tool: str, runtime: str | None, *, say: Say = print,
     if found is None:
         say(f"{found_adapter.words} is not on this computer (or not on PATH)")
         return {}
-    runtimes = [runtime] if runtime else (list(runtimes) if runtimes else guard.runtimes_here())
+    runtimes = [runtime] if runtime else (list(runtimes) if runtimes else found_adapter.runtimes_here())
     if not runtimes:
         say("neither claude nor codex is on PATH: nothing to check through")
         return {}

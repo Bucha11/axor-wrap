@@ -36,7 +36,7 @@ from axor_wrap.work.client import MAX_LINE, socket_path
 
 log = logging.getLogger(__name__)
 CODES = ("no_repo", "not_allowed", "over_limit", "bad_request", "not_found", "gone", "busy", "off")
-TOOLS = ("orca", "bb", "t3code", "paseo", "vibekanban", "gnomish", "cli", "mcp", "acp")
+TOOLS = ("orca", "bb", "t3code", "paseo", "vibekanban", "symphony", "gnomish", "cli", "mcp", "acp")
 WAIT_S = 540                       # as a lead's collect: a caller that needs longer asks again
 LIST_MOST = 200
 WAITING_MOST = 10                  # items of one repository that wait for a go at once

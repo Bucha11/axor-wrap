@@ -6,6 +6,7 @@
 
 - **Paseo hands work to axor too.** `axor-wrap tools connect paseo` adds axor as a provider in Paseo, installs axor's Paseo plugin (axor's work tools for every agent, which then says Paseo started it) and axor's guard; what takes an agent past the guard is said by name. Tested with Paseo 0.23.0.
 - **Vibe Kanban hands work to axor, and axor guards the agents it starts.** `axor-wrap tools connect vibekanban` changes only its Claude Code and Codex profiles: they start your own `claude` and `codex` through axor's shim instead of a copy from npm, and their agents get axor's work tools (`axor_work`). Its sessions say "via Vibe Kanban". The check runs two of its workspaces in a scratch repository and removes them after. `disconnect` puts the profiles back. Tested with Vibe Kanban 0.1.48.
+- **Symphony's agents are guarded, and can hand work to axor.** `axor-wrap tools connect symphony` puts `AXOR_LAUNCHER=symphony` and axor's work tools (`axor_work`) in the `codex.command` of its WORKFLOW.md, and nothing else there; then axor's guard for Codex, first on a login shell's PATH, where Symphony finds it. What takes an agent past the guard is said by name. The check runs Symphony itself on a tracker of its own on this computer, with your Codex sign-in. `disconnect` puts the line back as it was. Tested with Symphony 0.0.3 at be10a1b.
 
 ## 0.5.111 — 2026-12-28
 
