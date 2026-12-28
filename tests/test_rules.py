@@ -431,3 +431,15 @@ def test_reading_json_and_looking_for_a_file_pass(command: str) -> None:
 def test_what_runs_sends_or_reads_is_still_refused(command: str, rule: str) -> None:
     hit = check_call("bash", {"command": command}, ROOT)
     assert hit is not None and hit.id == rule
+
+
+def test_a_script_written_to_a_file_is_not_the_line_run_beside_a_script_on_python_input() -> None:
+    # its text names wget and node (a list of user agents); another script on
+    # python's input prints with ">"; the shell writes to "out.txt)" in a subshell
+    command = ("cat > /repo/s/ngx.py <<'E'\nua = re.compile(rb'curl/|wget|node-fetch|axios')\nE\n"
+               "(aws s3 cp s3://b/logs.tar - | python3 -I /repo/s/ngx.py > /repo/s/ngx.txt 2>&1; echo done >> /repo/s/ngx.txt) &\n"
+               "python3 -I - /repo/s/cw.json <<'E'\nprint(len(x) > 3, m[:110].replace('\\n', ' '))\nE")
+    assert check_call("bash", {"command": command}, ROOT) is None
+    # a shell script written beside it is still read whole
+    assert check_call("bash", {"command": command.replace("/repo/s/ngx.txt)", "/repo/s/run.sh)")
+                               + "\nbash /repo/s/run.sh"}, ROOT).id == "download_and_run"
