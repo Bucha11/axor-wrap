@@ -58,6 +58,7 @@ PASS_S, AGAIN_S, DAEMON_S, SWEEP_S, OFFER_S = 15.0, 60.0, 40.0, 3600.0, 7 * 86_4
 ASKS = "@neighbour"           # what the console calls a request about one, where it names a swarm
 PROVIDERS = {"claude-code": "anthropic", "codex": "openai"}
 _HEX = r"[0-9a-f]{64}"
+AGENTS = 64                   # agents at once that one computer gives, as many as a swarm of its own may have
 _OFFER = {"operator": r"[a-z0-9][a-z0-9._-]{0,63}", "swarm": r"[a-z0-9][a-z0-9-]{0,62}", "public_key": _HEX,
           "url": rf"https?://[A-Za-z0-9._:/\[\]-]{{1,200}}|{relay.ADDRESS}", "repo": r"[a-z0-9_-][a-z0-9._-]{0,99}/(?!\.\.?$)[a-z0-9._-]{1,100}",
           "root": rf"(?:sha256:{_HEX})?"}
@@ -385,7 +386,7 @@ def add(code: str, *, name: str = "", ask: Callable[[list[str]], bool]) -> tuple
 
     said, keys = unpack(code, "neighbour_offer"), kk.load()
     who, request, agents = said.get("operator"), said.get("request"), said.get("agents")
-    if not _shaped(said, _OFFER) or not isinstance(agents, int) or isinstance(agents, bool) or not 1 <= agents <= 20 \
+    if not _shaped(said, _OFFER) or not isinstance(agents, int) or isinstance(agents, bool) or not 1 <= agents <= AGENTS \
             or not isinstance(runs := said.get("runs"), list) or not runs or not all(r in PROVIDERS for r in runs) \
             or bool(said["root"]) == isinstance(request, dict):
         raise SystemExit("the code does not say plainly what is offered")
@@ -513,7 +514,7 @@ def sign(call: Callable, rid: str, ask: Callable[[list[str]], bool], how: Mappin
         return "this computer does pieces for them now" if got else None
     runs = [x for x in how.get("runtimes") or [] if x in PROVIDERS]
     agents = how.get("agents")
-    want = {"name": _name(str(r["name"])), "agents": agents if isinstance(agents, int) and 1 <= agents <= 20 else 2,
+    want = {"name": _name(str(r["name"])), "agents": agents if isinstance(agents, int) and 1 <= agents <= AGENTS else 2,
             "runtime": runs[0] if runs else "", "others": runs[1:], "model": str(how.get("model") or "")[:100]}
     checkout = _clone_of(str(r["repo"]), rid)
     can = _can(checkout, **want)

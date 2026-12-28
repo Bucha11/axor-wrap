@@ -238,7 +238,7 @@ def _build_parser() -> argparse.ArgumentParser:
     n_join = n_sub.add_parser("join", help="in your clone: this computer does pieces for a colleague's lead")
     n_join.add_argument("code", nargs="?", default="", help="the code they sent back (none: begin, and be asked for it)")
     n_join.add_argument("--as", dest="name", default="", help="your name, where no keys are here yet")
-    n_join.add_argument("--agents", type=int, choices=range(1, 21), default=2, metavar="N", help="at once, at most (default: 2)")
+    n_join.add_argument("--agents", type=int, choices=range(1, 65), default=2, metavar="N", help="at once, at most (default: 2)")
     n_join.add_argument("--runtime", choices=["claude-code", "codex"], default="", help="none: the one installed here")
     n_join.add_argument("--model", default="")
     n_join.add_argument("--at", default="", metavar="HOST[:PORT]", help="have them reach this computer directly, at this address "
@@ -253,7 +253,7 @@ def _build_parser() -> argparse.ArgumentParser:
     n_sub.add_parser("list", help="who does pieces for whom, and whether they answer")
     n_sign = n_sub.add_parser("sign", help="a request about a neighbour that waits in the console: shown in words, then yes or no")
     n_sign.add_argument("id")
-    n_sign.add_argument("--agents", type=int, choices=range(1, 21), default=2, metavar="N", help="at once, at most (default: 2)")
+    n_sign.add_argument("--agents", type=int, choices=range(1, 65), default=2, metavar="N", help="at once, at most (default: 2)")
     n_sign.add_argument("--runtime", default="", metavar="claude-code[,codex]", help="none: the one installed here")
     n_sign.add_argument("--model", default="")
     n_sign.add_argument("--yes", action="store_true", help="do not ask")

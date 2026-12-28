@@ -482,3 +482,10 @@ def test_either_ends_it_from_the_console(two):
     two.asks["r1"].update(state="ending")
     assert "no pieces" in nb.sign(two.call, "r1", two.yes) and not nb._kept()["mine"]
     assert two.docs[got["swarm"]]["commands"][-1]["doc"]["body"]["action"] == "stop" and two.asks["r1"]["state"] == "closed"
+
+
+def test_a_computer_gives_as_many_agents_as_a_swarm_of_its_own_may_have(two):
+    two.asked()
+    two.at("bob")
+    assert "up to 64 agents" in "\n".join(nb.shown(two.call, "r1", {"agents": 64}))
+    assert "up to 2 agents" in "\n".join(nb.shown(two.call, "r1", {"agents": 65}))       # no such number: the usual one

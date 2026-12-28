@@ -8,6 +8,10 @@
 - **It is added from the console, with a yes on each computer.** New swarm → "Add a colleague's computer". Each of the two computers shows in its own words what its owner agrees to, in `axor-wrap neighbour sign <id>` or on a paired phone, and signs with its own keys. The numbers to compare are shown as before. Either ends it from the console too. A swarm gives pieces only to the computers ticked for it.
 - **Claude Code and Codex work in one swarm.** The lead says for each piece what runs it, among those its owner ticked. A colleague may give both as well (`--runtime claude-code,codex`). The factory's settings have `others` for the same; there, no piece goes to Codex while its limit is spent.
 
+### Changed
+
+- **A colleague's computer, and the factory's swarm, may have up to 64 agents at once**, as a swarm of your own. It was 20.
+
 ### Fixed
 
 - **A short break of the network no longer fails a piece a colleague's computer has.** The lead waits up to 15 minutes for it to be back.
