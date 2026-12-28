@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- **Symphony's agents are guarded, and can hand work to axor.** `axor-wrap tools connect symphony` puts `AXOR_LAUNCHER=symphony` and axor's work tools (`axor_work`) in the `codex.command` of its WORKFLOW.md, and nothing else there; then axor's guard for Codex, first on a login shell's PATH, where Symphony finds it. What takes an agent past the guard is said by name. The check runs Symphony itself on a tracker of its own on this computer, with your Codex sign-in. `disconnect` puts the line back as it was. Tested with Symphony 0.0.3 at be10a1b.
+
 ## 0.5.111 — 2026-12-28
 
 ### Added

@@ -45,7 +45,9 @@ _KINDS = {
 # (T3 Code: T3CODE_THREAD_ID, set on every agent of a thread but Codex's
 # app-server, which serves many threads; connect sets AXOR_LAUNCHER=t3code on
 # its Claude and Codex providers for that)
-LAUNCHERS = ("orca", "bb", "t3code", "gnomish", "legion")
+# Symphony puts nothing of its own in its agents' environment: connect puts
+# AXOR_LAUNCHER=symphony in its codex.command
+LAUNCHERS = ("orca", "bb", "t3code", "gnomish", "legion", "symphony")
 _LAUNCHER_ENV = (("ORCA_WORKTREE_ID", "orca"), ("ORCA_TERMINAL_HANDLE", "orca"),
                  ("BB_THREAD_ID", "bb"), ("T3CODE_THREAD_ID", "t3code"), ("GNOMISH_TASK_ID", "gnomish"))
 

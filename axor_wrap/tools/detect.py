@@ -1,8 +1,8 @@
 """Which of the person's tools are on this computer, and at what version.
 
 Asked of the tool's own CLI (``orca --version``, ``bb --version``, ``t3
---version``, ``gnomish --version``, ``legion --version``) and, for Legion, of
-its Python package.
+--version``, ``gnomish --version``, ``legion --version``, ``symphony`` bare) and, for
+Legion, of its Python package.
 Nothing here runs a tool's agents or changes anything: it is what ``tools
 list`` and the heartbeat say. A version outside the adapter's tested ones is
 reported as such (``tested: false``); it runs nothing until a check passed on
@@ -18,13 +18,15 @@ import sys
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 
-TOOLS = ("orca", "bb", "t3code", "gnomish", "legion")
-WORDS = {"orca": "Orca", "bb": "bb", "t3code": "T3 Code", "gnomish": "Gnomish", "legion": "Legion"}
+TOOLS = ("orca", "bb", "t3code", "gnomish", "legion", "symphony")
+WORDS = {"orca": "Orca", "bb": "bb", "t3code": "T3 Code", "gnomish": "Gnomish", "legion": "Legion",
+         "symphony": "Symphony"}
 # what each adapter was tested with (docs/outside-tools-v0.1.md, its head):
 # Orca 1.4.214 at 10f03d37, bb 0.52.0 at 12ebafd, T3 Code 0.1.17 at a9964d7d,
-# gnomish-factory 0.2.0, legion 0.0.1 at 0a195b7
+# gnomish-factory 0.2.0, legion 0.0.1 at 0a195b7, Symphony 0.0.3 at be10a1b
 # the versions each adapter was tried with; Gnomish's and Legion's are their engines' (tools/gnomish.py, legion.py)
-TESTED = {"orca": ("1.4.214",), "bb": ("0.52.0",), "t3code": ("0.1.17",), "gnomish": ("0.2.0",), "legion": ("0a195b7",)}
+TESTED = {"orca": ("1.4.214",), "bb": ("0.52.0",), "t3code": ("0.1.17",), "gnomish": ("0.2.0",), "legion": ("0a195b7",),
+          "symphony": ("0.0.3+be10a1b",)}
 _VERSION = re.compile(r"\b(\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?)\b")
 _PLANE_VERSION = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]{0,39}$")
 TIMEOUT_S = 10.0
@@ -167,7 +169,28 @@ def legion(env: Mapping[str, str] | None = None) -> Found | None:
     return Found("legion", (exe,), at, at in TESTED["legion"])
 
 
-FINDERS = {"orca": orca, "bb": bb, "t3code": t3code, "gnomish": gnomish, "legion": legion}
+def symphony(env: Mapping[str, str] | None = None) -> Found | None:
+    """Symphony's ``symphony`` on PATH (its escript, or a release's binary).
+    It has no --version: run bare, it prints its warning and exits 1 having
+    started nothing; another program named symphony does not. Its version is
+    its file's (axor_wrap.tools.symphony.version_of). Not on Windows: it runs
+    its agents through bash, on macOS and Linux only."""
+    from axor_wrap.tools import symphony as tool
+
+    env = os.environ if env is None else env
+    if sys.platform.startswith("win"):
+        return None
+    exe = _which("symphony", env)
+    if not exe:
+        return None
+    _code, out, err = run([exe], env={**env, "NO_COLOR": "1"}, timeout=30)
+    if tool.BANNER not in out + err:
+        return None
+    version, note = tool.version_of(exe)
+    return Found("symphony", (exe,), version, version in TESTED["symphony"], note)
+
+
+FINDERS = {"orca": orca, "bb": bb, "t3code": t3code, "gnomish": gnomish, "legion": legion, "symphony": symphony}
 
 
 def find(name: str, env: Mapping[str, str] | None = None) -> Found | None:

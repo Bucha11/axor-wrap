@@ -41,7 +41,7 @@ OUTSIDE_WAYS = ("single", "tree", "swarm", "engine")
 DELIVER = ("branch", "pr", "into")          # into: the working copy of the Gnomish stage that asked
 INTO_FROM = "gnomish"                       # the one tool that may ask for into
 OUTSIDE: dict[str, Any] = {
-    "from": [],                # tools whose submissions are taken: orca, bb, t3code, gnomish, cli, mcp, acp; none: nothing
+    "from": [],                # tools whose submissions are taken: orca, bb, t3code, gnomish, cli, mcp, acp, symphony; none: nothing
     "ways": ["single", "tree"],                              # what they may ask for; auto when it chooses among these only
     "go": {"single": "never", "tree": "never", "swarm": "always", "engine": "always"},   # a person's go first
     "at_once": 2,              # items from outside worked on at once, within at_once
