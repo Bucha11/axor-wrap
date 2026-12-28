@@ -37,16 +37,18 @@ DEFAULTS: dict[str, Any] = {
 # work handed over by another tool on this computer (Orca, bb, Gnomish, a CLI):
 # an agent may have read a page telling it to, so a swarm waits for a person
 OUTSIDE_WAYS = ("single", "tree", "swarm", "engine")
-DELIVER = ("branch", "pr")
+DELIVER = ("branch", "pr", "into")          # into: the working copy of the Gnomish stage that asked
+INTO_FROM = "gnomish"                       # the one tool that may ask for into
 OUTSIDE: dict[str, Any] = {
     "from": [],                # tools whose submissions are taken: orca, bb, gnomish, cli, mcp, acp; none: nothing
     "ways": ["single", "tree"],                              # what they may ask for; auto when it chooses among these only
     "go": {"single": "never", "tree": "never", "swarm": "always", "engine": "always"},   # a person's go first
     "at_once": 2,              # items from outside worked on at once, within at_once
     "tokens_item": 0,          # a ceiling an item; 0: tokens_issue
-    "deliver": ["branch"],     # a branch here, or a pull request
+    "deliver": ["branch"],     # a branch here, a pull request, or into a Gnomish stage's working copy
     "level": "contained",      # the least guard their work may run under (outside-tools §7)
 }
+DELIVERED = {"branch": "a branch here", "pr": "a pull request", "into": "the working copy of the Gnomish stage that asked"}
 # the guard a place an agent runs in holds, strongest first; "none" is never enough
 LEVELS = ("per_call", "per_call_in_box", "contained", "result")
 ENGINE_KEYS = {"gnomish": {"on"}, "legion": {"on", "harness", "model", "inference", "dataset"}}
@@ -121,7 +123,9 @@ def _outside(said: Any) -> dict[str, Any]:  # noqa: ANN401
           and all(v in ("never", "big", "always") for v in out["go"].values()),
           f"outside.go is, for each of {', '.join(OUTSIDE_WAYS)}: never, big or always")
     _that(isinstance(out["deliver"], list) and out["deliver"] and all(d in DELIVER for d in out["deliver"]),
-          "outside.deliver is branch, pr or both")
+          "outside.deliver is some of branch, pr and into")
+    _that("into" not in out["deliver"] or INTO_FROM in out["from"],
+          "outside.deliver into is for Gnomish's stages alone: add gnomish to outside.from, or take into away")
     _that(out["level"] in LEVELS, f"outside.level is one of {', '.join(LEVELS)}")
     for k, (low, high) in {"at_once": (1, 5), "tokens_item": (0, 10**9)}.items():
         _that(isinstance(out[k], int) and not isinstance(out[k], bool) and low <= out[k] <= high,
@@ -233,7 +237,7 @@ def words(s: Mapping) -> list[str]:
         out.append(f"from your tools on this computer ({', '.join(o['from'])}): work as "
                    + (", ".join(o["ways"]) or "no way at all") + f", {o['at_once']} at once"
                    + (f", {o['tokens_item']:,} tokens an item" if o["tokens_item"] else "")
-                   + "; delivered as " + " or ".join({"branch": "a branch here", "pr": "a pull request"}[d] for d in o["deliver"])
+                   + "; delivered as " + " or ".join(DELIVERED[d] for d in o["deliver"])
                    + f"; under a guard of at least {o['level']}")
         out.append("  its text is outside text until a person gives the go"
                    + ("; a person's go first for " + ", ".join(f"{w} ({o['go'][w]})" for w in go) if go else ""))

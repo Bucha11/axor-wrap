@@ -1,0 +1,9 @@
+The four *.schema.json files here are copied unmodified from Gnomish Factory
+(https://github.com/oinsio/gnomish-factory, executor-contract/src/main/resources/schemas,
+commit 7c7332e5c5da7874d161e9acdbc9e78c1dfea9bd, gnomish-factory 0.2.0), the executor
+contract at protocol version 1. Tests validate what `axor-wrap work gnomish` writes against them.
+
+Gnomish Factory
+Copyright 2026 The Gnomish Factory Authors
+
+Licensed under the Apache License, Version 2.0 (see LICENSE in this folder).

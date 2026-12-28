@@ -662,7 +662,7 @@ class Factory:
                 continue
             it = {"mode": mode, "program": work_name(repo, n), "round": 0, "since": _now(), "seen": [],
                   "title": item["title"], "body": item["text"], "source": "work", "from": item["from"],
-                  "onto": item["base"], "paths": item["paths"], "deliver": item["deliver"], "ours": bool(item.get("go")),
+                  "onto": item.get("into_base") or item["base"], "paths": item["paths"], "deliver": item["deliver"], "ours": bool(item.get("go")),
                   "at": round(time.time()), "log": [], "tokens": 0,
                   "did": {"chosen": "planner" if mode == AUTO else "you"}}
 
@@ -743,6 +743,7 @@ class Factory:
         most, took = _most(e, it), it.get("tokens", 0)
         if most and took - it.get("free", 0) >= most and it["stage"] in ("deciding", "working"):
             self._wait(e, n, it, "stuck", f"It took {took:,} tokens, over the ceiling of {most:,}.", anew=True)
+            it["over"] = True                         # a caller that keeps budgets hears it as such
 
     def _halt(self, it: dict) -> None:
         """Nothing of an issue runs any more: its agents, who decides, the last checks."""
@@ -785,9 +786,18 @@ class Factory:
             self._wait(e, n, it, "plan", f"{anew}The plan: {MODES[it['mode']]}.")
         return False
 
+    def _base(self, e: dict, it: dict) -> str:
+        """Where its work starts: the remote's branch, or for work that goes
+        into a Gnomish stage's working copy, the commit that copy had."""
+        if it.get("deliver") == "into":
+            from axor_wrap.work import into
+
+            return into.start(e["checkout"], f"program/{it['program']}", it["onto"])
+        return self.gh.branch(e["checkout"], f"program/{it['program']}", it.get("onto") or e["settings"]["base"])
+
     def _decide(self, e: dict, n: int, it: dict) -> None:
         s = e["settings"]
-        base = self.gh.branch(e["checkout"], f"program/{it['program']}", it.get("onto") or s["base"])
+        base = self._base(e, it)
         self.deciding[it["program"]] = self.decide(
             {"checkout": e["checkout"], "base": base, "repo": e["repo"], "program": it["program"],
              "agent": s["agent"]["runtime"], "model": s["planner"]["model"] or s["agent"].get("model") or "",
@@ -840,7 +850,8 @@ class Factory:
         it["round"] += 1
         _event(it, "round", f"round {it['round']}")
         s, mode = e["settings"], it["mode"]
-        it["base"] = self.gh.branch(e["checkout"], f"program/{it['program']}", it.get("onto") or s["base"])
+        it["base"] = self._base(e, it)
+        it.pop("over", None)
         # the text as it was taken: what is edited later does not go into the work
         issue = {"number": n, "title": it["title"], "body": it["body"]}
         swarm, first = mode == "swarm", it["round"] == 1 and not it.get("pr")
@@ -867,7 +878,7 @@ class Factory:
             "kind": "launch", "spec": spec(mode, s), "checkout": e["checkout"],
             "check": e["check"], **({"item": n} if _tool(it) else {"issue": n}), "title": it["title"], "base": it["base"],
             "draft": s["draft"], "slots": 1,
-            **({"into": f"{INTO}{n}"} if it.get("deliver") == "branch" else {}),
+            **({"into": f"{INTO}{n}"} if it.get("deliver") in ("branch", "into") else {}),
             **({"lead": self._share(e, it, feature, route)} if swarm else {}),
             "program": {"feature": feature + (f"\n\n{told}" if told else ""), "repo": e["repo"],
                         "workstreams": {"work": list(it.get("paths") or ["**"])}}})
@@ -1180,7 +1191,10 @@ class Factory:
         held = refused is not None and refused.startswith(program_finish.HELD)
         if held and self._hold(e, n, it, run):
             return
-        if ended and done["state"] == "opened" and run.get("into"):
+        if ended and done["state"] == "opened" and run.get("into") and it.get("deliver") == "into" \
+                and (why := self.work.into(e, n, it)):
+            self._wait(e, n, it, "stuck", why)        # its checked head stays on its branch here
+        elif ended and done["state"] == "opened" and run.get("into"):
             # a branch here: nothing more comes of it, the caller submits again
             it.update(stage="done", head=it["finishing"], branch=run["into"], why="", result="delivered", ended=round(time.time()))
             _event(it, "delivered", f"{run['into']} at {it['finishing']}")
@@ -1356,7 +1370,7 @@ def _work_line(n: str, it: dict) -> dict:
     deliver = it.get("deliver") or "branch"
     return {"item": n, "source": "work", "from": it.get("from") or "", "level": LEVEL,
             "outside": not it.get("ours"), "deliver": deliver,
-            "branch": str(item.get("branch") or (f"{INTO}{n}" if deliver == "branch" else "")),
+            "branch": str(item.get("branch") or (f"{INTO}{n}" if deliver != "pr" else "")),
             "asks": [{"id": str(a["id"])[:40], "kind": a["kind"], "text": str(a.get("text") or "")[:600],
                       "by": str(a.get("by") or "")} for a in item.get("asks") or []
                      if a.get("kind") in ("go", "question", "allow")][:20]}

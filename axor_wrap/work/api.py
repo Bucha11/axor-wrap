@@ -31,7 +31,7 @@ from typing import Any
 
 from axor_wrap.agents import callers
 from axor_wrap.agents import factory_settings as fs
-from axor_wrap.work import items
+from axor_wrap.work import into, items
 from axor_wrap.work.client import MAX_LINE, socket_path
 
 log = logging.getLogger(__name__)
@@ -256,12 +256,25 @@ class Api:
             raise Refused("not_allowed", f"your tools may ask {repo} for {', '.join(o['ways']) or 'no way'}, not {way}")
         deliver = str(r.get("deliver") or "branch")
         if deliver not in fs.DELIVER:
-            raise Refused("bad_request", "deliver is branch or pr")
+            raise Refused("bad_request", "deliver is branch, pr or into")
+        if deliver == "into" and frm != fs.INTO_FROM:
+            raise Refused("not_allowed", "into is for a Gnomish stage alone: deliver as branch or pr")
         if deliver not in o["deliver"]:
-            raise Refused("not_allowed", f"work from your tools is delivered to {repo} as {' or '.join(o['deliver'])}")
+            raise Refused("not_allowed", f"work from your tools is delivered to {repo} as {' or '.join(o['deliver'])}"
+                                         + (": add into under From your tools in its settings, in the console "
+                                            "(Factory → Settings)" if deliver == "into" else ""))
         base = str(r.get("base") or "")
         if base and (not _BRANCH.fullmatch(base) or ".." in base):
             raise Refused("bad_request", "base is a branch")
+        into_at: dict = {}
+        if deliver == "into":                         # it starts where the stage's working copy is
+            if base:
+                raise Refused("bad_request", "into starts at the working copy's own commit: give no base")
+            try:
+                at, ref = into.copy_of(e["checkout"], checkout)
+            except ValueError as exc:
+                raise Refused("no_repo", str(exc)) from None
+            into_at = {"into_base": at, "into_ref": ref}
         paths = r.get("paths") or []
         if not isinstance(paths, list) or len(paths) > 50 or not all(
                 isinstance(p, str) and p and len(p) <= 200 and not p.startswith(("/", "\\")) and ".." not in p.split("/")
@@ -295,7 +308,7 @@ class Api:
                 "title": title, "text": text, "way": way, "base": base, "paths": paths, "deliver": deliver,
                 "state": "waiting", "outside": True,
                 "asks": [{"id": "a-go", "kind": "go", "text": GO_FIRST, "by": "axor"}] if first else [],
-                "branch": f"axor/work/{item_id}" if deliver == "branch" else "", "head": "", "pr": None,
+                "branch": f"axor/work/{item_id}" if deliver != "pr" else "", "head": "", "pr": None, **into_at,
                 "tokens": 0, "started": items.now(), "level": LEVEL, "why": "" if first else "it waits for a free place",
                 "answers": [], "told": [], "log": [], "cancel": None, "go": None,
                 **({"waiting_since": round(time.time())} if first else {})})

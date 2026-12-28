@@ -14,7 +14,7 @@ from collections.abc import Callable
 from typing import Any
 
 from axor_wrap.agents import factory_settings as fs
-from axor_wrap.work import items
+from axor_wrap.work import into, items
 
 MAX_TOLD = 30
 LOG = 20
@@ -69,8 +69,18 @@ class WorkSource:
 
     def deliver(self, e: dict, run: dict, it: dict, head: str) -> Any:  # noqa: ANN401
         """The last checks, then the branch ``axor/work/<id>`` here (``into``,
-        signed with its program) or a pull request, as for an issue."""
+        signed with its program) or a pull request, as for an issue. For a
+        Gnomish stage the work then goes into its working copy (:meth:`into`)."""
         return self._finish({**run, "allow": it.get("allow") or {}}, head)
+
+    def into(self, e: dict, n: Any, it: dict) -> str:  # noqa: ANN401
+        """``deliver: into``: the checked head into the stage's working copy
+        it came from (work.into). Why not, or ""."""
+        item = items.load(n)
+        if item is None or item.get("gone"):
+            return "it is no longer on this computer"
+        why, it["put"] = into.put(e["checkout"], item, it["finishing"])
+        return why
 
     def gone(self, e: dict, n: Any, it: dict) -> str:  # noqa: ANN401
         item = items.load(n)
@@ -116,7 +126,7 @@ class WorkSource:
         if item.get("cancel") is not None or item["state"] == "cancelled":
             return                                    # the factory hears it at its next look
         stage = it["stage"]
-        branch = f"{INTO}{item['id']}" if item["deliver"] == "branch" else f"program/{it['program']}"
+        branch = f"{INTO}{item['id']}" if item["deliver"] != "pr" else f"program/{it['program']}"
         kind = ("go" if stage in ("waiting", "plan", "stuck") else "allow" if it.get("held") else "question") \
             if stage in ("waiting", "plan", "stuck", "asks") else ""
         asks = [{"id": f"a{mark(it)[:8]}", "kind": kind, "text": str(it.get("why") or "")[:3000],
@@ -124,7 +134,8 @@ class WorkSource:
         item.update(state=stage, way=it["mode"], asks=asks, branch=branch, head=it.get("head") or it.get("finishing") or "",
                     pr=it.get("pr") or None, tokens=it.get("tokens", 0), level=LEVEL, outside=not it.get("ours"),
                     why=str(it.get("why") or "")[:1500], base_ref=it.get("base") or item.get("base_ref") or "",
-                    log=[{k: x[k] for k in ("at", "what", "why")} for x in it.get("log", [])[-LOG:]])
+                    log=[{k: x[k] for k in ("at", "what", "why")} for x in it.get("log", [])[-LOG:]],
+                    over=stage == "stuck" and bool(it.get("over")), into_head=it.get("put") or "")
         if stage == "waiting":
             item.setdefault("waiting_since", round(time.time()))
         else:

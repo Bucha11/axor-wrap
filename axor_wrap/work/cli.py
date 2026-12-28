@@ -1,6 +1,7 @@
 """``axor-wrap work``: hand work to the factory of a repository here, and
 follow it (outside-tools §5.1). Every command is one call of the daemon's
-work API; ``mcp`` and ``acp`` serve the same calls to an agent or a tool.
+work API; ``mcp`` and ``acp`` serve the same calls to an agent or a tool,
+``gnomish`` to a stage of a Gnomish pipeline (work.gnomish).
 
 Exit codes: 0 ok; 2 a bad request; 3 not allowed; 4 not found; 5 the daemon
 is not running; 6 ``wait`` ran out of time; 7 ``result``: the item ended
@@ -63,6 +64,8 @@ def add(sub: Any) -> None:  # noqa: ANN401 - argparse's subparsers
     ls.add_argument("--json", action="store_true")
     w.add_parser("mcp", help="the work API as an MCP server (stdio), for an agent")
     w.add_parser("acp", help="axor as an ACP agent (stdio), for a tool that offers ACP agents")
+    gn = w.add_parser("gnomish", help="a Gnomish program executor: a stage's work goes to the factory here")
+    gn.add_argument("operation", choices=["describe", "start", "poll"], help="what Gnomish asks (it adds the word)")
 
 
 def run(args: argparse.Namespace) -> int:
@@ -75,6 +78,10 @@ def run(args: argparse.Namespace) -> int:
         from axor_wrap.work import acp
 
         return acp.main()
+    if cmd == "gnomish":
+        from axor_wrap.work import gnomish
+
+        return gnomish.main(args.operation)
     if cmd == "submit":
         got = client.call("submit", "cli", checkout=str(args.checkout.resolve()), text=_text(args),
                           way=args.way, base=args.base, paths=args.paths, deliver=args.deliver,

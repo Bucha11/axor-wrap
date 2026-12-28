@@ -112,6 +112,8 @@ dev = [
     "tree-sitter>=0.25,<1",
     "tree-sitter-python>=0.23,<1",
     "tree-sitter-typescript>=0.23,<1",
+    # what the Gnomish executor writes is checked against Gnomish's own schemas (tests/data/gnomish)
+    "jsonschema>=4.18",
 ]
 
 [project.scripts]

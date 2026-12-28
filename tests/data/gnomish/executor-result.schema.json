@@ -1,0 +1,179 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/oinsio/gnomish-factory/schemas/executor-contract/1/executor-result.schema.json",
+  "title": "Executor result",
+  "description": "The outcome of one executor run, written to the factory-named GNOMISH_RESULT_FILE and read through the one capped result reader; stdout and stderr are logs, never this document. Readers ignore unknown properties (additive evolution, protocol version 1). Implements FR1, FR2, FR6 of define-executor-contract; FR2, FR5, NFR-R2 of migrate-verify-to-executor-contract; FR11 of add-decision-arbiter; FR3 of add-subscription-limit-gate.",
+  "type": "object",
+  "required": ["status", "usage"],
+  "properties": {
+    "status": {
+      "description": "The closed status taxonomy. Unknown-token arm: any other token is read as failed/infrastructure with a reason naming the token.",
+      "enum": ["completed", "failed", "pending"]
+    },
+    "failureClass": {
+      "description": "Required when status is failed. quality burns an attempt; infrastructure burns none and escalates after retries; limit burns none and ends the stage with a budget-exhausted escalation. Unknown-token arm: read as infrastructure, naming the token.",
+      "enum": ["quality", "infrastructure", "limit"]
+    },
+    "pendingKey": {
+      "description": "Required when status is pending: the opaque key the factory polls with, handed to the poll in GNOMISH_PENDING_KEY, so at most 4096 characters and no control character; any other key reads as failed/infrastructure. A pending result from a role whose caller cannot poll is failed/infrastructure.",
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 4096,
+      "pattern": "^[^\\u0000-\\u001f\\u007f-\\u009f]*$"
+    },
+    "reason": {
+      "description": "Optional free text explaining the status; untrusted text.",
+      "type": "string"
+    },
+    "details": {
+      "description": "Optional free text carried apart from the reason, such as a log tail or an endpoint's answer; untrusted text. Allowed on any status; the engine reads it for a failed or pending result and ignores it on completed, whose details travel on its SARIF results (design D19 of migrate-verify-to-executor-contract).",
+      "type": "string"
+    },
+    "pollAfterMillis": {
+      "description": "The wait hint: with status pending only, the fewest milliseconds after this answer before the key is polled again. A lower bound beside the check's interval, never a faster poll, never past the check's timeout; relative, never an instant. Any other place or value reads as failed/infrastructure naming the field.",
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 86400000
+    },
+    "pendingState": {
+      "description": "The pending state: with status pending only. running — every awaited subject seen, one still running; unreported — an awaited subject never appeared on the polled commit; unobserved — the source could not be read this time, such as a rate limit. A timeout whose last pending answer was unreported or unobserved cannot verify. On another status it reads as failed/infrastructure naming the field. Unknown-token arm: read as absent.",
+      "enum": ["running", "unreported", "unobserved"]
+    },
+    "infrastructureReason": {
+      "description": "Why a failed/infrastructure result failed, named by the component that observed it: environment — the container runtime could not create the request's box, or the box's guard was not running around the request; no-result — the request ended with no result the factory could read or verify; deadline — a time bound of the factory ended the run; refused — a rule or a failed protection check a repeat would meet again; quota — the provider's account is out of a quota that resets by itself; credit — the provider's account is out of prepaid credit. Ignored on any other status or class. Only the factory names environment: in an executor's own result file it reads as no reason; quota and credit, the provider holds, are kept from it (design D2 of add-subscription-limit-gate). Unknown-token arm: read as no reason (design D13 of add-decision-arbiter).",
+      "enum": ["environment", "no-result", "deadline", "refused", "quota", "credit"]
+    },
+    "resumeAt": {
+      "description": "With the infrastructureReason quota or credit only: the instant the provider hold ends, in whole seconds since the epoch. Ignored beside any other reason; a value that is not a whole number from 0 to the last epoch second an instant holds reads as absent, never a failure of the read (design D2 of add-subscription-limit-gate).",
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 31556889864403199
+    },
+    "modelScope": {
+      "description": "With the infrastructureReason quota or credit only: the model families the provider hold covers, such as opus; absent or empty means every model. A family covers a configured model id that equals it or contains it as a dash-delimited segment. Ignored beside any other reason; a value that is no array, or that holds any entry that is no family word, reads as absent as a whole, so the hold covers every model (design D2 of add-subscription-limit-gate).",
+      "type": "array",
+      "items": { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$" }
+    },
+    "answer": { "$ref": "executor-answer.schema.json" },
+    "usage": { "$ref": "#/$defs/usage" },
+    "denials": {
+      "description": "The denials the run met (egress and policy refusals); absent means none.",
+      "type": "array",
+      "items": { "$ref": "#/$defs/denial" }
+    }
+  },
+  "allOf": [
+    { "if": { "properties": { "status": { "const": "failed" } } }, "then": { "required": ["failureClass"] } },
+    { "if": { "properties": { "status": { "const": "pending" } } }, "then": { "required": ["pendingKey"] } },
+    {
+      "if": { "not": { "properties": { "status": { "const": "pending" } } } },
+      "then": { "not": { "anyOf": [ { "required": ["pollAfterMillis"] }, { "required": ["pendingState"] } ] } }
+    }
+  ],
+  "$defs": {
+    "usage": {
+      "description": "What the run consumed, as the executor reports it. ABSENT never renders as zero: an executor that cannot report usage says so. The factory adds role, executor name and vote index when it records the entry.",
+      "type": "object",
+      "required": ["provenance"],
+      "properties": {
+        "provenance": {
+          "description": "Unknown-token arm: read as ABSENT, never as zero usage.",
+          "enum": ["REPORTED", "ABSENT"]
+        },
+        "wallMillis": { "type": "integer", "minimum": 0 },
+        "models": {
+          "description": "Per resolved model id: the four token counts and an optional cost in USD.",
+          "type": "object",
+          "additionalProperties": { "$ref": "#/$defs/modelUsage" }
+        },
+        "tools": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["name", "calls"],
+            "properties": {
+              "name": { "type": "string", "minLength": 1 },
+              "calls": { "type": "integer", "minimum": 0 },
+              "totalMillis": { "type": "integer", "minimum": 0 }
+            }
+          }
+        }
+      }
+    },
+    "modelUsage": {
+      "type": "object",
+      "required": ["input", "output", "cacheCreation", "cacheRead"],
+      "properties": {
+        "input": { "type": "integer", "minimum": 0 },
+        "output": { "type": "integer", "minimum": 0 },
+        "cacheCreation": { "type": "integer", "minimum": 0 },
+        "cacheRead": { "type": "integer", "minimum": 0 },
+        "costUsd": { "type": "number", "minimum": 0 }
+      }
+    },
+    "denial": {
+      "type": "object",
+      "required": ["message"],
+      "properties": {
+        "message": { "type": "string" },
+        "location": { "type": "string" },
+        "details": { "type": "string" }
+      }
+    }
+  },
+  "examples": [
+    {
+      "status": "completed",
+      "usage": {
+        "provenance": "REPORTED",
+        "wallMillis": 184000,
+        "models": {
+          "example-model": { "input": 1200, "output": 3400, "cacheCreation": 0, "cacheRead": 56000, "costUsd": 0.42 }
+        },
+        "tools": [ { "name": "Edit", "calls": 7, "totalMillis": 950 } ]
+      },
+      "denials": [ { "message": "egress to example.com refused", "location": "example.com:443" } ]
+    },
+    {
+      "status": "completed",
+      "answer": {
+        "kind": "verdict",
+        "sarif": {
+          "version": "2.1.0",
+          "runs": [ { "tool": { "driver": { "name": "example-judge" } }, "results": [] } ]
+        }
+      },
+      "usage": { "provenance": "ABSENT" }
+    },
+    {
+      "status": "failed",
+      "failureClass": "limit",
+      "reason": "turn bound of 40 reached",
+      "usage": { "provenance": "ABSENT" }
+    },
+    {
+      "status": "pending",
+      "pendingKey": "build-8812",
+      "reason": "waiting on 'build' (running)",
+      "usage": { "provenance": "ABSENT" },
+      "pollAfterMillis": 30000,
+      "pendingState": "running"
+    },
+    {
+      "status": "failed",
+      "failureClass": "quality",
+      "reason": "command timed out before it exited and its process tree was killed",
+      "usage": { "provenance": "ABSENT" },
+      "details": "> Task :test\n3 tests failed"
+    },
+    {
+      "status": "failed",
+      "failureClass": "infrastructure",
+      "reason": "the weekly limit for this model family is reached",
+      "usage": { "provenance": "ABSENT" },
+      "infrastructureReason": "quota",
+      "resumeAt": 1800000000,
+      "modelScope": ["opus"]
+    }
+  ]
+}

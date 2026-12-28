@@ -120,7 +120,8 @@ def shown(item: dict) -> dict:
     """What a caller reads of an item (outside-tools §3.3)."""
     return {k: item.get(k) for k in (
         "id", "repo", "checkout", "from", "by_session", "title", "way", "state", "outside", "asks", "branch",
-        "head", "pr", "tokens", "started", "updated", "level", "why", "deliver", "base", "paths", "told", "log")}
+        "head", "pr", "tokens", "started", "updated", "level", "why", "deliver", "base", "paths", "told", "log",
+        "over", "into_head")}
 
 
 def result(item: dict) -> dict:
@@ -133,8 +134,9 @@ def result(item: dict) -> dict:
 def sweep(now: float | None = None, git: Callable[..., subprocess.CompletedProcess] | None = None) -> None:
     """Items that waited a week for a go are removed; of the finished, the last
     500 are kept, and an older one goes once nothing of it is left to take:
-    a pull request is on GitHub, and a branch here was merged (it goes with
-    it) or deleted."""
+    a pull request is on GitHub, a branch here was merged (it goes with it)
+    or deleted, and what went into a Gnomish stage's working copy is there
+    (its branch goes with it)."""
     now = time.time() if now is None else now
     git = git or _git
     finished = []
@@ -146,11 +148,12 @@ def sweep(now: float | None = None, git: Callable[..., subprocess.CompletedProce
             finished.append(item)
     for item in finished[KEEP:]:
         branch = item.get("branch") or ""
-        if item.get("deliver") == "branch" and branch and item.get("head"):
+        if item.get("deliver") in ("branch", "into") and branch and item.get("head"):
             ref = f"refs/heads/{branch}"
             at = git(item["checkout"], "rev-parse", "--verify", "-q", ref).stdout.strip()
             base = item.get("base_ref") or "HEAD"
-            if at and git(item["checkout"], "merge-base", "--is-ancestor", at, base).returncode != 0:
+            if at and item["deliver"] == "branch" and \
+                    git(item["checkout"], "merge-base", "--is-ancestor", at, base).returncode != 0:
                 continue                              # its work is still only there
             if at:
                 git(item["checkout"], "update-ref", "-d", ref, at)
