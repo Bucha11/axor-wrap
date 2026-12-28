@@ -49,7 +49,8 @@ to copies of the agents whose files they are about before their piece goes in, a
 "world": [{{"kind": "tests_pass"}} | {{"kind": "test_fails_at_base", "args": {{"test": "$out.<output>"}}}} | \
 {{"kind": "file_exists", "args": {{"path": "<path>" or "$out.<output>"}}}}, ...], \
 "outputs": [{{"name": "<name>", "kind": "test" | "file"}}], \
-"questions": [{{"text": "<question>", "schema": "yesno" | "number" | "path", "expected": "<answer>"}}]}}
+"questions": [{{"text": "<question>", "schema": "yesno" | "number" | "path" | "enum", "expected": "<answer>", \
+"choices": ["<for enum only: the answers there are>", ...]}}]}}
 "world": tests_pass is the project's whole check. Two or three a gate: each may run it again. A test an agent has yet to write is an output: it names it.
 A goal keeps to the issue's own words. Where the issue leaves something open, or the code and its docs \
 say otherwise than you would guess, do not decide it in a goal: no formula, no value the issue does not give.
