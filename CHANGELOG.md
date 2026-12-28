@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.5.110 — 2026-12-28
 
 ### Added
 
@@ -17,6 +17,7 @@
 
 - **A factory's issue may take 5,000,000 tokens unless you say otherwise** (`tokens_issue`; there was no limit). A swarm needs a number of 100,000 or more; with less left, the issue waits for you.
 - **A swarm that an earlier version started has to be started again.** Its branch and its work stay.
+- **It needs axor-core 0.13.16**, so an upgrade brings the kernel that reads lanes.
 - **A colleague's computer, and the factory's swarm, may have up to 64 agents at once**, as a swarm of your own. It was 20.
 
 ### Fixed
