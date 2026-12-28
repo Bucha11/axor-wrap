@@ -939,6 +939,46 @@ def _post_go(keys: dict, r: dict, yes: bool | Ask) -> bool:
     return True
 
 
+def describe_route(gates: list[dict]) -> list[str]:
+    """A swarm's checkpoints, as its owner signs them: the questions with their answers, which no agent sees."""
+    kinds = {"tests_pass": "the project's check passes", "test_fails_at_base": "the test {test} fails on the code it began from",
+             "file_exists": "{path} is there"}
+    out = []
+    for i, g in enumerate(gates, 1):
+        out.append(f"{i}. {g['id']}: {g['goal']}")
+        out += [f"     checked: {kinds[w['kind']].format(**{k: v.replace('$out.', 'output ') for k, v in w['args'].items()})}"
+                for w in g["world"]]
+        out += [f"     output {o['name']} ({o['kind']})" for o in g["outputs"]]
+        out += [f"     asked of the agents, who do not see it: {q['text']} => {q['expected']}"
+                + (f" (one of {', '.join(q['choices'])})" if q.get("choices") else f" ({q['schema']})")
+                + (", confirmed: a wrong answer holds the work" if q.get("sure") else "") for q in g["questions"]]
+        out.append(f"     a piece goes again at most {g.get('attempts') or 2} times for a point of it its agent had wrong"
+                   if g["questions"] and g.get("ask") is not False else "     nobody is asked")
+    return out
+
+
+def _post_route(call: Any, keys: dict, swarm: str, gates: Any, yes: bool | Ask) -> bool:  # noqa: ANN401
+    """A new version of the checkpoints of a swarm that runs here: shown against
+    the version it walks, signed over it, posted."""
+    from axor_wrap.agents import checkpoints, lead_files, route_doc
+
+    got = checkpoints.held(gates)
+    if not got or len(got) != len(gates or []):
+        raise SystemExit("refused: these checkpoints do not hold: each has an id, a goal and a check, and "
+                         "names only outputs of itself or one before it")
+    try:
+        pinned = json.loads((lead_files.folder(swarm) / "state.json").read_text(encoding="utf-8"))["pinned"]
+    except (OSError, ValueError, KeyError, TypeError):
+        raise SystemExit(f"refused: swarm {swarm} walks no signed checkpoints on this computer") from None
+    version = int(pinned["version"]) + 1
+    if not _confirm([f"swarm {swarm}: checkpoints, version {version} over {version - 1}:", *describe_route(got)], yes):
+        return False
+    call("POST", f"/v1/swarms/{swarm}/route", route_doc.sign(
+        keys, swarm, got, version=version, run={"run_id": pinned["run_id"], "previous": pinned["hash"]}))
+    print(f"signed and posted: checkpoints of {swarm}, version {version}")
+    return True
+
+
 def _post_finish(keys: dict, program: str, yes: bool | Ask) -> bool:
     """The program's work goes to its base branch: shown here, then a process of its own
     runs every check again at exactly the head shown and opens the PR; the
@@ -1049,6 +1089,8 @@ def sign_request(call: Any, keys: dict, swarm: str, rid: str,  # noqa: ANN401
               if r["kind"] == "finish" else
               _post_go(keys, r, yes)
               if r["kind"] == "go" else
+              _post_route(call, keys, swarm, r.get("gates"), yes)
+              if r["kind"] == "route" else
               _post_command(call, keys, swarm, str(r.get("action")),
                             r.get("selector"), r.get("params"), yes))
     except Unanswered:

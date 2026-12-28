@@ -34,14 +34,15 @@ from axor_wrap.windows import write_private
 log = logging.getLogger(__name__)
 LOOK_S = 0.5
 ASK_S = 300.0                 # a copy answers within this
-FORM = {"yesno": "yes or no", "number": "a number", "path": "a file path, path::test for a test"}
+FORM = {"yesno": "yes or no", "number": "a number", "path": "a file path, path::test for a test", "enum": "one of: "}
 ASKS = "asks.json"
 NO_COPY = "Codex makes no copy of a session: it is asked when its piece is done"
 
 
 def public(questions: Iterable[Mapping[str, Any]]) -> list[dict[str, str]]:
     """What an agent's process is given of a question: never its answer."""
-    return [{"key": str(q["key"]), "text": str(q["text"]), "schema": str(q.get("schema") or "yesno")} for q in questions]
+    return [{"key": str(q["key"]), "text": str(q["text"]), "schema": str(q.get("schema") or "yesno"),
+             **({"choices": [str(c) for c in q["choices"]]} if q.get("choices") else {})} for q in questions]
 
 
 def _expectation(q: Mapping[str, Any]) -> Any:  # noqa: ANN401
@@ -49,14 +50,20 @@ def _expectation(q: Mapping[str, Any]) -> Any:  # noqa: ANN401
 
     schema = str(q.get("schema") or "yesno")
     return ExpectationQuestion(str(q["key"]), str(q["text"]), schema if schema in FORM else "yesno",
-                               None if q.get("expected") is None else str(q["expected"]))
+                               None if q.get("expected") is None else str(q["expected"]),
+                               choices=tuple(str(c) for c in q.get("choices") or ()))
 
 
 def text_of(questions: Iterable[Mapping[str, Any]]) -> str:
     """All of them in one asking."""
     return ("Use no tools; answer from what you know now, as things are now. Answer only with JSON: "
             '{"answers": [<one for each question, in order>]}, "" for what you do not know.\n'
-            + "\n".join(f"{i}. {q['text']} ({FORM.get(str(q.get('schema')), FORM['yesno'])})" for i, q in enumerate(questions, 1)))
+            + "\n".join(f"{i}. {q['text']} ({_form(q)})" for i, q in enumerate(questions, 1)))
+
+
+def _form(q: Mapping[str, Any]) -> str:
+    schema = str(q.get("schema"))
+    return FORM["enum"] + ", ".join(map(str, q.get("choices") or ())) if schema == "enum" else FORM.get(schema, FORM["yesno"])
 
 
 def read(questions: list[Mapping[str, Any]], answer: str) -> dict[str, str | None]:

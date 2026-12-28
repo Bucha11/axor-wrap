@@ -1007,7 +1007,9 @@ def test_without_the_factory_checkpoints_are_planned_beside_the_work_and_the_end
     plan.over = 0
     with pytest.raises(lead_run.Over) as end:
         line.steps()
-    assert end.value.done and looked and line.k._route() == (route or [])
+    # what is walked is what its owner's key signed of the plan
+    assert end.value.done and looked and [g["goal"] for g in line.k._route()] == [g["goal"] for g in route or []]
+    assert bool(route) is ("pinned" in line.k.state)
     if route:
         [said] = [e for e in line.node("root")["events"] if e["what"] == "checkpoints"]
         assert "the cache holds" in said["text"] and '"proof"' in said["text"]
@@ -1290,3 +1292,60 @@ def test_a_factory_s_swarm_whose_way_was_named_has_its_checkpoints_planned_and_l
     plan.over = 0
     assert line.steps(lambda: line.k.state.get("route"))
     assert line.k._route()[0]["ask"] is False and line.k._questions() == []
+
+
+def test_a_piece_that_began_before_the_checkpoints_were_planned_is_asked_their_questions_when_it_is_done(line, monkeypatch):
+    plan = Planner([ASKED, TWO])
+    monkeypatch.setattr("axor_wrap.agents.factory_plan.Deciding", plan)
+    line.launch(alone=True, repo="acme/app")
+    line.keeper()
+    line.start("a", ["src/a.py"])
+    assert probing.asks(line.node("a")["box"]) == []
+    plan.over = 0
+    assert line.steps(lambda: line.k.state.get("route"))
+    assert [q["key"] for q in probing.asks(line.node("a")["box"])] == ["one.q0", "one.q1"]
+
+
+def test_the_route_is_walked_as_its_owner_signed_it_and_a_version_another_key_signed_is_refused(line, tmp_path, monkeypatch):
+    from axor_wrap import keys as kk
+
+    line.launch(route=[ASKED, TWO])
+    line.keeper()
+    pinned = line.k.state["pinned"]
+    assert pinned["version"] == 1 and [g["id"] for g in line.k._route()] == ["one", "two"]
+    assert line.k._route()[0]["questions"][0]["sure"] is True and line.k._route()[1]["outputs"] == TWO["outputs"]
+    assert line.k._route()[1]["world"] == [{"kind": "file_exists", "args": {"path": "$out.proof"}}]
+    run = {"run_id": pinned["run_id"], "previous": pinned["hash"]}
+    assert pinned["run_id"] == f"p1/{line.job['id']}"
+    three = {"id": "three", "goal": "it is documented", "world": [{"kind": "file_exists", "args": {"path": "docs/x.md"}}],
+             "outputs": [], "questions": [{"id": "q0", "text": "Is the cache in the docs?", "schema": "yesno", "expected": "yes"}]}
+    with monkeypatch.context() as m:                  # another org's operator: its own root
+        m.setenv("HOME", str(tmp_path / "bob"))
+        other = kk.init("acme", "bob")
+    tell = lead_files.folder("p1") / lead_files.SIGNED
+    write_private(tell, {"routes": [lead_run.route_doc.sign(other, "p1", [ASKED, TWO, three], version=2, run=run)]})
+    line.now += lead_run.LAW_S
+    line.k.step()
+    assert line.k.state["route_refused"]["version"] == 2 and len(line.k._route()) == 2
+    # one over a version that is not the one in force is refused too
+    write_private(tell, {"routes": [lead_run.route_doc.sign(line.keys, "p1", [ASKED, TWO, three], version=2,
+                                                            run={**run, "previous": "0" * 64})]})
+    line.now += lead_run.LAW_S
+    line.k.step()
+    assert "names the run and the version it replaces" in line.k.state["route_refused"]["why"]
+    # one of an earlier run of the same work is not this run's: nothing to say of it
+    write_private(tell, {"routes": [lead_run.route_doc.sign(line.keys, "p1", [ASKED], version=5, run={**run, "run_id": "p1/old"})]})
+    line.now += lead_run.LAW_S
+    line.k.step()
+    assert "names the run and the version it replaces" in line.k.state["route_refused"]["why"]
+    signed = lead_run.route_doc.sign(line.keys, "p1", [ASKED, {**TWO, "attempts": 4}, three], version=2, run=run)
+    write_private(tell, {"routes": [signed]})
+    line.now += lead_run.LAW_S
+    line.k.step()
+    assert line.k.state["route_refused"] is None and line.k.state["pinned"]["version"] == 2
+    assert [g["id"] for g in line.k._route()] == ["one", "two", "three"] and line.k._route()[1]["attempts"] == 4
+    said = line.tell("root")
+    assert "signed version 2" in said and "three: it is documented" in said and "Is the cache in the docs" not in said
+    line.now += lead_run.LAW_S
+    line.k.step()                                     # the same document again changes nothing
+    assert line.k.state["pinned"]["version"] == 2 and line.k.state["route_refused"] is None

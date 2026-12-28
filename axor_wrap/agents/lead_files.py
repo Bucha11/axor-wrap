@@ -15,7 +15,7 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
-from axor_wrap.agents import exchange, safe_git, share
+from axor_wrap.agents import exchange, route_doc, safe_git, share
 from axor_wrap.windows import write_private
 
 
@@ -42,8 +42,11 @@ def prepare(keys: Mapping[str, Any], program: str, launch: Mapping[str, Any]) ->
     key, public = fo.new_key()
     grant = share.root(keys, program, to=public, paths=["**"], composition=said.pop("composition"), lasts_s=int(said.pop("hours") * 3600), now=now)
     (folder(program) / SIGNED).unlink(missing_ok=True)      # of the start before this one
+    # its checkpoints as its owner signs them: what its keeper walks (agents/route_doc)
+    route = said.pop("route", None) or []
     write_private(folder(program) / "job.json", {
-        **said, "id": secrets.token_hex(8), "program": program, "checkout": launch["checkout"], "check": launch["check"],
+        **said, **({"route_signed": route_doc.sign(keys, program, route, now=now)} if route else {}),
+        "id": secrets.token_hex(8), "program": program, "checkout": launch["checkout"], "check": launch["check"],
         "base": launch["base"], "namespace": grant["doc"]["body"]["namespace"], "pinned": keys["pinned"], "genesis": keys["genesis"],
         "owner": keys["operator"], "grant": grant, "key": key})
 
@@ -54,7 +57,7 @@ TEXT = 14_000                 # of the task, as a lead and its agents read it
 
 def tell(program: str, docs: Mapping[str, Any]) -> None:
     """What its owner signed since, for the keeper: it checks the signatures itself."""
-    path, now = folder(program) / SIGNED, {k: docs.get(k) for k in ("spec", "commands", "ceiling")}
+    path, now = folder(program) / SIGNED, {k: docs.get(k) for k in ("spec", "commands", "ceiling", "routes")}
     if path.parent.is_dir() and _json(path) != now:
         write_private(path, now)
 

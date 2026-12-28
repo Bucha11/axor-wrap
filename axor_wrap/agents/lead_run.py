@@ -69,7 +69,7 @@ from typing import Any
 
 from axor_core.kernel import composition as comp
 
-from axor_wrap.agents import checkpoints, code_graph, exchange, limits, probing, proc_groups, safe_git, share, swarm_run, usage
+from axor_wrap.agents import checkpoints, code_graph, exchange, limits, probing, proc_groups, route_doc, safe_git, share, swarm_run, usage
 from axor_wrap.agents.events import OWN_PROGRAM
 from axor_wrap.agents.lead_files import SIGNED, TEXT, _below, _json, _kids, _used, folder, forget
 from axor_wrap.agents.factory_review import WHY, marked, review, seen
@@ -221,6 +221,8 @@ class Keeper:
             self._recover()
         self.nodes: dict[str, dict] = self.state["nodes"]
         self._read_law()
+        if job.get("route_signed") and "pinned" not in self.state:
+            self._pin(job["route_signed"])
         self.planning = self._plan_checkpoints(plan) if (job.get("alone") or job.get("plan")) and self.state.get("route") is None else None
         self.base_used = self._total()                # an attempt before this one told its host of these
 
@@ -367,16 +369,64 @@ class Keeper:
             return
         got, self.planning = self.planning.result(), None
         # its owner has them only looked at: nobody is asked
-        self.state["route"] = [g if self.job.get("plan") != "look" else {**g, "ask": False} for g in (got or {}).get("route") or []]
+        planned = [g if self.job.get("plan") != "look" else {**g, "ask": False} for g in (got or {}).get("route") or []]
+        self.state["route"] = []
+        if planned:                                   # what is walked is what its owner's key signed
+            try:
+                from axor_wrap import keys as kk
+
+                self._pin(route_doc.sign(kk.load(), self.program, planned))
+            except (OSError, ValueError, KeyError, SystemExit) as exc:
+                self.state["route_refused"] = {"version": 1, "why": f"the planned checkpoints could not be signed here: {exc}"}
+                log.warning("%s", self.state["route_refused"]["why"])
         if self.state["route"]:
             self._event(share.ROOT, "checkpoints", share.ROOT, _checkpoints(self.state["route"]), outside=got.get("outside") is not False)
+            self._ask_all()                           # those that began before it are asked when they are done too
         else:
             log.warning("no checkpoints were planned: the check and the review judge the whole")
             self._event(share.ROOT, "checkpoints", share.ROOT, "None were planned: the check and the review judge the whole.")
         self._save()
 
     def _route(self) -> list[dict]:
-        return self.state.get("route") or self.job.get("route") or []
+        return self.state.get("route") or []
+
+    def _pin(self, signed: Mapping[str, Any]) -> None:
+        """The route this run begins under, as its owner signed it; none when it does not hold."""
+        # this run's: a version signed for an earlier run of the same work is not one of it
+        got = route_doc.pin(signed, genesis=self.job["genesis"], pinned_keys=self.job["pinned"], run_id=f"{self.program}/{self.job['id']}",
+                            base=self.nodes[share.ROOT]["base"], now=int(self.clock()))
+        if isinstance(got, route_doc.Refusal):
+            self.state.update(route=[], route_refused={"version": 1, "why": got.reason})
+            log.warning("the route was not taken: %s", got.reason)
+        else:
+            self.state.update(route=route_doc.gates(got.route), pinned=route_doc.as_kept(got), route_refused=None)
+        self._save()
+
+    def _read_route(self) -> None:
+        """Versions of the route its owner signed since: each over the one in
+        force, theirs only. The lead hears the new goals; the questions no agent does."""
+        if "pinned" not in self.state:
+            return
+        seen, now = set(self.state.get("route_seen") or []), int(self.clock())
+        for signed in _json(folder(self.program) / SIGNED).get("routes") or []:
+            mark = route_doc.mark(signed)
+            if mark in seen or route_doc.run_of(signed) != self.state["pinned"]["run_id"]:
+                continue
+            seen.add(mark)
+            pinned = route_doc.pinned_of(self.state["pinned"])
+            got = route_doc.revise(pinned, signed, genesis=self.job["genesis"], pinned_keys=self.job["pinned"], now=now)
+            version = route_doc.version_of(signed)
+            if isinstance(got, route_doc.Refusal):
+                if version > pinned.route.version:    # one before it was taken already: nothing to say
+                    self.state["route_refused"] = {"version": version, "why": got.reason}
+                    log.warning("version %s of the route was not taken: %s", version, got.reason)
+                continue
+            self.state.update(route=route_doc.gates(got.route), pinned=route_doc.as_kept(got), route_refused=None)
+            self._event(share.ROOT, "checkpoints", share.ROOT, f"The owner of this work signed version {version} of its checkpoints. "
+                        + _checkpoints(self.state["route"]), outside=False)
+            self._ask_all()
+        self.state["route_seen"] = sorted(seen)
+        self._save()
 
     # ── the checkpoints along the way ──
 
@@ -502,6 +552,11 @@ class Keeper:
             return
         probing.keep_asks(box, [q for q in self._questions() if q["key"] not in n.get("knows", []) and node in self._whose(q)])
 
+    def _ask_all(self) -> None:
+        for k, n in self.nodes.items():
+            if n["kind"] == "leaf" and n["state"] == "running" and k in self.procs and n["box"]:
+                self._asks_of(k, n["box"])
+
     def _heard(self, node: str, asked: Mapping[str, Any], read: Sequence[str]) -> list[tuple[dict, str | None]]:
         """What a copy of ``node``'s agent answered, noted: the answers that are wrong."""
         from axor_wrap.agents import sources
@@ -539,11 +594,13 @@ class Keeper:
             return False
         wrong = self._heard(node, asked, said.get("read") if isinstance(said.get("read"), list) else [])
         sure, unsure = [w for w in wrong if w[0].get("sure")], [w for w in wrong if not w[0].get("sure")]
-        if unsure or (sure and n.get("misreads", 0) >= MISREADS):
+        gates = {g["id"]: g for g in self._route()}
+        most = min((int(gates.get(q["gate"], {}).get("attempts") or MISREADS) for q, _ in sure), default=MISREADS)
+        if unsure or (sure and n.get("misreads", 0) >= most):
             self._told_lead(n["parent"], node, f"{n['name']}'s piece goes on to its gate, but a copy of its agent was asked about the "
                             f"task when it was done. {self._says(unsure or sure)} Check what of its piece rests on it.",
                             [q for q, _ in unsure or sure])
-        if not sure or n.get("misreads", 0) >= MISREADS:
+        if not sure or n.get("misreads", 0) >= most:
             return False
         n["misreads"] = n.get("misreads", 0) + 1
         n["again"] = ("When your piece was done, a copy of your session was asked about the task. " + self._says(sure)
@@ -732,6 +789,7 @@ class Keeper:
         self._asked()
         if self.clock() - self.lawful >= LAW_S:
             self._read_law()
+            self._read_route()
         for node in list(self.nodes):
             self._hear(node)
         self._reap()
@@ -1477,9 +1535,7 @@ class Keeper:
         above = self.nodes[lead]
         if above["tree"]:                             # the lead reads what is merged
             safe_git.run(above["tree"], "checkout", "-q", "-f", "--detach", self._head(lead), agents=True)
-        for k, other in self.nodes.items():           # whose a question is may have changed with it
-            if other["kind"] == "leaf" and other["state"] == "running" and k in self.procs and other["box"]:
-                self._asks_of(k, other["box"])
+        self._ask_all()                               # whose a question is may have changed with it
         if n["kind"] == "parent":
             self.waits.pop(node, None)
             self._end(node)
