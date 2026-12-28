@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- **Vibe Kanban hands work to axor, and axor guards the agents it starts.** `axor-wrap tools connect vibekanban` changes only its Claude Code and Codex profiles: they start your own `claude` and `codex` through axor's shim instead of a copy from npm, and their agents get axor's work tools (`axor_work`). Its sessions say "via Vibe Kanban". The check runs two of its workspaces in a scratch repository and removes them after. `disconnect` puts the profiles back. Tested with Vibe Kanban 0.1.48.
+
 ## 0.5.111 — 2026-12-28
 
 ### Added
