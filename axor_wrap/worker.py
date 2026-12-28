@@ -80,7 +80,7 @@ AGENT_NAMES = {"claude-code": "Claude Code", "codex": "Codex", "qwen-code": "Qwe
 EVAL_AGENTS = ("claude-code", "codex")
 _INSTALL_HINT = "pip install 'axor-wrap[eval]'"
 KINDS = ("skill_eval", "tree_run", "setup_health", "skill_check", "skill_try", "skill_share",
-         "recipe_draft", "program_plan")
+         "recipe_draft", "program_plan", "tool_check")
 # the kinds that run through axor-eval, and the module each needs
 _EVAL_KINDS = {"skill_eval": "axor_eval.skills", "setup_health": "axor_eval.setup_health"}
 # every kind that needs a module this install may not have
@@ -613,6 +613,25 @@ def _trial_env():  # noqa: ANN202
             os.environ[ENV_EVAL_TRIAL] = before
 
 
+def run_tool_check(job: dict) -> dict:
+    """One of the person's tools checked again, from the console (outside-tools
+    §10): the level it measured, and why not more."""
+    from axor_wrap.tools import adapter, check
+
+    spec = job.get("spec") or {}
+    tool, runtime = spec.get("tool"), spec.get("runtime") or None
+    if not isinstance(tool, str) or adapter.adapter(tool) is None:
+        raise Said(f"axor-wrap on this laptop cannot check {str(tool)[:40]!r} — update it, or check "
+                   "another tool")
+    if runtime is not None and runtime not in EVAL_AGENTS:
+        raise Said(f"a tool is checked through claude-code or codex, not {str(runtime)[:40]!r}")
+    lines: list[str] = []
+    outcomes = adapter.check_tool(tool, runtime, say=lambda line: (lines.append(line), _say(f"  {line}")))
+    if not outcomes:
+        raise Said(lines[-1] if lines else f"{tool} was not checked")
+    return check.summary(outcomes).result()
+
+
 def allowed_repo(root: Path) -> None:
     """Raise when the team's policy does not let its agents work in the
     repository a job runs in (axor_wrap.agents.rules.repo_refusal)."""
@@ -752,6 +771,8 @@ class Worker:
                  run_skill: Callable[..., dict] = run_skill_job,
                  run_draft: Callable[..., dict] = run_recipe_draft,
                  run_plan: Callable[..., dict] = run_program_plan,
+                 run_tool_check: Callable[..., dict] = run_tool_check,
+                 tools: Callable[[], list[dict]] | None = None,
                  kinds: list[str] | None = None,
                  machine: str | None = None,
                  repos: Callable[[], list[Path]] | None = None,
@@ -769,6 +790,8 @@ class Worker:
         self.run_skill = run_skill
         self.run_draft = run_draft
         self.run_plan = run_plan
+        self.run_tool_check = run_tool_check
+        self._tools = tools
         self.kinds = kinds_here() if kinds is None else kinds
         self._repos = repos or (lambda: [root.resolve()] if root else [])
         self._labels: dict[str, str] = {}
@@ -837,11 +860,19 @@ class Worker:
             "repo": self._label(self.root.resolve()) if self.root else "",
             "agents": agents_here(), "jobs": self.kinds, "repos": self.repos(),
             "accounts": _accounts(), "seal_key": self.seal_key(),
-            "providers": providers.public(), **machine_traits()})
+            "providers": providers.public(), "tools": self.tools(), **machine_traits()})
         # provider accounts held for this machine: fetched again when they changed
         providers.PLANE.on_heartbeat(answer)
         # a team runner: the devices of the people who may chat with it
         team.take(answer)
+
+    def tools(self) -> list[dict]:
+        """The person's tools here and their levels (axor_wrap.tools.report)."""
+        if self._tools is not None:
+            return self._tools()
+        from axor_wrap.tools import report
+
+        return report.tools()
 
     def repo_for(self, spec: dict) -> Path:
         """Where a job runs: a new folder it asks for, made here; the
@@ -908,6 +939,8 @@ class Worker:
         if kind in SKILL_KINDS:
             _say(f"  skill {spec.get('skill')}"
                  + (f" · agent {spec.get('agent') or 'claude-code'}" if kind == "skill_try" else ""))
+        elif kind == "tool_check":
+            _say(f"  {spec.get('tool')}" + (f" · through {spec['runtime']}" if spec.get("runtime") else ""))
         elif health:
             _say(f"  this repository's setup · agent {spec.get('agent')} · "
                  f"{spec.get('trials')} runs per test")
@@ -1070,9 +1103,11 @@ class Worker:
 
         end, eval_id, error, result = "failed", None, "", None
         try:
-            # a recipe draft needs no folder: its agent runs in an empty one
-            root = Path.cwd() if kind == "recipe_draft" else self.repo_for(spec)
-            if kind != "recipe_draft":
+            # a recipe draft needs no folder: its agent runs in an empty one;
+            # a tool check makes its own scratch repository
+            free = kind in ("recipe_draft", "tool_check")
+            root = Path.cwd() if free else self.repo_for(spec)
+            if not free:
                 allowed_repo(root)
             need_agents(kind, spec)
             try:
@@ -1129,6 +1164,8 @@ class Worker:
                     result = self.run_draft(job)
                 elif kind == "program_plan":
                     result = self.run_plan(job, root)
+                elif kind == "tool_check":
+                    result = self.run_tool_check(job)
                 else:
                     with _trial_env():
                         eval_id = self.run(job, root, on_trial, self.plane_url, self.key,

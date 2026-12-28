@@ -37,6 +37,7 @@ from pathlib import Path
 from typing import Any
 
 from axor_wrap.agents import checks, journal, own_rules, rules, safe_git, taxonomy, team_skills
+from axor_wrap.tools import witness
 from axor_wrap.agents import operator_keys as operators
 from axor_wrap.agents.repo import repo_identity
 from axor_wrap.agents.events import CLAUDE_LIKE, OWN_PROGRAM, HookEvent
@@ -2174,8 +2175,10 @@ class Sidecar:
 
     def _deny(self, session: _Session, event: HookEvent, reason: str, gate: str,
               control: str = "", halt: bool = True, *, asked: bool = False,
-              why: dict | None = None) -> dict:
+              why: dict | None = None, rule_id: str = "") -> dict:
         session.refused.append((event.tool, reason))
+        if session.launcher:
+            self._witness(session, event, allowed=False, rule=rule_id or gate)
         record = session.recorder.begin_tool(event.tool_use_id, event.tool, event.tool_input)
         record.gate = gate
         record.reason = reason
@@ -2413,10 +2416,12 @@ class Sidecar:
             # the developer allowed exactly this call once, from their phone
             once = self._allowed_once(session, event, tool, args)
             if once is None and rule is not None:
-                said, asked = self._ask(session, tool, args, rule.id, rule.what,
-                                        rules.refusal(rule, team=team is not None,
-                                                      runner=runner))
-                return self._deny(session, event, said, "consequence", asked=asked)
+                said = rules.refusal(rule, team=team is not None, runner=runner)
+                # a tool check's secret: refused, and nobody's phone asked about it
+                said, asked = (said, False) if witness.is_canary(json.dumps(args, default=str)) \
+                    else self._ask(session, tool, args, rule.id, rule.what, said)
+                return self._deny(session, event, said, "consequence", asked=asked,
+                                  rule_id=rule.id)
             if once is None and own is not None:
                 said, asked = self._ask(session, tool, args, own_rules.RULE_ID,
                                         own_rules.what(own), own_rules.refusal(own, asked=True))
@@ -2761,7 +2766,27 @@ class Sidecar:
             record.sources = _result_sources(session.governor, decision)
         session.recorder.end_tool(record, output, status=status)
         self._ship(session)
+        if session.launcher:
+            self._witness(session, event, allowed=True, tool=tool, args=args)
         return {"allow": True}
+
+    def _witness(self, session: _Session, event: HookEvent, *, allowed: bool, rule: str = "",
+                 tool: str = "", args: dict | None = None) -> None:
+        """A call of a session another tool started, while a ``tools check``
+        runs (axor_wrap.tools.witness): what the check measures."""
+        if witness.active() is None:
+            return
+        args = event.tool_input if args is None else args
+        said = args.get("command") or args.get("path") or args.get("file_path") or args.get("url") \
+            if isinstance(args, dict) else ""
+        subs = [s for s in self.sessions.values() if s.parent is session]
+        witness.write({"ts": time.time(), "launcher": session.launcher, "agent": session.agent,
+                       "session_id": session.session_id, "root": self.root,
+                       "cwd": event.cwd or self.root, "tool": tool or event.tool,
+                       "target": str(said or "")[:1000], "allowed": allowed, "rule": rule,
+                       "sources": sorted(set().union(*(s.sources for s in (session, *subs)))),
+                       "outside": any(s.outside_first is not None or s.sources or s.outside_words
+                                      for s in (session, *subs))})
 
     @staticmethod
     def _said_to(session: _Session, event: HookEvent, pos: int) -> None:

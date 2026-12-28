@@ -244,6 +244,10 @@ def main() -> int:
 
     # each repository's journal of outside text, compacted once a day
     threading.Thread(target=journal.run, name="axor-journal", daemon=True, args=(stop,)).start()
+    from axor_wrap.tools import report
+
+    # the person's tools checked again when their version changed, once a day at most
+    threading.Thread(target=report.run, name="axor-tools", daemon=True, args=(stop,)).start()
     # the console's "Pair a phone", for the browser on this machine only
     from axor_wrap.remote import local
 

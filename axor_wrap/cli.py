@@ -65,6 +65,7 @@ def main(argv: list[str] | None = None) -> int:
         "swarm": _cmd_swarm,
         "program": _cmd_program,
         "neighbour": _cmd_neighbour,
+        "tools": _cmd_tools,
     }[args.command]
     return handler(args)
 
@@ -374,6 +375,9 @@ def _build_parser() -> argparse.ArgumentParser:
                              "(claude-code,codex); each slot runs its variant's CLI, governed "
                              "and in the CLI's sandbox")
     s_host.add_argument("--workdir", type=Path, default=Path.cwd())
+    from axor_wrap.tools import cli as tools_cli
+
+    tools_cli.add_parser(sub)
     return parser
 
 
@@ -1108,6 +1112,12 @@ def _cmd_host(args: argparse.Namespace) -> int:
     if args.action == "devices":
         return host.devices_main(args.rest, allow_spawn=args.allow_spawn)
     return host.status() if args.action == "status" else host.main()
+
+
+def _cmd_tools(args: argparse.Namespace) -> int:
+    from axor_wrap.tools import cli as tools_cli
+
+    return tools_cli.run(args)
 
 
 def _cmd_daemon(args: argparse.Namespace) -> int:  # noqa: ARG001
