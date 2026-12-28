@@ -45,9 +45,10 @@ _KINDS = {
 # (T3 Code: T3CODE_THREAD_ID, set on every agent of a thread but Codex's
 # app-server, which serves many threads; connect sets AXOR_LAUNCHER=t3code on
 # its Claude and Codex providers for that)
-LAUNCHERS = ("orca", "bb", "t3code", "gnomish", "legion")
+LAUNCHERS = ("orca", "bb", "t3code", "gnomish", "legion", "paseo")
 _LAUNCHER_ENV = (("ORCA_WORKTREE_ID", "orca"), ("ORCA_TERMINAL_HANDLE", "orca"),
-                 ("BB_THREAD_ID", "bb"), ("T3CODE_THREAD_ID", "t3code"), ("GNOMISH_TASK_ID", "gnomish"))
+                 ("BB_THREAD_ID", "bb"), ("T3CODE_THREAD_ID", "t3code"), ("GNOMISH_TASK_ID", "gnomish"),
+                 ("PASEO_AGENT_ID", "paseo"))      # Paseo: on every agent it starts, Codex's app-server too
 
 
 def launcher_of(env: dict) -> str:

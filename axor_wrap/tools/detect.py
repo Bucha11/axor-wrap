@@ -18,13 +18,15 @@ import sys
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 
-TOOLS = ("orca", "bb", "t3code", "gnomish", "legion")
-WORDS = {"orca": "Orca", "bb": "bb", "t3code": "T3 Code", "gnomish": "Gnomish", "legion": "Legion"}
+TOOLS = ("orca", "bb", "t3code", "gnomish", "legion", "paseo")
+WORDS = {"orca": "Orca", "bb": "bb", "t3code": "T3 Code", "gnomish": "Gnomish", "legion": "Legion",
+         "paseo": "Paseo"}
 # what each adapter was tested with (docs/outside-tools-v0.1.md, its head):
 # Orca 1.4.214 at 10f03d37, bb 0.52.0 at 12ebafd, T3 Code 0.1.17 at a9964d7d,
 # gnomish-factory 0.2.0, legion 0.0.1 at 0a195b7
 # the versions each adapter was tried with; Gnomish's and Legion's are their engines' (tools/gnomish.py, legion.py)
-TESTED = {"orca": ("1.4.214",), "bb": ("0.52.0",), "t3code": ("0.1.17",), "gnomish": ("0.2.0",), "legion": ("0a195b7",)}
+TESTED = {"orca": ("1.4.214",), "bb": ("0.52.0",), "t3code": ("0.1.17",), "gnomish": ("0.2.0",), "legion": ("0a195b7",),
+          "paseo": ("0.23.0",)}       # Paseo 0.23.0 at cd5885b9
 _VERSION = re.compile(r"\b(\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?)\b")
 _PLANE_VERSION = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]{0,39}$")
 TIMEOUT_S = 10.0
@@ -148,6 +150,40 @@ def t3code(env: Mapping[str, str] | None = None) -> Found | None:
     return Found("t3code", command, version, version in TESTED["t3code"], note)
 
 
+def paseo_command(env: Mapping[str, str] | None = None) -> tuple[str, ...]:
+    """Paseo's CLI ``paseo``: on PATH (``npm install -g @getpaseo/cli``), else
+    where its desktop app puts it (``~/.local/bin``). () when none is."""
+    env = os.environ if env is None else env
+    found = _which("paseo", env)
+    if found:
+        return (found,)
+    folder = os.path.join(env.get("HOME") or os.path.expanduser("~"), ".local", "bin")
+    for name in ("paseo", "paseo.cmd"):
+        path = os.path.join(folder, name)
+        if os.path.isfile(path) and os.access(path, os.X_OK):
+            return (path,)
+    return ()
+
+
+_BARE_VERSION = re.compile(r"v?(\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?)")
+
+
+def paseo(env: Mapping[str, str] | None = None) -> Found | None:
+    """Paseo says its version alone (``0.23.0``); a program named ``paseo``
+    that says more is not it."""
+    env = os.environ if env is None else env
+    command = paseo_command(env)
+    if not command:
+        return None
+    code, out, _err = run([*command, "--version"], env={**env, "NO_COLOR": "1"})
+    lines = _ANSI.sub("", out or "").strip().splitlines()
+    said = _BARE_VERSION.fullmatch(lines[0].strip()) if code == 0 and len(lines) == 1 else None
+    if said is None:
+        return None
+    version = said.group(1) if _PLANE_VERSION.match(said.group(1)) else ""
+    return Found("paseo", command, version, version in TESTED["paseo"])
+
+
 def gnomish(env: Mapping[str, str] | None = None) -> Found | None:
     return _cli("gnomish", "gnomish", os.environ if env is None else env)
 
@@ -167,7 +203,7 @@ def legion(env: Mapping[str, str] | None = None) -> Found | None:
     return Found("legion", (exe,), at, at in TESTED["legion"])
 
 
-FINDERS = {"orca": orca, "bb": bb, "t3code": t3code, "gnomish": gnomish, "legion": legion}
+FINDERS = {"orca": orca, "bb": bb, "t3code": t3code, "gnomish": gnomish, "legion": legion, "paseo": paseo}
 
 
 def find(name: str, env: Mapping[str, str] | None = None) -> Found | None:

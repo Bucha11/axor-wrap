@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- **Paseo hands work to axor too.** `axor-wrap tools connect paseo` adds axor as a provider in Paseo, installs axor's Paseo plugin (axor's work tools for every agent, which then says Paseo started it) and axor's guard; what takes an agent past the guard is said by name. Tested with Paseo 0.23.0.
+
 ## 0.5.111 — 2026-12-28
 
 ### Added

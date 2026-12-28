@@ -223,7 +223,8 @@ def _passed_at(entry: Mapping[str, Any], version: str) -> bool:
 
 
 ADAPTERS = {"orca": "axor_wrap.tools.orca", "bb": "axor_wrap.tools.bb",
-            "t3code": "axor_wrap.tools.t3code"}   # Gnomish, Legion: engine.py
+            "t3code": "axor_wrap.tools.t3code",
+            "paseo": "axor_wrap.tools.paseo"}     # Gnomish, Legion: engine.py
 
 
 def adapter(name: str, env: Mapping[str, str] | None = None) -> Adapter | None:
