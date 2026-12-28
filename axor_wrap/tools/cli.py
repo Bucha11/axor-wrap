@@ -27,6 +27,8 @@ def add_parser(sub: argparse._SubParsersAction) -> None:
     c.add_argument("--write", action="store_true", help="Gnomish: change its project file, keeping a copy")
     c.add_argument("--dir", type=Path, default=None, help="Gnomish: the clone it knows (default: here)")
     c.add_argument("--no-check", action="store_true", help="connect without the check (its level stays none)")
+    c.add_argument("--workflow", type=Path, action="append", default=None,
+                   help="Symphony: a WORKFLOW.md it runs (default: the ones a running Symphony uses, ./WORKFLOW.md)")
     d = t.add_parser("disconnect", help="undo what connect did (Gnomish: its project file as it was)")
     d.add_argument("tool", choices=detect.TOOLS)
     d.add_argument("--yes", action="store_true")
@@ -65,6 +67,11 @@ def run(args: argparse.Namespace) -> int:
         if args.image or args.write or args.dir:
             print("--image, --write and --dir are Gnomish's", file=sys.stderr)
             return EXIT_BAD
+        if args.workflow:
+            if not hasattr(one, "given_workflows"):
+                print("--workflow is Symphony's", file=sys.stderr)
+                return EXIT_BAD
+            one.given_workflows(args.workflow)
         code = one.connect(ask=adapter.asker(args.yes), run_check=not args.no_check)
     elif cmd == "disconnect":
         code = one.disconnect(ask=adapter.asker(args.yes))
