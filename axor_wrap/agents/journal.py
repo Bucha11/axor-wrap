@@ -342,11 +342,59 @@ def worktrees(common: str) -> list[str] | None:
     return found
 
 
-def _blobs_of(top: str, paths: list[str]) -> set[str] | None:
+def _crlf_forms(top: str, blobs: set[str], forms: dict[str, str]) -> bool:
+    """The ids ``blobs`` have as git checks them out with CRLF (core.autocrlf,
+    on Windows), into ``forms`` (blob → its CRLF form's id, "" when git
+    leaves it as it is: not text, or a CR in it already). A mark names the
+    bytes written on disk, and git keeps a text file with LF: a file at HEAD
+    or in the index is, on disk, its CRLF form. Whether git could say."""
+    from axor_wrap.agents import safe_git
+
+    want = sorted(b for b in blobs if b not in forms)
+    if not want:
+        return True
+    argv, more = safe_git.command(top, "cat-file", "--batch")
+    try:
+        proc = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                env={**os.environ, **more})
+    except OSError:
+        return False
+
+    def feed() -> None:
+        with contextlib.suppress(OSError):
+            proc.stdin.write(b"".join(b.encode() + b"\n" for b in want))
+            proc.stdin.close()
+
+    writer = threading.Thread(target=feed, daemon=True)
+    writer.start()
+    out = proc.stdout
+    try:
+        for blob in want:
+            head = out.readline().split()
+            if len(head) != 3 or not head[2].isdigit():
+                forms[blob] = ""                 # missing: nothing of it is anywhere
+                continue
+            data = out.read(int(head[2]))
+            out.read(1)
+            text = head[1] == b"blob" and b"\0" not in data[:8000] and b"\r" not in data and b"\n" in data
+            crlf = data.replace(b"\n", b"\r\n") if text else b""
+            forms[blob] = hashlib.sha1(b"blob %d\0" % len(crlf) + crlf, usedforsecurity=False).hexdigest() if text else ""
+    except (OSError, ValueError):
+        return False
+    finally:
+        out.close()
+        proc.wait()
+        writer.join(5)
+    return proc.returncode == 0
+
+
+def _blobs_of(top: str, paths: list[str], forms: dict[str, str] | None = None) -> set[str] | None:
     """The blobs worktree ``top`` has: in its index, at its HEAD, and in its
     changed and untracked files as they are on disk; with the files at
     ``paths`` (relative to the top, as the journal keeps them). None when
-    git cannot say, or there are too many to hash."""
+    git cannot say, or there are too many to hash. Where git checks text out
+    with CRLF (core.autocrlf true), the index's and HEAD's blobs count in
+    that form too (``forms``: what is known of them already)."""
     from axor_wrap.agents.sidecar import _blob_id
 
     have: set[str] = set()
@@ -362,6 +410,11 @@ def _blobs_of(top: str, paths: list[str]) -> set[str] | None:
         parts = item.partition(b"\t")[0].split()
         if len(parts) == 3 and parts[1] == b"blob":
             have.add(parts[2].decode())
+    if (_git(top, "config", "--get", "core.autocrlf") or b"").strip().lower() == b"true":
+        forms = {} if forms is None else forms
+        if not _crlf_forms(top, have, forms):
+            return None
+        have |= {forms[b] for b in list(have) if forms.get(b)}
     loose = _git(top, "ls-files", "-z", "-m", "-o", "--exclude-standard")
     if loose is None:
         return None
@@ -404,8 +457,9 @@ def compact(path: Path, *, now: float | None = None) -> tuple[int, int] | None:
         lines = [(raw, m) for raw in data.splitlines() if (m := parse(raw)) is not None]
         paths = sorted({m.path for _raw, m in lines if m.path})
         have: set[str] = set()
+        forms: dict[str, str] = {}
         for top in trees:
-            found = _blobs_of(top, paths) if _pinned(common, top) else None
+            found = _blobs_of(top, paths, forms) if _pinned(common, top) else None
             if found is None:
                 return None
             have |= found

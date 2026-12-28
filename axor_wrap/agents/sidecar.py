@@ -73,10 +73,13 @@ ENV_EVAL_TRIAL = "AXOR_EVAL_TRIAL"
 # set by `axor-wrap worker` for a team runner's job (axor_wrap.issued.ENV_RUNNER)
 ENV_RUNNER = "AXOR_RUNNER"
 # outside-tools §8.3: a sidecar in another tool's box (the Gnomish image), with no
-# plane: the team's signed policy comes in AXOR_POLICY, checked against the org
-# root in AXOR_ORG_ROOT; without one that holds, every call is refused
+# plane: the team's signed policy comes in AXOR_POLICY (or, where an environment
+# variable cannot hold 64 KB, as on Windows, in the file AXOR_POLICY_FILE names),
+# checked against the org root in AXOR_ORG_ROOT; without one that holds, every
+# call is refused
 ENV_LOCAL = "AXOR_SIDECAR_LOCAL"
 ENV_POLICY = "AXOR_POLICY"
+ENV_POLICY_FILE = "AXOR_POLICY_FILE"
 ENV_BOX_JOURNAL = "AXOR_BOX_JOURNAL"
 BOX_JOURNAL = "/axor/journal.jsonl"
 POLICY_MAX = 64 * 1024
@@ -3515,7 +3518,9 @@ def local_policy(trust: Any) -> tuple[dict | None, str]:  # noqa: ANN401
     """The team's policy for a sidecar in a box: ``(policy, "")`` when AXOR_POLICY
     holds a coding policy the org pinned in AXOR_ORG_ROOT signed; else
     ``(None, why not)``. AXOR_POLICY is the plane's answer as it carries it,
-    ``{"signed": ..., "org": ...}``, as JSON in base64, at most 64 KB."""
+    ``{"signed": ..., "org": ...}``, as JSON in base64, at most 64 KB; when it
+    is not set, the file AXOR_POLICY_FILE names holds the same (Windows caps
+    a variable at 32767 characters)."""
     import base64
     import binascii
 
@@ -3523,20 +3528,27 @@ def local_policy(trust: Any) -> tuple[dict | None, str]:  # noqa: ANN401
 
     if trust is None:
         return None, "no org root in AXOR_ORG_ROOT: nobody is trusted here"
-    raw = os.environ.get(ENV_POLICY, "").strip()
+    raw, said = os.environ.get(ENV_POLICY, "").strip(), ENV_POLICY
+    if not raw and (named := os.environ.get(ENV_POLICY_FILE, "").strip()):
+        said = f"the file of {ENV_POLICY_FILE}"
+        try:
+            with open(named, "rb") as fh:
+                raw = fh.read(POLICY_MAX + 1).decode("ascii", "replace").strip()
+        except OSError as exc:
+            return None, f"{ENV_POLICY_FILE} names a file that cannot be read: {exc.strerror or exc}"
     if not raw:
         return None, "no signed policy in AXOR_POLICY"
     if len(raw) > POLICY_MAX:
-        return None, f"AXOR_POLICY is over {POLICY_MAX} bytes"
+        return None, f"{said} is over {POLICY_MAX} bytes"
     try:
         doc = json.loads(base64.b64decode(raw, validate=True))
     except (binascii.Error, ValueError):
-        return None, "AXOR_POLICY is not a policy (JSON in base64)"
+        return None, f"{said} is not a policy (JSON in base64)"
     if not isinstance(doc, dict):
-        return None, "AXOR_POLICY is not a policy"
+        return None, f"{said} is not a policy"
     policy, signed = trusted_policy(trust, doc)
     if not signed:
-        return None, "the policy in AXOR_POLICY is not signed by the org of AXOR_ORG_ROOT"
+        return None, f"the policy in {said} is not signed by the org of AXOR_ORG_ROOT"
     return policy, ""
 
 

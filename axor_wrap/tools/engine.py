@@ -26,7 +26,8 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Protocol
 
-from axor_wrap.windows import write_private
+from axor_wrap import windows
+from axor_wrap.windows import IS_WINDOWS, write_private
 
 log = logging.getLogger("axor.engine")
 
@@ -253,26 +254,64 @@ def home_of(task: str) -> Path:
     return Path.home() / ".axor" / "engines" / task
 
 
-def group(argv: list[str], *, cwd: str | Path, env: Mapping[str, str], out: Path) -> subprocess.Popen:
-    """A tool's process, the leader of a group of its own: ended whole."""
+def group(argv: list[str] | str, *, cwd: str | Path, env: Mapping[str, str], out: Path) -> subprocess.Popen:
+    """A tool's process, the leader of a group of its own: ended whole. POSIX: a
+    session of its own. Windows: a process group of its own (Ctrl+C in the
+    person's terminal does not reach it) and no window; a CLI named by its path
+    or bare name is run as :func:`axor_wrap.windows.cli_argv` says (npm's
+    ``.cmd`` shim as the script it wraps: no cmd.exe reads its words). A
+    string is a command line as it is given to CreateProcess (Windows only)."""
     out.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    if IS_WINDOWS:
+        how: dict[str, Any] = {"creationflags": windows.CREATE_NEW_PROCESS_GROUP | windows.CREATE_NO_WINDOW}
+        argv = windows.cli_argv(argv) if isinstance(argv, list) else argv
+    else:
+        how = {"start_new_session": True}
     with open(out, "ab") as fh:
-        return subprocess.Popen(argv, cwd=cwd, env=dict(env), stdin=subprocess.DEVNULL, stdout=fh, stderr=subprocess.STDOUT,
-                                start_new_session=True)
+        proc = subprocess.Popen(argv, cwd=cwd, env=dict(env), stdin=subprocess.DEVNULL, stdout=fh, stderr=subprocess.STDOUT,
+                                **how)
+    proc.axor_started = started_of(proc.pid)       # type: ignore[attr-defined]  # what it left is found by it (Windows)
+    return proc
+
+
+def started_of(pid: int) -> str:
+    """When ``pid`` started, as words equal for the same process only ("": it
+    does not run, or nobody says): what a later keeper tells it by."""
+    if IS_WINDOWS:
+        return str(windows.process_started(pid) or "")
+    from axor_wrap.agents import proc_groups
+
+    return proc_groups.started(pid)
+
+
+def _kill_group(pid: int, started: str) -> None:
+    """At once: the group ``pid`` leads (POSIX), or the tree it started
+    (Windows: there by ``started``, also once ``pid`` itself ended)."""
+    if IS_WINDOWS:
+        windows.kill_tree(pid, int(started) if started.isdigit() else None)
+        return
+    with contextlib.suppress(OSError):
+        os.killpg(pid, signal.SIGKILL)
 
 
 def end_group(proc: Any, wait_s: float = END_S) -> None:  # noqa: ANN401
-    """SIGTERM to its group, SIGKILL after ``wait_s``."""
+    """SIGTERM to its group, SIGKILL after ``wait_s``. Windows has no SIGTERM
+    for a console process: its tree ends at once."""
     if proc is None:
         return
     pid = getattr(proc, "pid", 0) or 0
+    if IS_WINDOWS:
+        if pid > 0:
+            _kill_group(pid, str(getattr(proc, "axor_started", "") or ""))
+        with contextlib.suppress(Exception):
+            proc.wait(2)
+        return
     with contextlib.suppress(OSError):
         os.killpg(pid, signal.SIGTERM)
     until = time.monotonic() + wait_s
     while proc.poll() is None and time.monotonic() < until:
         time.sleep(0.1)
-    with contextlib.suppress(OSError):
-        os.killpg(pid, signal.SIGKILL)
+    _kill_group(pid, "")
     with contextlib.suppress(Exception):
         proc.wait(2)
 
@@ -314,14 +353,13 @@ def left(box: Path) -> None:
     """What a leaf's process that was killed left of its engine: its tool's
     group goes, and what the tool keeps of the run (Gnomish's boxes, a Legion
     swarm). ``box``: the leaf's folder, or the run's own."""
-    from axor_wrap.agents import proc_groups
-
     at = _json(box / "engine.json").get("home") or str(box)
     got = _json(Path(at) / "group.json")
-    pid = int(got.get("pgid") or 0)
-    if pid > 1 and got.get("started") and proc_groups.started(pid) == got["started"]:
-        with contextlib.suppress(OSError):
-            os.killpg(pid, signal.SIGKILL)
+    pid, began = int(got.get("pgid") or 0), str(got.get("started") or "")
+    # POSIX: the group, while its leader is the one noted; Windows: the tree it
+    # started, the noted time telling its own processes from a later one's
+    if pid > 1 and began and (IS_WINDOWS or started_of(pid) == began):
+        _kill_group(pid, began)
     if got.get("engine") == "gnomish" and got.get("task"):
         from axor_wrap.tools import gnomish
 
@@ -380,12 +418,11 @@ def run_leaf(engine: Engine, piece: Piece, worktree: Path, env: Mapping[str, str
 
     def note(h: Handle) -> None:
         """Where a keeper finds what to end, should this process be killed."""
-        from axor_wrap.agents import proc_groups
-
         pid = getattr(h.proc, "pid", 0) or 0
+        began = str(getattr(h.proc, "axor_started", "") or "") or (started_of(pid) if pid else "")
         with contextlib.suppress(OSError):
             write_private(Path(h.home) / "group.json", {"engine": engine.name, "task": piece.task, "pgid": pid,
-                                                        "started": proc_groups.started(pid) if pid else "",
+                                                        "started": began,
                                                         "swarm": str(h.data.get("swarm") or "")})
             if box:
                 write_private(Path(box) / "engine.json", {"home": h.home})

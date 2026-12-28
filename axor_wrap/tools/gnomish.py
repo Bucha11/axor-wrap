@@ -43,6 +43,10 @@ IMAGE = "axor-gnomish"
 MANAGED = "/etc/claude-code/managed-settings.json"
 QUOTA_S = 900                         # a hold that names no reset is tried again after this
 POLICY_MAX = 64 * 1024
+# what the boxes are given of the person's environment: the policy and the org's
+# root; on Windows, where a variable holds at most 32767 characters, the policy
+# may come in the file AXOR_POLICY_FILE names instead
+PASSED = ["AXOR_POLICY", *(["AXOR_POLICY_FILE"] if sys.platform == "win32" else []), "AXOR_ORG_ROOT"]
 # what an exit says (Gnomish's ExitCodes)
 DONE, INTERNAL, USAGE, LOAD, DIVERGED, PRECONDITION, FOREIGN, ESCALATED, PAUSED, ABORTED, HELD = \
     0, 1, 2, 3, 5, 8, 9, 10, 11, 12, 17
@@ -61,8 +65,10 @@ def binary() -> str | None:
 
 def _run(argv: list[str], *, cwd: str | Path | None = None, timeout: float = 120,
          env: Mapping[str, str] | None = None) -> subprocess.CompletedProcess:
+    from axor_wrap.windows import cli_argv
+
     try:
-        return subprocess.run(argv, cwd=cwd, capture_output=True, text=True, timeout=timeout, check=False,
+        return subprocess.run(cli_argv(argv), cwd=cwd, capture_output=True, text=True, timeout=timeout, check=False,
                               stdin=subprocess.DEVNULL, env=dict(env) if env is not None else None)
     except (OSError, subprocess.SubprocessError) as exc:
         return subprocess.CompletedProcess(argv, 127, "", str(exc))
@@ -228,7 +234,10 @@ class Gnomish:
 
     def _law(self, piece: Piece, text: str) -> str:
         """A commit above the base whose pipeline has no ``deliver``: Gnomish reads its law from ``--base``."""
-        blob = _git(self.checkout, "hash-object", "-w", "--stdin", input=text).stdout.strip()
+        from axor_wrap.agents import safe_git
+
+        # bytes: a text input would be given CRLF on Windows, and the pipeline's lines are the base's
+        blob = safe_git.run(self.checkout, "hash-object", "-w", "--stdin", input=text.encode(), text=False).stdout.decode().strip()
         with tempfile.TemporaryDirectory(prefix="axor-gnomish-") as tmp:
             index = {"GIT_INDEX_FILE": str(Path(tmp) / "index")}
             _git(self.checkout, "read-tree", piece.base, env=index)
@@ -468,11 +477,11 @@ def build(base: str, name: str, *, tool: str | None = None) -> str:
 def project_lines(text: str, image: str) -> str:
     """The project file with axor's image and the two names its boxes are given."""
     text = yamlish.set_scalar(text, ("factory", "sandbox", "image"), image)
-    return yamlish.add_items(text, ("factory", "sandbox", "env-passthrough"), ["AXOR_POLICY", "AXOR_ORG_ROOT"])
+    return yamlish.add_items(text, ("factory", "sandbox", "env-passthrough"), PASSED)
 
 
 def policy_env(policy: Mapping[str, Any]) -> str:
-    """The signed policy as AXOR_POLICY carries it."""
+    """The signed policy as AXOR_POLICY carries it (and the file AXOR_POLICY_FILE names)."""
     raw = base64.b64encode(json.dumps(policy, separators=(",", ":")).encode()).decode()
     if len(raw) > POLICY_MAX:
         raise ValueError(f"the signed policy is {len(raw)} bytes as base64, over {POLICY_MAX}")
@@ -538,7 +547,7 @@ def connect_run(checkout: Path, run: Steps, *, image: str | None = None, write: 
     if not write:
         run.say(f"with --write, {path} gets:")
         run.say("  factory.sandbox.image: " + name)
-        run.say("  factory.sandbox.env-passthrough: + AXOR_POLICY, AXOR_ORG_ROOT")
+        run.say("  factory.sandbox.env-passthrough: + " + ", ".join(PASSED))
         run.not_done(f"{path} is not changed: its boxes run {name} once it names it (write)")
         return 0
     if not run.ask(f"Change {path} (a copy of it is kept beside it)?"):
@@ -553,7 +562,8 @@ def connect_run(checkout: Path, run: Steps, *, image: str | None = None, write: 
                                                image=name))
     run.done(f"{path}: its boxes run {name} (the file as it was: {keep})")
     run.not_done("give its boxes AXOR_POLICY (the signed policy) and AXOR_ORG_ROOT: without them every call there "
-                 "is refused")
+                 "is refused" + ("; on Windows, where a variable holds at most 32767 characters, put the policy in a file "
+                                 "the boxes can read and name it in AXOR_POLICY_FILE" if sys.platform == "win32" else ""))
     return 0
 
 

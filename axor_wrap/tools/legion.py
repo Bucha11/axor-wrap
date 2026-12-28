@@ -48,8 +48,10 @@ def binary() -> str | None:
 
 def _run(argv: list[str], *, cwd: str | Path | None = None, timeout: float = 120,
          env: Mapping[str, str] | None = None) -> subprocess.CompletedProcess:
+    from axor_wrap.windows import cli_argv
+
     try:
-        return subprocess.run(argv, cwd=cwd, capture_output=True, text=True, timeout=timeout, check=False,
+        return subprocess.run(cli_argv(argv), cwd=cwd, capture_output=True, text=True, timeout=timeout, check=False,
                               stdin=subprocess.DEVNULL, env=dict(env) if env is not None else None)
     except (OSError, subprocess.SubprocessError) as exc:
         return subprocess.CompletedProcess(argv, 127, "", str(exc))
@@ -67,7 +69,9 @@ def commit_of(exe: str) -> str:
         first = Path(exe).read_text(encoding="utf-8", errors="replace").splitlines()[0]
     except (OSError, IndexError):
         return ""
-    python = first[2:].strip().split()[0] if first.startswith("#!") else sys.executable
+    # a script names its interpreter; pip's launcher on Windows (legion.exe) sits beside it
+    beside = Path(exe).with_name("python.exe")
+    python = first[2:].strip().split()[0] if first.startswith("#!") else str(beside) if beside.is_file() else sys.executable
     got = _run([python, "-I", "-c", "import importlib.metadata as m; print(m.distribution('legion').read_text('direct_url.json') or '')"])
     try:
         return str(json.loads(got.stdout).get("vcs_info", {}).get("commit_id") or "")
@@ -259,7 +263,9 @@ class Legion:
         from axor_wrap.agents.swarm_run import git_in
 
         held = [f for f in git_in(worktree, "ls-files", "-z").stdout.split("\0") if f]
-        changed = [f for f, p in made.items() if not (worktree / f).is_file() or (worktree / f).read_bytes() != p.read_bytes()]
+        # a checkout that git gives CRLF (core.autocrlf) holds what a trial, made on Linux, has with LF
+        crlf = git_in(worktree, "config", "--get", "core.autocrlf").stdout.strip().lower() in ("true", "input")
+        changed = [f for f, p in made.items() if not (worktree / f).is_file() or not _same((worktree / f).read_bytes(), p.read_bytes(), crlf)]
         gone = [f for f in held if f not in made]
         if outside := engine.outside_paths(changed + gone, h.piece.paths):
             raise Failed(f"Legion's trial changed files outside the piece's paths: {', '.join(outside[:12])}")
@@ -269,6 +275,13 @@ class Legion:
         for f in gone:
             (worktree / f).unlink(missing_ok=True)
         return engine.commit_all(worktree, h.piece, "Legion")
+
+
+def _same(here: bytes, there: bytes, crlf: bool) -> bool:
+    """The same file as git keeps it: with ``crlf``, as it adds a text file (CRLF as LF)."""
+    if here == there:
+        return True
+    return crlf and b"\0" not in here[:8000] and here.replace(b"\r\n", b"\n") == there.replace(b"\r\n", b"\n")
 
 
 def task_files(piece: Piece, worktree: Path, *, image: str = IMAGE) -> dict[str, bytes]:

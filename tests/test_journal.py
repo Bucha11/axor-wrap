@@ -248,8 +248,8 @@ def test_compaction_keeps_every_blob_a_worktree_still_has(repo: tuple[str, str, 
     old = time.time() - 3 * 24 * 3600
 
     def blob_of(text: str) -> str:
-        return subprocess.run(["git", "hash-object", "--stdin"], input=text, capture_output=True,
-                              text=True, check=True).stdout.strip()
+        """The blob of what write_text puts on disk (CRLF on Windows)."""
+        return _blob(text.replace("\n", os.linesep).encode())
 
     # in a's working tree only (untracked), at its place
     Path(f"{a}/notes.md").write_text("on disk in a\n")
@@ -282,6 +282,34 @@ def test_compaction_keeps_every_blob_a_worktree_still_has(repo: tuple[str, str, 
     assert {m.blob for m in follower.follow()} == blobs
     assert j.append(BLOB, "late.md", ["web"])
     assert [m.blob for m in follower.follow()] == [BLOB]
+
+
+def _blob(data: bytes) -> str:
+    import hashlib
+
+    return hashlib.sha1(b"blob %d\0" % len(data) + data, usedforsecurity=False).hexdigest()
+
+
+def test_compaction_keeps_a_mark_of_what_a_crlf_checkout_has_at_head(repo: tuple[str, str, str]) -> None:
+    """core.autocrlf (Windows): git keeps a text file with LF and checks it
+    out with CRLF. A mark names the bytes written, CRLF; the file committed
+    and changed since is at HEAD as LF, and on disk again as the mark names
+    it once it is checked out."""
+    main, a, b = repo
+    _git(main, "config", "core.autocrlf", "true")
+    j = journal.Journal.open(a, "me")
+    old = time.time() - 3 * 24 * 3600
+    written = b"from outside\r\nsecond line\r\n"
+    Path(f"{b}/kept.md").write_bytes(written)
+    _git(b, "add", "kept.md")
+    _git(b, "commit", "-qm", "kept")
+    Path(f"{b}/kept.md").write_bytes(b"changed after\r\n")
+    assert _git(b, "rev-parse", "HEAD:kept.md") == _blob(written.replace(b"\r\n", b"\n")) != _blob(written)
+    assert j.append(_blob(written), f"{a}/kept.md", ["web"], now=old)
+    assert j.append(_blob(b"binary\0\nnot converted\n"), f"{a}/bin.dat", ["web"], now=old)
+    assert j.append(BLOB, f"{a}/gone.md", ["web"], now=old)
+    assert journal.compact(j.path) == (1, 2)
+    assert [m.blob for raw in j.path.read_bytes().splitlines() if (m := journal.parse(raw))] == [_blob(written)]
 
 
 def test_compaction_drops_nothing_when_git_cannot_say(repo: tuple[str, str, str],

@@ -4,6 +4,7 @@ plan the test writes, and notes every call."""
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -53,7 +54,7 @@ state["tokens"][task] = state["tokens"].get(task, 0) + 1000
 state["status"][task] = step.get("status") or {{"version": 1}}
 save()
 if step.get("child"):
-    child = subprocess.Popen(["sleep", "300"])
+    child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(300)"])
     Path(step["child"]).write_text(str(child.pid))
 if step.get("sleep"):
     time.sleep(step["sleep"])
@@ -124,10 +125,21 @@ sys.exit(2)
 
 
 def install(bin_: Path, name: str) -> Path:
+    """The stand-in on ``bin_``: a script with its interpreter's line, or on
+    Windows a ``.cmd`` that runs it (its script kept off PATH, where no other
+    lookup finds it), as a CLI installed there is found by PATHEXT."""
     bin_.mkdir(parents=True, exist_ok=True)
-    exe = bin_ / name
-    exe.write_text({"gnomish": GNOMISH, "legion": LEGION}[name].format(python=sys.executable))
-    exe.chmod(0o755)
+    text = {"gnomish": GNOMISH, "legion": LEGION}[name].format(python=sys.executable)
+    if os.name != "nt":
+        exe = bin_ / name
+        exe.write_text(text)
+        exe.chmod(0o755)
+        return exe
+    script = bin_.parent / f"{bin_.name}-stand" / f"{name}.py"
+    script.parent.mkdir(parents=True, exist_ok=True)
+    script.write_text(text, encoding="utf-8")
+    exe = bin_ / f"{name}.cmd"
+    exe.write_text(f'@echo off\r\n"{sys.executable}" "{script}" %*\r\nexit /b %ERRORLEVEL%\r\n', encoding="utf-8", newline="")
     return exe
 
 

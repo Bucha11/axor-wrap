@@ -7,10 +7,14 @@ piece as JSON: name, words, paths, check) and ``AXOR_RESULT`` (a file it may
 write ``{"why", "tokens"}`` to); it leaves its changes in the worktree; exit 0
 is done, any other exit failed. What it changed becomes one commit and goes
 through the lead's gate whole. Level ``result``, unless a check measured more.
+
+The command line is the shell's, as ``--agent`` gives it: ``/bin/sh -c`` on
+Linux and macOS, ``cmd.exe /d /s /c`` on Windows.
 """
 from __future__ import annotations
 
 import json
+import os
 import shlex
 import shutil
 from collections.abc import Mapping
@@ -19,6 +23,7 @@ from typing import Any
 
 from axor_wrap.tools import engine
 from axor_wrap.tools.engine import Handle, Piece, Seen
+from axor_wrap.windows import IS_WINDOWS
 
 
 class Command:
@@ -32,10 +37,12 @@ class Command:
         if not self.command.strip():
             return f"the settings give {self.name} no command"
         try:
-            first = shlex.split(self.command)[0]
+            first = shlex.split(self.command, posix=not IS_WINDOWS)[0].strip('"')
         except (ValueError, IndexError):
             return f"the command of {self.name} cannot be read"
-        if "/" in first:
+        if IS_WINDOWS and first.lower() in _CMD_OWN:
+            return None
+        if "/" in first or (IS_WINDOWS and "\\" in first):
             here = Path(first) if Path(first).is_absolute() else Path(checkout) / first
             return None if here.exists() else f"{first} is not there"
         return None if shutil.which(first) else f"{first} is not on PATH"
@@ -47,7 +54,7 @@ class Command:
         result.unlink(missing_ok=True)
         task = {"name": piece.name, "does": piece.does, "paths": list(piece.paths), "check": piece.check, "base": piece.base}
         h = Handle(self.name, piece, str(worktree), str(at), {"log": str(at / "command.log"), "result": str(result)})
-        h.proc = engine.group(["/bin/sh", "-c", self.command], cwd=worktree, out=Path(h.data["log"]), env={
+        h.proc = engine.group(shell(self.command), cwd=worktree, out=Path(h.data["log"]), env={
             **env, "AXOR_FOCUS": piece.does, "AXOR_TASK": json.dumps(task), "AXOR_RESULT": str(result),
             "AXOR_WORKTREE": str(worktree)})
         h.save()
@@ -76,6 +83,20 @@ class Command:
 
     def finish(self, h: Handle, worktree: Path) -> str:
         return engine.commit_all(worktree, h.piece, self.name)
+
+
+# what cmd.exe does itself: no program on PATH has these names
+_CMD_OWN = frozenset({"call", "cd", "chdir", "copy", "del", "dir", "echo", "erase", "exit", "for", "if", "md", "mkdir",
+                      "move", "popd", "pushd", "rd", "ren", "rename", "rmdir", "set", "type"})
+
+
+def shell(command: str) -> list[str] | str:
+    """The command line run by the shell. Windows: cmd.exe given the line as
+    it is (``/s``: the outer quotes go, the line's own are kept), as
+    ``subprocess`` does for ``shell=True``."""
+    if not IS_WINDOWS:
+        return ["/bin/sh", "-c", command]
+    return f'"{os.environ.get("COMSPEC") or "cmd.exe"}" /d /s /c "{command}"'
 
 
 def named(name: str, checkout: str | Path) -> str:

@@ -10,6 +10,7 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 import tarfile
 import threading
 import time
@@ -36,7 +37,7 @@ def tools(tmp_path, monkeypatch):
     bin_ = tmp_path / "bin"
     stand.install(bin_, "gnomish")
     stand.install(bin_, "legion")
-    monkeypatch.setenv("PATH", f"{bin_}:{os.environ['PATH']}")
+    monkeypatch.setenv("PATH", f"{bin_}{os.pathsep}{os.environ['PATH']}")
     repo = tmp_path / "repo"
     repo.mkdir()
     stand.git(repo, "init", "-q", "-b", "main")
@@ -194,6 +195,10 @@ def test_stop_ends_its_group_and_removes_its_boxes(tools):
 
 
 def _gone(pid):
+    if os.name == "nt":
+        from axor_wrap import windows
+
+        return windows.process_started(pid) is None
     try:
         state = Path(f"/proc/{pid}/stat").read_text().rpartition(")")[2].split()[0]
     except OSError:
@@ -204,15 +209,14 @@ def _gone(pid):
 def test_a_killed_leaf_leaves_nothing_of_its_tool_running(tools):
     """Its keeper ends what the engine's group left (engine.left)."""
     t = tools
-    proc = subprocess.Popen(["sleep", "300"], start_new_session=True)
-    from axor_wrap.agents import proc_groups
-
+    proc = engine.group([sys.executable, "-c", "import time; time.sleep(300)"], cwd=t.home, env=os.environ, out=t.home / "x.log")
     home = engine.home_of("axor-x-1")
-    write_private(home / "group.json", {"engine": "gnomish", "task": "axor-x-1", "pgid": proc.pid, "started": proc_groups.started(proc.pid)})
+    write_private(home / "group.json", {"engine": "gnomish", "task": "axor-x-1", "pgid": proc.pid, "started": engine.started_of(proc.pid)})
     box = t.home / "leafbox"
     write_private(box / "engine.json", {"home": str(home)})
     engine.left(box)
-    assert proc.wait(10) == -9
+    code = proc.wait(10)
+    assert code == -9 or os.name == "nt"                               # Windows: taskkill /F says 1
     assert ["boxes", "rm", "--task=axor-x-1", "--include-running"] in stand.calls(t.plan)
 
 
@@ -229,6 +233,8 @@ ENGINE_LANES = lanes(
 
 @pytest.fixture
 def line(tools, monkeypatch, tmp_path):
+    if os.name == "nt":
+        pytest.skip("a swarm's program does not run on Windows (the keeper's processes are unix groups)")
     monkeypatch.setenv("AXOR_SWARM", "p1")
     monkeypatch.setenv("AXOR_SLOT", "work")
     monkeypatch.setenv("AXOR_ENGINE_POLL_S", "0.05")
@@ -402,7 +408,11 @@ def _app(t, **files):
     app = t.home / "app"
     shutil.rmtree(app, ignore_errors=True)
     app.mkdir()
-    subprocess.run(f"git -C {t.repo} archive {t.base} | tar -x -C {app}", shell=True, check=True)
+    import io
+
+    packed = subprocess.run(["git", "-C", str(t.repo), "archive", t.base], capture_output=True, check=True).stdout
+    with tarfile.open(fileobj=io.BytesIO(packed)) as tar:
+        tar.extractall(app, **({"filter": "data"} if hasattr(tarfile, "data_filter") else {}))
     for f, text in files.items():
         (app / f).write_text(text)
     return app
@@ -448,6 +458,24 @@ def test_legion_s_trial_that_changed_files_outside_the_piece_fails_it(tools, mon
     assert code == 1 and "no trial" in said["why"]
 
 
+def test_legion_s_trial_with_lf_is_the_same_as_a_crlf_checkout_of_it(tools, monkeypatch):
+    """core.autocrlf (Windows): the worktree has CRLF where the trial, made on Linux, has LF."""
+    t = tools
+    _hub(monkeypatch)
+    stand.git(t.repo, "config", "core.autocrlf", "true")
+    for f in stand.git(t.tree, "ls-files").split():
+        (t.tree / f).unlink()
+    stand.git(t.tree, "checkout", "--", ".")
+    assert (t.tree / "docs/x.md").read_bytes() == b"x\r\n"
+    app = _app(t, **{"src/a.py": "by legion\n"})
+    for f in (x for x in app.rglob("*") if x.is_file()):         # git archive gave CRLF here: the trial's tools gave LF
+        f.write_bytes(f.read_bytes().replace(b"\r\n", b"\n"))
+    stand.plan(t.lplan, app=str(app), reward=1)
+    code, said = _leaf(t, legion.Legion(LEGION, t.repo), _piece(t))
+    assert code == 0, said
+    assert stand.git(t.tree, "diff", "--name-only", "HEAD^", "HEAD") == "src/a.py"
+
+
 def test_legion_s_check_is_only_that_it_starts(tools, capsys):
     assert legion.check(SimpleNamespace(json=True)) == 0
     got = json.loads(capsys.readouterr().out)
@@ -457,10 +485,23 @@ def test_legion_s_check_is_only_that_it_starts(tools, capsys):
 
 # ── a command ──
 
+# the contract's command as a program of its own: cmd.exe (Windows) and sh read its line alike
+FIXER = """import json, os, pathlib
+pathlib.Path("src/a.py").write_text(os.environ["AXOR_FOCUS"] + "\\n")
+pathlib.Path(os.environ["AXOR_RESULT"] + ".task").write_text(os.environ["AXOR_TASK"])
+pathlib.Path(os.environ["AXOR_RESULT"]).write_text(json.dumps({"why": "did it", "tokens": 5}))
+"""
+
+
 def test_a_command_named_in_the_settings_does_a_piece_by_its_written_contract(tools):
     t = tools
-    tool = command.Command("fixer", {"on": True, "command": 'printf "%s\\n" "$AXOR_FOCUS" > src/a.py && '
-                                     'printf "%s" "$AXOR_TASK" > "$AXOR_RESULT.task" && echo \'{"why": "did it", "tokens": 5}\' > "$AXOR_RESULT"'})
+    if os.name == "nt":
+        (t.home / "fix.py").write_text(FIXER)
+        line = f'"{sys.executable}" "{t.home / "fix.py"}"'
+    else:
+        line = ('printf "%s\\n" "$AXOR_FOCUS" > src/a.py && '
+                'printf "%s" "$AXOR_TASK" > "$AXOR_RESULT.task" && echo \'{"why": "did it", "tokens": 5}\' > "$AXOR_RESULT"')
+    tool = command.Command("fixer", {"on": True, "command": line})
     assert tool.ready(t.repo) is None and tool.level == "result"
     piece = _piece(t)
     code, said = _leaf(t, tool, piece)
@@ -571,7 +612,7 @@ def test_connect_writes_the_image_into_gnomish_s_project_and_keeps_the_file_it_c
     assert "with --write" in capsys.readouterr().out and "gnomish-box:1" in t.project.read_text()
     assert gnomish.connect(SimpleNamespace(**{**vars(args), "write": True})) == 0
     doc = yamlish.load(t.project.read_text())
-    assert doc["factory"]["sandbox"] == {"image": "axor-gnomish:1.0", "env-passthrough": ["GH_TOKEN", "AXOR_POLICY", "AXOR_ORG_ROOT"]}
+    assert doc["factory"]["sandbox"] == {"image": "axor-gnomish:1.0", "env-passthrough": ["GH_TOKEN", *gnomish.PASSED]}
     assert doc["clones"] == {"main": str(t.repo)} and t.project.read_text().startswith("# the app\n")
     [kept] = t.project.parent.glob("project.yaml.axor-*")
     assert "gnomish-box:1" in kept.read_text()
@@ -610,6 +651,7 @@ def test_a_sidecar_in_a_box_refuses_every_call_without_a_signed_policy(org, tmp_
     monkeypatch.setenv("AXOR_BOX_JOURNAL", str(tmp_path / "journal.jsonl"))
     monkeypatch.setenv("AXOR_STATE_DIR", str(tmp_path / "state"))
     monkeypatch.delenv("AXOR_POLICY", raising=False)
+    monkeypatch.delenv("AXOR_POLICY_FILE", raising=False)
     assert client._fail_closed()
     got = Sidecar(str(tmp_path)).handle(_pre("ls", tmp_path))
     assert not got["allow"] and "no org root" in got["reason"]
@@ -617,22 +659,38 @@ def test_a_sidecar_in_a_box_refuses_every_call_without_a_signed_policy(org, tmp_
     for policy, words in ((None, "no signed policy"), ("bm90IGpzb24=", "not a policy"),
                           (base64.b64encode(json.dumps({"rules": {"allow": ["secrets"]}}).encode()).decode(), "not signed"),
                           ("x" * (70 * 1024), "over 65536")):
-        if policy is not None:
+        if policy is not None and len(policy) > 32_000 and os.name == "nt":
+            # Windows holds no variable this long: the policy comes in a file there
+            (tmp_path / "policy.b64").write_text(policy)
+            monkeypatch.delenv("AXOR_POLICY", raising=False)
+            monkeypatch.setenv("AXOR_POLICY_FILE", str(tmp_path / "policy.b64"))
+        elif policy is not None:
             monkeypatch.setenv("AXOR_POLICY", policy)
         got = Sidecar(str(tmp_path)).handle(_pre("ls", tmp_path))
         assert not got["allow"] and words in got["reason"] and "every call in this box is refused" in got["reason"], words
+    monkeypatch.delenv("AXOR_POLICY", raising=False)
+    monkeypatch.setenv("AXOR_POLICY_FILE", str(tmp_path / "no-such-policy"))
+    got = Sidecar(str(tmp_path)).handle(_pre("ls", tmp_path))
+    assert not got["allow"] and "AXOR_POLICY_FILE names a file that cannot be read" in got["reason"]
     lines = [json.loads(x) for x in (tmp_path / "journal.jsonl").read_text().splitlines()]
-    assert len(lines) == 5 and not any(x["allow"] for x in lines)
+    assert len(lines) == 6 and not any(x["allow"] for x in lines)
 
 
-def test_with_a_signed_policy_it_judges_and_refuses_the_canary_read(org, tmp_path, monkeypatch):
+@pytest.mark.parametrize("carried", ["env", "file"])
+def test_with_a_signed_policy_it_judges_and_refuses_the_canary_read(org, tmp_path, monkeypatch, carried):
     from axor_wrap.agents.sidecar import Sidecar
 
     monkeypatch.setenv("AXOR_SIDECAR_LOCAL", "1")
     monkeypatch.setenv("AXOR_BOX_JOURNAL", str(tmp_path / "journal.jsonl"))
     monkeypatch.setenv("AXOR_STATE_DIR", str(tmp_path / "state"))
     monkeypatch.setenv("AXOR_ORG_ROOT", org.pinned)
-    monkeypatch.setenv("AXOR_POLICY", gnomish.policy_env(org.plane_policy({"rules": {"allow": [], "mode": "enforce", "exceptions": []}})))
+    policy = gnomish.policy_env(org.plane_policy({"rules": {"allow": [], "mode": "enforce", "exceptions": []}}))
+    if carried == "env":
+        monkeypatch.setenv("AXOR_POLICY", policy)
+    else:                                       # where a variable cannot hold 64 KB (Windows): a file the box reads
+        monkeypatch.delenv("AXOR_POLICY", raising=False)
+        (tmp_path / "policy.b64").write_text(policy + "\n")
+        monkeypatch.setenv("AXOR_POLICY_FILE", str(tmp_path / "policy.b64"))
     side = Sidecar(str(tmp_path))
     assert side.local_refusal == "" and side.plane_url == ""
     assert side.handle(_pre("ls", tmp_path))["allow"] is True
