@@ -69,7 +69,7 @@ from typing import Any
 
 from axor_core.kernel import composition as comp
 
-from axor_wrap.agents import checkpoints, exchange, limits, proc_groups, safe_git, share, swarm_run, usage
+from axor_wrap.agents import checkpoints, exchange, limits, probing, proc_groups, safe_git, share, swarm_run, usage
 from axor_wrap.agents.events import OWN_PROGRAM
 from axor_wrap.agents.lead_files import SIGNED, TEXT, _below, _json, _kids, _used, folder, forget
 from axor_wrap.agents.factory_review import WHY, marked, review, seen
@@ -83,7 +83,9 @@ AWAY_S, AWAYS = 600.0, 6      # an agent that could not work at all (out of quot
 FALLS = 2                     # times a leaf that fell over is started again
 IDLE = 3                      # sessions of a lead in a row that did nothing
 REVIEWS = 3                   # of the whole, before a person is asked
-FACTS = 12                    # checked facts of the checkpoints reached, the last ones
+FACTS = 12
+MISREADS = 2                  # times a piece goes again for what a copy of its agent had wrong of the task
+PROBE_S = 900.0               # the agents at work answer a reached checkpoint's questions within this                    # checked facts of the checkpoints reached, the last ones
 END_S = 8.0                   # an agent told to end is killed after this
 ENGINE_END_S = 40.0           # one an engine does: its tool's group ends first, and its boxes go
 READY_S = 600.0               # how long an engine's word that it is ready holds here
@@ -468,6 +470,140 @@ class Keeper:
                 self._event(node, "checkpoint", share.ROOT, told, outside=outside)
             elif n["box"] and node in self.procs and n["kind"] == "leaf" and not n.get("engine"):
                 write_private(Path(n["box"]) / f"tell-{time.time_ns()}.json", {"text": told, "outside": outside})
+        self._probe_all(gate)
+
+    # ── the checkpoints' questions, to copies of the agents (agents/probing) ──
+
+    def _questions(self, gates: Sequence[Mapping[str, Any]] | None = None) -> list[dict[str, Any]]:
+        """Those to ask: of the checkpoints not reached, or of ``gates``; none of
+        one its owner has only looked at."""
+        reached = self.state.get("reached") or {} if gates is None else {}
+        return [{**q, "key": f"{g['id']}.{q['id']}", "gate": g["id"]} for g in (self._route() if gates is None else gates)
+                if g["id"] not in reached and g.get("ask") is not False for q in g.get("questions") or []]
+
+    def _whose(self, q: Mapping[str, Any]) -> set[str]:
+        """The pieces at work that a question is put to: those whose files declare
+        what it names, all when what it names is nobody's yet."""
+        from axor_wrap.agents import program_context
+
+        live = {k for k, n in self.nodes.items() if n["kind"] == "leaf" and n["state"] in LIVE and not n["reads"]}
+        pieces = {k: n["paths"] for k, n in self.nodes.items() if n["kind"] == "leaf"}
+        try:
+            got = program_context.owners(self.repo, f"refs/heads/{self._branch(share.ROOT)}", pieces, str(q["text"]))
+        except (OSError, ValueError, subprocess.SubprocessError):
+            got = set()
+        return (got & live) if got else live
+
+    def _asks_of(self, node: str, box: str) -> None:
+        """What its piece is asked when it is done, so far: the keeper adds to it as pieces go in."""
+        n = self.nodes[node]
+        if self.part or n["kind"] != "leaf" or n["reads"] or n.get("engine"):
+            return
+        probing.keep_asks(box, [q for q in self._questions() if q["key"] not in n.get("knows", []) and node in self._whose(q)])
+
+    def _heard(self, node: str, asked: Mapping[str, Any], read: Sequence[str]) -> list[tuple[dict, str | None]]:
+        """What a copy of ``node``'s agent answered, noted: the answers that are wrong."""
+        from axor_wrap.agents import sources
+        from axor_wrap.agents.repo import repo_identity
+
+        n, by = self.nodes[node], {q["key"]: q for q in self._questions(self._route())}
+        got = [(by[k], None if a is None else str(a)) for k, a in asked.items() if k in by]
+        n["asked"] = {**n.get("asked", {}), **{q["key"]: {"said": a, "right": probing.right(q, a)} for q, a in got}}
+        wrong = [(q, a) for q, a in got if a is not None and not probing.right(q, a)]
+        try:                                          # one source that misled several of them (core plan C5)
+            found = sources.answered(repo_identity(str(self.repo))[1], f"{self.program}/{node}", [str(r) for r in read],
+                                     [(q["text"], a, probing.right(q, a)) for q, a in got if a is not None])
+        except Exception:  # noqa: BLE001 - a book that cannot be written holds nobody
+            log.exception("the answers of %s were not noted", node)
+            found = []
+        if found:
+            self._event(share.ROOT, "misled", node, "Agents of this work got the same point of the task wrong, and what they all "
+                        f"read and the others did not is: {', '.join(found[:6])}. Have what rests on it looked at.", outside=True)
+        for q, a in wrong:
+            checkpoints.walked(self.program, "work", {
+                "gate": q["gate"], "verdict": "misread", "at": round(self.clock()), "saw": f"{n['name']}: {q['text']} {a}"[:500],
+                "wrong": [{"question": q["key"], "said": a, "fact": f"{q['text']} {q['expected']}", "sure": bool(q.get("sure")),
+                           "who": n["name"]}]})
+        n["knows"] = sorted({*n.get("knows", []), *(q["key"] for q, _ in wrong)})
+        return wrong
+
+    @staticmethod
+    def _says(wrong: Sequence[tuple[Mapping[str, Any], str | None]]) -> str:
+        return " ".join(f"To \"{q['text']}\" it answered {a!r}; by the task it is {q['expected']}." for q, a in wrong)
+
+    def _misread(self, node: str, said: Mapping[str, Any]) -> bool:
+        """A done piece whose agent's copy had a confirmed point of the task wrong goes again; what is not confirmed its lead hears."""
+        n = self.nodes[node]
+        if not isinstance(asked := said.get("asked"), dict) or not asked:
+            return False
+        wrong = self._heard(node, asked, said.get("read") if isinstance(said.get("read"), list) else [])
+        sure, unsure = [w for w in wrong if w[0].get("sure")], [w for w in wrong if not w[0].get("sure")]
+        if unsure or (sure and n.get("misreads", 0) >= MISREADS):
+            self._told_lead(n["parent"], node, f"{n['name']}'s piece goes on to its gate, but a copy of its agent was asked about the "
+                            f"task when it was done. {self._says(unsure or sure)} Check what of its piece rests on it.",
+                            [q for q, _ in unsure or sure])
+        if not sure or n.get("misreads", 0) >= MISREADS:
+            return False
+        n["misreads"] = n.get("misreads", 0) + 1
+        n["again"] = ("When your piece was done, a copy of your session was asked about the task. " + self._says(sure)
+                      + " Mend what of your piece rests on that, then end again.")
+        _event(self.nodes[n["parent"]], "misread", n["name"], f"{n['name']}'s piece goes again before its gate: a copy of its agent "
+               "had a point of the task wrong that two readers of it agree on.", outside=False)
+        return True
+
+    def _told_lead(self, lead: str, node: str, text: str, questions: Sequence[Mapping[str, Any]]) -> None:
+        """A lead hears of a question: it is asked that one no more."""
+        self._event(lead, "misread", node, text, outside=True)
+        self.nodes[lead]["knows"] = sorted({*self.nodes[lead].get("knows", []), *(q["key"] for q in questions)})
+
+    def _probe_all(self, gate: Mapping[str, Any]) -> None:
+        """A checkpoint is reached: its questions to every agent at work and every
+        lead, each as it stands now (core plan C5)."""
+        qs = self._questions([gate])
+        if self.part or not qs:
+            return
+        nodes = {node: {"box": "", "keys": [q["key"] for q in qs if q["key"] not in n.get("knows", [])]}
+                 for node, n in self.nodes.items() if n["state"] == "running" and not n.get("engine") and not n["reads"]
+                 and (n["kind"] in ("root", "parent") or (n["kind"] == "leaf" and node in self.procs))}
+        if nodes := {k: v for k, v in nodes.items() if v["keys"]}:
+            self.state.setdefault("probes", {})[str(gate["id"])] = {"at": self.clock(), "nodes": nodes}
+
+    def _probed(self) -> None:
+        """What the copies answered of a reached checkpoint; a lead between two
+        sessions is asked in its next. A wrong answer its agent hears; one that
+        is confirmed holds its piece until a copy has it right."""
+        by = {q["key"]: q for q in self._questions(self._route())}
+        for gid, probe in list((self.state.get("probes") or {}).items()):
+            for node, p in list(probe["nodes"].items()):
+                n = self.nodes[node]
+                if n["state"] != "running" or self.clock() - probe["at"] > PROBE_S:
+                    del probe["nodes"][node]
+                elif p["box"] != n["box"] and node in self.procs and n["box"]:
+                    p["box"] = n["box"]               # its process now: a copy of the session in it is asked
+                    write_private(Path(n["box"]) / f"probe-{gid}.json", {"questions": probing.public([by[k] for k in p["keys"] if k in by])})
+                elif p["box"] and (got := _json(Path(p["box"]) / f"probed-{gid}.json")):
+                    del probe["nodes"][node]
+                    self._probe_heard(node, got, [by[k] for k in p["keys"] if k in by])
+            if not probe["nodes"]:
+                del self.state["probes"][gid]
+
+    def _probe_heard(self, node: str, got: Mapping[str, Any], questions: Sequence[dict]) -> None:
+        n = self.nodes[node]
+        if not isinstance(answers := got.get("answers"), dict):
+            if n["kind"] == "leaf" and n["box"]:     # Codex makes no copy: its piece is asked when it is done
+                probing.keep_asks(n["box"], questions)
+            return
+        wrong = self._heard(node, answers, [])
+        if not wrong:
+            return
+        text = ("A checkpoint of the whole is reached, and a copy of your session was asked about the task there. "
+                + self._says(wrong) + " Mend what you did on that, and go on by it.")
+        if n["kind"] in ("root", "parent"):
+            self._event(node, "misread", share.ROOT, text, outside=True)
+        elif n["box"]:
+            write_private(Path(n["box"]) / f"tell-{time.time_ns()}.json", {"text": text, "outside": True})
+            # a confirmed one holds its piece: its copy is asked again when it is done
+            probing.keep_asks(n["box"], [{**q, "key": q["key"]} for q, _ in wrong if q.get("sure")])
 
     def _outside_in(self) -> bool:
         """Whether what is merged may carry words from outside: then so may what its checks print."""
@@ -601,6 +737,7 @@ class Keeper:
         self._planned()
         self._gated()
         self._along()
+        self._probed()
         self._looked()
         self._enforce()
         for node in list(self.nodes):
@@ -1004,7 +1141,7 @@ class Keeper:
             self._ended(node, "said", str(said.get("why") or "").strip()[:SAID] or "it said nothing", outside=outside)
         elif not kept or not self._git("rev-list", "-1", kept, "--not", f"refs/heads/{self._branch(n['parent'])}"):
             self._ended(node, "empty", why or "it said nothing", outside=outside)
-        else:
+        elif not self._misread(node, said):          # else it goes again, from what it has
             n.update(state="checking", head=kept, summary=why, outside=n["outside"] or outside)
 
     def _session_over(self, node: str, code: int) -> None:
@@ -1113,9 +1250,10 @@ class Keeper:
                 + (f"\n\nCheckpoints of the whole reached so far. {marked(facts)}" if (facts := self.state.get("facts")) else ""),
                 **({"previous": previous} if previous else {})}
         write_private(self._result(node), {"asks": []})
-        who = self._who(n["lane"])
+        who, box = self._who(n["lane"]), self._box(node)
+        self._asks_of(node, box)                      # what a copy of its agent is asked when it is done
         self._begin(node, _python("axor_wrap.agents.swarm_run", "agent"), tree, {
-            **_runtime(who), "AXOR_TEMPLATE": "leaf@1", "AXOR_WORKTREE": str(tree), "AXOR_TASK": json.dumps(task), "AXOR_LEAD_BOX": self._box(node),
+            **_runtime(who), "AXOR_TEMPLATE": "leaf@1", "AXOR_WORKTREE": str(tree), "AXOR_TASK": json.dumps(task), "AXOR_LEAD_BOX": box,
             "AXOR_RESULT": str(self._result(node)), "AXOR_FOCUS": brief(task, "", who["runtime"]),
             "AXOR_TASK_FROM": self._from(n["outside"], *(x["outside"] for x in n["told"])), **self._engine_env(node)})
 
@@ -1305,6 +1443,9 @@ class Keeper:
         above = self.nodes[lead]
         if above["tree"]:                             # the lead reads what is merged
             safe_git.run(above["tree"], "checkout", "-q", "-f", "--detach", self._head(lead), agents=True)
+        for k, other in self.nodes.items():           # whose a question is may have changed with it
+            if other["kind"] == "leaf" and other["state"] == "running" and k in self.procs and other["box"]:
+                self._asks_of(k, other["box"])
         if n["kind"] == "parent":
             self.waits.pop(node, None)
             self._end(node)
@@ -1537,7 +1678,8 @@ def _node(name: str, parent: str, kind: str, does: str, paths: list[str], now: f
             "share": None, "key": "", "until": 0, "start": None, "outside": False, "past": {}, "said": None, "far": 0, "used": 0, "grants": 0, "base": "", "head": "", "held": "", "tree": "", "trees": [], "box": "",
             "pid": 0, "began": "", "falls": 0, "aways": 0, "not_before": 0, "sessions": 0, "idle": 0, "acted": False, "barred": False,
             "marked": False, "again": "", "told": [], "events": [], "at": round(now), "ended": 0,
-            "engine": "", "level": "per_call", "paid": "subscription", "counted": True, "asking": False}
+            "engine": "", "level": "per_call", "paid": "subscription", "counted": True, "asking": False,
+            "asked": {}, "knows": [], "misreads": 0}
 
 
 def _checkpoints(route: Sequence[Mapping[str, Any]]) -> str:
@@ -1647,6 +1789,7 @@ def session(path: Path) -> int:
     os.environ.update(AXOR_NO_SPAWN="1", MCP_TOOL_TIMEOUT="1900000")
     over, reports = threading.Event(), []
     threading.Thread(target=_relay, args=(Path(job["box"]), lambda: swarm_run.labels(workdir), over), daemon=True).start()
+    answerer = swarm_run._answerer(job["box"], os.environ["AXOR_RUNTIME"], workdir)      # the checkpoints' questions, to a copy
 
     def report(node: str) -> dict:
         reports.append(client.node_report(client.workspace_root(workdir), node))
@@ -1656,6 +1799,7 @@ def session(path: Path) -> int:
                     model=os.environ.get("AXOR_MODEL", ""), access="read", timeout=float(job["timeout"]))
     run = asyncio.run(run_tree(TreeSpec(task=job["prompt"], nodes=[node]), workdir, report=report, services=False))
     over.set()
+    answerer.over.set()
     runs = [r for held in run.report["nodes"].values() for r in held]
     done = bool(runs) and all(r.get("status") == "ok" for r in runs)
     why = "\n".join(str(r.get("output") or "") for r in runs)[-1500:] if done else \

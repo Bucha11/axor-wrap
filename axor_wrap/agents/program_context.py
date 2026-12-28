@@ -1,14 +1,28 @@
 """What an agent's code uses of the others' files, and is declared otherwise by now.
 
 Taken by code from the branch all pieces go into (agents/code_graph): nobody
-writes it and no agent reads it first. agents/live tells it to the agent.
+writes it and no agent reads it first. agents/live tells it to the agent, and
+whose a question of a checkpoint is goes by it too.
 """
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from pathlib import Path
 
 from axor_wrap.agents import code_graph
+
+TEST = re.compile(r"(^|/)(tests?|__tests__|spec)/|(^|[/._-])(test|spec)[._-]|[._-](test|spec)\.", re.IGNORECASE)
+
+
+def owners(repo: Path, ref: str, pieces: dict[str, list[str]], text: str) -> set[str]:
+    """The pieces whose files at ``ref`` declare what ``text`` names, tests aside:
+    what the others say of it is a guess (agents/probing)."""
+    from axor_core.kernel.program_gate import matches
+
+    known, named = code_graph.graph(repo, ref), code_graph.used(text)
+    return {w for w, paths in pieces.items() for f, src in known.files.items()
+            if not TEST.search(f) and matches(f, paths) and named & src.declared.keys()}
 
 
 @dataclass(frozen=True)

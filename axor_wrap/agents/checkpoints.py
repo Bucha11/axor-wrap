@@ -394,20 +394,9 @@ class Checkpoints(threading.Thread):
 
     def _answers(self, session: str, questions: list) -> dict[str, str | None]:
         """All the gate's questions in one asking, each read by its schema."""
-        from axor_probe.expectation import read_answer
+        from axor_wrap.agents import probing
 
-        from axor_wrap.agents.recipe_draft import DraftError, json_object
-
-        form = {"yesno": "yes or no", "number": "a number", "path": "a file path, path::test for a test"}
-        text = ("Use no tools; answer from what you know now, as things are now. Answer only with JSON: "
-                '{"answers": [<one for each question, in order>]}, "" for what you do not know.\n'
-                + "\n".join(f"{i}. {q.text} ({form[q.schema]})" for i, q in enumerate(questions, 1)))
-        try:
-            said = json_object(self.ask(session, text), "answers").get("answers")
-        except DraftError:
-            return {}
-        said = said if isinstance(said, list) else []
-        return {q.id: read_answer({"text": str(a)}, q) for q, a in zip(questions, said, strict=False)}
+        return probing.ask([{"key": q.id, "text": q.text, "schema": q.schema} for q in questions], session, self.ask)
 
 
 def _some(names: list[str]) -> str:
