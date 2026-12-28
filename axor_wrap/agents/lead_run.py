@@ -889,7 +889,7 @@ class Keeper:
             "from you when you finish, not before" if self.part else "" if root else f": one part of a larger work, {n['name']}. Another agent leads the whole, and gave you this part",
             check=self.job["check"], leads=LEADS if root and not self.part else "",
             runs=RUNS.format(names=" and ".join(crew), first=next(iter(crew))) if len(crew) > 1 else "",
-            where_=WHERE.format(names=", ".join(f"{k} (up to {near[k].get('agents') or 1} agents at once)" for k in sorted(near)),
+            where_=WHERE.format(names=", ".join(f"{k} (up to {near[k].get('agents') or 1} agents at once{', on ' + ' and '.join(near[k]['runs']) if near[k].get('runs') else ''})" for k in sorted(near)),
                                 led=LED if led else "") if near else "",
             outputs=", outputs" if outputs or root and self.planning is not None else "", agents=may["agents"], starts=left["starts"],
             tokens=f" and {left['tokens']:,} tokens for all of you" if may["tokens"] else "",

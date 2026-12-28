@@ -11,7 +11,7 @@ import os
 import secrets
 import shutil
 import time
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -73,11 +73,16 @@ def alone(spec: Mapping[str, Any], request: Mapping[str, Any], text: str, repo: 
     for v in (who, reviewer, *others):
         if v["runtime"] not in RUNTIMES:
             raise SystemExit(f"refused: a lead, its agents and its reviewer run on {' or '.join(RUNTIMES)} here, not on {v['runtime'] or 'nothing'}")
+    near, named = neighbours.near(repo), request.get("neighbours")
+    if isinstance(named, list):                   # whom the form ticked; one that names none says nothing of them
+        if gone := [str(k) for k in named if k not in near]:
+            raise SystemExit(f"refused: {', '.join(gone)} is no neighbour of this computer for {repo}: axor-wrap neighbour list")
+        near = {k: near[k] for k in named}
     asked = int(request.get("slots") or 1)
     # not what is free now: a phone signs the words it was shown, and they are made anew then
     agents = asked if asked > 1 else max(2, min(AGENTS, os.cpu_count() or 2))
     return {"alone": True, "agent": who, "others": others, "lead": who, "reviewer": reviewer, "route": [], "text": text, "repo": repo,
-            "neighbours": neighbours.near(repo), "agents": agents, "starts": max(12, 6 * agents), "tokens": 0, "hours": 24}
+            "neighbours": near, "agents": agents, "starts": max(12, 6 * agents), "tokens": 0, "hours": 24}
 
 
 PART_S = 10 * 3600            # a lead for another computer's, at most
@@ -90,7 +95,8 @@ def part_leads(task: Mapping[str, Any]) -> bool:
     return task.get("leads") is True and isinstance(task.get("start"), dict) and bool(task.get("workstream"))
 
 
-def part(keys: Mapping[str, Any], who: Mapping[str, str], checkout: str, peer: str, task: Mapping[str, Any], free: int) -> tuple[str, int]:
+def part(keys: Mapping[str, Any], who: Mapping[str, str], others: Sequence[str], checkout: str, peer: str,
+         task: Mapping[str, Any], free: int) -> tuple[str, int]:
     """The job of a lead here for a piece of a colleague's, and its share, by
     this computer's owner: their key, their agents, ``free`` at most. The
     program it is, and how many agents it has. Asked for again, it is the same
@@ -113,7 +119,7 @@ def part(keys: Mapping[str, Any], who: Mapping[str, str], checkout: str, peer: s
     write_private(folder(program) / "job.json", {
         "id": secrets.token_hex(8), "program": program, "checkout": checkout, "check": str(task.get("check") or "true"), "base": "",
         "namespace": grant["doc"]["body"]["namespace"], "pinned": keys["pinned"], "genesis": keys["genesis"], "grant": grant, "key": key,
-        "agent": dict(who), "lead": dict(who), "route": [], "part": {"name": str(task["workstream"])[:60], "paths": paths},
+        "agent": dict(who), "others": [{"runtime": r, "model": ""} for r in others], "lead": dict(who), "route": [], "part": {"name": str(task["workstream"])[:60], "paths": paths},
         "text": str(task.get("feature") or "") + ("\n\nIt was tried before. What was made then is in your branch, and did not go in:\n"
                                                   + "\n".join(why)[:4000] if why else ""),
         "mark": task["start"].get("made"), "agents": agents, "until": until})

@@ -160,6 +160,21 @@ def test_a_swarm_of_claude_and_codex_is_said_and_signed_so(tmp_path, monkeypatch
     assert (job["agent"]["runtime"], job["others"]) == ("claude-code", [{"runtime": "codex", "model": "gpt-6"}])
 
 
+@pytest.mark.parametrize(("ticked", "given"), [(None, ["berlin", "paris"]), (["paris"], ["paris"]), ([], [])])
+def test_a_swarm_gives_pieces_to_the_computers_ticked_for_it(tmp_path, monkeypatch, capsys, ticked, given):
+    monkeypatch.setattr("axor_wrap.neighbours.near", lambda _r: {k: {"repo": "acme/app"} for k in ("berlin", "paris", )})
+    _, sign = _signs(tmp_path, monkeypatch, {**_led(tmp_path / "app"), **({} if ticked is None else {"neighbours": ticked})})
+    assert sign() == 0
+    assert list(json.loads((lead_files.folder("bot") / "job.json").read_text())["neighbours"]) == given
+    assert (f"may give pieces to {', '.join(given)}" in capsys.readouterr().out) is bool(given)
+
+
+def test_a_computer_that_is_no_neighbour_any_more_is_refused(tmp_path, monkeypatch):
+    _, sign = _signs(tmp_path, monkeypatch, {**_led(tmp_path / "app"), "neighbours": ["berlin"]})
+    with pytest.raises(SystemExit, match="berlin is no neighbour"):
+        sign()
+
+
 def test_two_kinds_of_agents_with_one_name_are_refused(tmp_path, monkeypatch):
     ask = _led(tmp_path / "app")
     ask["spec"]["variants"]["other"] = {"runtime": "claude-code", "provider": "anthropic", "model": "haiku"}

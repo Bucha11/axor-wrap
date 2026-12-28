@@ -808,6 +808,7 @@ class Worker:
     def repos(self) -> list[dict]:
         """The repositories this worker serves, as its heartbeat says them;
         ``hooks_off``: its files that switch an agent's hooks off."""
+        from axor_wrap import neighbours
         from axor_wrap.agents import factory
         from axor_wrap.agents.hooks_on import switched_off, warning
         from axor_wrap.agents.repo_checks import checks
@@ -815,7 +816,9 @@ class Worker:
         out, off, here = [], {}, [Path(p) for p in self._repos()]
         for p in here:
             files = switched_off(p)
-            out.append({"path": str(p), "label": self._label(p), "skills": skills_in(p),
+            label = self._label(p)
+            out.append({"path": str(p), "label": label, "skills": skills_in(p),
+                        **({"neighbours": near} if (near := neighbours.told(label)) else {}),
                         **({"checks": found} if (found := checks(p, here)) else {}),
                         **({"hooks_off": files} if files else {}),
                         **({"factory": set_up} if (set_up := factory.of(str(p))) else {})})

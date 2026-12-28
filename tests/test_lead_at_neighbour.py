@@ -35,7 +35,7 @@ class Host:
         _owner, self.signer, self.host, self.plane, self.started, self.clock = world
         self.keys = kk.init("acme", "bob")
         self.host.inbox, self.host.workdir, self.host.slots = sg.Inbox(tmp_path / "inbox.json"), far, slots
-        self.host.led = lambda peer, task, free: lead_files.part(self.keys, {"runtime": "claude-code", "model": "m"}, str(far), peer, task, free)
+        self.host.led = lambda peer, task, free: lead_files.part(self.keys, {"runtime": "claude-code", "model": "m"}, [], str(far), peer, task, free)
         self.plane["orders"] = [{"pub": i + 1, "kind": "spawn_order", "signed": self.signer.sign(_spawn(f"answers/default/{i}"))["signed"]}
                                 for i in range(slots)]
 
@@ -104,7 +104,7 @@ class Far(tlr.Line):
     def launch(self, *, token="1" * 16, **over):
         head = _git(self.repo, "rev-parse", "program/p1")
         at = f"refs/axor/share/p1/{token}"
-        self.program, self.agents = lead_files.part(self.keys, {"runtime": "claude-code", "model": ""}, str(self.repo), "bob-leads", _task(
+        self.program, self.agents = lead_files.part(self.keys, {"runtime": "claude-code", "model": ""}, [], str(self.repo), "bob-leads", _task(
             {"head": head, "from": f"{at}/from", "made": f"{at}/made"}, **over), 4)
 
     def keeper(self, **task):
@@ -296,7 +296,7 @@ def test_a_share_that_was_widened_on_disk_sends_nothing_to_a_neighbour(line):
 
 def test_two_parents_pieces_of_one_name_are_two_programs_there(far):
     at = {"head": "a" * 40, "from": f"refs/axor/share/p1/{'4' * 16}/from", "made": f"refs/axor/share/p1/{'4' * 16}/made"}
-    got = {lead_files.part(far.keys, {"runtime": "codex", "model": ""}, str(far.repo), "bob-leads", _task(at, into=into), 4)[0]
+    got = {lead_files.part(far.keys, {"runtime": "codex", "model": ""}, [], str(far.repo), "bob-leads", _task(at, into=into), 4)[0]
            for into in ("lead/p1/api", "lead/p1/web", "lead/p1/api")}
     assert len(got) == 2
 

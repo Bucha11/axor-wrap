@@ -1731,6 +1731,9 @@ class Host:
 
         swarm, rid = str(command.get("swarm") or ""), str(command.get("request") or "")
         wanted, decline = str(command.get("digest") or ""), command.get("decline") is True
+        from axor_wrap import neighbours as nb
+
+        how = {k: command.get(k) for k in ("agents", "runtimes", "model")}
 
         def ask(lines: list[str]) -> bool:
             if decline:
@@ -1739,19 +1742,23 @@ class Host:
                 raise kk.Unanswered("what is asked changed since you looked — look again")
             return True
 
+        said = ""
         try:
-            keys = kk.load()
             if command.get("type") == "sign_show":
-                lines = kk.show_request(self.http, keys, swarm, rid)
+                lines = nb.shown(self.http, rid, how) if swarm == nb.ASKS else kk.show_request(self.http, kk.load(), swarm, rid)
                 return {"lines": lines, "digest": kk.digest(lines)}
-            with kk.SIGNING:
-                signed = kk.sign_request(self.http, kk.load(), swarm, rid, ask)
+            if swarm == nb.ASKS:
+                said = nb.sign(self.http, rid, ask, how) or ""
+                signed = bool(said)
+            else:
+                with kk.SIGNING:
+                    signed = kk.sign_request(self.http, kk.load(), swarm, rid, ask)
         except (SystemExit, kk.Unanswered, WorkerError) as exc:
             raise ValueError(str(exc)) from None
         except Exception as exc:  # noqa: BLE001 - a request that does not hold: said, not raised
             raise ValueError(f"this request does not hold: {type(exc).__name__}: {exc}") from None
         _say(f"swarm {swarm}: request {rid} {'signed' if signed else 'declined'} from a phone")
-        return {"signed": signed}
+        return {"signed": signed, **({"said": said} if said else {})}
 
     def _mcp_approve(self, command: dict[str, Any]) -> None:
         """The developer approved a server's changed tools, as the plane showed
