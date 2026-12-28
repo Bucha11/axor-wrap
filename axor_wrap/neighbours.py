@@ -98,6 +98,14 @@ def told(repo: str) -> list[dict[str, Any]]:
              "box": v["url"][len(relay.SCHEME):].partition(".")[0] if relay.is_one(v["url"]) else ""} for k, v in near(repo).items()]
 
 
+def told_for(repo: str) -> list[str]:
+    """Whose leads this computer does pieces of ``repo`` for."""
+    try:
+        return sorted({a["operator"] for e in _kept()["mine"].values() if e["repo"] == repo.lower() for a in e["askers"]})
+    except SystemExit:
+        return []
+
+
 # ── the codes ──
 
 def pack(said: Mapping[str, Any]) -> str:
@@ -469,7 +477,7 @@ def _asked(call: Callable, rid: str) -> dict[str, Any]:
     from axor_wrap.machine import machine_id
 
     got, here = call("GET", f"/v1/neighbours/{rid}", None), machine_id()
-    mine = got["state"] in ("asked", "answered", "again")
+    mine = got["state"] in ("asked", "answered", "again", "ending")
     if got["state"] == "joined":
         raise SystemExit("this is done: that computer does pieces already")
     if (got["machine_id"] == here) is not mine:
@@ -483,6 +491,15 @@ def sign(call: Callable, rid: str, ask: Callable[[list[str]], bool], how: Mappin
     they said no. ``how``: agents, runtimes and model its owner gives."""
     r, how = _asked(call, rid), how or {}
     who, at = str(r["who"]), f"/v1/neighbours/{rid}"
+    if r["state"] == "ending":
+        name = str(r["name"])
+        if not ask([f"it ends between this computer and {name}: no pieces of work go either way any more",
+                    "what runs there or here for the other is given up"]):
+            call("POST", f"{at}/close", {})
+            return None
+        out = remove(name, lambda: call)
+        call("POST", f"{at}/close", {})
+        return "; ".join(out)
     if r["state"] == "offered":
         got = add(str(r["offer"]), ask=ask)
         if got is None:

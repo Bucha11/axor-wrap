@@ -470,3 +470,15 @@ def test_a_no_ends_the_request_and_one_taken_back_is_forgotten(two):
     two.at("bob")
     with pytest.raises(SystemExit, match="no clone of Acme/api"):
         nb.sign(two.call, "r1", two.yes)
+
+
+def test_either_ends_it_from_the_console(two):
+    got = two.connect()
+    two.asked()
+    two.at("bob")
+    assert nb.told_for("Acme/api") == ["ada"] and nb.told_for("acme/web") == []
+    two.asks["r1"].update(state="ending", name="ada")
+    assert nb.sign(two.call, "r1", lambda _l: False) is None and nb._kept()["mine"]
+    two.asks["r1"].update(state="ending")
+    assert "no pieces" in nb.sign(two.call, "r1", two.yes) and not nb._kept()["mine"]
+    assert two.docs[got["swarm"]]["commands"][-1]["doc"]["body"]["action"] == "stop" and two.asks["r1"]["state"] == "closed"
