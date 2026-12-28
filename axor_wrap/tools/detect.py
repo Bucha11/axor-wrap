@@ -18,15 +18,16 @@ import sys
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 
-TOOLS = ("orca", "bb", "t3code", "gnomish", "legion", "paseo")
-WORDS = {"orca": "Orca", "bb": "bb", "t3code": "T3 Code", "gnomish": "Gnomish", "legion": "Legion",
-         "paseo": "Paseo"}
+TOOLS = ("orca", "bb", "t3code", "paseo", "vibekanban", "gnomish", "legion")
+WORDS = {"orca": "Orca", "bb": "bb", "t3code": "T3 Code", "paseo": "Paseo", "vibekanban": "Vibe Kanban",
+         "gnomish": "Gnomish", "legion": "Legion"}
 # what each adapter was tested with (docs/outside-tools-v0.1.md, its head):
 # Orca 1.4.214 at 10f03d37, bb 0.52.0 at 12ebafd, T3 Code 0.1.17 at a9964d7d,
+# Paseo 0.23.0 at cd5885b9, Vibe Kanban 0.1.48 at 09576b3e,
 # gnomish-factory 0.2.0, legion 0.0.1 at 0a195b7
 # the versions each adapter was tried with; Gnomish's and Legion's are their engines' (tools/gnomish.py, legion.py)
-TESTED = {"orca": ("1.4.214",), "bb": ("0.52.0",), "t3code": ("0.1.17",), "gnomish": ("0.2.0",), "legion": ("0a195b7",),
-          "paseo": ("0.23.0",)}       # Paseo 0.23.0 at cd5885b9
+TESTED = {"orca": ("1.4.214",), "bb": ("0.52.0",), "t3code": ("0.1.17",), "paseo": ("0.23.0",),
+          "vibekanban": ("0.1.48",), "gnomish": ("0.2.0",), "legion": ("0a195b7",)}
 _VERSION = re.compile(r"\b(\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?)\b")
 _PLANE_VERSION = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]{0,39}$")
 TIMEOUT_S = 10.0
@@ -184,6 +185,43 @@ def paseo(env: Mapping[str, str] | None = None) -> Found | None:
     return Found("paseo", command, version, version in TESTED["paseo"])
 
 
+def _release_version(tag: str) -> str:
+    """The version in a Vibe Kanban release's tag: ``v0.1.48-<time>``, or
+    ``v0.1.49-beta.0.<time>`` before a release."""
+    said = tag[1:]
+    cut = re.fullmatch(r"(.+?)[-.](\d{6,})", said)
+    version = cut.group(1) if cut else said
+    return version if re.fullmatch(r"\d+\.\d+\.\d+(?:-[0-9A-Za-z.]+)?", version) and _PLANE_VERSION.match(version) else ""
+
+
+def vibekanban(env: Mapping[str, str] | None = None) -> Found | None:
+    """Vibe Kanban: its npm CLI ``vibe-kanban`` on PATH says
+    ``vibe-kanban/0.1.48 …``; else the release ``npx vibe-kanban`` keeps in
+    ``~/.vibe-kanban/bin/v0.1.48-<time>``, read from the folder's name (the
+    server binary there is never run: it would start the server)."""
+    env = os.environ if env is None else env
+    exe = _which("vibe-kanban", env)
+    if exe:
+        code, out, err = run([exe, "--version"], env={**env, "NO_COLOR": "1"})
+        said = _ANSI.sub("", out or err).strip()
+        if code == 0 and said.startswith("vibe-kanban/"):
+            version = version_in(said)
+            return Found("vibekanban", (exe,), version, version in TESTED["vibekanban"],
+                         "" if version else f"Vibe Kanban did not say its version ({said.splitlines()[0][:120]})")
+    folder = os.path.join(env.get("HOME") or env.get("USERPROFILE") or os.path.expanduser("~"), ".vibe-kanban", "bin")
+    try:
+        tags = [n for n in os.listdir(folder) if n.startswith("v") and os.path.isdir(os.path.join(folder, n))]
+    except OSError:
+        return None
+    found = sorted(((tuple(int(x) for x in v.split("-")[0].split(".")), v, t) for t in tags
+                    if (v := _release_version(t))), reverse=True)
+    if not found:
+        return None
+    _, version, tag = found[0]
+    return Found("vibekanban", ("npx", "vibe-kanban"), version, version in TESTED["vibekanban"],
+                 extra={"release": os.path.join(folder, tag)})
+
+
 def gnomish(env: Mapping[str, str] | None = None) -> Found | None:
     return _cli("gnomish", "gnomish", os.environ if env is None else env)
 
@@ -203,7 +241,8 @@ def legion(env: Mapping[str, str] | None = None) -> Found | None:
     return Found("legion", (exe,), at, at in TESTED["legion"])
 
 
-FINDERS = {"orca": orca, "bb": bb, "t3code": t3code, "gnomish": gnomish, "legion": legion, "paseo": paseo}
+FINDERS = {"orca": orca, "bb": bb, "t3code": t3code, "paseo": paseo, "vibekanban": vibekanban,
+           "gnomish": gnomish, "legion": legion}
 
 
 def find(name: str, env: Mapping[str, str] | None = None) -> Found | None:

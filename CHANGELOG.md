@@ -5,6 +5,7 @@
 ### Added
 
 - **Paseo hands work to axor too.** `axor-wrap tools connect paseo` adds axor as a provider in Paseo, installs axor's Paseo plugin (axor's work tools for every agent, which then says Paseo started it) and axor's guard; what takes an agent past the guard is said by name. Tested with Paseo 0.23.0.
+- **Vibe Kanban hands work to axor, and axor guards the agents it starts.** `axor-wrap tools connect vibekanban` changes only its Claude Code and Codex profiles: they start your own `claude` and `codex` through axor's shim instead of a copy from npm, and their agents get axor's work tools (`axor_work`). Its sessions say "via Vibe Kanban". The check runs two of its workspaces in a scratch repository and removes them after. `disconnect` puts the profiles back. Tested with Vibe Kanban 0.1.48.
 
 ## 0.5.111 — 2026-12-28
 
