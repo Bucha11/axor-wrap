@@ -46,6 +46,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from axor_wrap import keys as kk
+from axor_wrap import relay
 from axor_wrap.windows import write_private
 
 log = logging.getLogger(__name__)
@@ -56,7 +57,7 @@ PASS_S, AGAIN_S, DAEMON_S, SWEEP_S = 15.0, 60.0, 40.0, 3600.0
 PROVIDERS = {"claude-code": "anthropic", "codex": "openai"}
 _HEX = r"[0-9a-f]{64}"
 _OFFER = {"operator": r"[a-z0-9][a-z0-9._-]{0,63}", "swarm": r"[a-z0-9][a-z0-9-]{0,62}", "public_key": _HEX,
-          "url": r"https?://[A-Za-z0-9._:/\[\]-]{1,200}", "repo": r"[a-z0-9_-][a-z0-9._-]{0,99}/(?!\.\.?$)[a-z0-9._-]{1,100}",
+          "url": rf"https?://[A-Za-z0-9._:/\[\]-]{{1,200}}|{relay.ADDRESS}", "repo": r"[a-z0-9_-][a-z0-9._-]{0,99}/(?!\.\.?$)[a-z0-9._-]{1,100}",
           "root": rf"(?:sha256:{_HEX})?"}
 _ASKER = {"operator": _OFFER["operator"], "swarm": _OFFER["swarm"], "public_key": _HEX}
 
@@ -151,10 +152,11 @@ def _can_listen(host: str, port: int) -> str:
         return str(exc)
 
 
-def _where(at: str, listen: str, was: str) -> tuple[str, str]:
-    """The URL others ask, and the ``host:port`` it is taken at here."""
-    if not at and not listen and was:
-        return was, urlsplit(was).netloc
+def _where(at: str, listen: str, sk: str) -> tuple[str, str]:
+    """The address others ask, and the ``host:port`` it is taken at here ("":
+    through the console, so nothing here listens to the network)."""
+    if not at and not listen:
+        return relay.address(sk), ""
     url = at if "://" in at else f"http://{at or _address()}"
     parts = urlsplit(url)
     if not parts.hostname:
@@ -204,8 +206,8 @@ def offer(checkout: Path, *, name: str = "", at: str = "", listen: str = "", age
     if name and name != keys["operator"]:
         raise SystemExit(f"the keys on this computer are {keys['operator']}'s, not {name}'s")
     swarm = f"{_slug(keys['operator'], 20)}-{_slug(repo.split('/')[1], 30)}-{_here()}"
-    url, listen = _where(at, listen, (kept["mine"].get(swarm) or {}).get("url", ""))
-    if swarm not in kept["mine"] and (why := _can_listen(*_split(listen))):
+    url, listen = _where(at, listen, federation_key(swarm))
+    if listen and (kept["mine"].get(swarm) or {}).get("listen") != listen and (why := _can_listen(*_split(listen))):
         raise SystemExit(f"nothing can listen at {listen} here: {why}\nsay with --at where others reach this computer, "
                          "and with --listen HOST:PORT where that arrives")
     pub = {k: fo.public_of(keys["sk"][k]) for k in ("operator", "org_fresh")} if keys.get("pending") else {}
@@ -270,7 +272,7 @@ def join(code: str, call: Callable, *, ask: Callable[[list[str]], bool]) -> dict
             f"up to {offered['agents']} agents at once do them, in worktrees of {mine['checkout']}: {runtime} {mine['model']}".rstrip()
             + ", signed in as you, on your limits",
             *(["a large piece gets a lead here that starts others, all within that number"] if offered["agents"] > 1 else []),
-            f"what they made goes back through the repository's origin; it is asked for at {offered['url']}",
+            f"what they made goes back through the repository's origin; it is asked for {relay.said(offered['url'])}",
             *([f"your keys join the organization {invited.get('org')}"] if keys.get("pending") else []),
             _trust(asker["operator"], trusted),
             f"the number {asker['operator']} sees beside this code: {number(said)}"]):
@@ -333,7 +335,7 @@ def add(code: str, *, name: str = "", ask: Callable[[list[str]], bool]) -> tuple
     if not ask([
             f"leads on this computer may give pieces of {said['repo']} to {who}'s computer, by the name {name}",
             f"up to {agents} agents there do them, on {who}'s account and limits"
-            + (", a large piece under a lead of its own" if agents > 1 else "") + f"; it is asked at {said['url']}",
+            + (", a large piece under a lead of its own" if agents > 1 else "") + f"; it is asked {relay.said(said['url'])}",
             "a lead's branch goes there through the repository's origin, before any pull request; the work passes the checks here",
             *([f"{who} becomes a member of your organization {keys['org']} for a year: they sign for their own swarms and computers"]
               if request else []),
@@ -375,11 +377,11 @@ def gateway_to(name: str, repo: str) -> tuple[Any, dict[str, Any], dict[str, Any
 
 def answers(name: str, to: Mapping[str, Any]) -> str:
     """How it is with a neighbour now, in words."""
-    from axor_core.federation.peer_http import HttpPeerTransport, PeerRefused
+    from axor_core.federation.peer_http import PeerRefused
 
     try:
         gateway, _, _ = gateway_to(name, to["repo"])
-        card = HttpPeerTransport(gateway, to["swarm"], to["url"], timeout=5.0).card()
+        card = relay.transport(gateway, to["swarm"], to["url"], timeout=5.0).card()
         grant = gateway.open(to["swarm"], card, now=time.time(), chain=card.get("chain") if isinstance(card, dict) else None)
     except (PeerRefused, ValueError) as exc:
         return f"does not answer: {str(exc)[:200]}"
@@ -438,7 +440,8 @@ def serve(swarm: str) -> int:
         raise SystemExit(f"{swarm} does no pieces here")
     if (only := swarm_run.only_one(f"neighbour-{swarm}")) is None:
         raise SystemExit(f"{swarm} runs on this computer already")
-    call, keys, (host, port) = kk._plane(), kk.load(), _split(e["listen"])
+    call, keys, through = kk._plane(), kk.load(), relay.is_one(e["url"])
+    host, port = ("127.0.0.1", 0) if through else _split(e["listen"])
     docs, trust = call("GET", f"/v1/swarms/{swarm}/documents", None), OrgTrust(keys["pinned"])
     trust.ingest({"root": [keys["genesis"]]})
     body, limits = trust.spec(swarm, docs, owner=keys["operator"]), sg.InForce(trust, swarm, call)
@@ -456,9 +459,12 @@ def serve(swarm: str) -> int:
     if works.cleared:
         signer.ended(HOST)
     signer.meter = works.meter
-    for part in (lambda: swarm_run.run_signer(signer, call), lambda: sg.run_gateway(service)):
+    parts = [lambda: swarm_run.run_signer(signer, call), lambda: sg.run_gateway(service)]
+    if through:
+        parts.append(relay.Box(swarm_run.federation_key(swarm), service.server.url, call).run)
+    for part in parts:
         threading.Thread(target=part, daemon=True).start()
-    log.info("%s does pieces of %s, asked at %s", swarm, e["repo"], e["url"])
+    log.info("%s does pieces of %s, asked %s", swarm, e["repo"], relay.said(e["url"]))
     try:
         swarm_run.run_host(works)
     finally:

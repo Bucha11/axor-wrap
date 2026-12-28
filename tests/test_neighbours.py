@@ -89,7 +89,7 @@ class Two:
                 m.setenv("USERPROFILE", str(home))
                 return sg.card_of(swarm, docs, endpoint=e["url"])
 
-        host, port = nb._split(e["listen"])
+        host, port = nb._split(e["listen"] or "127.0.0.1:0")
         return sg.GatewayService(sg.make_gateway(swarm, body, trust.org(body)), sg.Inbox(home / "inbox.json"), host=host, port=port, card=card)
 
 

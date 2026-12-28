@@ -241,8 +241,8 @@ def _build_parser() -> argparse.ArgumentParser:
     n_join.add_argument("--agents", type=int, choices=range(1, 21), default=2, metavar="N", help="at once, at most (default: 2)")
     n_join.add_argument("--runtime", choices=["claude-code", "codex"], default="", help="none: the one installed here")
     n_join.add_argument("--model", default="")
-    n_join.add_argument("--at", default="", metavar="HOST[:PORT]", help="where they reach this computer, or the URL of what "
-                        "leads to it (none: its address on the network, port 8470)")
+    n_join.add_argument("--at", default="", metavar="HOST[:PORT]", help="have them reach this computer directly, at this address "
+                        "or URL (none: through the console, sealed; no port is opened)")
     n_join.add_argument("--listen", default="", metavar="HOST:PORT", help="where it is taken here, when that is another place")
     n_join.add_argument("--checkout", type=Path, default=Path.cwd())
     n_join.add_argument("--yes", action="store_true", help="do not ask")
