@@ -209,8 +209,7 @@ def _passed_at(entry: Mapping[str, Any], version: str) -> bool:
                for c in (entry.get("checks") or {}).values())
 
 
-ADAPTERS = {"orca": "axor_wrap.tools.orca", "bb": "axor_wrap.tools.bb",
-            "gnomish": "axor_wrap.tools.gnomish", "legion": "axor_wrap.tools.legion"}
+ADAPTERS = {"orca": "axor_wrap.tools.orca", "bb": "axor_wrap.tools.bb"}   # Gnomish, Legion: engine.py
 
 
 def adapter(name: str, env: Mapping[str, str] | None = None) -> Adapter | None:

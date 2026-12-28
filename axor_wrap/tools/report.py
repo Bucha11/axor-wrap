@@ -14,7 +14,7 @@ from collections.abc import Callable, Mapping
 from typing import Any
 
 from axor_wrap.tools import adapter as adapters
-from axor_wrap.tools import detect, guard, levels, state
+from axor_wrap.tools import detect, guard, state
 
 DETECT_S = 600.0
 RECHECK_S = 24 * 3600.0
@@ -46,20 +46,49 @@ def forget() -> None:
 
 def entry(found: detect.Found, *, runtimes: list[str] | None = None) -> dict[str, Any]:
     """One tool as the heartbeat says it."""
+    if found.name in ENGINES:
+        return engine_entry(found)
     kept = state.tool(found.name)
     one = adapters.adapter(found.name)
     if one is not None:
         level, note = one.level(found, runtimes)
         connected = one.connected()
-    else:
-        # a tool whose adapter is not in this axor-wrap: what a check of it kept, if any
-        level, note = levels.of_runtime((kept.get("checks") or {}).get("*"), found.version)
-        connected = [c for c in kept.get("connected") or [] if c in ("entry", "guard", "engine")]
+    else:                                       # a tool this axor-wrap has no adapter for
+        level, note, connected = "none", f"this axor-wrap cannot check {detect.WORDS[found.name]}", []
     note = "; ".join(x for x in (found.note, note) if x)
     checks = [c.get("ts") for c in (kept.get("checks") or {}).values() if isinstance(c, dict)]
     checked = max((t for t in checks if isinstance(t, int | float)), default=None)
     return {"name": found.name, "version": found.version, "tested": found.tested, "level": level,
             "checked_ts": checked, "connected": connected,
+            **({"note": note[:NOTE_MAX]} if note else {})}
+
+
+# the most each engine can hold, as its check measures it (axor_wrap.tools.engine)
+ENGINES = {"gnomish": "per_call_in_box", "legion": "result"}
+
+
+def engine_entry(found: detect.Found) -> dict[str, Any]:
+    """Gnomish or Legion: the level engine.measured() gives, from the check
+    `tools check gnomish|legion` kept in engines.json. Not checked at this
+    version is none, as for Orca and bb."""
+    from axor_wrap.tools import engine
+
+    last = engine.checked(found.name)
+    at = engine.checked(found.name, found.version) if found.version else None
+    if at is None:
+        level = "none"
+        why = "not checked yet" if last is None else \
+            f"checked at {last.get('version') or '?'}, not at {found.version or 'this version'}"
+    else:
+        level = engine.measured(found.name, ENGINES[found.name], found.version)
+        why = "" if at.get("ok") else str(at.get("why") or "its last check failed")
+    untested = "" if found.tested or at is not None else \
+        f"{found.version or 'this version'} is not a version axor was tested with: it runs once a check passes on it"
+    note = "; ".join(x for x in (found.note, untested, why) if x)
+    ts = (last or {}).get("ts")
+    return {"name": found.name, "version": found.version, "tested": found.tested, "level": level,
+            "checked_ts": ts if isinstance(ts, int | float) else None,
+            "connected": ["engine"] if at is not None and at.get("ok") else [],
             **({"note": note[:NOTE_MAX]} if note else {})}
 
 

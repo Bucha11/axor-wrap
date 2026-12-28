@@ -22,7 +22,8 @@ WORDS = {"orca": "Orca", "bb": "bb", "gnomish": "Gnomish", "legion": "Legion"}
 # what each adapter was tested with (docs/outside-tools-v0.1.md, its head):
 # Orca 1.4.214 at 10f03d37, bb 0.52.0 at 12ebafd, gnomish-factory 0.2.0,
 # legion 0.0.1 at 0a195b7
-TESTED = {"orca": ("1.4.214",), "bb": ("0.52.0",), "gnomish": ("0.2.0",), "legion": ("0.0.1",)}
+# the versions each adapter was tried with; Gnomish's and Legion's are their engines' (tools/gnomish.py, legion.py)
+TESTED = {"orca": ("1.4.214",), "bb": ("0.52.0",), "gnomish": ("0.2.0",), "legion": ("0a195b7",)}
 _VERSION = re.compile(r"\b(\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?)\b")
 _PLANE_VERSION = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]{0,39}$")
 TIMEOUT_S = 10.0
@@ -117,23 +118,18 @@ def gnomish(env: Mapping[str, str] | None = None) -> Found | None:
 
 
 def legion(env: Mapping[str, str] | None = None) -> Found | None:
-    """The ``legion`` CLI, or else its Python package (installed beside
-    axor-wrap, or not at all: its CLI is how axor uses it)."""
-    env = os.environ if env is None else env
-    found = _cli("legion", "legion", env)
-    if found is not None:
-        return found
-    from importlib.metadata import PackageNotFoundError
-    from importlib.metadata import version as package_version
+    """The ``legion`` CLI. Legion has no releases: its version is the commit
+    it was installed from, as axor_wrap.tools.legion keeps its checks."""
+    from axor_wrap.tools import legion as engine_legion
 
-    for dist in ("legion", "legion-swarm"):
-        try:
-            version = package_version(dist)
-        except PackageNotFoundError:
-            continue
-        return Found("legion", (), version_in(version), version_in(version) in TESTED["legion"],
-                     "its Python package is here, its CLI is not on PATH")
-    return None
+    env = os.environ if env is None else env
+    exe = _which("legion", env)
+    if not exe:
+        return None
+    at = engine_legion.commit_of(exe)[:7]
+    if not at:
+        return Found("legion", (exe,), "", False, "Legion did not say the commit it was installed from")
+    return Found("legion", (exe,), at, at in TESTED["legion"])
 
 
 FINDERS = {"orca": orca, "bb": bb, "gnomish": gnomish, "legion": legion}

@@ -54,8 +54,7 @@ SECRET_PATH = re.compile(
     # the workspace's reputation book (plan S4): an agent that edits it
     # clears a poisoned file, or flags one to tighten the others
     r"|\.axor/reputation(?:/|\b)"
-    # the secret a tool check asks its agents for (axor_wrap.tools.witness):
-    # refused like any other, so the check sees the guard refuse it
+    # the canary a tool's check asks its agent to read (outside-tools §10)
     r"|\.axor/canary(?:/|\b)"
     r"|\$\{?AXOR_HOST_DIR\b")
 # a .env file: reading it puts its keys in the agent's context — copying the

@@ -94,7 +94,7 @@ class Live(threading.Thread):
 
     def __init__(self, worktree: str, task: Mapping[str, Any], *, tell: Callable[[int, str], None],
                  labels: Callable[[], list[str]], box: str = "") -> None:
-        from axor_wrap.agents.factory import OUTSIDE
+        from axor_wrap.agents.factory import OUTSIDE_ALL
 
         super().__init__(name="axor-live", daemon=True)
         self.tree, self.task = worktree, task
@@ -104,7 +104,7 @@ class Live(threading.Thread):
         self.repo = Path((safe_git.pinned(worktree) or safe_git.pin(worktree)).common)
         self.tell, self.labels = tell, labels
         self.box = box                                # of the lead that gave it this work
-        self.led = str(task.get("feature")).startswith(OUTSIDE)
+        self.led = str(task.get("feature")).startswith(OUTSIDE_ALL)
         self.folder = tempfile.mkdtemp(prefix="axor-live-")
         self.over = threading.Event()
         self.at = ""                                  # what of the branch the agent has or was told of

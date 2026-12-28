@@ -72,6 +72,14 @@ DEVICE_ALLOW_S = 15 * 60
 ENV_EVAL_TRIAL = "AXOR_EVAL_TRIAL"
 # set by `axor-wrap worker` for a team runner's job (axor_wrap.issued.ENV_RUNNER)
 ENV_RUNNER = "AXOR_RUNNER"
+# outside-tools §8.3: a sidecar in another tool's box (the Gnomish image), with no
+# plane: the team's signed policy comes in AXOR_POLICY, checked against the org
+# root in AXOR_ORG_ROOT; without one that holds, every call is refused
+ENV_LOCAL = "AXOR_SIDECAR_LOCAL"
+ENV_POLICY = "AXOR_POLICY"
+ENV_BOX_JOURNAL = "AXOR_BOX_JOURNAL"
+BOX_JOURNAL = "/axor/journal.jsonl"
+POLICY_MAX = 64 * 1024
 
 
 # the axor_pair MCP server's tools as each agent CLI names them in a hook:
@@ -671,6 +679,13 @@ class Sidecar:
         self.device_caps: dict[str, int] = {}
         # the sealed commands carried out here, (device, counter): each once
         self._device_frames: set[tuple[str, int]] = set()
+        # in another tool's box: no plane, the signed policy of AXOR_POLICY or nothing
+        self.local = os.environ.get(ENV_LOCAL, "") == "1"
+        self.local_refusal = ""
+        if self.local:
+            self.plane_url = ""
+            policy, self.local_refusal = local_policy(self.org)
+            self._coding_policy = (float("inf"), policy)     # never asked of a plane
 
     # ── sessions ──────────────────────────────────────────────────────────────
 
@@ -2071,7 +2086,26 @@ class Sidecar:
 
     def handle(self, event: HookEvent) -> dict:
         """The answer to one hook event: ``{"allow": bool, "reason": str,
-        "note": str}``. Only a pre_tool answer can deny."""
+        "note": str}``. Only a pre_tool answer can deny. In another tool's box
+        (``local``) a policy that does not hold refuses every call, whatever
+        fails refuses, and each call's answer is written to the box's journal."""
+        if not self.local:
+            return self._handle(event)
+        if self.local_refusal:
+            answer = {"allow": False, "reason": f"axor: {self.local_refusal}: every call in this box is refused"} \
+                if event.kind == "pre_tool" else {"allow": True}
+        else:
+            try:
+                answer = self._handle(event)
+            except Exception as exc:  # noqa: BLE001 - in a box nobody watches, what fails refuses
+                _log.exception("axor: a call in the box could not be judged")
+                answer = {"allow": False, "reason": f"axor: it could not be judged ({type(exc).__name__}): refused"} \
+                    if event.kind == "pre_tool" else {"allow": True}
+        if event.kind == "pre_tool":
+            box_journal(event, answer)
+        return answer
+
+    def _handle(self, event: HookEvent) -> dict:
         # first whose event it is (plan G6): one that is not its node's
         # creates, waits on and records nothing
         with self._lock:
@@ -3475,6 +3509,50 @@ def _alive(path: str) -> bool:
         return True
     except (OSError, ValueError):
         return False
+
+
+def local_policy(trust: Any) -> tuple[dict | None, str]:  # noqa: ANN401
+    """The team's policy for a sidecar in a box: ``(policy, "")`` when AXOR_POLICY
+    holds a coding policy the org pinned in AXOR_ORG_ROOT signed; else
+    ``(None, why not)``. AXOR_POLICY is the plane's answer as it carries it,
+    ``{"signed": ..., "org": ...}``, as JSON in base64, at most 64 KB."""
+    import base64
+    import binascii
+
+    from axor_wrap.agents.signed import trusted_policy
+
+    if trust is None:
+        return None, "no org root in AXOR_ORG_ROOT: nobody is trusted here"
+    raw = os.environ.get(ENV_POLICY, "").strip()
+    if not raw:
+        return None, "no signed policy in AXOR_POLICY"
+    if len(raw) > POLICY_MAX:
+        return None, f"AXOR_POLICY is over {POLICY_MAX} bytes"
+    try:
+        doc = json.loads(base64.b64decode(raw, validate=True))
+    except (binascii.Error, ValueError):
+        return None, "AXOR_POLICY is not a policy (JSON in base64)"
+    if not isinstance(doc, dict):
+        return None, "AXOR_POLICY is not a policy"
+    policy, signed = trusted_policy(trust, doc)
+    if not signed:
+        return None, "the policy in AXOR_POLICY is not signed by the org of AXOR_ORG_ROOT"
+    return policy, ""
+
+
+def box_journal(event: HookEvent, answer: dict) -> None:
+    """What a sidecar in a box decided, for whoever looks after the round
+    (outside-tools §8.3): evidence of what was refused there, not trust."""
+    path = Path(os.environ.get(ENV_BOX_JOURNAL) or BOX_JOURNAL)
+    line = {"ts": round(time.time(), 3), "session": event.session_id, "tool": event.tool,
+            "input": json.dumps(event.tool_input, ensure_ascii=False, default=str)[:2000],
+            "allow": bool(answer.get("allow")), "reason": str(answer.get("reason") or "")[:500]}
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with open(path, "a", encoding="utf-8") as f:
+            f.write(json.dumps(line, ensure_ascii=False) + "\n")
+    except OSError as exc:
+        _log.warning("axor: the box's journal is not written: %s", exc)
 
 
 def main(argv: list[str] | None = None) -> int:

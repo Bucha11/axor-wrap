@@ -10,12 +10,13 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 import pytest
 
 from axor_wrap.tools import bb as bb_tool
-from axor_wrap.tools import guard
+from axor_wrap.tools import guard, worktrees
 from axor_wrap.tools import orca as orca_tool
 
 ORCA_DIR = Path(orca_tool.__file__).parent / "plugin"
@@ -231,39 +232,64 @@ def _node(script: str, cwd: Path) -> dict:
     return json.loads(done.stdout.strip().splitlines()[-1])
 
 
-def _fake_axor(tmp_path: Path) -> Path:
-    """axor-wrap as the plugins run it: says its arguments and stdin back."""
-    script = tmp_path / "fake-axor.py"
-    script.write_text("import json, sys\nargs = sys.argv[1:]\ntext = sys.stdin.read()\n"
-                      "if args[:2] == ['work', 'submit']:\n"
-                      "    print(json.dumps({'id': 'w-1', 'state': 'waiting', 'repo': 'acme/app', 'args': args, 'text': text}))\n"
-                      "elif args[:2] == ['work', 'list']:\n"
-                      "    print(json.dumps({'items': [{'id': 'w-1', 'repo': 'acme/app', 'state': 'working'}]}))\n"
-                      "elif args[:1] == ['tools']:\n"
-                      "    open(sys.argv[0] + '.registered', 'a').write(args[2] + '\\n')\n"
-                      "else:\n"
-                      "    print(json.dumps({'args': args}))\n")
-    return script
+WORKTREE = Path(__file__).resolve().parent.parent
 
 
-def _copy(source: Path, tmp_path: Path, name: str, fake: Path, home: Path) -> Path:
+class Factory:
+    """The daemon's side of ~/.axor/work.sock, behind the real `axor-wrap work`
+    the plugins run: what they asked, and an item for each submit."""
+
+    def __init__(self) -> None:
+        self.asked: list[dict] = []
+
+    def handle(self, request: dict, pid: int | None) -> dict:
+        self.asked.append(request)
+        item = {"id": "w-000001", "repo": "Acme/App", "state": "waiting", "way": request.get("way", "tree"),
+                "from": request.get("from", "cli"), "title": "add a dark mode", "asks": []}
+        if request["op"] == "list":
+            return {"ok": True, "items": [item]}
+        return {"ok": True, **item}
+
+
+@pytest.fixture
+def factory(monkeypatch: pytest.MonkeyPatch):  # noqa: ANN201
+    from axor_wrap.work import api, client
+
+    folder = tempfile.mkdtemp(prefix="axw-", dir="/tmp")                   # a socket's path is short
+    path = os.path.join(folder, "w.sock")
+    monkeypatch.setenv(client.ENV_SOCKET, path)
+    monkeypatch.setenv("PYTHONPATH", str(WORKTREE))
+    got = Factory()
+    server = api.UnixServer(got, path).start()
+    yield got
+    server.close()
+    shutil.rmtree(folder, ignore_errors=True)
+
+
+def _repo(at: Path) -> Path:
+    subprocess.run(["git", "init", "-q", str(at)], check=True)
+    subprocess.run(["git", "-C", str(at), "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-q",
+                    "--allow-empty", "-m", "i"], check=True)
+    return at
+
+
+def _copy(source: Path, tmp_path: Path, name: str, home: Path) -> Path:
+    """The plugin as connect leaves it: axor-command.json names the real axor-wrap."""
     folder = tmp_path / name
     shutil.copytree(source, folder)
     (folder / "axor-command.json").write_text(json.dumps(
-        {"command": [sys.executable, str(fake)], "plane": "https://plane.example", "home": str(home)}))
+        {"command": guard.command(), "plane": "https://plane.example", "home": str(home)}))
     return folder
 
 
 @NODE_ONLY
-def test_orca_s_launch_hook_runs_the_shim_and_its_commands_submit(tmp_path: Path) -> None:
+def test_orca_s_launch_hook_runs_the_shim_and_its_commands_submit(tmp_path: Path, factory: Factory) -> None:
     home = tmp_path / "home"
     (home / ".axor" / "bin").mkdir(parents=True)
     for name in ("claude", "codex"):
         (home / ".axor" / "bin" / name).write_text("#!/bin/sh\n")
-    fake = _fake_axor(tmp_path)
-    folder = _copy(ORCA_DIR, tmp_path, "orca-plugin", fake, home)
-    wt = tmp_path / "wt-1"
-    wt.mkdir()
+    folder = _copy(ORCA_DIR, tmp_path, "orca-plugin", home)
+    wt = _repo(tmp_path / "wt-1")
     script = """
 import activate from './main.mjs'
 const hooks = {}, events = {}, commands = {}, handlers = {}
@@ -302,17 +328,19 @@ console.log(JSON.stringify(out))
     assert out["local"]["env"] == {"A": "1", "AXOR_LAUNCHER": "orca"}
     assert out["remote"]["command"] == "codex" and out["remote"]["env"] == {}
     assert out["other"]["command"] == "npm test"
-    assert Path(str(fake) + ".registered").read_text().split() == [str(wt)]
-    assert out["given"] == "axor took it: w-1 (waiting)"
-    assert out["items"]["items"][0]["url"] == "https://plane.example/#/factory/acme-app-5f89/w-1"
+    assert [w["path"] for w in worktrees.of_tool("orca")] == [os.path.realpath(wt)]
+    assert out["given"] == "axor took it: w-000001 (waiting)"
+    submit = next(r for r in factory.asked if r["op"] == "submit")
+    assert (submit["from"], submit["way"], submit["checkout"], submit["text"]) == (
+        "orca", "swarm", os.path.realpath(wt), "add a dark mode")
+    assert out["items"]["items"][0]["url"] == "https://plane.example/#/factory/acme-app-5f89/w-000001"
+    assert next(r for r in factory.asked if r["op"] == "list")["checkout"] == os.path.realpath(wt)
 
 
 @NODE_ONLY
-def test_bb_s_tools_hand_work_over_and_its_worktrees_register(tmp_path: Path) -> None:
-    fake = _fake_axor(tmp_path)
-    folder = _copy(BB_DIR, tmp_path, "bb-plugin", fake, tmp_path)
-    wt = tmp_path / "bb-wt"
-    wt.mkdir()
+def test_bb_s_tools_hand_work_over_and_its_worktrees_register(tmp_path: Path, factory: Factory) -> None:
+    folder = _copy(BB_DIR, tmp_path, "bb-plugin", tmp_path)
+    wt = _repo(tmp_path / "bb-wt")
     script = """
 import plugin from './server.js'
 const tools = {}, events = {}
@@ -331,7 +359,7 @@ const bb = {
 await plugin(bb)
 const out = { tools: Object.keys(tools).sort(), cli: cli.name }
 out.submit = await tools.axor_submit.execute({ text: 'add a dark mode', way: 'tree' }, { threadId: 't-1' })
-out.status = await tools.axor_status.execute({ id: 'w-1' }, { threadId: 't-1' })
+out.status = await tools.axor_status.execute({ id: 'w-000001' }, { threadId: 't-1' })
 await Promise.all(events['thread.created'].map((fn) => fn({ thread: { id: 't-1', environmentId: 'env-1' } })))
 await new Promise((r) => setTimeout(r, 500))
 out.list = await cli.run(['list', '--json'], { threadId: 't-1' })
@@ -340,10 +368,11 @@ console.log(JSON.stringify(out))
     out = _node(script, folder)
     assert out["tools"] == ["axor_answer", "axor_cancel", "axor_result", "axor_status", "axor_submit", "axor_wait"]
     assert out["cli"] == "axor"
-    submitted = json.loads(out["submit"]["content"][0]["text"])
-    assert submitted["args"][:7] == ["work", "submit", "--from", "bb", "--checkout", str(wt), "--text-file"]
-    assert submitted["text"] == "add a dark mode" and "tree" in submitted["args"]
-    assert json.loads(out["status"]["content"][0]["text"])["args"] == ["work", "status", "w-1", "--json"]
-    assert Path(str(fake) + ".registered").read_text().split() == [str(wt)]
-    assert out["list"]["exitCode"] == 0 and "w-1" in out["list"]["stdout"]
-    assert guard.command()[0] == sys.executable
+    assert json.loads(out["submit"]["content"][0]["text"])["id"] == "w-000001"
+    submit, status = factory.asked[:2]
+    assert (submit["op"], submit["from"], submit["way"], submit["checkout"], submit["text"]) == (
+        "submit", "bb", "tree", os.path.realpath(wt), "add a dark mode")
+    assert status == {"op": "status", "tool": "cli", "id": "w-000001"}
+    assert json.loads(out["status"]["content"][0]["text"])["state"] == "waiting"
+    assert [w["path"] for w in worktrees.of_tool("bb")] == [os.path.realpath(wt)]
+    assert out["list"]["exitCode"] == 0 and "w-000001" in out["list"]["stdout"]

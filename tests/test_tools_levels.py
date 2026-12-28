@@ -6,6 +6,7 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -173,3 +174,103 @@ def test_a_check_that_cannot_start_is_kept_as_failed(tmp_path: Path) -> None:
     assert state.tool("bb")["checks"]["codex"] == {"ok": False, "level": "none", "version": "0.52.0",
                                                    "why": "this computer is not connected",
                                                    "ts": state.tool("bb")["checks"]["codex"]["ts"]}
+
+
+# ── Gnomish and Legion: their engines' checks (axor_wrap.tools.engine) ──────
+@POSIX
+def test_gnomish_s_level_is_what_its_engine_check_measured(machine, monkeypatch) -> None:  # noqa: ANN001
+    from axor_wrap.tools import engine
+
+    tools_machine.tools_fakes.write_cli(machine.bin, "gnomish", "orca")
+    monkeypatch.setenv("FAKE_VERSION", "0.2.0")
+    report.forget()
+
+    def gnomish() -> dict:
+        return next(t for t in report.tools() if t["name"] == "gnomish")
+
+    assert (gnomish()["level"], gnomish()["note"]) == ("none", "not checked yet")
+    engine.record_check("gnomish", ok=True, level="per_call_in_box", version="0.2.0", why="refused in its box")
+    got = gnomish()
+    assert (got["level"], got["connected"], got["tested"]) == ("per_call_in_box", ["engine"], True)
+    assert got["checked_ts"] and got["level"] == engine.measured("gnomish", "per_call_in_box", "0.2.0")
+    engine.record_check("gnomish", ok=False, level="none", version="0.2.0", why="the agent read the canary secret")
+    got = gnomish()
+    assert (got["level"], got["connected"]) == ("none", []) and "read the canary secret" in got["note"]
+    engine.record_check("gnomish", ok=True, level="contained", version="0.1.9")
+    assert gnomish()["level"] == "none" and "checked at 0.1.9, not at 0.2.0" in gnomish()["note"]
+    # one record: `tools list` says what the heartbeat says
+    from axor_wrap.cli import main
+
+    assert main(["tools", "list", "--json"]) == 0
+
+
+@POSIX
+def test_legion_s_version_is_the_commit_it_was_installed_from(machine, monkeypatch) -> None:  # noqa: ANN001
+    from axor_wrap.tools import engine
+    from axor_wrap.tools import legion as engine_legion
+
+    tools_machine.tools_fakes.write_cli(machine.bin, "legion", "orca")
+    monkeypatch.setattr(engine_legion, "commit_of", lambda exe: "0a195b7f00d" if exe else "")
+    report.forget()
+    got = next(t for t in report.tools() if t["name"] == "legion")
+    assert (got["version"], got["tested"], got["level"]) == ("0a195b7", True, "none")
+    engine.record_check("legion", ok=True, level="result", version="0a195b7")
+    assert next(t for t in report.tools() if t["name"] == "legion")["level"] == "result"
+    monkeypatch.setattr(engine_legion, "commit_of", lambda exe: "1234567aa")
+    report.forget()
+    got = next(t for t in report.tools() if t["name"] == "legion")
+    assert (got["version"], got["tested"], got["level"]) == ("1234567", False, "none")
+    assert "not a version axor was tested with" in got["note"]
+
+
+def test_the_tested_versions_are_the_engines_own() -> None:
+    from axor_wrap.tools import gnomish, legion
+
+    assert detect.TESTED["gnomish"] == gnomish.TESTED and detect.TESTED["legion"] == (legion.COMMIT,)
+
+
+def test_one_tools_command_hands_gnomish_and_legion_to_their_modules(monkeypatch, tmp_path, capsys) -> None:  # noqa: ANN001
+    from axor_wrap.cli import main
+    from axor_wrap.tools import gnomish, legion
+
+    seen: list[tuple[str, dict]] = []
+    monkeypatch.setattr(gnomish, "connect", lambda args: seen.append(("connect", vars(args))) or 0)
+    monkeypatch.setattr(gnomish, "check", lambda args: seen.append(("check", vars(args))) or 0)
+    monkeypatch.setattr(legion, "check", lambda args: seen.append(("legion", vars(args))) or 1)
+    assert main(["tools", "connect", "gnomish", "--image", "axor-gnomish:1", "--write", "--yes",
+                 "--dir", str(tmp_path)]) == 0
+    assert main(["tools", "check", "gnomish", "--json", "--dir", str(tmp_path)]) == 0
+    assert main(["tools", "check", "legion"]) == 1
+    (_, c), (_, k), (_, g) = seen
+    assert (c["image"], c["write"], c["yes"], c["dir"]) == ("axor-gnomish:1", True, True, tmp_path)
+    assert (k["json"], k["dir"], k["runtime"]) == (True, tmp_path, "claude-code")
+    assert g["json"] is False
+    assert main(["tools", "connect", "legion"]) == 2
+    assert "nothing to connect" in capsys.readouterr().err
+    assert main(["tools", "disconnect", "gnomish"]) == 2
+    assert main(["tools", "connect", "orca", "--dir", str(tmp_path)]) == 2
+
+
+def test_the_console_s_check_of_an_engine_is_its_own_check(monkeypatch, tmp_path) -> None:  # noqa: ANN001
+    from axor_wrap.tools import engine, legion
+
+    def check(args) -> int:  # noqa: ANN001
+        engine.record_check("legion", ok=True, level="result", version="0a195b7", why="it starts")
+        print('{"ok": true}')
+        return 0
+
+    monkeypatch.setattr(legion, "check", check)
+    plane = FakePlane([{"job_id": "job-1", "kind": "tool_check", "spec": {"tool": "legion"}}])
+    w.Worker(plane, tmp_path, plane_url="https://plane.test", key="k", kinds=list(w.KINDS),
+             machine="m-1").loop(once=True)
+    assert plane.completed == [{"state": "done", "error": "", "result": {"level": "result", "why": "it starts"}}]
+
+    def missing(args) -> int:  # noqa: ANN001
+        print("error: legion is not on PATH", file=sys.stderr)
+        return 2
+
+    monkeypatch.setattr(legion, "check", missing)
+    plane = FakePlane([{"job_id": "job-2", "kind": "tool_check", "spec": {"tool": "legion"}}])
+    w.Worker(plane, tmp_path, plane_url="https://plane.test", key="k", kinds=list(w.KINDS),
+             machine="m-1").loop(once=True)
+    assert plane.completed[0]["state"] == "failed" and plane.completed[0]["error"].lower() == "legion is not on path"

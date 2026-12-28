@@ -620,6 +620,8 @@ def run_tool_check(job: dict) -> dict:
 
     spec = job.get("spec") or {}
     tool, runtime = spec.get("tool"), spec.get("runtime") or None
+    if tool in ("gnomish", "legion"):
+        return _engine_check(tool, runtime)
     if not isinstance(tool, str) or adapter.adapter(tool) is None:
         raise Said(f"axor-wrap on this laptop cannot check {str(tool)[:40]!r} — update it, or check "
                    "another tool")
@@ -630,6 +632,29 @@ def run_tool_check(job: dict) -> dict:
     if not outcomes:
         raise Said(lines[-1] if lines else f"{tool} was not checked")
     return check.summary(outcomes).result()
+
+
+def _engine_check(tool: str, runtime: str | None) -> dict:
+    """Gnomish or Legion checked by its own module, in the folder the job runs
+    in (Gnomish's: a clone it knows); the level is what it kept."""
+    import argparse
+    import contextlib
+    import importlib
+    import io
+
+    from axor_wrap.tools import engine
+
+    module = importlib.import_module(f"axor_wrap.tools.{tool}")
+    said = io.StringIO()
+    args = argparse.Namespace(json=True, dir=Path.cwd(), runtime=runtime or "claude-code")
+    with contextlib.redirect_stderr(said), contextlib.redirect_stdout(io.StringIO()):
+        code = module.check(args)
+    if code == 2:
+        raise Said(" ".join(said.getvalue().replace("error: ", "").split())[:300] or f"{tool} was not checked")
+    got = engine.checked(tool) or {}
+    level = str(got.get("level") or "none") if got.get("ok") else "none"
+    why = str(got.get("why") or "")[:300]
+    return {"level": level, **({"why": why} if why else {})}
 
 
 def allowed_repo(root: Path) -> None:

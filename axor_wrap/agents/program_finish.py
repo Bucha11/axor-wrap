@@ -114,8 +114,11 @@ def finish(keys: dict, program: Any, repo: Path, check: Check, *,  # noqa: ANN40
            approve: Callable[[str, str], bool], remote: str = "origin",
            base: str = "", run: Callable[..., Any] = subprocess.run,
            now: int | None = None, closes: int = 0, title: str = "",
-           draft: bool = False, allowed: Mapping[str, str] | None = MappingProxyType({})) -> str:
+           draft: bool = False, allowed: Mapping[str, str] | None = MappingProxyType({}),
+           into: str = "") -> str:
     """Check, sign, approve, end: the PR's URL, or SystemExit saying why not.
+    ``into``: a branch here takes the head instead, and nothing is pushed
+    (work handed over on this computer, axor_wrap.work): its name is returned.
     ``approve(head, summary)`` asks the owner; ``closes``: the issue it came from, ``title`` its title.
     ``base``: the branch it goes to, the remote's (``origin/main``) or one here; "": the
     default one (:mod:`axor_wrap.agents.base_branch`). ``allowed``: what a person
@@ -189,6 +192,8 @@ def finish(keys: dict, program: Any, repo: Path, check: Check, *,  # noqa: ANN40
                      [(approval, authority(doc, [keys["certs"]["admin"], owner["cert"]]))], head)
     if why is not None:
         raise SystemExit(f"the program may not end: {why.reason}")
+    if into:
+        return _into(repo, into, head)
     branch = program.integration_branch
     pushed = run(["git", "-C", str(repo), "push", remote, f"{head}:refs/heads/{branch}"],
                  capture_output=True, text=True)
@@ -207,3 +212,18 @@ def finish(keys: dict, program: Any, repo: Path, check: Check, *,  # noqa: ANN40
     if pr.returncode != 0:
         raise SystemExit(f"the PR was not opened: {pr.stderr.strip()[:300]}")
     return pr.stdout.strip()
+
+
+def _into(repo: Path, branch: str, head: str) -> str:
+    """``branch`` points at ``head``, and nothing else of the checkout changes:
+    a branch checked out somewhere would change under its files, so it is refused."""
+    ref = f"refs/heads/{branch}"
+    out = _git(repo, "worktree", "list", "--porcelain", check=False).stdout
+    if f"branch {ref}" in out.splitlines():
+        raise SystemExit(f"{branch} is checked out in a worktree: it is not moved under its files")
+    was = _git(repo, "rev-parse", "--verify", "-q", ref, check=False).stdout.strip()
+    moved = _git(repo, "update-ref", "-m", "axor: the work's last checks passed", ref, head, was or "0" * len(head),
+                 check=False)
+    if moved.returncode != 0:
+        raise SystemExit(f"{branch} was not moved: {moved.stderr.strip()[:300]}")
+    return branch
