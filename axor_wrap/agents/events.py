@@ -12,6 +12,7 @@ differs is the tool vocabulary (``taxonomy.py``) and where the config lives
 from __future__ import annotations
 
 import json
+import os
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -49,8 +50,8 @@ _KINDS = {
 # Symphony puts nothing of its own in its agents' environment: connect puts
 # AXOR_LAUNCHER=symphony in its codex.command
 # (Gas Town: GT_ROLE, which it sets on each agent it starts and its shell
-# integration does not)
-LAUNCHERS = ("orca", "bb", "t3code", "paseo", "vibekanban", "symphony", "gastown", "gnomish", "legion")
+# integration does not; Claude Squad sets nothing: _claude_squad below)
+LAUNCHERS = ("orca", "bb", "t3code", "paseo", "vibekanban", "symphony", "gastown", "claudesquad", "gnomish", "legion")
 _LAUNCHER_ENV = (("ORCA_WORKTREE_ID", "orca"), ("ORCA_TERMINAL_HANDLE", "orca"),
                  ("BB_THREAD_ID", "bb"), ("T3CODE_THREAD_ID", "t3code"),
                  ("PASEO_AGENT_ID", "paseo"),      # Paseo: on every agent it starts, Codex's app-server too
@@ -64,7 +65,17 @@ def launcher_of(env: dict) -> str:
     said = str(env.get("AXOR_LAUNCHER") or "").strip().lower()
     if said in LAUNCHERS:
         return said
-    return next((name for var, name in _LAUNCHER_ENV if env.get(var)), "")
+    return next((name for var, name in _LAUNCHER_ENV if env.get(var)), "") or _claude_squad(env)
+
+
+def _claude_squad(env: dict) -> str:
+    """Claude Squad sets nothing of its own: its agents run in tmux (``TMUX``)
+    in a worktree under ``~/.claude-squad/worktrees``, which tmux puts in ``PWD``."""
+    home, cwd = str(env.get("HOME") or env.get("USERPROFILE") or ""), str(env.get("PWD") or "")
+    if not (env.get("TMUX") and home and cwd):
+        return ""
+    root = os.path.normpath(os.path.join(home, ".claude-squad", "worktrees"))
+    return "claudesquad" if os.path.normpath(cwd).startswith(root + os.sep) else ""
 
 
 # AXOR_TASK_FROM of a program one owner signed and runs on their own machine:

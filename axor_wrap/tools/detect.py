@@ -18,17 +18,18 @@ import sys
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 
-TOOLS = ("orca", "bb", "t3code", "paseo", "vibekanban", "symphony", "gastown", "gnomish", "legion")
+TOOLS = ("orca", "bb", "t3code", "paseo", "vibekanban", "symphony", "gastown", "claudesquad", "gnomish", "legion")
 WORDS = {"orca": "Orca", "bb": "bb", "t3code": "T3 Code", "paseo": "Paseo", "vibekanban": "Vibe Kanban",
-         "symphony": "Symphony", "gastown": "Gas Town", "gnomish": "Gnomish", "legion": "Legion"}
+         "symphony": "Symphony", "gastown": "Gas Town", "claudesquad": "Claude Squad", "gnomish": "Gnomish",
+         "legion": "Legion"}
 # what each adapter was tested with (docs/outside-tools-v0.1.md, its head):
 # Orca 1.4.214 at 10f03d37, bb 0.52.0 at 12ebafd, T3 Code 0.1.17 at a9964d7d,
 # Paseo 0.23.0 at cd5885b9, Vibe Kanban 0.1.48 at 09576b3e, Symphony 0.0.3 at be10a1b,
-# Gas Town 1.2.1 at c781c120, gnomish-factory 0.2.0, legion 0.0.1 at 0a195b7
+# Gas Town 1.2.1 at c781c120, Claude Squad 1.0.20 at 070eb938, gnomish-factory 0.2.0, legion 0.0.1 at 0a195b7
 # the versions each adapter was tried with; Gnomish's and Legion's are their engines' (tools/gnomish.py, legion.py)
 TESTED = {"orca": ("1.4.214",), "bb": ("0.52.0",), "t3code": ("0.1.17",), "paseo": ("0.23.0",),
           "vibekanban": ("0.1.48",), "symphony": ("0.0.3+be10a1b",), "gastown": ("1.2.1",),
-          "gnomish": ("0.2.0",), "legion": ("0a195b7",)}
+          "claudesquad": ("1.0.20",), "gnomish": ("0.2.0",), "legion": ("0a195b7",)}
 _VERSION = re.compile(r"\b(\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?)\b")
 _PLANE_VERSION = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]{0,39}$")
 TIMEOUT_S = 10.0
@@ -223,6 +224,13 @@ def vibekanban(env: Mapping[str, str] | None = None) -> Found | None:
                  extra={"release": os.path.join(folder, tag)})
 
 
+def claudesquad(env: Mapping[str, str] | None = None) -> Found | None:
+    """Claude Squad's ``cs`` or ``claude-squad`` (axor_wrap.tools.claudesquad)."""
+    from axor_wrap.tools import claudesquad as tool
+
+    return tool.find(env)
+
+
 def gnomish(env: Mapping[str, str] | None = None) -> Found | None:
     return _cli("gnomish", "gnomish", os.environ if env is None else env)
 
@@ -299,7 +307,7 @@ def gastown(env: Mapping[str, str] | None = None) -> Found | None:
 
 
 FINDERS = {"orca": orca, "bb": bb, "t3code": t3code, "paseo": paseo, "vibekanban": vibekanban,
-           "symphony": symphony, "gastown": gastown, "gnomish": gnomish, "legion": legion}
+           "symphony": symphony, "gastown": gastown, "claudesquad": claudesquad, "gnomish": gnomish, "legion": legion}
 
 
 def find(name: str, env: Mapping[str, str] | None = None) -> Found | None:
