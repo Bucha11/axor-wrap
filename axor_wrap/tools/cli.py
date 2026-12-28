@@ -27,7 +27,7 @@ def add_parser(sub: argparse._SubParsersAction) -> None:
     c.add_argument("--write", action="store_true", help="Gnomish: change its project file, keeping a copy")
     c.add_argument("--dir", type=Path, default=None, help="Gnomish: the clone it knows (default: here)")
     c.add_argument("--no-check", action="store_true", help="connect without the check (its level stays none)")
-    d = t.add_parser("disconnect", help="undo what connect did")
+    d = t.add_parser("disconnect", help="undo what connect did (Gnomish: its project file as it was)")
     d.add_argument("tool", choices=detect.TOOLS)
     d.add_argument("--yes", action="store_true")
     k = t.add_parser("check", help="one small task through the tool, with your sign-in: measures the guard")
@@ -77,7 +77,8 @@ def run(args: argparse.Namespace) -> int:
 
 def _engine(args: argparse.Namespace) -> int:
     """Gnomish and Legion: tools axor hands a piece to (axor_wrap.tools.engine);
-    their own modules connect and check them."""
+    their own modules connect, disconnect and check them, with the same steps
+    as the console's jobs (axor_wrap.tools.jobs)."""
     import importlib
 
     module = importlib.import_module(f"axor_wrap.tools.{args.tool}")
@@ -85,15 +86,9 @@ def _engine(args: argparse.Namespace) -> int:
     if cmd == "check":
         args.runtime = args.runtime or "claude-code"
         return module.check(args)
-    if cmd == "connect" and args.tool == "gnomish":
+    if cmd == "connect":
         return module.connect(args)
-    if args.tool == "legion":
-        print(f"{cmd} legion: Legion runs in its own containers, where axor has no place: "
-              "there is nothing to connect", file=sys.stderr)
-    else:
-        print("disconnect gnomish: what connect changed is its project file, and it kept a copy "
-              "beside it (<file>.axor-<time>): put that back to undo it", file=sys.stderr)
-    return EXIT_BAD
+    return module.disconnect(args)
 
 
 def _list(as_json: bool) -> int:

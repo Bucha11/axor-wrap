@@ -26,7 +26,7 @@ from pathlib import Path
 from typing import Any
 
 from axor_wrap.tools import detect, guard, state
-from axor_wrap.tools.adapter import Adapter, Ask, Say, StepFailed
+from axor_wrap.tools.adapter import Adapter, StepFailed, Steps
 
 TESTED = detect.TESTED["bb"]
 PLUGIN_ID = "bb"                  # derived by bb from the package name @axor/bb
@@ -157,15 +157,17 @@ class Bb(Adapter):
         if code != 0:
             raise StepFailed(f"bb did not take the ACP agent: {_error(got, err, code)}")
 
-    def connect_steps(self, found: detect.Found, ask: Ask, say: Say) -> None:
-        if ask("Add axor to bb's ACP agents (`bb plugin config provider-acp set customAgents`)?"):
+    def connect_steps(self, found: detect.Found, run: Steps) -> None:
+        if run.ask("Add axor to bb's ACP agents (`bb plugin config provider-acp set customAgents`)?"):
             agents = self.custom_agents()
             mine = self.acp_agent()
             kept = [a for a in agents if not (isinstance(a, dict) and a.get("id") == ACP_ID)]
             self.set_custom_agents([*kept, mine])
             state.change(self.name, lambda e: e.update(acp=True))
-            say(f"bb: axor is an ACP agent (acp-{ACP_ID}), beside the {len(kept)} other custom agents")
-        if ask(f"Install the axor plugin in bb (`bb plugin install {self.plugin_dir()}`)?"):
+            run.done(f"bb: axor is an ACP agent (acp-{ACP_ID}), beside the {len(kept)} other custom agents")
+        else:
+            run.not_done("bb: axor is not one of its ACP agents — bb cannot start axor as an agent")
+        if run.ask(f"Install the axor plugin in bb (`bb plugin install {self.plugin_dir()}`)?"):
             folder = self.copy_plugin()
             code, got, err = self.bb_run("plugin", "install", str(folder), "--yes", "--json", timeout=300)
             plugin = got.get("plugin") if isinstance(got, dict) and isinstance(got.get("plugin"), dict) else {}
@@ -173,12 +175,12 @@ class Bb(Adapter):
                 raise StepFailed(f"bb did not install the plugin: {_error(got, err, code)}")
             plugin_id = str(plugin.get("id") or PLUGIN_ID)
             state.change(self.name, lambda e: e.update(entry=True, plugin_id=plugin_id, plugin_dir=str(folder)))
-            say(f"bb: the plugin {plugin_id} is installed (tools axor_submit … for its agents, `bb axor`)")
+            run.done(f"bb: the plugin {plugin_id} is installed (tools axor_submit … for its agents, `bb axor`)")
         else:
-            say("bb: no plugin — bb's agents cannot hand work to axor with a tool")
+            run.not_done("bb: no plugin — bb's agents cannot hand work to axor with a tool")
         for runtime in guard.RUNTIMES:
             if why := self.override(runtime):
-                say(f"bb: {why}")
+                run.not_done(f"bb: {why}")
 
     def connected(self) -> list[str]:
         entry = state.tool(self.name)
@@ -187,23 +189,27 @@ class Bb(Adapter):
             parts.insert(0, "entry")
         return parts
 
-    def disconnect_steps(self, ask: Ask, say: Say) -> None:
+    def disconnect_steps(self, run: Steps) -> None:
         entry = state.tool(self.name)
-        if entry.get("plugin_id") and ask(f"Remove the axor plugin from bb (`bb plugin remove "
+        if entry.get("plugin_id") and run.ask(f"Remove the axor plugin from bb (`bb plugin remove "
                                           f"{entry['plugin_id']}`)?"):
             code, got, err = self.bb_run("plugin", "remove", entry["plugin_id"], "--yes", "--json")
             if code != 0:
                 raise StepFailed(f"bb did not remove the plugin: {_error(got, err, code)}")
             shutil.rmtree(self.plugin_dir(), ignore_errors=True)
             state.change(self.name, lambda e: [e.pop(k, None) for k in ("entry", "plugin_id", "plugin_dir")])
-            say(f"bb: the plugin {entry['plugin_id']} is removed")
-        if entry.get("acp") and ask("Remove axor from bb's ACP agents?"):
+            run.done(f"bb: the plugin {entry['plugin_id']} is removed")
+        elif entry.get("plugin_id"):
+            run.not_done(f"bb: the plugin {entry['plugin_id']} stays, as you asked")
+        if entry.get("acp") and run.ask("Remove axor from bb's ACP agents?"):
             agents = self.custom_agents()
             self.set_custom_agents([a for a in agents if not (isinstance(a, dict) and a.get("id") == ACP_ID)])
             state.change(self.name, lambda e: e.pop("acp", None))
-            say("bb: axor is no longer an ACP agent")
+            run.done("bb: axor is no longer an ACP agent")
+        elif entry.get("acp"):
+            run.not_done("bb: axor stays one of its ACP agents, as you asked")
         if not entry.get("plugin_id") and not entry.get("acp"):
-            say("bb: nothing of axor's to remove")
+            run.done("bb: nothing of axor's to remove")
 
     def driver(self, found: detect.Found) -> BbDriver:
         return BbDriver(self)

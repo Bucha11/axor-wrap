@@ -5,7 +5,9 @@ panel: plain files Orca loads as they are) with ``orca plugin install``, then
 axor's guard for the agent CLIs here. Orca asks the person to approve a
 plugin that runs a worker: the install answers ``approval_required`` (exit
 3) with a fingerprint, and the person runs the command with ``--approve``
-themselves; axor never approves for them.
+themselves; axor never approves for them. From the console (a
+``tool_connect`` job) the person approves the fingerprint there, and the job
+installs with ``--approve`` only when Orca still shows that fingerprint.
 
 The check (axor_wrap.tools.check) runs its agents as Orca's orchestration
 workers, each in a new top-level worktree of a scratch repository Orca is
@@ -21,7 +23,7 @@ from pathlib import Path
 from typing import Any
 
 from axor_wrap.tools import detect, guard, state
-from axor_wrap.tools.adapter import Adapter, Ask, Say, StepFailed
+from axor_wrap.tools.adapter import Adapter, StepFailed, Steps
 
 TESTED = detect.TESTED["orca"]
 PLUGIN_ID = "axor"
@@ -40,6 +42,19 @@ def _json(out: str) -> dict[str, Any]:
 def _error(got: dict[str, Any], err: str, code: int) -> str:
     said = got.get("error") if isinstance(got.get("error"), dict) else {}
     return str(said.get("message") or err.strip() or f"orca exited {code}")[:300]
+
+
+def _approval(code: int, got: dict[str, Any]) -> tuple[str, str] | None:
+    """(fingerprint, plugin key) when Orca answered that the person must
+    approve the plugin first; None otherwise."""
+    error = got.get("error") if isinstance(got.get("error"), dict) else {}
+    data = error.get("data") if isinstance(error.get("data"), dict) else {}
+    if code != APPROVAL or error.get("code") not in ("approval_required", "approval_stale"):
+        return None
+    fingerprint = str(data.get("approvalFingerprint") or "")
+    if not fingerprint:
+        return None
+    return fingerprint, str(data.get("pluginKey") or f"local.{PLUGIN_ID}")
 
 
 class Orca(Adapter):
@@ -79,32 +94,49 @@ class Orca(Adapter):
         plugins = (got.get("result") or {}).get("plugins") if code == 0 else None
         return next((p for p in plugins or [] if isinstance(p, dict) and p.get("pluginKey") == key), None)
 
-    def connect_steps(self, found: detect.Found, ask: Ask, say: Say) -> None:
-        if not ask(f"Install the axor plugin in Orca (`orca plugin install {self.plugin_dir()}`)?"):
-            say("Orca: no plugin — Orca's agents cannot hand work to axor, nor say they were started by Orca")
+    def install(self, folder: Path, *approve: str) -> tuple[int, dict, str]:
+        return self.orca_run("plugin", "install", str(folder), *approve, "--json", timeout=120)
+
+    def connect_steps(self, found: detect.Found, run: Steps) -> None:
+        if not run.ask(f"Install the axor plugin in Orca (`orca plugin install {self.plugin_dir()}`)?"):
+            run.not_done("Orca: no plugin — Orca's agents cannot hand work to axor, nor say they were started "
+                         "by Orca")
             return
         folder = self.copy_plugin()
-        code, got, err = self.orca_run("plugin", "install", str(folder), "--json", timeout=120)
+        code, got, err = self.install(folder)
+        asks = _approval(code, got)
+        if asks is not None:
+            fingerprint, key = asks
+            if not run.approve:
+                self._wait_for_approval(run, folder, fingerprint, key)
+                return
+            # the person approved a fingerprint in the console: only the one Orca shows now
+            if run.approve != fingerprint:
+                raise StepFailed(f"Orca shows the fingerprint {fingerprint} for the plugin now, not the "
+                                 f"{run.approve} you approved: the plugin changed since — connect again and "
+                                 "approve what Orca shows now")
+            run.done(f"Orca: the fingerprint you approved ({fingerprint}) is the one Orca shows now")
+            code, got, err = self.install(folder, "--approve", fingerprint)
         result = got.get("result") if isinstance(got.get("result"), dict) else {}
         if code == 0 and got.get("ok"):
             key = str(result.get("pluginKey") or f"local.{PLUGIN_ID}")
             state.change(self.name, lambda e: e.update(entry=True, plugin_key=key, plugin_dir=str(folder),
                                                        approve=None))
-            say(f"Orca: the plugin {key} {result.get('version') or ''} is installed".rstrip())
-            return
-        error = got.get("error") if isinstance(got.get("error"), dict) else {}
-        data = error.get("data") if isinstance(error.get("data"), dict) else {}
-        if code == APPROVAL and error.get("code") in ("approval_required", "approval_stale"):
-            fingerprint = str(data.get("approvalFingerprint") or "")
-            key = str(data.get("pluginKey") or f"local.{PLUGIN_ID}")
-            approve = " ".join([*(shlex_quote(c) for c in self.command()), "plugin", "install",
-                                shlex_quote(str(folder)), "--approve", fingerprint])
-            state.change(self.name, lambda e: e.update(entry=False, plugin_key=key, plugin_dir=str(folder),
-                                                       approve=fingerprint))
-            say(f"Orca asks you to approve the plugin {key} (fingerprint {fingerprint}): "
-                f"read what it may do, then run:\n  {approve}")
+            run.done(f"Orca: the plugin {key} {result.get('version') or ''} is installed".rstrip())
             return
         raise StepFailed(f"Orca did not install the plugin: {_error(got, err, code)}")
+
+    def _wait_for_approval(self, run: Steps, folder: Path, fingerprint: str, key: str) -> None:
+        """Orca asks the person to approve the plugin: axor never does it for
+        them. A terminal says the command; the console asks them."""
+        approve = " ".join([*(shlex_quote(c) for c in self.command()), "plugin", "install",
+                            shlex_quote(str(folder)), "--approve", fingerprint])
+        state.change(self.name, lambda e: e.update(entry=False, plugin_key=key, plugin_dir=str(folder),
+                                                   approve=fingerprint))
+        run.say(f"Orca asks you to approve the plugin {key} (fingerprint {fingerprint}): "
+                f"read what it may do, then run:\n  {approve}")
+        run.not_done(f"Orca: the plugin {key} waits for your approval (fingerprint {fingerprint})")
+        run.ask_person("orca_approve", fingerprint=fingerprint, plugin=key)
 
     def connected(self) -> list[str]:
         parts = super().connected()
@@ -115,19 +147,21 @@ class Orca(Adapter):
             parts.insert(0, "entry")
         return parts
 
-    def disconnect_steps(self, ask: Ask, say: Say) -> None:
+    def disconnect_steps(self, run: Steps) -> None:
         entry = state.tool(self.name)
         key = entry.get("plugin_key")
-        if key and ask(f"Uninstall the axor plugin from Orca (`orca plugin uninstall {key}`)?"):
+        if key and run.ask(f"Uninstall the axor plugin from Orca (`orca plugin uninstall {key}`)?"):
             code, got, err = self.orca_run("plugin", "uninstall", key, "--json", timeout=60)
             if code != 0 and self.installed() is not None:
                 raise StepFailed(f"Orca did not uninstall {key}: {_error(got, err, code)}")
-            say(f"Orca: the plugin {key} is uninstalled")
+            run.done(f"Orca: the plugin {key} is uninstalled")
             shutil.rmtree(self.plugin_dir(), ignore_errors=True)
             state.change(self.name, lambda e: [e.pop(k, None) for k in ("entry", "plugin_key", "plugin_dir",
                                                                          "approve")])
         elif not key:
-            say("Orca: no plugin of axor's to uninstall")
+            run.done("Orca: no plugin of axor's to uninstall")
+        else:
+            run.not_done(f"Orca: the plugin {key} stays, as you asked")
 
     def driver(self, found: detect.Found) -> OrcaDriver:
         return OrcaDriver(self)

@@ -322,3 +322,66 @@ def check(args: Any) -> int:  # noqa: ANN401
     else:
         print(f"legion {at[:7] or '(commit unknown)'}: {'passed' if ok else 'failed'}, level {'result' if ok else 'none'}: {why}")
     return 0 if ok else 1
+
+
+# ── tools connect|disconnect legion: an engine, on the person's word ──
+
+WORDS = ("Legion runs on your own API keys, not your subscription; the task and the repository's files at the base "
+         "go to your own private Hugging Face dataset; axor has no licence to Legion's code and calls only its CLI; "
+         "and Legion changes without warning.")
+
+
+def connect(args: Any) -> int:  # noqa: ANN401
+    """``axor-wrap tools connect legion``: asked after its words (``--yes``: taken as read)."""
+    from axor_wrap.tools.adapter import asker
+    from axor_wrap.tools.steps import StepFailed, Steps
+
+    try:
+        return connect_run(Steps(asker(bool(getattr(args, "yes", False)))), read_words=False)
+    except StepFailed as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return exc.code
+
+
+def disconnect(args: Any) -> int:  # noqa: ANN401
+    from axor_wrap.tools.adapter import asker
+    from axor_wrap.tools.steps import Steps
+
+    return disconnect_run(Steps(asker(bool(getattr(args, "yes", False)))))
+
+
+def connect_run(run: Any, *, read_words: bool) -> int:  # noqa: ANN401 - axor_wrap.tools.steps.Steps
+    """Legion connected as an engine, then its check: 0 when it passed.
+    ``read_words``: the person read :data:`WORDS` (the console's settings
+    page shows them); else they are said and asked here. Nothing of
+    Legion's changes: it does a piece only where ``engines.legion.on`` is set."""
+    import argparse
+    import contextlib
+    import io
+
+    from axor_wrap.tools import state
+    from axor_wrap.tools.steps import StepFailed
+
+    if not binary():
+        raise StepFailed("legion is not on PATH", code=2)
+    if not read_words:
+        run.say(WORDS)
+        if not run.ask("Connect Legion as an engine, as these words say?"):
+            run.not_done("Legion: not connected")
+            return 1
+    state.change("legion", lambda e: e.update(engine=True))
+    run.done("Legion: connected as an engine — it does a piece only where the settings turn engines.legion on")
+    with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+        code = check(argparse.Namespace(json=True))
+    got = engine.checked("legion") or {}
+    run.step(f"Legion's check: {'passed' if code == 0 else 'failed'} — {got.get('why') or 'no word from it'}",
+             code == 0)
+    return code
+
+
+def disconnect_run(run: Any) -> int:  # noqa: ANN401
+    from axor_wrap.tools import state
+
+    state.change("legion", lambda e: e.update(engine=False))
+    run.done("Legion: no longer connected as an engine (engines.legion in the settings is the console's)")
+    return 0

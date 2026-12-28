@@ -86,9 +86,12 @@ def engine_entry(found: detect.Found) -> dict[str, Any]:
         f"{found.version or 'this version'} is not a version axor was tested with: it runs once a check passes on it"
     note = "; ".join(x for x in (found.note, untested, why) if x)
     ts = (last or {}).get("ts")
+    # connected as an engine by `tools connect` (or the console); before that, a passed check said it
+    marked = state.tool(found.name).get("engine")
+    connected = bool(marked) if isinstance(marked, bool) else bool(at is not None and at.get("ok"))
     return {"name": found.name, "version": found.version, "tested": found.tested, "level": level,
             "checked_ts": ts if isinstance(ts, int | float) else None,
-            "connected": ["engine"] if at is not None and at.get("ok") else [],
+            "connected": ["engine"] if connected else [],
             **({"note": note[:NOTE_MAX]} if note else {})}
 
 

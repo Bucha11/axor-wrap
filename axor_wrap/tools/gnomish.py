@@ -33,6 +33,7 @@ from typing import Any
 
 from axor_wrap.tools import engine, yamlish
 from axor_wrap.tools.engine import Ask, Failed, Handle, Piece, Refused, Seen
+from axor_wrap.tools.steps import StepFailed, Steps
 
 TESTED = ("0.2.0",)
 PIPELINE = ".gnomish/pipeline.yaml"
@@ -480,41 +481,117 @@ def policy_env(policy: Mapping[str, Any]) -> str:
 
 def connect(args: Any) -> int:  # noqa: ANN401
     """``axor-wrap tools connect gnomish [--image NAME] [--write]``."""
-    checkout = Path(getattr(args, "dir", None) or Path.cwd())
+    from axor_wrap.tools.adapter import asker
+
+    run = Steps(asker(bool(getattr(args, "yes", False))))
+    try:
+        return connect_run(Path(getattr(args, "dir", None) or Path.cwd()), run, image=getattr(args, "image", None),
+                           write=bool(getattr(args, "write", False)), build_image=not getattr(args, "no_build", False))
+    except StepFailed as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return exc.code
+
+
+def disconnect(args: Any) -> int:  # noqa: ANN401
+    """``axor-wrap tools disconnect gnomish``: its project file as it was."""
+    from axor_wrap.tools.adapter import asker
+
+    run = Steps(asker(bool(getattr(args, "yes", False))))
+    try:
+        return disconnect_run(run)
+    except StepFailed as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return exc.code
+
+
+def _sha(path: Path) -> str:
+    import hashlib
+
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def connect_run(checkout: Path, run: Steps, *, image: str | None = None, write: bool = False,
+                build_image: bool = True) -> int:
+    """Build axor's image on the one the project's boxes run and, with
+    ``write``, name it in Gnomish's project file, keeping a copy of the file
+    beside it (``<file>.axor-<time>``) that disconnect puts back. Raises
+    StepFailed (code 2: refused) when it cannot."""
     found = project_of(checkout)
     if found is None:
-        print(f"error: {checkout} is not a clone Gnomish knows: register it in a Gnomish project first", file=sys.stderr)
-        return 2
+        raise StepFailed(f"{checkout} is not a clone Gnomish knows: register it in a Gnomish project first", code=2)
     path, doc = found
     base = str(yamlish.get(doc, "factory", "sandbox", "image") or "")
     if base.startswith(f"{IMAGE}:"):
-        print(f"{path}: its boxes run {base} already")
+        run.done(f"{path}: its boxes run {base} already")
         return 0
-    name = getattr(args, "image", None) or image_name()
+    name = image or image_name()
     if not base:
-        print(f"error: {path} names no factory.sandbox.image to build on", file=sys.stderr)
-        return 2
-    if not getattr(args, "no_build", False):
+        raise StepFailed(f"{path} names no factory.sandbox.image to build on", code=2)
+    if build_image:
         try:
             build(base, name)
         except RuntimeError as exc:
-            print(f"error: {exc}", file=sys.stderr)
-            return 1
-        print(f"built {name} from {base}: axor-wrap and its hooks in {MANAGED}")
+            raise StepFailed(str(exc)) from exc
+        run.done(f"built {name} from {base}: axor-wrap and its hooks in {MANAGED}")
     text = path.read_text(encoding="utf-8")
     new = project_lines(text, name)
-    if not getattr(args, "write", False):
-        print(f"with --write, {path} gets:")
-        print("  factory.sandbox.image: " + name)
-        print("  factory.sandbox.env-passthrough: + AXOR_POLICY, AXOR_ORG_ROOT")
+    if not write:
+        run.say(f"with --write, {path} gets:")
+        run.say("  factory.sandbox.image: " + name)
+        run.say("  factory.sandbox.env-passthrough: + AXOR_POLICY, AXOR_ORG_ROOT")
+        run.not_done(f"{path} is not changed: its boxes run {name} once it names it (write)")
         return 0
-    if not getattr(args, "yes", False) and input(f"change {path}? [y/N] ").strip().lower() != "y":
+    if not run.ask(f"Change {path} (a copy of it is kept beside it)?"):
+        run.not_done(f"{path} is not changed, as you asked")
         return 1
     keep = path.with_name(f"{path.name}.axor-{time.strftime('%Y%m%d%H%M%S')}")
     shutil.copy2(path, keep)
     path.write_text(new, encoding="utf-8")
-    print(f"{path}: its boxes run {name} (the file as it was: {keep})")
-    print("give its boxes AXOR_POLICY (the signed policy) and AXOR_ORG_ROOT: without them every call there is refused")
+    from axor_wrap.tools import state
+
+    state.change("gnomish", lambda e: e.update(engine=True, project=str(path), kept=str(keep), written=_sha(path),
+                                               image=name))
+    run.done(f"{path}: its boxes run {name} (the file as it was: {keep})")
+    run.not_done("give its boxes AXOR_POLICY (the signed policy) and AXOR_ORG_ROOT: without them every call there "
+                 "is refused")
+    return 0
+
+
+def disconnect_run(run: Steps) -> int:
+    """Put back the copy of Gnomish's project file that connect kept, when
+    the file is still as connect left it. Raises StepFailed when it is not,
+    or when connect changed no file here."""
+    from axor_wrap.tools import state
+
+    entry = state.tool("gnomish")
+    if not entry.get("project") or not entry.get("kept"):
+        raise StepFailed("connect changed no Gnomish project file on this computer: there is nothing to put back",
+                         code=2)
+    path, keep = Path(entry["project"]), Path(entry["kept"])
+    if not keep.is_file():
+        raise StepFailed(f"the copy of {path} that connect kept ({keep}) is gone: put the file back as you want it")
+    try:
+        now = _sha(path)
+    except OSError as exc:
+        raise StepFailed(f"{path} cannot be read ({exc.strerror or exc}): nothing was put back") from exc
+    if now != entry.get("written"):
+        raise StepFailed(f"{path} changed since connect: put back {keep} yourself if you still want it")
+    if not run.ask(f"Put back {path} as it was before connect (from {keep})?"):
+        run.not_done(f"{path} stays as connect left it, as you asked")
+        return 1
+    tmp = path.with_name(f".{path.name}.axor-restore")
+    shutil.copy2(keep, tmp)
+    os.replace(tmp, path)
+    keep.unlink()
+    def undone(e: dict[str, Any]) -> None:
+        for k in ("project", "kept", "written", "image"):
+            e.pop(k, None)
+        e["engine"] = False
+
+    state.change("gnomish", undone)
+    run.done(f"{path}: as it was before connect")
+    if entry.get("image"):
+        run.say(f"the image {entry['image']} stays: remove it with `docker rmi {entry['image']}` if you want")
     return 0
 
 

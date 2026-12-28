@@ -245,9 +245,11 @@ def test_one_tools_command_hands_gnomish_and_legion_to_their_modules(monkeypatch
     assert (c["image"], c["write"], c["yes"], c["dir"]) == ("axor-gnomish:1", True, True, tmp_path)
     assert (k["json"], k["dir"], k["runtime"]) == (True, tmp_path, "claude-code")
     assert g["json"] is False
+    monkeypatch.setattr(legion, "binary", lambda: None)
     assert main(["tools", "connect", "legion"]) == 2
-    assert "nothing to connect" in capsys.readouterr().err
+    assert "legion is not on PATH" in capsys.readouterr().err
     assert main(["tools", "disconnect", "gnomish"]) == 2
+    assert "nothing to put back" in capsys.readouterr().err
     assert main(["tools", "connect", "orca", "--dir", str(tmp_path)]) == 2
 
 

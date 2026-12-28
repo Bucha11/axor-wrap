@@ -14,19 +14,16 @@ import os
 import shutil
 import sys
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Mapping
 from importlib import resources
 from pathlib import Path
 from typing import Any
 
 from axor_wrap.tools import check, detect, guard, levels, state
 
-Ask = Callable[[str], bool]
-Say = Callable[[str], None]
+from axor_wrap.tools.steps import Ask, Say, StepFailed, Steps
 
-
-class StepFailed(Exception):
-    """A step of connect or disconnect did not do what it should: said as it is."""
+__all__ = ["Adapter", "Ask", "Say", "StepFailed", "Steps", "adapter", "asker", "check_tool", "run_checks"]
 
 
 def asker(yes: bool, *, stdin: Any = None) -> Ask:  # noqa: ANN401 - a text stream
@@ -116,87 +113,103 @@ class Adapter:
         return parts
 
     # ── connect, disconnect ──────────────────────────────────────────────────
-    def connect_steps(self, found: detect.Found, ask: Ask, say: Say) -> None:
+    def connect_steps(self, found: detect.Found, run: Steps) -> None:
         raise NotImplementedError
 
-    def disconnect_steps(self, ask: Ask, say: Say) -> None:
+    def disconnect_steps(self, run: Steps) -> None:
         raise NotImplementedError
 
-    def connect(self, *, ask: Ask, say: Say = print, run_check: bool = True,
-                checker: Callable[[str], int] | None = None) -> int:
+    def connect(self, *, ask: Ask | None = None, say: Say = print, run_check: bool = True,
+                run: Steps | None = None, runtimes: list[str] | None = None) -> int:
+        """The tool's steps, axor's guard for ``runtimes`` (default: the agent
+        CLIs here), then the check through them. 0 when all of it went (or
+        stopped at what only the person can give), 1 when a step or the check
+        failed."""
+        run = run or Steps(ask or asker(False), say)
         found = self.found()
         if found is None:
-            say(f"{self.words} is not on this computer (or not on PATH)")
+            run.failed(f"{self.words} is not on this computer (or not on PATH)")
             return 1
-        say(f"{self.words} {found.version or '(version unknown)'}"
-            + ("" if found.tested else " — not a version axor was tested with: it runs nothing until a "
-               "check passes on it here"))
+        run.say(f"{self.words} {found.version or '(version unknown)'}"
+                + ("" if found.tested else " — not a version axor was tested with: it runs nothing until a "
+                   "check passes on it here"))
         try:
-            self.connect_steps(found, ask, say)
-            self.connect_guard(ask, say)
+            self.connect_steps(found, run)
+            if run.waiting:
+                return 0
+            self.connect_guard(run, runtimes)
         except StepFailed as exc:
-            say(f"stopped: {exc}")
+            run.failed(str(exc))
             return 1
         if not run_check:
             return 0
-        if not ask(f"Run `axor-wrap tools check {self.name}` now (it gives the tool a small task with "
-                   "your sign-in)?"):
-            say(f"not checked: its level stays none until `axor-wrap tools check {self.name}` passes")
+        if not run.ask(f"Run `axor-wrap tools check {self.name}` now (it gives the tool a small task with "
+                       "your sign-in)?"):
+            run.not_done(f"not checked: its level stays none until `axor-wrap tools check {self.name}` passes")
             return 0
-        return (checker or (lambda tool: run_checks(tool, None, say=say)))(self.name)
+        outcomes = check_tool(self.name, None, runtimes=runtimes, say=run.say, env=self.env)
+        if not outcomes:
+            run.not_done(f"{self.words} was not checked")
+            return 1
+        for r, o in outcomes.items():
+            run.step(f"{self.name} · {r}: {'passed' if o.ok else 'failed'} — level {o.level}"
+                     + (f" ({o.why})" if o.why else ""), o.ok)
+        return 0 if all(o.ok for o in outcomes.values()) else 1
 
-    def connect_guard(self, ask: Ask, say: Say) -> None:
-        runtimes = guard.runtimes_here()
+    def connect_guard(self, run: Steps, runtimes: list[str] | None = None) -> None:
+        runtimes = guard.runtimes_here() if runtimes is None else runtimes
         if not runtimes:
-            say("neither claude nor codex is on PATH: no guard to install, and nothing to check")
+            run.not_done("neither claude nor codex is on PATH: no guard to install, and nothing to check")
             return
         done: list[str] = list(state.tool(self.name).get("guard") or [])
         for runtime in runtimes:
             if not guard.missing(runtime, orca=self.orca):
-                say(f"{guard.WORDS[runtime]}: axor's guard is already in place")
+                run.done(f"{guard.WORDS[runtime]}: axor's guard is already in place")
                 if runtime not in done:
                     done.append(runtime)
                 continue
-            if not ask(f"Install axor's guard for {guard.WORDS[runtime]} (its hooks in your user settings, "
-                       "the shim first on PATH)?"):
-                say(f"{guard.WORDS[runtime]}: no guard — agents {self.words} starts with it run unguarded "
-                    "(level none)")
+            if not run.ask(f"Install axor's guard for {guard.WORDS[runtime]} (its hooks in your user settings, "
+                           "the shim first on PATH)?"):
+                run.not_done(f"{guard.WORDS[runtime]}: no guard — agents {self.words} starts with it run "
+                             "unguarded (level none)")
                 continue
             try:
                 lines = guard.install(runtime, orca=self.orca)
             except (OSError, ValueError) as exc:
                 raise StepFailed(f"{guard.WORDS[runtime]}'s guard not installed: {exc}") from exc
             for line in lines:
-                say(f"{guard.WORDS[runtime]}: {line}")
+                run.done(f"{guard.WORDS[runtime]}: {line}")
             if runtime == "codex":
-                say("Codex runs new hooks only after you trust them: run /hooks in codex once")
+                run.not_done("Codex runs new hooks only after you trust them: run /hooks in codex once")
             done.append(runtime)
         installed = sorted(set(done))
         state.change(self.name, lambda e: e.update(guard=installed) if installed else e.pop("guard", None))
         if any(guard.missing(r, orca=self.orca) == "" for r in installed):
-            say("open a new terminal, and restart " + self.words + ", for the shim to be first on PATH there")
+            run.say("open a new terminal, and restart " + self.words + ", for the shim to be first on PATH there")
 
-    def disconnect(self, *, ask: Ask, say: Say = print) -> int:
+    def disconnect(self, *, ask: Ask | None = None, say: Say = print, run: Steps | None = None) -> int:
+        run = run or Steps(ask or asker(False), say)
         try:
-            self.disconnect_steps(ask, say)
-            self.disconnect_guard(ask, say)
+            self.disconnect_steps(run)
+            self.disconnect_guard(run)
         except StepFailed as exc:
-            say(f"stopped: {exc}")
+            run.failed(str(exc))
             return 1
         return 0
 
-    def disconnect_guard(self, ask: Ask, say: Say) -> None:
+    def disconnect_guard(self, run: Steps) -> None:
         mine = list(state.tool(self.name).get("guard") or [])
         others = {r for name, entry in state.load().items() if name != self.name
                   and isinstance(entry, dict) for r in entry.get("guard") or []}
         for runtime in mine:
             if runtime in others:
-                say(f"{guard.WORDS[runtime]}: axor's guard stays — another connected tool uses it")
+                run.done(f"{guard.WORDS[runtime]}: axor's guard stays — another connected tool uses it")
                 continue
-            if not ask(f"Remove axor's guard for {guard.WORDS[runtime]} (its hooks and the shim)?"):
+            if not run.ask(f"Remove axor's guard for {guard.WORDS[runtime]} (its hooks and the shim)?"):
+                run.not_done(f"{guard.WORDS[runtime]}: axor's guard stays, as you asked")
                 continue
             for line in guard.uninstall(runtime, orca=self.orca):
-                say(f"{guard.WORDS[runtime]}: {line}")
+                run.done(f"{guard.WORDS[runtime]}: {line}")
         state.change(self.name, lambda e: e.pop("guard", None))
 
     # ── check ───────────────────────────────────────────────────────────────
@@ -247,9 +260,11 @@ def run_checks(tool: str, runtime: str | None, *, say: Say = print, as_json: boo
 
 def check_tool(tool: str, runtime: str | None, *, say: Say = print,
                env: Mapping[str, str] | None = None,
-               seen: check.Seen | None = None) -> dict[str, check.Outcome]:
-    """The checks of ``tool``, kept in the state; {} when it is not here or
-    has no adapter (said why)."""
+               seen: check.Seen | None = None,
+               runtimes: list[str] | None = None) -> dict[str, check.Outcome]:
+    """The checks of ``tool`` through ``runtime`` (or ``runtimes``, or every
+    agent CLI here), kept in the state; {} when it is not here or has no
+    adapter (said why)."""
     from axor_wrap import connection
     from axor_wrap.machine import machine_id
 
@@ -261,7 +276,7 @@ def check_tool(tool: str, runtime: str | None, *, say: Say = print,
     if found is None:
         say(f"{found_adapter.words} is not on this computer (or not on PATH)")
         return {}
-    runtimes = [runtime] if runtime else guard.runtimes_here()
+    runtimes = [runtime] if runtime else (list(runtimes) if runtimes else guard.runtimes_here())
     if not runtimes:
         say("neither claude nor codex is on PATH: nothing to check through")
         return {}

@@ -482,14 +482,14 @@ def test_without_the_teams_memory_the_check_still_runs(
 
 @pytest.mark.parametrize("has,kinds", [
     (set(), ["tree_run", "skill_check", "skill_try", "recipe_draft",
-      "program_plan", "tool_check"]),
+      "program_plan", "tool_check", "tool_connect", "tool_disconnect"]),
     ({"axor_eval.skills"}, ["skill_eval", "tree_run", "skill_check", "skill_try", "recipe_draft",
-      "program_plan", "tool_check"]),
+      "program_plan", "tool_check", "tool_connect", "tool_disconnect"]),
     ({"axor_eval.skills", "axor_eval.setup_health"},
      ["skill_eval", "tree_run", "setup_health", "skill_check", "skill_try", "recipe_draft",
-      "program_plan", "tool_check"]),
+      "program_plan", "tool_check", "tool_connect", "tool_disconnect"]),
     ({"httpx"}, ["tree_run", "skill_check", "skill_try", "skill_share", "recipe_draft",
-      "program_plan", "tool_check"]),
+      "program_plan", "tool_check", "tool_connect", "tool_disconnect"]),
 ])
 def test_it_says_it_runs_health_checks_only_with_axor_eval_that_has_them(
         monkeypatch: pytest.MonkeyPatch, has: set, kinds: list) -> None:

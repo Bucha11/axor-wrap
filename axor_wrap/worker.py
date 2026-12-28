@@ -80,7 +80,9 @@ AGENT_NAMES = {"claude-code": "Claude Code", "codex": "Codex", "qwen-code": "Qwe
 EVAL_AGENTS = ("claude-code", "codex")
 _INSTALL_HINT = "pip install 'axor-wrap[eval]'"
 KINDS = ("skill_eval", "tree_run", "setup_health", "skill_check", "skill_try", "skill_share",
-         "recipe_draft", "program_plan", "tool_check")
+         "recipe_draft", "program_plan", "tool_check", "tool_connect", "tool_disconnect")
+# the console adds and removes the person's tools (axor_wrap.tools.jobs)
+TOOL_JOBS = ("tool_connect", "tool_disconnect")
 # the kinds that run through axor-eval, and the module each needs
 _EVAL_KINDS = {"skill_eval": "axor_eval.skills", "setup_health": "axor_eval.setup_health"}
 # every kind that needs a module this install may not have
@@ -634,6 +636,20 @@ def run_tool_check(job: dict) -> dict:
     return check.summary(outcomes).result()
 
 
+def run_tool_job(job: dict, folders: list[Path], on_step: Callable[[dict], None]) -> dict:
+    """The console connects or disconnects one of the person's tools
+    (axor_wrap.tools.jobs): the steps of ``tools connect|disconnect --yes``,
+    each one sent as it is done; the level after."""
+    from axor_wrap.tools import jobs
+
+    run = jobs.run_connect if job.get("kind") == "tool_connect" else jobs.run_disconnect
+    kw: dict[str, Any] = {"folders": folders} if job.get("kind") == "tool_connect" else {}
+    try:
+        return run(job, on_step=on_step, say=lambda line: _say(f"  {line}"), **kw)
+    except jobs.Refused as exc:
+        raise Said(str(exc)) from None
+
+
 def _engine_check(tool: str, runtime: str | None) -> dict:
     """Gnomish or Legion checked by its own module, in the folder the job runs
     in (Gnomish's: a clone it knows); the level is what it kept."""
@@ -797,6 +813,7 @@ class Worker:
                  run_draft: Callable[..., dict] = run_recipe_draft,
                  run_plan: Callable[..., dict] = run_program_plan,
                  run_tool_check: Callable[..., dict] = run_tool_check,
+                 run_tool_job: Callable[..., dict] = run_tool_job,
                  tools: Callable[[], list[dict]] | None = None,
                  kinds: list[str] | None = None,
                  machine: str | None = None,
@@ -816,6 +833,7 @@ class Worker:
         self.run_draft = run_draft
         self.run_plan = run_plan
         self.run_tool_check = run_tool_check
+        self.run_tool_job = run_tool_job
         self._tools = tools
         self.kinds = kinds_here() if kinds is None else kinds
         self._repos = repos or (lambda: [root.resolve()] if root else [])
@@ -966,6 +984,9 @@ class Worker:
                  + (f" · agent {spec.get('agent') or 'claude-code'}" if kind == "skill_try" else ""))
         elif kind == "tool_check":
             _say(f"  {spec.get('tool')}" + (f" · through {spec['runtime']}" if spec.get("runtime") else ""))
+        elif kind in TOOL_JOBS:
+            _say(f"  {str(spec.get('tool'))[:40]}" + (f" · for {', '.join(map(str, spec['runtimes']))[:80]}"
+                                                     if isinstance(spec.get("runtimes"), list) else ""))
         elif health:
             _say(f"  this repository's setup · agent {spec.get('agent')} · "
                  f"{spec.get('trials')} runs per test")
@@ -1126,11 +1147,24 @@ class Worker:
                     for k in ("waiting", "wait", "plan", "question"):
                         state.pop(k, None)
 
+        def on_step(step: dict) -> None:
+            """A step of a tool's connect or disconnect: its words in the
+            progress as it goes."""
+            line = issued.redact_text(f"{step['what']}{'' if step['done'] else ' — not done'}", issued_values)
+            with lock:
+                state["total"] += 1
+                state["done"] += 1 if step["done"] else 0
+                state["notes"] = [*state.get("notes", []), line[:300]][-10:]
+            send(step["what"][:200])
+            if state["cancel"]:
+                # stopped from the console: between two steps, never inside one
+                raise Cancelled
+
         end, eval_id, error, result = "failed", None, "", None
         try:
             # a recipe draft needs no folder: its agent runs in an empty one;
             # a tool check makes its own scratch repository
-            free = kind in ("recipe_draft", "tool_check")
+            free = kind in ("recipe_draft", "tool_check", *TOOL_JOBS)
             root = Path.cwd() if free else self.repo_for(spec)
             if not free:
                 allowed_repo(root)
@@ -1191,6 +1225,8 @@ class Worker:
                     result = self.run_plan(job, root)
                 elif kind == "tool_check":
                     result = self.run_tool_check(job)
+                elif kind in TOOL_JOBS:
+                    result = self.run_tool_job(job, [Path.cwd(), *self._repos()], on_step)
                 else:
                     with _trial_env():
                         eval_id = self.run(job, root, on_trial, self.plane_url, self.key,
@@ -1215,6 +1251,9 @@ class Worker:
                 # however the run ended once its processes were stopped
                 end, error = "failed", REVOKED
             error = issued.redact_text(error, issued_values)
+            if kind in TOOL_JOBS and end != "done":
+                # a tool's connect or disconnect that did not end: why, in its result too
+                result = {"why": error[:200]}
             body: dict[str, Any] = {"state": end, "error": error}
             if eval_id:
                 body["eval_id"] = eval_id
