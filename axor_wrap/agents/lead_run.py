@@ -83,6 +83,7 @@ AWAY_S, AWAYS = 600.0, 6      # an agent that could not work at all (out of quot
 FALLS = 2                     # times a leaf that fell over is started again
 IDLE = 3                      # sessions of a lead in a row that did nothing
 REVIEWS = 3                   # of the whole, before a person is asked
+FACTS = 12                    # checked facts of the checkpoints reached, the last ones
 END_S = 8.0                   # an agent told to end is killed after this
 ENGINE_END_S = 40.0           # one an engine does: its tool's group ends first, and its boxes go
 READY_S = 600.0               # how long an engine's word that it is ready holds here
@@ -183,6 +184,7 @@ class Keeper:
     def __init__(self, job: Mapping[str, Any], work: Path, *, task: Mapping[str, Any],
                  operator: Callable[[Mapping[str, Any], int], None], spawn: Callable[..., Any] = _spawn,
                  check: Any = None, whole: Callable[[str], dict[str, Any]] | None = None,  # noqa: ANN401
+                 along: Callable[[str, dict], dict[str, Any]] | None = None,
                  plan: Callable[..., Any] | None = None, law: Callable[[], Any] | None = None,
                  clock: Callable[[], float] = time.time) -> None:
         from axor_wrap.agents.program_gate import command_check
@@ -195,6 +197,7 @@ class Keeper:
         self.fits = limits.agents_fit()               # on this computer, before any of them runs
         self.part = job.get("part") or {}             # of another computer's lead: they look at the whole
         self.check, self.whole = check or command_check(shlex.split(str(job["check"]))), whole or self._look_whole
+        self.look_gate = along or self._look_gate
         self.repo = Path((safe_git.pinned(work) or safe_git.pin(work)).common)
         self.own = os.environ.get("AXOR_TASK_FROM", "").startswith(OWN_PROGRAM)
         self.home, self.swarm = folder(self.program), os.environ.get("AXOR_SWARM", self.program)
@@ -205,6 +208,7 @@ class Keeper:
         self.gates: dict[str, Any] = {}               # lead -> its branch's gate
         self.gating: dict[str, tuple[Future, list[str]]] = {}  # lead -> (what its gate does, for which children)
         self.looking: Future | None = None            # the look at the whole
+        self.along: tuple[Future, str, str] | None = None      # (the look at the open checkpoint, at which head, which one)
         self.pool = ThreadPoolExecutor(6, thread_name_prefix="axor-gate")
         self.counted = float("-inf")
         self.ready_seen: dict[str, tuple[float, str]] = {}     # engine -> (when it was asked, why it is not ready)
@@ -371,6 +375,114 @@ class Keeper:
     def _route(self) -> list[dict]:
         return self.state.get("route") or self.job.get("route") or []
 
+    # ── the checkpoints along the way ──
+
+    def _open_gate(self) -> dict | None:
+        """The first checkpoint of the route that is not reached: they are walked in order."""
+        reached = self.state.get("reached") or {}
+        return next((g for g in self._route() if g["id"] not in reached), None)
+
+    def _report(self, node: str, args: Mapping[str, Any], outside: bool, _answer: Path) -> dict[str, Any]:
+        """The lead says a checkpoint is reached, naming its outputs: a claim, looked at by code."""
+        if node != share.ROOT or self.part:
+            raise share.Refused("the checkpoints are of the whole work: who leads it reports them")
+        gate_id, gate = str(args.get("gate") or ""), self._open_gate()
+        if not self._route():
+            raise share.Refused("this work has no checkpoints")
+        if gate is None:
+            raise share.Refused("all checkpoints are reached already: when all is in, finish")
+        if gate_id != gate["id"]:
+            raise share.Refused(f"{gate['id']} comes first: {gate['goal']}" if any(g["id"] == gate_id for g in self._route())
+                                else f"there is no checkpoint {gate_id!r}; the next is {gate['id']}: {gate['goal']}")
+        named = {str(k): str(v).strip()[:300] for k, v in (args.get("outputs") or {}).items()} \
+            if isinstance(args.get("outputs"), dict) else {}
+        known = {**(self.state.get("outputs") or {}), **{k: v for k, v in named.items() if v}}
+        if missing := [o["name"] for o in gate.get("outputs") or [] if not known.get(o["name"])]:
+            raise share.Refused(f"name the output {', '.join(missing)} of {gate['id']}")
+        self.state.update(outputs=known, claimed=gate["id"], along_at="")
+        self.state["outside"] = self.state["outside"] or outside
+        return {"looked": f"{gate['id']} is looked at on your branch as it is now. collect() brings what code saw."}
+
+    def _along(self) -> None:
+        """After a piece goes into the root's branch, the open checkpoint is looked at
+        there: what is found wrong early costs less than at the end."""
+        if self.part or self.planning is not None or self.nodes[share.ROOT]["state"] not in LIVE:
+            return
+        if self.along is None:
+            gate, head = self._open_gate(), self._head(share.ROOT)
+            if gate is None or not head or head in (self.nodes[share.ROOT]["base"], self.state.get("along_at")):
+                return
+            outputs = self.state.get("outputs") or {}
+            if any(not outputs.get(o["name"]) for o in gate.get("outputs") or []):
+                return                                # what it asks for has no name yet: the lead names it (report_checkpoint)
+            self.along = self.pool.submit(self.look_gate, head, gate), head, gate["id"]
+            return
+        job, head, gate_id = self.along
+        if not job.done():
+            return
+        self.along = None
+        gate = next((g for g in self._route() if g["id"] == gate_id), None)
+        try:
+            got = job.result()
+        except Exception as exc:  # noqa: BLE001 - not looked at is not reached; the end looks again
+            log.exception("checkpoint %s could not be looked at", gate_id)
+            got = {"there": False, "saw": f"it could not be looked at ({type(exc).__name__})"}
+        claimed = self.state.get("claimed") == gate_id
+        if gate is None:
+            return
+        if got.get("there"):
+            self._reach(gate, head, str(got.get("saw") or ""), claimed)
+        else:
+            self.state["along_at"] = head             # looked at again once more is in
+            checkpoints.walked(self.program, "work", {"gate": gate_id, "verdict": "belief_gap" if claimed else "not_yet",
+                                                      "at": round(self.clock()), "saw": str(got.get("saw") or "")[:500], "wrong": []})
+            if claimed:
+                self.state["claimed"] = ""
+                self._event(share.ROOT, "checkpoint", share.ROOT, f"{gate_id} is not reached, though you said it is: "
+                            f"{str(got.get('saw') or '')[:1500]}. Find out why before more is built on it.", outside=self._outside_in())
+        self._save()
+
+    def _reach(self, gate: dict, head: str, saw: str, claimed: bool) -> None:
+        """A checkpoint is reached: the lead hears it, and every agent at work and
+        every one that begins after it knows what code checked there."""
+        self.state["reached"] = {**(self.state.get("reached") or {}), gate["id"]: {"at": head, "saw": saw[:1500]}}
+        self.state["claimed"] = "" if claimed else self.state.get("claimed", "")
+        checkpoints.walked(self.program, "work", {"gate": gate["id"], "verdict": "reached", "at": round(self.clock()),
+                                                  "saw": saw[:500], "wrong": []})
+        outputs = self.state.get("outputs") or {}
+        named = "; ".join(f"the {o['kind']} \"{o['name']}\" is {outputs[o['name']]}" for o in gate.get("outputs") or []
+                          if outputs.get(o["name"]))
+        changed = [x for x in self._git("diff", "--name-only", "-z", self.nodes[share.ROOT]["base"], head).split("\0") if x]
+        fact = (f"checkpoint {gate['id']} is reached ({gate['goal']}): {saw[:600]}" + (f"; {named}" if named else "")
+                + f"; changed since the work began: {checkpoints._some(changed) or 'nothing'}")
+        self.state["facts"] = [*(self.state.get("facts") or []), fact][-FACTS:]
+        nxt = self._open_gate()
+        onward = f"Next: {nxt['id']}: {nxt['goal']}" if nxt else "That was the last checkpoint: when all is in, finish."
+        outside = self._outside_in()
+        self._event(share.ROOT, "checkpoint", share.ROOT, f"{gate['id']} is reached. {onward}", outside=outside)
+        told = marked([fact])
+        for node, n in self.nodes.items():
+            if node == share.ROOT or n["state"] != "running":
+                continue
+            if n["kind"] == "parent":
+                self._event(node, "checkpoint", share.ROOT, told, outside=outside)
+            elif n["box"] and node in self.procs and n["kind"] == "leaf" and not n.get("engine"):
+                write_private(Path(n["box"]) / f"tell-{time.time_ns()}.json", {"text": told, "outside": outside})
+
+    def _outside_in(self) -> bool:
+        """Whether what is merged may carry words from outside: then so may what its checks print."""
+        return any(n["outside"] for n in self.nodes.values() if n["state"] == "merged")
+
+    def _look_gate(self, head: str, gate: dict) -> dict[str, Any]:
+        """What code sees of one checkpoint at ``head`` of the root's branch: {there, saw}."""
+        from axor_wrap.agents.factory_plan import worktree
+
+        job = {"route": [gate], "check": self.job["check"], "base": self.nodes[share.ROOT]["base"],
+               "outputs": self.state.get("outputs") or {}}
+        with worktree(str(self.job["checkout"]), head, self.program) as tree:
+            [got] = seen(job, tree, passed={head: (True, "the project's check passed as it went in")})
+        return got
+
     # ── shares ──
 
     def _chain(self, node: str) -> list[dict]:
@@ -488,6 +600,7 @@ class Keeper:
         self._reap()
         self._planned()
         self._gated()
+        self._along()
         self._looked()
         self._enforce()
         for node in list(self.nodes):
@@ -527,7 +640,8 @@ class Keeper:
             self.state["outside"] = self.state["outside"] or outside
             try:
                 got = {"start_agent": self._start_agent, "send_context": self._send, "stop_agent": self._stop_agent,
-                       "collect": self._collect, "finish": self._finish}[str(said.get("do"))](node, args, outside, answer)
+                       "collect": self._collect, "finish": self._finish,
+                       "report_checkpoint": self._report}[str(said.get("do"))](node, args, outside, answer)
                 n["acted"] = n["acted"] or said.get("do") in ("start_agent", "send_context", "stop_agent")
             except share.Refused as exc:
                 got = {"refused": str(exc), **({"reason": exc.reason} if exc.reason else {}), **self._left(node)}
@@ -995,7 +1109,8 @@ class Keeper:
         task = {"program": self.program, "workstream": n["name"], "paths": n["paths"], "check": self.job["check"], "into": into,
                 **({"reads": True} if n["reads"] else {}),
                 "feature": f"{str(self.job['text'])[:TEXT]}\n\nThe lead of this work gives you one piece of it. " + (READS if n["reads"] else BESIDE)
-                + f" Your piece:\n{n['does']}" + ("\n\nThe lead said since: " + "\n".join(told) if told else ""),
+                + f" Your piece:\n{n['does']}" + ("\n\nThe lead said since: " + "\n".join(told) if told else "")
+                + (f"\n\nCheckpoints of the whole reached so far. {marked(facts)}" if (facts := self.state.get("facts")) else ""),
                 **({"previous": previous} if previous else {})}
         write_private(self._result(node), {"asks": []})
         who = self._who(n["lane"])
@@ -1092,6 +1207,7 @@ class Keeper:
         write_private(self._result(node), {"prompt": text, "name": node, "box": box, "timeout": max(60, n["until"] - self.clock())})
         self._begin(node, _python("axor_wrap.agents.lead_run", "session", str(self._result(node))), tree, {
             **_runtime(self._who(n["lane"])), "AXOR_WORKTREE": str(tree), "AXOR_LEAD_DIR": box, "AXOR_LEAD_LANES": ",".join(self._lanes(node)),
+            "AXOR_LEAD_ROUTE": "1" if root and not self.part and (route or self.planning is not None) else "",
             "AXOR_TASK_FROM": self._from(n["outside"], bool(self.state["memory"]) and root,
                                          any(self.nodes[k]["marked"] for k in _kids(self.nodes, node)))})
 
@@ -1222,10 +1338,10 @@ class Keeper:
         job = {"checkout": self.job["checkout"], "program": self.program, "base": self.job["base"], "check": self.job["check"],
                "text": self.job["text"], "reviewer": self._who(self.comp.review),
                "most": comp.lane_caps(self.comp)[self.comp.review] if self.comp.review else self.comp.agents - 1,
-               "route": route, "outputs": self.state.get("outputs") or {}, "facts": [f"its lead says: {root['summary']}"],
+               "route": route, "outputs": self.state.get("outputs") or {}, "facts": [f"its lead says: {root['summary']}", *(self.state.get("facts") or [])],
                "reviewed": self.state["reviewed"], "mend": self.state.get("mend") or "", "found": self.state.get("found") or []}
         with worktree(str(self.job["checkout"]), head, self.program) as tree:
-            saw = seen(job, tree) if route else []
+            saw = seen(job, tree, passed={head: (True, "the project's check passed as it went in")}) if route else []
             for gate, got in zip(route, saw, strict=False):
                 checkpoints.walked(self.program, "work", {"gate": gate["id"], "verdict": "reached" if got["there"] else "not_yet",
                                                           "at": round(time.time()), "saw": got["saw"][:500], "wrong": []})
@@ -1425,9 +1541,13 @@ def _node(name: str, parent: str, kind: str, does: str, paths: list[str], now: f
 
 
 def _checkpoints(route: Sequence[Mapping[str, Any]]) -> str:
-    """As the lead reads them."""
-    return "What must be true at the end, looked at by code: " + "; ".join(str(g["goal"]) for g in route) + "".join(
-        f" Name in finish the {o['kind']} \"{o['name']}\"." for g in route for o in g.get("outputs") or [])
+    """As the lead reads them: their goals, never their questions."""
+    gates = "; ".join(f"{i}. {g['id']}: {g['goal']}" + "".join(f" (its {o['kind']} \"{o['name']}\" is to be named)" for o in g.get("outputs") or [])
+                      for i, g in enumerate(route, 1))
+    return ("Checkpoints of this work, in order, looked at by code on your branch each time a piece goes in: " + gates + ". "
+            "You are told when one is reached, and the agents at work then are told what code checked. One whose output is to be "
+            "named waits for you: when you think it is reached, call report_checkpoint(gate, outputs). finish is refused until all are "
+            "reached; what they ask for comes first, the rest after.")
 
 
 def _event(n: dict, what: str, who: str, text: str, *, outside: bool) -> None:

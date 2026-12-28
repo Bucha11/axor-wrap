@@ -838,6 +838,9 @@ def test_the_lead_s_tools_are_offered_as_far_as_its_share_goes(line, monkeypatch
     schema = tools()["start_agent"]["inputSchema"]
     assert set(schema["properties"]) == {"name", "task", "lane", "paths"} == set(schema["required"]) and schema["additionalProperties"] is False
     assert schema["properties"]["lane"]["enum"] == ["work", "parts"]
+    assert "report_checkpoint" not in tools()                     # only who leads the whole, while it has checkpoints
+    monkeypatch.setenv("AXOR_LEAD_ROUTE", "1")
+    assert tools()["report_checkpoint"]["inputSchema"]["required"] == ["gate"]
 
 
 def test_a_leaf_s_question_waits_for_its_lead_and_a_late_answer_still_comes(line, monkeypatch, tmp_path):
@@ -1041,3 +1044,109 @@ def test_the_tree_of_a_swarm_that_is_in_goes_after_a_week_and_no_other(line, mon
     write_private(state, {"phase": "handed", "nodes": {}})
     lead_files.sweep(late)
     assert job.exists()
+
+
+ONE = {"id": "one", "goal": "a is cached", "world": [{"kind": "tests_pass", "args": {}}], "outputs": [], "questions": []}
+TWO = {"id": "two", "goal": "a test shows it", "world": [{"kind": "file_exists", "args": {"path": "$out.proof"}}],
+       "outputs": [{"name": "proof", "kind": "test"}], "questions": []}
+
+
+def test_checkpoints_are_looked_at_as_pieces_go_in_and_who_works_then_hears_what_code_checked(line, monkeypatch):
+    monkeypatch.setattr(lead_run.checkpoints, "walked", lambda _p, _w, said: line.walked.append(said))
+    line.walked, there, looked = [], set(), []
+    line.launch(route=[ONE, TWO])
+    line.keeper()
+    assert line.started[0].env["AXOR_LEAD_ROUTE"] == "1"
+    prompt = json.loads(Path(line.started[0].argv[-1]).read_text())["prompt"]
+    assert "1. one: a is cached; 2. two: a test shows it" in prompt and "report_checkpoint" in prompt
+    line.k.look_gate = lambda head, gate: looked.append((head, gate["id"])) or {"there": gate["id"] in there, "saw": f"saw {gate['id']}"}
+    line.start("a", ["src/a.py"])
+    line.start("b", ["src/b.py"])
+    line.does("a", {"src/a.py": "cached\n"})
+    assert line.steps(lambda: looked)
+    assert line.steps(lambda: line.k.along is None) and not line.k.state.get("reached")
+    assert looked == [(_git(line.repo, "rev-parse", "lead/p1/root"), "one")]
+    line.k.step()
+    assert len(looked) == 1                                       # the same head is not looked at twice
+    there.add("one")
+    line.does("b", {"src/b.py": "new b\n"})
+    assert line.steps(lambda: "one" in (line.k.state.get("reached") or {}))
+    assert [w["verdict"] for w in line.walked] == ["not_yet", "reached"]
+    assert "one is reached. Next: two: a test shows it" in line.tell("root")
+    assert len(looked) == 2                                       # two waits for its output's name
+    line.start("c", ["docs/**"])
+    task = json.loads(line.k.procs["c"].env["AXOR_TASK"])["feature"]
+    assert "checkpoint one is reached (a is cached): saw one" in task and "src/a.py, src/b.py" in task
+    assert "two" in line.ask("root", "report_checkpoint", gate="one")["refused"]      # one is reached: two is open
+    assert "name the output proof" in line.ask("root", "report_checkpoint", gate="two")["refused"]
+    assert "no checkpoint 'three'" in line.ask("root", "report_checkpoint", gate="three")["refused"]
+    assert "looked at" in line.ask("root", "report_checkpoint", gate="two", outputs={"proof": "tests/test_a.py"})["looked"]
+    assert line.steps(lambda: len(looked) == 3 and line.k.along is None)
+    assert "two is not reached, though you said it is: saw two" in line.tell("root") and line.walked[-1]["verdict"] == "belief_gap"
+    there.add("two")
+    line.ask("root", "report_checkpoint", gate="two", outputs={})               # named before: it holds
+    assert line.steps(lambda: "two" in (line.k.state.get("reached") or {}))
+    assert "That was the last checkpoint" in line.tell("root")
+    assert "all checkpoints are reached" in line.ask("root", "report_checkpoint", gate="two")["refused"]
+    tells = [json.loads(f.read_text()) for f in Path(line.node("c")["box"]).glob("tell-*.json")]
+    assert any("checkpoint two is reached" in t["text"] and "the test \"proof\" is tests/test_a.py" in t["text"] for t in tells)
+
+
+def test_a_lead_without_checkpoints_has_none_to_report(line):
+    line.keeper()
+    assert line.started[0].env["AXOR_LEAD_ROUTE"] == ""
+    assert "no checkpoints" in line.ask("root", "report_checkpoint", gate="one")["refused"]
+    line.start("a", ["src/a.py"])
+    line.does("a", {"src/a.py": "x\n"})
+    assert line.at("a", "merged") and line.k.along is None
+
+
+def test_the_checkpoint_is_looked_at_by_code_on_the_branch_without_running_the_check_again(line, monkeypatch):
+    again = []
+    monkeypatch.setattr("axor_wrap.agents.program_gate.command_check", lambda argv: lambda tree, gate: again.append(gate) or (True, "ran"))
+    line.launch(route=[ONE, TWO])
+    line.keeper()
+    line.start("a", ["src/a.py", "tests/**"])
+    line.does("a", {"src/a.py": "cached\n", "tests/test_a.py": "def test_a():\n    pass\n"})
+    assert line.steps(lambda: "one" in (line.k.state.get("reached") or {}))
+    assert "the project's check passed as it went in" in line.k.state["reached"]["one"]["saw"] and not again
+    line.ask("root", "report_checkpoint", gate="two", outputs={"proof": "tests/test_b.py"})
+    assert line.steps(lambda: line.k.state.get("along_at") == _git(line.repo, "rev-parse", "lead/p1/root"))
+    said = line.tell("root")
+    assert "two is not reached, though you said it is" in said and "tests/test_b.py" in said
+    line.ask("root", "report_checkpoint", gate="two", outputs={"proof": "tests/test_a.py"})
+    assert line.steps(lambda: "two" in (line.k.state.get("reached") or {}))
+    assert "tests/test_a.py" in line.k.state["reached"]["two"]["saw"] and not again
+
+
+def test_a_lead_of_a_part_hears_the_checkpoint_and_reports_none(line):
+    line.launch(route=[ONE])
+    line.keeper()
+    line.k.look_gate = lambda head, gate: {"there": True, "saw": "green"}
+    line.start("api", ["src/b.py"], lane="parts")
+    assert line.k.procs["api"].env["AXOR_LEAD_ROUTE"] == ""
+    assert "who leads it reports them" in line.ask("api", "report_checkpoint", gate="one")["refused"]
+    line.start("a", ["src/a.py"])
+    line.does("a", {"src/a.py": "new a\n"})
+    assert line.steps(lambda: "one" in (line.k.state.get("reached") or {}))
+    assert "checkpoint one is reached (a is cached): green" in line.tell("api")
+
+
+def test_the_questions_of_a_checkpoint_reach_no_agent(line):
+    held_out = "Does an order of exactly 100 get the discount?"
+    gate = {**ONE, "questions": [{"id": "q0", "text": held_out, "schema": "yesno", "expected": "no", "sure": True}]}
+    line.launch(route=[gate, TWO])
+    line.keeper()
+    line.k.look_gate = lambda head, g: {"there": True, "saw": "green"}
+    line.start("a", ["src/a.py"])
+    line.start("b", ["src/b.py"])
+    line.does("a", {"src/a.py": "x\n"})
+    assert line.steps(lambda: "one" in (line.k.state.get("reached") or {}))
+    line.start("c", ["docs/**"])
+    seen = [json.loads(Path(p.argv[-1]).read_text())["prompt"] for p in line.started if p.kind == "root"]
+    seen += [json.dumps(p.env) for p in line.started]
+    seen += [f.read_text() for n in line.k.nodes.values() if n["box"] for f in Path(n["box"]).glob("*")]
+    seen += [f.read_text(errors="replace") for n in line.k.nodes.values() if n["tree"]
+             for f in Path(n["tree"]).rglob("*") if f.is_file() and ".git" not in f.parts]
+    seen += [line.tell("root")]
+    assert seen and not [x for x in seen if held_out in x or "exactly 100" in x]
