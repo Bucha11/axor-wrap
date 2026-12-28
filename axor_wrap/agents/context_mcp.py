@@ -112,7 +112,9 @@ LEAD_TOOLS = [
                         "name; left out, those you may"},
          "starts": {**_MANY, "description": "for one that leads: agents it may start altogether"},
          "tokens": {**_MANY, "description": "at most; left out, a fair part of yours"},
-         "minutes": {**_MANY, "description": "at most"}},
+         "minutes": {**_MANY, "description": "at most"},
+         "engine": {**_TEXT, "description": "another tool does the piece instead of an agent, by its name; it does it whole by itself "
+                    "(no leads, no where) and hears from you only when it asks"}},
          "required": ["name", "does", "paths"]}},
     {"name": "send_context",
      "description": "Tell an agent you started something it should know now, or answer its question. It hears it with its next tool result.",
@@ -143,10 +145,13 @@ def _lead_tools() -> list[dict]:
     if not os.environ.get("AXOR_LEAD_DIR"):
         return []
     may = set(os.environ.get("AXOR_LEAD_MAY", "").split(","))        # there: a neighbour of it has several agents
+    engines = [x for x in os.environ.get("AXOR_LEAD_ENGINES", "").split(",") if x]
     shown = {"leads": may & {"leads", "there"}, "agents": may & {"leads", "there"}, "starts": "leads" in may, "where": "where" in may,
-             "neighbours": {"leads", "where"} <= may}
+             "neighbours": {"leads", "where"} <= may, "engine": bool(engines)}
     first, *rest = LEAD_TOOLS
     schema = {**first["inputSchema"], "properties": {k: v for k, v in first["inputSchema"]["properties"].items() if shown.get(k, True)}}
+    if engines:
+        schema["properties"]["engine"] = {**schema["properties"]["engine"], "enum": engines}
     if "leads" not in may and "leads" in schema["properties"]:
         schema["properties"]["leads"] = {"type": "boolean", "description": "only with where: a lead there does it, with agents of that computer; "
                                          "only for a piece too large for one"}

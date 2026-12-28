@@ -66,6 +66,7 @@ def main(argv: list[str] | None = None) -> int:
         "program": _cmd_program,
         "neighbour": _cmd_neighbour,
         "work": _cmd_work,
+        "tools": _cmd_tools,
     }[args.command]
     return handler(args)
 
@@ -323,6 +324,22 @@ def _build_parser() -> argparse.ArgumentParser:
                                                      "the variant's CLI (tests, other tools)")
     pr_run.add_argument("--runtimes", default="",
                         help="the CLIs signed in here, e.g. claude-code,codex")
+    pr_run.add_argument("--engine", default="", help="another tool does the work (factory settings' engines); "
+                                                     "with --runtimes for who reviews it")
+    pr_run.add_argument("--engine-settings", default="{}", help=argparse.SUPPRESS)
+    p_tools = sub.add_parser("tools", help="the person's own tools beside axor: connect and check them")
+    t_sub = p_tools.add_subparsers(dest="tools_command", required=True)
+    t_conn = t_sub.add_parser("connect", help="connect a tool to axor's guard (gnomish: its boxes get axor's image)")
+    t_conn.add_argument("tool")
+    t_conn.add_argument("--image", default=None, help="the image's name (default axor-gnomish:<version>)")
+    t_conn.add_argument("--write", action="store_true", help="change the tool's settings, keeping a copy")
+    t_conn.add_argument("--yes", action="store_true", help="ask nothing")
+    t_conn.add_argument("--dir", type=Path, default=None, help="the clone the tool knows (default: here)")
+    t_check = t_sub.add_parser("check", help="one tiny task through the tool itself: the level axor holds there")
+    t_check.add_argument("tool")
+    t_check.add_argument("--json", action="store_true")
+    t_check.add_argument("--dir", type=Path, default=None, help="the clone the tool knows (default: here)")
+    t_check.add_argument("--runtime", default="claude-code")
     p_swarm = sub.add_parser("swarm", help="run a swarm on your own machines: its signer, or "
                                            "this machine as one of its hosts")
     s_sub = p_swarm.add_subparsers(dest="swarm_command", required=True)
@@ -539,7 +556,7 @@ def _cmd_swarm(args: argparse.Namespace) -> int:
         print(f"error: give either --agent or --runtimes (of {', '.join(swarm_run.RUNTIMES)})",
               file=sys.stderr)
         return 2
-    start = (swarm_run.shell_agent(args.agent, args.workdir) if args.agent
+    start = (swarm_run.shell_agent(_named_agent(args.agent, args.workdir), args.workdir) if args.agent
              else swarm_run.variant_agent(runtimes, args.workdir))
     host = swarm_run.SwarmHost(OrgTrust(pinned), args.swarm, args.name, args.pool, args.slots,
                                call, start,
@@ -679,7 +696,8 @@ def _program_run(args: argparse.Namespace, k: dict) -> int:
         print(f"error: give either --agent or --runtimes (of {', '.join(swarm_run.RUNTIMES)})",
               file=sys.stderr)
         return 2
-    start = (swarm_run.shell_agent(args.agent, args.checkout) if args.agent
+    start = (swarm_run.shell_agent(_named_agent(args.agent, args.checkout), args.checkout) if args.agent
+             else swarm_run.engine_agent(args.engine, args.engine_settings, runtimes, args.checkout) if args.engine
              else swarm_run.variant_agent(runtimes, args.checkout))
     held = swarm_run.only_one(args.program)      # kept open as long as this runs
     if held is None:
@@ -695,6 +713,27 @@ def _program_run(args: argparse.Namespace, k: dict) -> int:
         print(f"error: {exc}", file=sys.stderr)
         return 2
     return 0
+
+
+def _named_agent(agent: str, checkout: Path) -> str:
+    """``--agent <name>``: the command the repository's factory settings give that engine (outside-tools §11.4)."""
+    from axor_wrap.tools import command
+
+    if " " in agent.strip():                           # a command line, as before
+        return agent
+    return command.named(agent, checkout) or agent
+
+
+def _cmd_tools(args: argparse.Namespace) -> int:
+    """``tools connect|check gnomish|legion``: the engines' part of axor-wrap tools."""
+    from axor_wrap.tools import gnomish, legion
+
+    modules = {"gnomish": gnomish, "legion": legion}
+    if args.tool not in modules or (args.tools_command == "connect" and args.tool == "legion"):
+        print(f"error: {args.tools_command} {args.tool}: " + ("Legion runs in its own containers, where axor has no place: "
+              "there is nothing to connect" if args.tool == "legion" else "not a tool of this command"), file=sys.stderr)
+        return 2
+    return modules[args.tool].connect(args) if args.tools_command == "connect" else modules[args.tool].check(args)
 
 
 def _cmd_keys(args: argparse.Namespace) -> int:
