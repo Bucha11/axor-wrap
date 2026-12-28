@@ -890,10 +890,10 @@ class Factory:
         issue = {"number": n, "title": it["title"], "body": it["body"]}
         swarm, first = mode == "swarm", it["round"] == 1 and not it.get("pr")
         # a later round has its own reason (a red CI, a person's word): the check is its checkpoint
-        route = [] if s["checkpoints"] == "off" or not first else it.get("route") or []
-        # a swarm's are looked at by its keeper, over the whole (agents/lead_run)
-        checkpoints.keep(it["program"], {} if swarm else {
-            "work": [g if s["checkpoints"] == "ask" else {**g, "ask": False} for g in route]})
+        route = [g if s["checkpoints"] == "ask" else {**g, "ask": False}
+                 for g in ([] if s["checkpoints"] == "off" or not first else it.get("route") or [])]
+        # a swarm's are walked by its keeper, on its lead's branch (agents/lead_run)
+        checkpoints.keep(it["program"], {} if swarm else {"work": route})
         it["gates"] = {"work": [g["id"] for g in route]} if route else {}
         told = "\n\n".join(x for x in (
             f"What the owner of this repository asks of every agent here:\n{s['notes']}" if s["notes"] else "",
