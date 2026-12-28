@@ -411,6 +411,8 @@ def enforced(body: Any, what: str) -> None:  # noqa: ANN401
     ask = getattr(pg if what == "program" else sw, "not_enforced", None)
     if ask is not None and (why := ask(body)):
         raise SystemExit(f"not signed: {why}")
+    if what == "spec" and isinstance(body, dict) and (body.get("template") or {}).get("id") == sw.LEAD:
+        raise SystemExit("not signed: a swarm that an agent leads is said in agents, run_tokens, lead, templates and lanes")
 
 
 def _limit(n: int | None) -> str:
@@ -438,19 +440,65 @@ def _focus(text: str) -> str:
     return json.dumps(text)
 
 
+def _composed(c: Any) -> dict[str, list[str]]:  # noqa: ANN401
+    """The lanes of a swarm that an agent leads, in words: what of each may
+    change stands at a place of its own."""
+    from axor_core.kernel import composition as comp
+
+    def runs(name: str) -> str:
+        return " ".join(x for x in (c.templates[name].get("runtime", ""), c.templates[name].get("model", "")) if x)
+
+    caps = comp.lane_caps(c)
+    where = {comp.SELF: "this computer"}
+    out = {"at once": [_agents(c.agents) + " with the one that leads", f"{c.spawns_total:,} starts at most", f"{c.run_tokens:,} tokens at most"],
+           "the lead": [runs(c.lead)]}
+    for name, r in sorted(c.lanes.items()):
+        out[f"lane {name}"] = [
+            runs(r.template), f"up to {caps[name]} at once ({r.share}% of {c.agents}{f', no fewer than {r.min}' if r.min else ''})",
+            f"{comp.lane_tokens(c, name):,} tokens ({r.tokens}%)", "on " + ", else ".join(where.get(h, h) for h in r.hosts),
+            "only reads" if name == c.review else "writes in " + ", ".join(r.paths) if not r.spawn_into else "leads others in " + ", ".join(r.paths),
+            f"starts agents in {', '.join(r.spawn_into)}, {r.max_depth} below it" if r.spawn_into else "starts nobody",
+            f"shares its places with the others of {r.pool}" if r.pool else "keeps to its own places"]
+    if c.assign:
+        out["by rule"] = [f"{', '.join(paths)} only to lane {lane}" for paths, lane in c.assign]
+    return out
+
+
+_USUAL = {"starts nobody", "keeps to its own places"}
+
+
+def _changed(old: Any, new: Any) -> list[str]:  # noqa: ANN401
+    """What one composition has that the other has not, a line for each lane."""
+    was, now = _composed(old) if old else {}, _composed(new) if new else {}
+    lines = []
+    for key in list(dict.fromkeys([*was, *now])):
+        b, a = was.get(key), now.get(key)
+        if a is None:
+            lines.append(f"{key} removed" + (": its agents stop" if key.startswith("lane ") else ""))
+        elif b is None:
+            lines.append(f"{key}{' added' if old else ''}: " + "; ".join(x for x in a if x not in _USUAL))
+        elif b != a:
+            lines.append(f"{key}: " + ("; ".join(f"{x} → {y}" for x, y in zip(b, a, strict=True) if x != y) if len(a) == len(b)
+                                       else f"{'; '.join(b)} → {'; '.join(a)}"))
+    return lines
+
+
 def describe_spec(old: dict | None, new: dict, dropped: list[dict] | None = None) -> list[str]:
     """What a new spec version changes against the one in force, one line
     per change; for a new swarm, everything it signs. ``dropped``: the
     commands in force, which a new version ends. Raises SystemExit when the
     new one does not hold."""
+    from axor_core.kernel import composition as comp
     from axor_core.kernel import swarm as sw
 
     after = _effective(new, 1)
     before = _effective(old, 1) if old is not None else None
     lines = [] if before is not None else ["a new swarm"]
-    for name in sorted(set(before.lanes if before else ()) | set(after.lanes)):
-        b = before.lanes.get(name) if before else None
-        a = after.lanes.get(name)
+    # one that an agent leads: the lanes it starts others in, and no agents of the spec's own
+    has, had = {} if after.composition else after.lanes, {} if before is None or before.composition else before.lanes
+    lines += _changed(before.composition if before else None, after.composition)
+    for name in sorted({*had, *has}):
+        b, a = had.get(name), has.get(name)
         spec_b = before.spec.lanes.get(name) if before else None
         spec_a = after.spec.lanes.get(name)
         if a is None:
@@ -474,7 +522,7 @@ def describe_spec(old: dict | None, new: dict, dropped: list[dict] | None = None
                 lines.append(f"{name} {key}: {_limit(getattr(b, key))} → {_limit(getattr(a, key))}")
         if spec_b.focus != spec_a.focus:
             lines.append(f"lane {name} focus: {_focus(spec_b.focus)} → {_focus(spec_a.focus)}")
-    for key in sorted(sw._SPEC_KEYS - {"swarm", "lanes"}):
+    for key in sorted(sw._SPEC_KEYS - {"swarm"} - comp.KEYS):
         if old is None:
             if key in new:
                 lines.append(f"{key}: {json.dumps(new[key])}")
@@ -500,6 +548,33 @@ def describe_command(action: str, selector: dict, params: dict | None,
     return f"{action}{extra} on {where}: reaches {len(hit)} of {_agents(len(live))} running"
 
 
+_HELD = {"pause": "nothing new begins; who runs goes on", "drain": "nothing new begins; who runs goes on",
+         "stop": "who runs stops, and nothing new begins", "quarantine": "who runs stops, and nothing new begins"}
+
+
+def _describe_on_lanes(old: dict, commands: list[dict], action: str, selector: dict, params: dict | None) -> list[str] | None:
+    """A command on a swarm that an agent leads, by what comes of it; None: it
+    has no lanes of that kind, or the command is not about them. SystemExit
+    when it would not hold: it raises something, or names no lane."""
+    from axor_core.kernel import org as ko
+    from axor_core.kernel import swarm as sw
+
+    eff = _effective(old, old["seq"])
+    if eff.composition is None or action not in {*_HELD, "scale_down", "throttle"}:
+        return None
+    for i, env in enumerate(commands):
+        got = sw.apply_command(eff, {**env["doc"]["body"], "doc_id": f"was-{i}"})
+        eff = eff if isinstance(got, ko.Refusal) else got
+    after = sw.apply_command(eff, {"action": action, "swarm": old["swarm"], "spec_seq": old["seq"], "doc_id": "new", "selector": selector, "params": params or {}})
+    if isinstance(after, ko.Refusal):
+        raise SystemExit(f"not signed: {after.reason}")
+    where = f"lane {selector['lane']}" if selector.get("lane") else "the whole swarm"
+    if action in _HELD:
+        return [f"{action} on {where}: {_HELD[action]}"]
+    return [f"{action} on {where}; nobody stops for a lower number, and nobody new starts above it:",
+            *(f"  {x}" for x in _changed(eff.composition, after.composition) or ["no change"])]
+
+
 # ── the command line ─────────────────────────────────────────────────────────
 
 def _pairs(items: list[str], what: str) -> dict[str, str]:
@@ -520,6 +595,13 @@ def _number(v: str) -> int | float:
             return float(v)
         except ValueError:
             raise SystemExit(f"{v!r} is not a number") from None
+
+
+def _param(key: str, v: str) -> Any:  # noqa: ANN401
+    """A lane's computers and files are lists; the rest are numbers, or a share in %."""
+    if key in ("hosts", "paths"):
+        return [x.strip() for x in v.split(",") if x.strip()]
+    return _number(v.removesuffix("%"))
 
 
 def _plane() -> Any:  # noqa: ANN401
@@ -612,15 +694,16 @@ def _post_spec(call: Any, keys: dict, swarm: str, new: dict, yes: bool | Ask) ->
 def _post_command(call: Any, keys: dict, swarm: str, action: str, selector: Any,  # noqa: ANN401
                   params: Any, yes: bool | Ask) -> bool:  # noqa: ANN401
     """Show a command and how many agents it reaches, ask, sign, post."""
-    old, _ = _in_force(call, keys, swarm)
+    old, commands = _in_force(call, keys, swarm)
     if old is None:
         raise SystemExit(f"swarm {swarm} has no spec in force: nothing to command")
     if not isinstance(selector, dict) or not isinstance(params or {}, dict):
         raise SystemExit("a command's selector and params are maps")
     enforced(params, "command")
-    slots = call("GET", f"/v1/swarms/{swarm}", None).get("slots") or []
-    line = describe_command(action, selector, params or None, slots)
-    if not _confirm([f"swarm {swarm}, spec version {old['seq']}:", line], yes):
+    lines = _describe_on_lanes(old, commands, action, selector, params)
+    if lines is None:
+        lines = [describe_command(action, selector, params or None, call("GET", f"/v1/swarms/{swarm}", None).get("slots") or [])]
+    if not _confirm([f"swarm {swarm}, spec version {old['seq']}:", *lines], yes):
         return False
     call("POST", f"/v1/swarms/{swarm}/commands",
          sign_command(keys, swarm, old["seq"], action, selector, params or None))
@@ -663,10 +746,10 @@ def _post_ceiling(call: Any, keys: dict, new: dict, yes: bool | Ask) -> bool:  #
 def _post_launch(call: Any, keys: dict, swarm: str, r: dict,  # noqa: ANN401
                  yes: bool | Ask, *, led: bool = False) -> bool:
     """Start from the console: the swarm runs a program of its own on this
-    machine; under the template ``lead`` an agent cuts it and starts the others
-    (``led``: the factory prepared that one). Shown in this machine's words, then signed: the swarm's spec
+    machine; with a composition an agent cuts it and starts the others in its
+    lanes (``led``: the factory prepared that one). Shown in this machine's words, then signed: the swarm's spec
     (shown against the one in force; its one peer the program's gateway,
-    taking the program's tasks in every lane), the program (this machine its
+    taking the program's tasks in every lane of its own), the program (this machine its
     gateway), and the run kept here for the daemon."""
     from axor_core.federation import org as fo
     from axor_core.kernel import program as pg
@@ -684,18 +767,18 @@ def _post_launch(call: Any, keys: dict, swarm: str, r: dict,  # noqa: ANN401
     why = pg.single_swarm_holds(swarm, **work)
     if why:
         raise SystemExit(f"refused: {why}")
-    lead = None
-    if (spec.get("template") or {}).get("id") == "lead" and not led:
-        if list(work["workstreams"].values()) != [["**"]] or work["asks"] or len(spec.get("lanes") or {}) != 1:
-            raise SystemExit("refused: a lead takes the whole work, in one lane, and is asked no questions")
-        lead, r = lead_files.alone(spec, r, work["feature"], work["repo"]), {**r, "slots": 1}
+    lead, composed = None, _effective({**spec, "swarm": swarm}, 1).composition
+    if composed and not led:
+        if list(work["workstreams"].values()) != [["**"]] or work["asks"]:
+            raise SystemExit("refused: a lead takes the whole work, and is asked no questions")
+        lead, r = lead_files.alone(spec, work["feature"], work["repo"]), {**r, "slots": 1}
     body = pg.single_swarm(keys["operator"], swarm, **work, egress=spec.get("egress") or ())
-    alone = (spec.get("template") or {}).get("id") in ("single", "tree", "lead")
+    alone = bool(composed) or (spec.get("template") or {}).get("id") in ("single", "tree")
     if alone:                                # nobody of it reviews: the factory has a swarm's whole change reviewed
         body["ceiling"] = {**body["ceiling"], "cross_member_review": False}
     body["ceiling"] = {**body["ceiling"], "protected_paths": list(program_finish.AGENT_GUARD)}
     merged = pr.merged_here(swarm, work["feature"])
-    runtimes = sorted({str(v.get("runtime")) for v in (spec.get("variants") or {}).values()
+    runtimes = lead_files.runtimes_here(composed) if composed else sorted({str(v.get("runtime")) for v in (spec.get("variants") or {}).values()
                        if isinstance(v, dict)} & set(RUNTIMES))
     if not runtimes:
         raise SystemExit(f"refused: no lane of {swarm} runs an agent CLI here "
@@ -716,7 +799,7 @@ def _post_launch(call: Any, keys: dict, swarm: str, r: dict,  # noqa: ANN401
     # the console names no peer: the swarm's one peer is this program's gateway
     spec["peers"] = {f"program-{swarm}": {
         "level": "L2", "public_key": fo.public_of(federation_key(f"program-{swarm}")),
-        "receive_lanes": sorted(spec.get("lanes") or {})}}
+        "receive_lanes": [sw.LEAD] if composed else sorted(spec.get("lanes") or {})}}
     old, commands = _in_force(call, keys, swarm)
     # the task line by line, each marked: none of its lines reads as this machine's own
     title, *more = str(task.get("feature") or "").splitlines() or [""]
@@ -733,14 +816,13 @@ def _post_launch(call: Any, keys: dict, swarm: str, r: dict,  # noqa: ANN401
                  *(f"    its author is asked: {q['q']} Expected: {q['a']}"
                    for q in work["asks"].get(ws, [])))],
              f"  in {run['checkout']}, each head checked by `{run['check']}` (sandboxed), "
-             + (f"the whole reviewed by another agent ({lead['reviewer']['runtime']}), " if lead else
+             + ("the whole reviewed by another agent, " if lead else
                 "NOT reviewed by another agent, " if alone else "reviewed by another agent, ")
              + f"merged into program/{swarm}; {base.name} only by your PR",
              f"  it starts at {base.ref}" + (f" ({base.note})" if base.note else ""),
              f"  agents: {', '.join(runtimes)} (these CLIs, signed in on this machine), "
-             + (f"one leads: it cuts the work and starts the others"
-                f"{' on ' + ' and '.join(x['runtime'] for x in (lead['agent'], *lead['others'])) if lead['others'] else ''}, {lead['agents']} at once with itself, "
-                f"{lead['starts']} starts and {lead['hours']} hours at most; one more plans what must be true at the end" if lead else f"{run['slots']} at once"),
+             + (f"one leads: it cuts the work and says in which of the lanes below each piece is done, for {lead['hours']} hours at most; "
+                "one more plans what must be true at the end" if lead else f"{run['slots']} at once"),
              *([f"  it may give pieces to {', '.join(sorted(lead['neighbours']))}"] if lead and lead["neighbours"] else []),
              f"swarm {swarm}:", *describe_spec(old, {**spec, "swarm": swarm}, commands),
              _mark({"spec": spec, "run": {k: v for k, v in run.items() if k != "signed_at"},
@@ -1067,7 +1149,7 @@ def run(args: Any) -> int:  # noqa: ANN401
             ok = (_post_spec(call, keys, args.swarm, new, args.yes)
                   if args.keys_command == "spec" else _post_ceiling(call, keys, new, args.yes))
         else:
-            params = {k: _number(v) for k, v in _pairs(args.param, "--param").items()}
+            params = {k: _param(k, v) for k, v in _pairs(args.param, "--param").items()}
             ok = _post_command(call, keys, args.swarm, args.action,
                                _pairs(args.select, "--select"), params, args.yes)
         if not ok:

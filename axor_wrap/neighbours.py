@@ -642,12 +642,12 @@ def serve(swarm: str) -> int:
         card=lambda: sg.card_of(swarm, docs, endpoint=e["url"]),
         held=lambda item: sg.held_back(limits(), item), org=lambda: trust.org(body))
     signer = swarm_run.make_signer(keys, swarm, {HOST: HostInfo(POOL)}, repo=e["repo"], main_sha=lambda: "")
+    here = {e["runtime"]: e["model"], **dict.fromkeys(e.get("others", []), "")}       # the usual first
     works = swarm_run.SwarmHost(trust, swarm, HOST, POOL, e["agents"], call,
-                                swarm_run.variant_agent((e["runtime"],), Path(e["checkout"])),
+                                swarm_run.variant_agent(tuple(here), Path(e["checkout"])),
                                 cursor_path=swarm_run.state_dir(swarm) / f"host-{HOST}.json", inbox=sg.inbox_for(swarm),
                                 workdir=Path(e["checkout"]), owner=keys["operator"],
-                                led=lambda peer, task, free: lead_files.part(
-                                    keys, {"runtime": e["runtime"], "model": e["model"]}, e.get("others", []), e["checkout"], peer, task, free))
+                                here=here, led=lambda peer, task, free: lead_files.part(keys, here, e["checkout"], peer, task, free))
     if works.cleared:
         signer.ended(HOST)
     signer.meter = works.meter

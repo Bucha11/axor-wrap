@@ -224,7 +224,10 @@ def _build_parser() -> argparse.ArgumentParser:
                             "swarm")
     k_cmd.add_argument("--param", action="append", default=[], metavar="KEY=VALUE",
                        help="scale_down replicas=N; throttle open_prs=N, "
-                            "open_prs_per_agent=N or tokens_per_hour=N")
+                            "open_prs_per_agent=N or tokens_per_hour=N; where an agent leads: "
+                            "scale_down agents=N or spawns_total=N, throttle run_tokens=N, and of "
+                            "one lane scale_down share=P, min=N, hosts=A,B or paths=A,B, "
+                            "throttle tokens=P")
     k_cmd.add_argument("--yes", action="store_true", help="sign without asking")
     k_req = k_sub.add_parser("requests", help="what the console asked you to sign")
     k_req.add_argument("swarm", nargs="?", default="")

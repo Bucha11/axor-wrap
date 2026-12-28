@@ -20,7 +20,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
-from axor_wrap.agents import checkpoints, safe_git
+from axor_wrap.agents import checkpoints, safe_git, usage
 from axor_wrap.agents.recipe_draft import DraftError
 
 REVIEW_S = 3 * 3600
@@ -98,22 +98,26 @@ def review(job: Mapping[str, Any], work: Path) -> dict[str, Any]:
     parts = shares(git("diff", "--numstat", "--no-renames", "-z", f"{since}...HEAD").stdout, int(job["most"]))
 
     def one(at: tuple[int, list[str]]) -> dict[str, Any]:
+        took = 0
         for _ in range(2):                            # one that gave no verdict does not cost the others' work
             try:
                 with worktree(str(job["checkout"]), head, str(job["program"])) as tree:
-                    if (said := _review(job, tree, since, at[0], at[1] if len(parts) > 1 else []))["verdict"]:
-                        return said
+                    said = _review(job, tree, since, at[0], at[1] if len(parts) > 1 else [])
+                    took += said["tokens"]
+                    if said["verdict"]:
+                        return {**said, "tokens": took}
             except (DraftError, OSError, ValueError, subprocess.SubprocessError) as exc:
                 print(f"reviewer {at[0]} gave no verdict: {exc}", file=sys.stderr)
-        return {"verdict": "", "why": ""}
+        return {"verdict": "", "why": "", "tokens": took}
 
     with ThreadPoolExecutor(max(1, len(parts))) as at_once:
         said = list(at_once.map(one, enumerate(parts or [[]], 1)))
+    took = sum(s["tokens"] for s in said)
     if not all(s["verdict"] for s in said):
-        return {"verdict": "", "why": ""}
+        return {"verdict": "", "why": "", "tokens": took}
     found = [*(job.get("found") or []), *(s["why"] for s in said if s["verdict"] != "approve")]
     fits = told(found)
-    return {"verdict": "changes" if found else "approve", "why": "\n\n".join(found[:fits]), "later": found[fits:]}
+    return {"tokens": took, "verdict": "changes" if found else "approve", "why": "\n\n".join(found[:fits]), "later": found[fits:]}
 
 
 def _review(job: Mapping[str, Any], work: Path, since: str, number: int, files: list[str]) -> dict[str, Any]:
@@ -125,19 +129,20 @@ def _review(job: Mapping[str, Any], work: Path, since: str, number: int, files: 
             "review": {"workstream": "work", "since": since, "files": files, "first": number == 1, "ended": True,
                        "asked": marked([job["mend"]]) if job.get("mend") else "",
                        "notes": [marked(job["facts"])] if job["facts"] else [], "outside": True}}
-    result = work.with_name(work.name + ".json")
+    result, used = work.with_name(work.name + ".json"), work.with_name(work.name + ".used")
     result.write_text(json.dumps({"asks": []}), encoding="utf-8")
     try:
         subprocess.run([sys.executable, "-P", "-m", "axor_wrap.agents.swarm_run", "agent"], cwd=work,
                        stdin=subprocess.DEVNULL, stdout=sys.stderr, timeout=REVIEW_S, check=False,
                        env={**os.environ, "AXOR_SLOT": f"review-{number}", "AXOR_RUNTIME": who["runtime"],
                             "AXOR_MODEL": who.get("model") or "", "AXOR_TASK": json.dumps(task),
-                            "AXOR_FOCUS": brief(task, "", who["runtime"]), "AXOR_RESULT": str(result),
+                            "AXOR_FOCUS": brief(task, "", who["runtime"]), "AXOR_RESULT": str(result), "AXOR_USAGE": str(used),
                             "AXOR_TASK_FROM": f"peer:program-{job['program']}"})
-        said = json.loads(result.read_text(encoding="utf-8"))
+        said, took = json.loads(result.read_text(encoding="utf-8")), usage.told(used)[1]
     finally:
         result.unlink(missing_ok=True)
-    return {"verdict": said.get("verdict") or "", "why": str(said.get("why") or "")[:4000]}
+        used.unlink(missing_ok=True)
+    return {"tokens": took, "verdict": said.get("verdict") or "", "why": str(said.get("why") or "")[:4000]}
 
 
 def whole(job: Mapping[str, Any]) -> dict[str, Any]:

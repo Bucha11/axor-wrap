@@ -4,12 +4,19 @@
 
 ### Added
 
+- **You sign who does what in a swarm; its lead only says what is done.** A swarm is signed as **lanes**. Each has a template (what runs, on which model), a share of the agents, a part of the tokens, the files its agents may write and the computers they may run on. The lead starts an agent with a name, a task, a lane and files, and has no word for a model, a computer or a budget. Ordinary code picks the computer from the lane, and refuses what is over. Rules may fix the lane of some files (`assign`), whatever the lead asks for.
+- **What is refused is refused twice.** The keeper asks the one function in axor-core that admits an agent, and the signer of its share asks it again from what was signed. Every decision is written down (`~/.axor/leads/<swarm>.tree/trace.jsonl`) and can be replayed.
+- **Tokens hold.** A swarm has a number of tokens for the whole run, and each lane a part of it. They are counted every 20 seconds: a lane that used up its own is stopped, and the others go on. A colleague's computer holds each piece to what was set aside for it and says what it took.
+- **A swarm at work can be changed.** A command lowers the agents, tokens, computers or files of a lane, or holds or stops one lane. A new version of the spec may raise them and may add lanes. Neither starts the work anew, and a lower number ends nobody.
+- **A lane whose agents only read** (`review`): the lead may start one to look at something, and one of them reviews the whole.
 - **A colleague's computer is reached through the control plane: no VPN, no open port.** `neighbour join` used to need an address the other computer could reach. Now both hold a connection out to the control plane, and what they say to each other is sealed for the other one: the plane sees which computers talk, when and how much, and not what. `--at HOST:PORT` still has them talk directly.
-- **It is added from the console, with a yes on each computer.** New swarm → "Add a colleague's computer". Each of the two computers shows in its own words what its owner agrees to, in `axor-wrap neighbour sign <id>` or on a paired phone, and signs with its own keys. The numbers to compare are shown as before. Either ends it from the console too. A swarm gives pieces only to the computers ticked for it.
-- **Claude Code and Codex work in one swarm.** The lead says for each piece what runs it, among those its owner ticked. A colleague may give both as well (`--runtime claude-code,codex`). The factory's settings have `others` for the same; there, no piece goes to Codex while its limit is spent.
+- **It is added from the console, with a yes on each computer.** New swarm → "Add a colleague's computer". Each of the two computers shows in its own words what its owner agrees to, in `axor-wrap neighbour sign <id>` or on a paired phone, and signs with its own keys. The numbers to compare are shown as before. Either ends it from the console too. A swarm gives pieces only to the computers its lanes name.
+- **Claude Code and Codex work in one swarm**, each in a lane of its own. A colleague may give both as well (`--runtime claude-code,codex`). The factory's settings have `others` for the same; there, the Codex lane is left out while its limit is spent.
 
 ### Changed
 
+- **A factory's issue may take 5,000,000 tokens unless you say otherwise** (`tokens_issue`; there was no limit). A swarm needs a number of 100,000 or more; with less left, the issue waits for you.
+- **A swarm that an earlier version started has to be started again.** Its branch and its work stay.
 - **A colleague's computer, and the factory's swarm, may have up to 64 agents at once**, as a swarm of your own. It was 20.
 
 ### Fixed

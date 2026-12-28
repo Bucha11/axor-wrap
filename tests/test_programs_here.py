@@ -127,60 +127,64 @@ def _signs(tmp_path, monkeypatch, ask):
     return posted, lambda: kk.run(SimpleNamespace(keys_command="sign", swarm="bot", id="r1", yes=True))
 
 
-def _led(checkout, **program):
-    return {**_launch(checkout), "slots": 1, "spec": {
-        "lanes": {"work": {"replicas": {"default": 1}}}, "template": {"id": "lead", "version": "1"}, "pools": ["laptop"],
-        "variants": {"default": {"runtime": "claude-code", "provider": "anthropic", "model": "sonnet"},
-                     "reviewer": {"runtime": "codex", "provider": "openai"}}},
-        "program": {"feature": "Add SSO", "repo": "acme/app", "workstreams": {"work": ["**"]}, **program}}
+CLAUDE, CODEX = {"runtime": "claude-code", "provider": "anthropic", "model": "sonnet"}, {"runtime": "codex", "provider": "openai", "model": "gpt-6"}
+LANES = {"agents": 8, "run_tokens": 4_000_000, "lead": "lead@1", "templates": {"lead@1": CLAUDE, "claude@1": CLAUDE, "codex@1": CODEX}, "review": "eyes",
+         "lanes": {"claude": {"template": "claude@1", "share": 100, "tokens": 50}, "eyes": {"template": "codex@1", "share": 10, "min": 1, "tokens": 10}}}
+
+
+def _led(checkout, lanes=None, **program):
+    """``lanes``: more of them, or others in their place."""
+    return {**_launch(checkout), "slots": 1, "spec": {**LANES, "lanes": {**LANES["lanes"], **(lanes or {})}, "pools": ["laptop"]},
+            "program": {"feature": "Add SSO", "repo": "acme/app", "workstreams": {"work": ["**"]}, **program}}
 
 
 def test_a_swarm_with_a_lead_starts_without_the_factory(tmp_path, monkeypatch, capsys):
-    """Its lead cuts the work: the owner names the task, the repository and the check."""
-    monkeypatch.setattr("os.cpu_count", lambda: 12)
+    """Its lead cuts the work: the owner names the task, the repository, the check and the lanes."""
     posted, sign = _signs(tmp_path, monkeypatch, _led(tmp_path / "app"))
     assert sign() == 0
     shown = capsys.readouterr().out
-    assert "one leads" in shown and "8 at once" in shown and "reviewed by another agent (codex)" in shown and "NOT reviewed" not in shown
+    assert "one leads" in shown and "the whole reviewed by another agent" in shown and "NOT reviewed" not in shown
+    assert "at once: 8 agents with the one that leads; 48 starts at most; 4,000,000 tokens at most" in shown and "the lead: claude-code sonnet" in shown
+    assert "lane claude: claude-code sonnet; up to 8 at once (100% of 8); 2,000,000 tokens (50%); on this computer; writes in **\n" in shown
+    assert "lane eyes: codex gpt-6; up to 1 at once (10% of 8, no fewer than 1); 400,000 tokens (10%); on this computer; only reads\n" in shown
+    assert "replicas" not in shown and "lane lead" not in shown
     job = json.loads((lead_files.folder("bot") / "job.json").read_text())
-    assert job["alone"] and job["text"] == "Add SSO" and job["check"] == "pytest -q"
-    assert (job["agent"], job["reviewer"]["runtime"]) == ({"runtime": "claude-code", "model": "sonnet"}, "codex")
-    assert job["grant"]["doc"]["body"]["share"]["agents"] == 8
+    assert job["alone"] and (job["text"], job["repo"], job["check"]) == ("Add SSO", "acme/app", "pytest -q")
+    assert job["grant"]["doc"]["body"]["share"]["composition"]["agents"] == 8
     [run] = ph.entries()
     assert run["slots"] == 1 and run["runtimes"] == ["claude-code", "codex"]      # one place: its lead and all it starts
-    assert "/v1/programs/bot" in posted
+    spec = sw.parse_signed_spec(posted["/v1/swarms/bot/spec"]["doc"]["body"])
+    assert spec.composition.agents == 8 and list(spec.peers["program-bot"]["receive_lanes"]) == ["lead"] and "/v1/programs/bot" in posted
 
 
-def test_a_swarm_of_claude_and_codex_is_said_and_signed_so(tmp_path, monkeypatch, capsys):
-    ask = _led(tmp_path / "app")
-    ask["spec"]["variants"]["other"] = {"runtime": "codex", "provider": "openai", "model": "gpt-6"}
-    _, sign = _signs(tmp_path, monkeypatch, ask)
-    assert sign() == 0 and "starts the others on claude-code and codex" in capsys.readouterr().out
-    job = json.loads((lead_files.folder("bot") / "job.json").read_text())
-    assert (job["agent"]["runtime"], job["others"]) == ("claude-code", [{"runtime": "codex", "model": "gpt-6"}])
-
-
-@pytest.mark.parametrize(("ticked", "given"), [(None, ["berlin", "paris"]), (["paris"], ["paris"]), ([], [])])
-def test_a_swarm_gives_pieces_to_the_computers_ticked_for_it(tmp_path, monkeypatch, capsys, ticked, given):
-    monkeypatch.setattr("axor_wrap.neighbours.near", lambda _r: {k: {"repo": "acme/app"} for k in ("berlin", "paris", )})
-    _, sign = _signs(tmp_path, monkeypatch, {**_led(tmp_path / "app"), **({} if ticked is None else {"neighbours": ticked})})
+def test_a_swarm_gives_pieces_to_the_computers_its_lanes_name(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr("axor_wrap.neighbours.near", lambda _r: {k: {"repo": "acme/app", "runs": ["codex"]} for k in ("berlin", "paris")})
+    _, sign = _signs(tmp_path, monkeypatch, _led(tmp_path / "app", {"codex": {"template": "codex@1", "share": 50, "tokens": 20, "hosts": ["self", "paris"]}}))
     assert sign() == 0
-    assert list(json.loads((lead_files.folder("bot") / "job.json").read_text())["neighbours"]) == given
-    assert (f"may give pieces to {', '.join(given)}" in capsys.readouterr().out) is bool(given)
+    assert list(json.loads((lead_files.folder("bot") / "job.json").read_text())["neighbours"]) == ["paris"]
+    shown = capsys.readouterr().out
+    assert "may give pieces to paris" in shown and "on this computer, else paris" in shown
 
 
-def test_a_computer_that_is_no_neighbour_any_more_is_refused(tmp_path, monkeypatch):
-    _, sign = _signs(tmp_path, monkeypatch, {**_led(tmp_path / "app"), "neighbours": ["berlin"]})
-    with pytest.raises(SystemExit, match="berlin is no neighbour"):
+@pytest.mark.parametrize(("lane", "why"), [
+    ({"template": "codex@1", "hosts": ["berlin"]}, "berlin is no neighbour"), ({"template": "claude@1", "hosts": ["paris"]}, "claude-code runs on none of paris"),
+    ({"template": "gone@1"}, "no template 'gone@1'"), ({"template": "codex@1", "share": 10}, "is none: give it min: 1")])
+def test_lanes_that_could_start_nobody_are_not_signed(tmp_path, monkeypatch, lane, why):
+    monkeypatch.setattr("axor_wrap.neighbours.near", lambda _r: {"paris": {"repo": "acme/app", "runs": ["codex"]}})
+    posted, sign = _signs(tmp_path, monkeypatch, _led(tmp_path / "app", {"more": {"share": 50, "tokens": 20, **lane}}))
+    with pytest.raises(SystemExit, match=why):
         sign()
+    assert "/v1/swarms/bot/spec" not in posted
 
 
-def test_two_kinds_of_agents_with_one_name_are_refused(tmp_path, monkeypatch):
+def test_a_lead_without_lanes_is_not_signed(tmp_path, monkeypatch):
+    """As a console from before asked for one."""
     ask = _led(tmp_path / "app")
-    ask["spec"]["variants"]["other"] = {"runtime": "claude-code", "provider": "anthropic", "model": "haiku"}
-    _, sign = _signs(tmp_path, monkeypatch, ask)
-    with pytest.raises(SystemExit, match="there once"):
+    ask["spec"] = {"lanes": {"work": {"replicas": 1}}, "template": {"id": "lead", "version": "1"}, "pools": ["laptop"], "variants": {"default": CLAUDE}}
+    posted, sign = _signs(tmp_path, monkeypatch, ask)
+    with pytest.raises(SystemExit, match="agents, run_tokens, lead"):
         sign()
+    assert "/v1/swarms/bot/spec" not in posted
 
 
 def test_a_lead_is_given_the_whole_work_or_nothing_is_signed(tmp_path, monkeypatch):
@@ -220,13 +224,10 @@ def test_a_start_that_fails_or_has_no_lead_leaves_no_wrong_tree(tmp_path, monkey
     assert sign() == 0 and lead_files.shown("bot") == []
 
 
-@pytest.mark.parametrize("change", [{"replicas": {}}, {"reviewer": "qwen-code"}, {"default": "qwen-code"}, {"feature": "x" * 14_001}])
+@pytest.mark.parametrize("change", [{"lead@1": "qwen-code"}, {"codex@1": "qwen-code"}, {"feature": "x" * 14_001}])
 def test_what_a_lead_cannot_do_here_is_refused_before_it_is_signed(tmp_path, monkeypatch, change):
     ask = _led(tmp_path / "app", **{k: v for k, v in change.items() if k == "feature"})
-    for name in {"reviewer", "default"} & set(change):
-        ask["spec"]["variants"][name]["runtime"] = change[name]
-    if "replicas" in change:
-        ask["spec"]["lanes"]["work"]["replicas"] = {}
+    ask["spec"]["templates"] = {k: {**v, **({"runtime": change[k], "provider": "qwen"} if k in change else {})} for k, v in LANES["templates"].items()}
     posted, sign = _signs(tmp_path, monkeypatch, ask)
     with pytest.raises(SystemExit, match="refused"):
         sign()

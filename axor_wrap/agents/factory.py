@@ -240,13 +240,14 @@ def title_of(issue: dict) -> str:
     return " ".join(_clean(issue.get("title")).split())[:150] or f"Issue {issue['number']}"
 
 
-def spec(mode: str, settings: dict) -> dict:
+def spec(mode: str, settings: dict, composition: dict | None = None) -> dict:
     """The spec one issue is worked on under; the template says the way
     (swarm_run reads it; keys asks no reviewer for any of the factory's: who
-    leads a swarm has its whole change reviewed, agents/lead_run)."""
-    return {"template": {"id": "lead" if mode == "swarm" else mode, "version": "1"}, "pools": ["laptop"],
-            "variants": {"default": fs.variant(settings["agent"]), **(
-                {f"other-{i + 1}": fs.variant(x) for i, x in enumerate(settings["others"])} if mode == "swarm" else {})},
+    leads a swarm has its whole change reviewed, agents/lead_run). A swarm's
+    is its ``composition``: the lanes its lead starts agents in."""
+    if mode == "swarm":
+        return {"pools": ["laptop"], **(composition or {})}
+    return {"template": {"id": mode, "version": "1"}, "pools": ["laptop"], "variants": {"default": fs.variant(settings["agent"])},
             "lanes": {"answers": {"replicas": {"default": 1}}}}
 
 
@@ -719,6 +720,12 @@ class Factory:
 
     def _start(self, e: dict, n: int, it: dict, since: str = "") -> None:
         """A round: signed here and run by the daemon."""
+        most = e["settings"]["tokens_issue"]
+        if it["mode"] == "swarm" and (left := most - (it.get("tokens", 0) - it.get("free", 0))) < fs.LEAST:
+            self._wait(e, n, it, "stuck", (f"{max(0, left):,} of its {most:,} tokens are left" if most else "No ceiling is set for the tokens of an issue")
+                       + f", and a swarm is signed {fs.LEAST:,} or more: raise it in the factory's settings"
+                       + (", or say go to give it as much again." if most >= fs.LEAST else ", or give the issue the label axor:tree."), anew=True)
+            return
         it["round"] += 1
         _event(it, "round", f"round {it['round']}")
         s, mode = e["settings"], it["mode"]
@@ -745,11 +752,12 @@ class Factory:
         if (more := len(feature) + len(told) + 2 - MAX_ALL) > 0:
             issue["body"] = _cut(it["body"], min(len(it["body"]), MAX_TEXT - 1000) - more)
             feature = words()
+        lead = self._share(e, it, feature, route) if swarm else {}
         self.start(self.call, it["program"], {
-            "kind": "launch", "spec": spec(mode, s), "checkout": e["checkout"],
+            "kind": "launch", "spec": spec(mode, s, lead.get("composition")), "checkout": e["checkout"],
             "check": e["check"], "issue": n, "title": it["title"], "base": it["base"],
             "draft": s["draft"], "slots": 1,
-            **({"lead": self._share(e, it, feature, route)} if swarm else {}),
+            **({"lead": lead} if swarm else {}),
             "program": {"feature": feature + (f"\n\n{told}" if told else ""), "repo": e["repo"], "workstreams": {"work": ["**"]}}})
         if swarm:                                     # whom its lead starts is counted as it goes (_working)
             it["led"] = _did(it).get("agents", 0)
@@ -760,13 +768,11 @@ class Factory:
 
     def _share(self, e: dict, it: dict, text: str, route: list[dict]) -> dict:
         """What the lead of an issue may use (agents/lead_files.prepare): what is left to the issue."""
-        s = e["settings"]
-        agents, most = max(2, s["agents"] or limits.agents_fit()), s["tokens_issue"]
+        s, near = e["settings"], neighbours.near(e["repo"])
         full = codex_use.full() if any(x["runtime"] == "codex" for x in s["others"]) else ""
-        return {"agent": s["agent"], "others": [x for x in s["others"] if x["runtime"] != "codex" or not full], "reviewer": self._reviewer(e, it), "route": route, "text": text, "neighbours": neighbours.near(e["repo"]),
-                "lead": {"runtime": s["agent"]["runtime"], "model": s["planner"]["model"] or s["agent"]["model"]},
-                "agents": agents, "starts": max(12, 6 * agents), "hours": LEAD_H,
-                "tokens": max(1, most - (it.get("tokens", 0) - it.get("free", 0))) if most else 0}
+        return {"route": route, "text": text, "repo": e["repo"], "neighbours": near, "hours": LEAD_H, "composition": fs.lanes(
+            {**s, "others": [x for x in s["others"] if x["runtime"] != "codex" or not full]}, agents=max(2, s["agents"] or limits.agents_fit()),
+            tokens=s["tokens_issue"] - (it.get("tokens", 0) - it.get("free", 0)), reviewer=self._reviewer(e, it), near=near)}
 
     # ── a tree that did not get to its own review ──
 
@@ -1132,7 +1138,7 @@ class Factory:
             tree = lead_files.shown(it["program"]) if it["mode"] == "swarm" else []
             issues.append({**_line(n, it), "stage": it["stage"], "why": str(it.get("why") or "")[:600],
                            "ci": it.get("ci") or "", "agents": (sum(x["state"] == "running" for x in tree) if tree else it.get("agents", 0)) if it["stage"] == "working" else 0,
-                           **({"tree": tree} if tree else {}),
+                           **({"tree": tree, "composition": lead_files.composed(it["program"])} if tree else {}),
                            "log": it.get("log", [])[-20:],
                            "gates": [{"part": ws, "gates": gates, "said": [
                                {k: str(w.get(k) or "")[:300] for k in ("gate", "verdict", "saw")} | {"at": w.get("at")}

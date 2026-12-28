@@ -14,6 +14,8 @@ from types import SimpleNamespace
 
 import pytest
 
+from axor_core.kernel import composition as comp
+
 from axor_wrap import keys as kk
 from axor_wrap.agents import checkpoints, factory, factory_plan, factory_review, factory_settings, programs_here, sources
 
@@ -171,7 +173,7 @@ def test_each_issue_is_worked_on_the_way_its_label_says_and_two_at_once(home, mo
     from axor_core.kernel.org import Refusal
 
     for mode in factory.MODES:                        # what is started can be signed
-        got = sw.parse_spec({**factory.spec(mode, _settings()), "swarm": program}, 1)
+        got = sw.parse_spec({**factory.spec(mode, _settings(), factory_settings.lanes(_settings(), agents=4, tokens=1_000_000)), "swarm": program}, 1)
         assert not isinstance(got, Refusal)
 
 
@@ -203,11 +205,11 @@ def test_a_large_change_is_reviewed_side_by_side_and_then_only_what_was_mended(h
     def one(_job, _work, since, _number, files):
         said.append((since, files))
         why = next((answers[f] for f in files if f in answers), "")
-        return {"verdict": "changes" if why else "approve", "why": why}
+        return {"verdict": "changes" if why else "approve", "why": why, "tokens": 5}
 
     monkeypatch.setattr(factory_review, "_review", one)
     job = {"checkout": str(tmp_path), "branch": "work", "base": base, "program": "p", "most": 8}
-    assert factory_review.review(job, tmp_path) == {"verdict": "changes", "why": "it hangs", "later": []}
+    assert factory_review.review(job, tmp_path) == {"verdict": "changes", "why": "it hangs", "later": [], "tokens": 15}
     assert sorted(f for _, f in said) == [["a.py", "test_a.py"], ["b.py"], ["c.py", "d.py"]]
     assert {s for s, _ in said} == {base}
     said.clear()
@@ -216,11 +218,11 @@ def test_a_large_change_is_reviewed_side_by_side_and_then_only_what_was_mended(h
     assert said == [(first, [])]                                      # one, told of no share
     answers = {"a.py": "x" * 3000, "b.py": "y" * 3000, "c.py": "z" * 3000}
     got = factory_review.review(job, tmp_path)
-    assert got == {"verdict": "changes", "why": "x" * 3000 + "\n\n" + "y" * 3000, "later": ["z" * 3000]}    # what cannot be told whole waits
+    assert got == {"verdict": "changes", "why": "x" * 3000 + "\n\n" + "y" * 3000, "later": ["z" * 3000], "tokens": 15}    # what cannot be told whole waits
     answers = {}
     assert factory_review.review({**job, "reviewed": "HEAD", "found": got["later"]}, tmp_path) == {
-        "verdict": "changes", "why": "z" * 3000, "later": []}
-    assert factory_review.whole(job) == {"head": head, "verdict": "approve", "why": "", "later": []}
+        "verdict": "changes", "why": "z" * 3000, "later": [], "tokens": 5}
+    assert factory_review.whole(job) == {"head": head, "verdict": "approve", "why": "", "later": [], "tokens": 15}
 
 
 def test_checkpoints_are_looked_at_up_to_the_first_that_is_not_reached(tmp_path):
@@ -337,29 +339,6 @@ def test_its_owner_s_stop_holds_while_the_change_is_reviewed(home, monkeypatch):
     line.gh.words = [{"id": "c1", "by": "ada", "text": "go"}]
     line.f.step()
     assert line.stage == "working" and len(line.started) == 2
-
-
-def test_two_pieces_never_name_one_file():
-    from axor_wrap.agents.pieces import clash, meet
-
-    for p, q, one in (
-            ("src/**", "src/a.py", True), ("src/*.py", "src/a/b.py", False), ("src/**/*.py", "src/a.py", True),
-            ("**/test_*.py", "tests/a/test_b.py", True), ("**/test_*.py", "tests/a/b.py", False), ("*", "a/b", False),
-            ("a?.py", "ab.py", True), ("a?.py", "a/.py", False), ("**", "x", True), ("a/**", "b/**", False),
-            ("**/a/*.ts", "web/**/index.ts", True), ("**/b", "ab", False), ("a/**/b", "a/xb", False), ("a**", "a/b/c", True),
-            ("*.py", "*.ts", False), ("*a", "b*", True), ("a/*/c", "a/b/*", True), ("**/", "a/", True)):
-        assert meet(p, q) is one is meet(q, p), (p, q)
-    # the names meet nowhere the gate would not say so too
-    from axor_core.kernel.program_gate import matches
-    names = ["a", "b", "ab", "a/b", "a/b/c", "a/bb", "b/a", "a/x/b", "x/a/b", "abc"]
-    globs = ["a", "*", "**", "a/*", "a/**", "**/b", "a/**/b", "?b", "*b", "**/a/*", "a*", "a/b*"]
-    for p in globs:
-        for q in globs:
-            assert meet(p, q) or not any(matches(n, [p]) and matches(n, [q]) for n in names), (p, q)
-    # a file that is there is named; one still to be written is told by the names alone
-    assert clash({"a": ["src/*"], "b": ["src/x.py", "web/**"]}, ["src/y.py", "src/x.py"]) == "a and b both change src/x.py"
-    assert "src/new.py" in clash({"a": ["src/*"], "b": ["src/new.py"]}, ["src/y.py"])
-    assert clash({"a": ["src/a/**", "tests/test_a.py"], "b": ["src/b/**", "tests/test_b.py"]}, ["src/a/x.py"]) == ""
 
 
 def test_a_shared_checkpoint_is_looked_at_on_what_was_merged(tmp_path):
@@ -953,7 +932,7 @@ def test_each_choice_of_the_owner_is_kept_to(home, monkeypatch):
     other.f.step()
     [(program, body)] = other.started
     assert body["base"] == "origin/develop" and body["draft"] and "Tests in tests/unit." in body["program"]["feature"]
-    assert body["lead"]["reviewer"] == {"runtime": "codex", "model": "gpt-6"}
+    assert body["spec"]["templates"]["review@1"] == {"runtime": "codex", "provider": "openai", "model": "gpt-6"}
     from axor_core.kernel import swarm as sw
     from axor_core.kernel.org import Refusal
 
@@ -1233,7 +1212,7 @@ def test_what_two_agents_were_both_misled_by_is_named_and_makes_a_review(home, m
     line.f.step()
     line.f.step()
     line.f.step()
-    assert line.started[1][1]["spec"]["template"]["id"] == "lead" and line.board["sources"][0]["id"] == "file:docs/old.md"
+    assert line.started[1][1]["spec"]["lead"] == "lead@1" and line.board["sources"][0]["id"] == "file:docs/old.md"
 
 
 def test_reads_are_files_of_the_repository_whatever_the_worktree(tmp_path):
@@ -1726,7 +1705,7 @@ def test_no_agent_s_change_of_its_own_guard_is_merged(home, monkeypatch):
 def test_a_swarm_is_led(home, monkeypatch):
     line = Line(home, monkeypatch, _issue(1, labels=["axor:ready", "axor:swarm"]), mode="tree")
     line.f.step()
-    assert [b["spec"]["template"]["id"] for _, b in line.started] == ["lead"]
+    assert [b["spec"]["lead"] for _, b in line.started] == ["lead@1"]
     line.f.step()
     assert line.board["issues"][0]["way"] == "swarm"
     for gone in ({"mode": "lead"}, {"ways": ["tree", "lead"]}, {"swarm": "cut"}):
@@ -1759,23 +1738,24 @@ def test_a_lead_gets_what_is_left_to_the_issue_and_its_tree_is_on_the_page(home,
     from axor_wrap import keys as kk
     from axor_wrap.agents import lead_files
 
-    line = Line(home, monkeypatch, _issue(1, labels=["axor:swarm"]), agents=4, tokens_issue=1000)
+    line = Line(home, monkeypatch, _issue(1, labels=["axor:swarm"]), agents=4, tokens_issue=500_000)
     line.tokens = 300
     line.f.step()
     [(program, launch)] = line.started
     said = launch["lead"]
-    assert launch["spec"]["template"]["id"] == "lead" and launch["slots"] == 1
-    assert (said["agents"], said["starts"], said["tokens"]) == (4, 24, 1000)
+    c = comp.parse(said["composition"])
+    assert launch["slots"] == 1 and launch["spec"] == {"pools": ["laptop"], **said["composition"]}
+    assert (c.agents, c.spawns_total, c.run_tokens, comp.lane_caps(c)) == (4, 24, 500_000, {"claude-code": 4, "parts": 1, "review": 1})
     lead_files.prepare(kk.init("acme", "ada"), program, launch)
     job = json.loads((lead_files.folder(program) / "job.json").read_text())
-    assert job["grant"]["doc"]["body"]["share"]["agents"] == 4 and "Fix login" in job["text"]
+    assert job["grant"]["doc"]["body"]["share"]["composition"]["agents"] == 4 and "Fix login" in job["text"]
     node = {"name": "root", "parent": "", "kind": "root", "state": "running", "does": "all", "paths": ["**"], "used": 5, "at": 1, "ended": 0,
-            "why": "", "may": {"agents": 4, "starts": 24, "tokens": 1000}}
-    (lead_files.folder(program) / "state.json").write_text(json.dumps({"nodes": {"root": node, "api": {**node, "name": "api", "parent": "root", "kind": "leaf"}}}))
+            "why": "", "lane": "", "host": "self", "aside": {}, "slice": 0, "runs": "claude-code", "past": {}, "said": None}
+    (lead_files.folder(program) / "state.json").write_text(json.dumps({"lanes": {"agents": 4}, "nodes": {"root": node, "api": {**node, "name": "api", "parent": "root", "kind": "leaf"}}}))
     line.plane.asks = {"do": [{"id": "d1", "act": "prune", "issue": 1, "node": "api"}]}
     line.f.step()
     [issue] = line.board["issues"]
-    assert [(n["id"], n["used"]) for n in issue["tree"]] == [("root", 10), ("api", 5)] and issue["agents"] == 2
+    assert [(n["id"], n["used"]) for n in issue["tree"]] == [("root", 10), ("api", 5)] and issue["agents"] == 2 and issue["composition"] == {"agents": 4}
     assert [json.loads(f.read_text()) for f in (lead_files.folder(program) / "asked").glob("*.json")] == [{"stop": "api"}]
     assert line.stage == "working"                    # the rest goes on
     line.f.step()
@@ -1786,6 +1766,29 @@ def test_a_lead_gets_what_is_left_to_the_issue_and_its_tree_is_on_the_page(home,
     (lead_files.folder(program) / "state.json").write_text(json.dumps({"nodes": {"root": node}}))
     line.f.step()
     assert line.open[0]["did"]["agents"] == 3 and line.open[0]["did"]["fixes"] == 1
+
+
+def test_a_swarm_is_signed_a_number_of_tokens(home, monkeypatch):
+    for less in ({"mode": "swarm"}, {"mode": "auto"}):
+        with pytest.raises(ValueError, match="how many tokens"):
+            _settings(**less, tokens_issue=0)
+    assert _settings(mode="auto", ways=["single"], tokens_issue=0)["tokens_issue"] == 0
+    line = Line(home, monkeypatch, _issue(1, labels=["axor:swarm"]), tokens_issue=0)
+    line.f.step()                                     # the label asks for one all the same
+    assert not line.started and line.stage == "stuck" and "No ceiling is set" in line.open[0]["why"]
+
+
+def test_a_swarm_with_too_little_left_waits_for_a_word(home, monkeypatch):
+    line = Line(home, monkeypatch, _issue(1, labels=["axor:swarm"]), tokens_issue=200_000)
+    line.f.step()
+    line.tokens = 150_000
+    line.opened()
+    line.gh.pr["statusCheckRollup"] = [{"name": "test", "status": "COMPLETED", "conclusion": "FAILURE"}]
+    line.f.step()
+    assert len(line.started) == 1 and line.stage == "stuck" and "50,000 of its 200,000 tokens are left" in line.open[0]["why"]
+    line.gh.words = [{"id": "c2", "by": "ada", "text": "go"}]
+    line.f.step()
+    assert len(line.started) == 2 and line.started[1][1]["spec"]["run_tokens"] == 200_000
 
 
 def test_a_neighbour_is_no_setting_but_added_at_the_computer():
@@ -1844,16 +1847,25 @@ def test_what_came_back_is_counted_past_what_the_log_holds(home):
 
 
 def test_a_swarm_s_agents_may_run_on_both_and_codex_is_left_out_while_its_plan_is_full(monkeypatch):
-    s = _settings(others=[{"runtime": "codex", "model": "gpt-6"}])
-    assert "writes: claude-code; in a swarm also codex gpt-6, as its lead chooses; reviews" in "\n".join(factory_settings.words(s))
-    assert [v["runtime"] for v in factory.spec("swarm", s)["variants"].values()] == ["claude-code", "codex"]
+    s = _settings(others=[{"runtime": "codex", "model": "gpt-6"}], agents=8)
+    assert "writes: claude-code; in a swarm also codex gpt-6, piece by piece as its lead says; reviews" in "\n".join(factory_settings.words(s))
     assert list(factory.spec("tree", s)["variants"]) == ["default"]
     with pytest.raises(ValueError, match="a runtime of its own"):
         _settings(others=[{"runtime": "claude-code", "model": "haiku"}])
     f, e, it = object.__new__(factory.Factory), {"repo": "acme/app", "settings": s}, {"log": []}
-    for full, others in (("", s["others"]), ("no room", [])):
+    monkeypatch.setattr(factory.neighbours, "near", lambda _r: {"berlin": {"repo": "acme/app"}})
+    for full, writers in (("", ["claude-code", "codex"]), ("no room", ["claude-code"])):
         monkeypatch.setattr(factory.codex_use, "full", lambda full=full: full)
-        assert f._share(e, it, "text", [])["others"] == others
+        c = comp.parse(f._share(e, it, "text", [])["composition"])
+        assert list(c.lanes) == [*writers, "parts", "review"] and list(c.lanes["parts"].spawn_into) == writers
+        assert {k: r.hosts for k, r in c.lanes.items()} == {**dict.fromkeys([*writers, "parts"], ("self", "berlin")), "review": ("self",)}
+        assert comp.lane_caps(c) == {**dict.fromkeys(writers, 8), "parts": 2, "review": 2}
+
+
+@pytest.mark.parametrize("agents", [2, 3, 64])
+@pytest.mark.parametrize("others", [[], [{"runtime": "codex", "model": ""}]])
+def test_the_least_a_swarm_is_signed_makes_lanes_that_hold(agents, others):
+    comp.parse(factory_settings.lanes(_settings(others=others), agents=agents, tokens=factory_settings.LEAST, near=["berlin"]))
 
 
 def test_settings_signed_before_a_choice_was_there_read_as_its_default():

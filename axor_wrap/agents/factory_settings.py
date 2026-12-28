@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import re
 import time
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from typing import Any
 
 WAYS = ("single", "tree", "swarm")
@@ -17,7 +17,7 @@ DEFAULTS: dict[str, Any] = {
     "ways": ["single", "tree", "swarm"],                     # what auto may choose
     "agents": 0,               # of a swarm on one issue, at once; 0: as many as fit this machine
     "agent": {"runtime": "claude-code", "model": ""},        # writes
-    "others": [],              # more of them, for the lead of a swarm to choose from; each runtime once
+    "others": [],              # more of them, each a lane of its own in a swarm; each runtime once
     "reviewer": {"runtime": "claude-code", "model": ""},     # reviews in a swarm
     "planner": {"model": ""},  # reads the issue and decides; leads a swarm
     "approve": "never",        # wait for `@axor go` on the plan: never | big | always
@@ -28,13 +28,14 @@ DEFAULTS: dict[str, Any] = {
     "checkpoints": "ask",      # ask: code and agent (of a swarm the code only); look: the code only; off
     "at_once": 2,              # issues worked on at once
     "rounds": 4,               # for one issue by itself
-    "tokens_issue": 0,         # a ceiling, in tokens without cache reads; 0: none
+    "tokens_issue": 5_000_000, # a ceiling, in tokens without cache reads; 0: none (a swarm is signed one)
     "tokens_day": 0,
     "hours": None,             # {"from": 9, "to": 19, "days": [0..6]}: new work only then
     "notes": "",               # what every agent of this repository is told
 }
 _CHOICES = {"mode": ("auto", *WAYS), "approve": ("never", "big", "always"), "checkpoints": ("ask", "look", "off")}
 _RANGE = {"agents": (0, 64), "at_once": (1, 5), "rounds": (1, 10), "tokens_issue": (0, 10**9), "tokens_day": (0, 10**10)}
+LEAST = 100_000                # tokens a swarm is signed: its lanes have theirs out of them
 _LABEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9 :._/-]{0,48}")
 _LOGIN = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})")
 _MODEL = re.compile(r"[A-Za-z0-9._:/\[\]-]{0,80}")
@@ -64,6 +65,8 @@ def read(said: Any) -> dict[str, Any]:  # noqa: ANN401 - a console's JSON
     _that(isinstance(out["ways"], list) and out["ways"] and all(w in WAYS for w in out["ways"]),
           f"ways are some of {', '.join(WAYS)}")
     out["ways"] = [w for w in WAYS if w in out["ways"]]
+    if swarms(out):
+        _that(out["tokens_issue"] >= LEAST, f"a swarm is signed how many tokens it may take: tokens_issue is {LEAST:,} or more, or swarm is no way here")
     _that(isinstance(out["others"], list), "others is a list")
     others = {f"others {i + 1}": x for i, x in enumerate(out["others"])}
     for k, got in {**{k: out[k] for k in ("agent", "reviewer", "planner")}, **others}.items():
@@ -92,6 +95,25 @@ def _that(holds: Any, why: str) -> None:  # noqa: ANN401
         raise ValueError(why)
 
 
+def swarms(s: Mapping) -> bool:
+    """Whether an issue without a label for its way may become a swarm."""
+    return s["mode"] == "swarm" or (s["mode"] == "auto" and "swarm" in s["ways"])
+
+
+def lanes(s: Mapping, *, agents: int, tokens: int, reviewer: Mapping | None = None, near: Iterable[str] = ()) -> dict[str, Any]:
+    """Whom the lead of a swarm on one issue may start, where, and out of how
+    many tokens (axor_core.kernel.composition): a lane for each kind of agent
+    that writes, one for those that lead a part, and one that only reads. What
+    the lanes leave of the tokens is the lead's own."""
+    writers, hosts = {x["runtime"]: x for x in (s["agent"], *s["others"])}, ["self", *near]
+    return {"agents": agents, "run_tokens": tokens, "lead": "lead@1", "review": "review", "templates": {
+        "lead@1": variant({**s["agent"], "model": s["planner"]["model"] or s["agent"]["model"]}), "review@1": variant(reviewer or s["reviewer"]),
+        **{f"{k}@1": variant(x) for k, x in writers.items()}},
+        "lanes": {**{k: {"template": f"{k}@1", "share": 100, "tokens": 60 // len(writers), "hosts": hosts} for k in writers},
+                  "parts": {"template": "lead@1", "share": 25, "min": 1, "tokens": 15, "hosts": hosts, "spawn_into": list(writers), "max_depth": 1},
+                  "review": {"template": "review@1", "share": 25, "min": 1, "tokens": 15}}}
+
+
 def variant(agent: Mapping) -> dict[str, str]:
     return {"runtime": agent["runtime"], "provider": RUNTIMES[agent["runtime"]],
             **({"model": agent["model"]} if agent["model"] else {})}
@@ -115,7 +137,7 @@ def words(s: Mapping) -> list[str]:
     who = f"by {', '.join(s['who'])} only" if s["who"] else "by whoever may label an issue there"
     agent = " ".join(x for x in (s["agent"]["runtime"], s["agent"]["model"]) if x)
     other = " ".join(x for x in (s["reviewer"]["runtime"], s["reviewer"]["model"]) if x)
-    more = "".join(f"; in a swarm also {' '.join(x for x in (o['runtime'], o['model']) if x)}, as its lead chooses" for o in s["others"])
+    more = "".join(f"; in a swarm also {' '.join(x for x in (o['runtime'], o['model']) if x)}, piece by piece as its lead says" for o in s["others"])
     ways = f"an agent reads the issue and the code and chooses: {', '.join(s['ways'])}" if s["mode"] == "auto" \
         else f"always {s['mode']}"
     limits = [f"{s['at_once']} issues at once", f"up to {s['agents'] or 'as many as fit this machine,'} agents in a swarm", f"{s['rounds']} rounds each"]
@@ -133,7 +155,8 @@ def words(s: Mapping) -> list[str]:
            + ("on reviews and @axor comments" if s["comments"] else "") + ("" if s["ci"] or s["comments"] else "on nothing")]
     if s["approve"] != "never":
         out.append("waits for `@axor go` on the plan of " + ("every issue" if s["approve"] == "always" else "a swarm"))
-    out.append("a swarm: one agent leads it from start to end: it starts others, tells and stops them, each within a share of its own that this computer signs")
+    out.append("a swarm: one agent leads it from start to end: it says what is done and in which lane, and this computer starts who does it, "
+               "within the lanes: who runs, where, how many and with how many tokens")
     out.append("  it may give a piece to a colleague's computer that you added here (axor-wrap neighbour list)")
     if s["hours"]:
         h = s["hours"]
