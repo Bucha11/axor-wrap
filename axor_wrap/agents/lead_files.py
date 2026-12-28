@@ -62,9 +62,10 @@ def tell(program: str, docs: Mapping[str, Any]) -> None:
         write_private(path, now)
 
 
-def alone(spec: Mapping[str, Any], text: str, repo: str) -> dict[str, Any]:
+def alone(spec: Mapping[str, Any], text: str, repo: str, *, route: list[dict] | None = None) -> dict[str, Any]:
     """``launch["lead"]`` of a swarm started without the factory: what its
-    owner wrote is the whole task, and the checkpoints are planned as it begins."""
+    owner wrote is the whole task; its checkpoints are the ones its owner
+    wrote, or none are and they are planned as it begins."""
     from axor_core.kernel import composition as comp
 
     if len(text) > TEXT:
@@ -78,7 +79,7 @@ def alone(spec: Mapping[str, Any], text: str, repo: str) -> dict[str, Any]:
     if tools := sorted(k for k, r in c.lanes.items() if engine.of_template(r.template)):
         raise SystemExit(f"refused: lane {tools[0]} is run by {engine.of_template(c.lanes[tools[0]].template)}, and an engine's lane is the "
                          "factory's: its settings say how the engine runs and how much it must be guarded (outside-tools §11.1)")
-    return {"alone": True, "route": [], "text": text, "composition": comp.body_of(c), "hours": 24, **placed(c, repo)}
+    return {"alone": True, "route": list(route or []), "text": text, "composition": comp.body_of(c), "hours": 24, **placed(c, repo)}
 
 
 def placed(c: Any, repo: str) -> dict[str, Any]:  # noqa: ANN401
@@ -228,6 +229,41 @@ def shown(program: str) -> list[dict[str, Any]]:
              "engine": n.get("engine") or "", "level": n.get("level") or "per_call", "counted": n.get("counted", True) is not False,
              "paid": n.get("paid") or "subscription"}
             for i, n in nodes.items() if i in most]
+
+
+def route_shown(program: str) -> dict[str, Any] | None:
+    """The checkpoints for its owner's page: the version signed and walked, how
+    far, what copies of the agents answered at each and what that took; one
+    version that did not hold, and why. The questions and their answers are
+    the owner's: no agent reads the page."""
+    from axor_wrap.agents import checkpoints
+
+    if not (folder(program) / "job.json").exists():
+        return None
+    st = _json(folder(program) / "state.json")
+    gates, pinned, refused = st.get("route") or [], st.get("pinned") or {}, st.get("route_refused")
+    if not gates and not refused:
+        return None
+    nodes = st.get("nodes") or {}
+    reached = st.get("reached") or {}
+    walked = [w for w in checkpoints.walked(program).get("work", []) if isinstance(w, dict)]
+    answers = [{"key": str(key)[:90], "who": str(n["name"])[:80], "said": None if a.get("said") is None else str(a["said"])[:200],
+                "right": bool(a.get("right"))} for n in nodes.values() for key, a in (n.get("asked") or {}).items()]
+    open_at = next((g["id"] for g in gates if g["id"] not in reached), "")
+    return {"version": int(pinned.get("version") or 0), "hash": str(pinned.get("hash") or "")[:64],
+            "refused": {"version": int(refused.get("version") or 0), "why": str(refused.get("why") or "")[:300]}
+            if isinstance(refused, dict) else None,
+            "gates": [{**{k: g[k] for k in ("id", "goal", "world", "outputs")}, "attempts": int(g.get("attempts") or 2),
+                       "ask": g.get("ask") is not False,
+                       "state": "reached" if g["id"] in reached else "open" if g["id"] == open_at else "ahead",
+                       "saw": str((reached.get(g["id"]) or {}).get("saw") or "")[:300],
+                       "questions": [{**{k: q[k] for k in ("id", "text", "schema", "expected") if k in q},
+                                      **({"choices": q["choices"]} if q.get("choices") else {}), "sure": bool(q.get("sure"))}
+                                     for q in g.get("questions") or []]} for g in gates],
+            "answers": answers[-100:],      # by key: "<checkpoint>.<question>"
+            "misled": [str(w.get("saw") or "")[:300] for w in walked if w.get("verdict") == "misread"][-12:],
+            "again": sum(int(n.get("misreads") or 0) for n in nodes.values()),
+            "tokens": sum(int(n.get("asked_tokens") or 0) for n in nodes.values())}
 
 
 def composed(program: str) -> dict[str, Any] | None:

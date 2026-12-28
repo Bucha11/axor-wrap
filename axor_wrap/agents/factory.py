@@ -1332,6 +1332,7 @@ class Factory:
             issues.append({**_line(n, it), "stage": it["stage"], "why": str(it.get("why") or "")[:600],
                            "ci": it.get("ci") or "", "agents": (sum(x["state"] == "running" for x in tree) if tree else it.get("agents", 0)) if it["stage"] == "working" else 0,
                            **({"tree": tree, "composition": lead_files.composed(it["program"])} if tree else {}),
+                           **({"route": r} if it["mode"] == "swarm" and (r := lead_files.route_shown(it["program"])) else {}),
                            "log": it.get("log", [])[-20:],
                            "gates": [{"part": ws, "gates": gates, "said": [
                                {k: str(w.get(k) or "")[:300] for k in ("gate", "verdict", "saw")} | {"at": w.get("at")}

@@ -144,6 +144,8 @@ class Answerer(threading.Thread):
         elif not session:
             said = {"why": "its session has not begun"}
         else:
+            before = int(getattr(self.ask_copy, "tokens", 0))
             got = ask(questions, session, self.ask_copy)
             said = {"answers": got} if got else {"why": "its copy gave no answer that could be read"}
+            said["tokens"] = int(getattr(self.ask_copy, "tokens", 0)) - before
         write_private(self.box / f"probed-{f.name[6:]}", said)

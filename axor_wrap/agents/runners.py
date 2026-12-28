@@ -26,6 +26,7 @@ import os
 import re
 import subprocess
 import tempfile
+import threading
 import tomllib
 import uuid
 from collections.abc import AsyncIterator, Callable, Mapping
@@ -399,10 +400,28 @@ def ask_again(question: str, session: str, within: float) -> str:
     """What a copy of this process's agent says; ``session`` "": one that knows
     nothing of the work. "" when it could not be asked. It is a node of its own,
     and every call it makes is refused and recorded."""
+    return asked_again(question, session, within)[0]
+
+
+class Asking:
+    """Questions to copies of this process's agent, and the tokens they took."""
+
+    def __init__(self, within: float) -> None:
+        self.within, self.tokens, self._lock = within, 0, threading.Lock()
+
+    def __call__(self, session: str, question: str) -> str:
+        said, used = asked_again(question, session, self.within)
+        with self._lock:
+            self.tokens += used
+        return said
+
+
+def asked_again(question: str, session: str, within: float) -> tuple[str, int]:
+    """:func:`ask_again`, and the tokens the copy took."""
     from axor_wrap.agents import client
 
     if CliAgent.last_run is None:
-        return ""
+        return "", 0
     agent, argv, prompt, env, cwd = CliAgent.last_run
     env = {**env, "AXOR_NODE_ID": f"{ASKED_NODE}{uuid.uuid4().hex[:12]}", "AXOR_ACCESS": "none",
            client.ENV_FAIL_CLOSED: "1",             # a hook that cannot judge refuses
@@ -412,8 +431,9 @@ def ask_again(question: str, session: str, within: float) -> str:
         got = subprocess.run(cli_argv(ask_again_argv(agent, argv, prompt, session, question)), cwd=cwd, env=env,
                              capture_output=True, text=True, timeout=within, stdin=subprocess.DEVNULL, check=False)
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
-        return ""
-    return parse_output(agent, got.stdout)[0] if got.returncode == 0 else ""
+        return "", 0
+    said, usage = parse_output(agent, got.stdout)
+    return (said if got.returncode == 0 else ""), int(usage.get("input_tokens", 0)) + int(usage.get("output_tokens", 0))
 
 
 ASKED_NODE = "ask."                 # a copy's node id starts so

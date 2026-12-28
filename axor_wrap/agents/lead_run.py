@@ -590,6 +590,7 @@ class Keeper:
     def _misread(self, node: str, said: Mapping[str, Any]) -> bool:
         """A done piece whose agent's copy had a confirmed point of the task wrong goes again; what is not confirmed its lead hears."""
         n = self.nodes[node]
+        self._asked_cost(node, said.get("asked_tokens"))
         if not isinstance(asked := said.get("asked"), dict) or not asked:
             return False
         wrong = self._heard(node, asked, said.get("read") if isinstance(said.get("read"), list) else [])
@@ -645,8 +646,15 @@ class Keeper:
             if not probe["nodes"]:
                 del self.state["probes"][gid]
 
+    def _asked_cost(self, node: str, tokens: Any) -> None:  # noqa: ANN401
+        """What asking copies of ``node``'s agent took: its owner's, on the swarm's page."""
+        if isinstance(tokens, int) and not isinstance(tokens, bool) and tokens > 0:
+            n = self.nodes[node]
+            n["asked_tokens"] = n.get("asked_tokens", 0) + tokens
+
     def _probe_heard(self, node: str, got: Mapping[str, Any], questions: Sequence[dict]) -> None:
         n = self.nodes[node]
+        self._asked_cost(node, got.get("tokens"))
         if not isinstance(answers := got.get("answers"), dict):
             if n["kind"] == "leaf" and n["box"]:     # Codex makes no copy: its piece is asked when it is done
                 probing.keep_asks(n["box"], questions)

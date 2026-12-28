@@ -1208,15 +1208,25 @@ def test_at_a_reached_checkpoint_the_copies_of_all_at_work_are_asked_and_one_wit
     line.start("a", ["src/a.py"])
     line.start("b", ["src/b.py"])
     line.start("c", ["docs/**"])
-    line.does("a", {"src/a.py": "x\n"}, asked={"one.q0": "no", "one.q1": "no"})
+    line.does("a", {"src/a.py": "x\n"}, asked={"one.q0": "no", "one.q1": "no"}, asked_tokens=40)
     assert line.steps(lambda: "one" in (line.k.state.get("reached") or {}))
     line.k.step()
     probes = line.k.state["probes"]["one"]["nodes"]
     assert set(probes) == {"b", "c"} | ({"root"} if "root" in line.k.procs else set())
     sent = json.loads((Path(line.node("b")["box"]) / "probe-one.json").read_text())["questions"]
     assert [q["text"] for q in sent] == [q["text"] for q in ASKED["questions"]] and "expected" not in json.dumps(sent)
-    write_private(Path(line.node("b")["box"]) / "probed-one.json", {"answers": {"one.q0": "yes", "one.q1": "no"}})
+    write_private(Path(line.node("b")["box"]) / "probed-one.json", {"answers": {"one.q0": "yes", "one.q1": "no"}, "tokens": 100})
     assert line.steps(lambda: "b" not in (line.k.state.get("probes") or {}).get("one", {}).get("nodes", {}))
+    # its owner's page: what was signed, how far it went, who answered what, and what asking took
+    line.k._save()
+    shown = lead_files.route_shown("p1")
+    assert shown["version"] == 1 and shown["refused"] is None and shown["tokens"] == 140
+    assert [g["state"] for g in shown["gates"]] == ["reached", "open"] and shown["gates"][0]["saw"] == "green"
+    [q0, _] = shown["gates"][0]["questions"]
+    assert q0["sure"] and q0["expected"] == "no"
+    assert {(a["who"], a["said"], a["right"]) for a in shown["answers"] if a["key"] == "one.q0"} == {("a", "no", True), ("b", "yes", False)}
+    assert {(a["who"], a["right"]) for a in shown["answers"] if a["key"] == "one.q1"} == {("a", True), ("b", True)}
+    assert any("exactly 100" in m for m in shown["misled"])
     told = [json.loads(f.read_text())["text"] for f in Path(line.node("b")["box"]).glob("tell-*.json")]
     assert any("exactly 100" in t and "by the task it is no" in t for t in told)
     (Path(line.node("c")["box"]) / probing.ASKS).unlink()

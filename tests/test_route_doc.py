@@ -79,3 +79,17 @@ def test_axor_keys_shows_a_new_version_with_its_answers_and_signs_it_over_the_on
     [(method, path, signed)] = posted
     assert (method, path) == ("POST", "/v1/swarms/p1/route")
     assert route_doc.revise(first, signed, genesis=keys["genesis"], pinned_keys=keys["pinned"]).route.version == 2
+
+
+def test_a_swarm_started_from_the_console_walks_the_checkpoints_its_owner_wrote(tmp_path, monkeypatch):
+    from axor_wrap.agents import lead_files as lf
+
+    spec = {"agents": 2, "run_tokens": 100_000, "lead": "lead@1", "templates": {"lead@1": {"runtime": "claude-code", "provider": "anthropic"},
+            "w@1": {"runtime": "claude-code", "provider": "anthropic"}}, "lanes": {"w": {"template": "w@1", "share": 100, "tokens": 100}}}
+    led = lf.alone(spec, "a discount from 100", "acme/app", route=kk._route_of(GATES[:1]))
+    assert led["route"] == GATES[:1] and led["alone"]
+    assert lf.alone(spec, "x", "acme/app")["route"] == []          # none: its lead's planner writes them
+    with pytest.raises(SystemExit, match="do not hold"):
+        kk._route_of([{"id": "x", "goal": "y", "world": []}])
+    lines = kk.describe_route(GATES)
+    assert lines[0] == "1. fails: a test shows the bug" and any("confirmed" in x for x in lines)

@@ -46,7 +46,7 @@ def test_a_copy_of_the_session_answers_once_it_has_begun(tmp_path, monkeypatch):
     time.sleep(0.2)
     assert not (tmp_path / "probed-one.json").exists()              # its session is only beginning
     session[0] = "s9"
-    assert _answered(tmp_path) == {"answers": {"one.q0": "no", "one.q1": "10"}} and asked == ["s9"]
+    assert _answered(tmp_path) == {"answers": {"one.q0": "no", "one.q1": "10"}, "tokens": 0} and asked == ["s9"]
     a.over.set()
 
 
@@ -56,4 +56,18 @@ def test_codex_makes_no_copy_and_is_not_asked_while_it_works(tmp_path, monkeypat
     a.start()
     write_private(tmp_path / "probe-one.json", {"questions": probing.public(QS)})
     assert _answered(tmp_path) == {"why": probing.NO_COPY}
+    a.over.set()
+
+
+def test_what_a_copy_took_is_said_with_its_answers(tmp_path, monkeypatch):
+    from axor_wrap.agents import runners
+
+    monkeypatch.setattr(probing, "LOOK_S", 0.02)
+    monkeypatch.setattr(runners, "asked_again", lambda q, s, within: ('{"answers": ["no", "10"]}', 70))
+    a = probing.Answerer(str(tmp_path), session=lambda: "s1", forks=True, ask_copy=runners.Asking(5))
+    a.start()
+    write_private(tmp_path / "probe-one.json", {"questions": probing.public(QS)})
+    assert _answered(tmp_path)["tokens"] == 70
+    write_private(tmp_path / "probe-two.json", {"questions": probing.public(QS)})
+    assert _answered(tmp_path, "probed-two.json")["tokens"] == 70          # each its own
     a.over.set()

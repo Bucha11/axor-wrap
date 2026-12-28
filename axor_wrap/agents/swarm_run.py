@@ -1298,10 +1298,10 @@ def live_session(workdir: str) -> str:
 
 def _answerer(box: str, runtime: str, workdir: str) -> Any:  # noqa: ANN401
     from axor_wrap.agents import probing
-    from axor_wrap.agents.runners import ask_again
+    from axor_wrap.agents.runners import Asking
 
     got = probing.Answerer(box, session=lambda: live_session(workdir), forks=runtime == "claude-code",
-                           ask_copy=lambda session, text: ask_again(text, session, probing.ASK_S))
+                           ask_copy=Asking(probing.ASK_S))
     got.start()
     return got
 
@@ -1309,14 +1309,15 @@ def _answerer(box: str, runtime: str, workdir: str) -> Any:  # noqa: ANN401
 def _asked(box: str, runtime: str, workdir: str) -> dict:
     """The questions of its piece, asked once it is done: {asked: {key: answer}, asked_in}, or {}."""
     from axor_wrap.agents import probing
-    from axor_wrap.agents.runners import ask_again
+    from axor_wrap.agents.runners import Asking
 
     questions, session = probing.asks(box), live_session(workdir)
     if not questions or not session:
         return {}
     # Codex makes no copy: its own session is asked, and an attempt after this starts another
-    return {"asked": probing.ask(questions, session, lambda s, text: ask_again(text, s, probing.ASK_S)),
-            "asked_in": "copy" if runtime == "claude-code" else "session"}
+    asking = Asking(probing.ASK_S)
+    return {"asked": probing.ask(questions, session, asking),
+            "asked_in": "copy" if runtime == "claude-code" else "session", "asked_tokens": asking.tokens}
 
 
 def _probe(asks: list[str]) -> dict:
