@@ -28,7 +28,7 @@ from axor_wrap.tools.steps import StepFailed, Steps, short
 
 KINDS = ("tool_connect", "tool_disconnect")
 # what each tool's connect may be given, beside ``tool``
-_ONLY = {"symphony": ("codex",)}       # the agents a tool starts, where it is not every one
+_CODEX_ONLY = {"symphony": "Symphony"}     # tools that start Codex and no other agent
 _KEYS = {"orca": {"runtimes", "approve"}, "bb": {"runtimes"}, "t3code": {"runtimes"}, "paseo": {"runtimes"},
          "vibekanban": {"runtimes"}, "symphony": {"runtimes"}, "gastown": {"runtimes"}, "claudesquad": {"runtimes"},
          "gnomish": {"image", "write"}, "legion": {"read_words"}}
@@ -64,9 +64,8 @@ def connect_spec(spec: Any) -> dict[str, Any]:  # noqa: ANN401
         runtimes = spec["runtimes"]
         if not isinstance(runtimes, list) or not runtimes or not all(r in guard.RUNTIMES for r in runtimes):
             raise Refused(f"runtimes is a list of {' and '.join(guard.RUNTIMES)}")
-        only = _ONLY.get(tool)
-        if only and any(r not in only for r in runtimes):
-            raise Refused(f"{tool} starts {' and '.join(only)} only")
+        if tool in _CODEX_ONLY and runtimes != ["codex"] * len(runtimes):
+            raise Refused(f"{_CODEX_ONLY[tool]} starts Codex only")
         out["runtimes"] = list(dict.fromkeys(runtimes))
     if "approve" in spec:
         approve = spec["approve"]
