@@ -27,6 +27,18 @@
 
 - **The `program_plan` job**, which proposed checks for parts cut by hand. The console asks for none any more.
 
+## 0.5.109 — 2026-12-28
+
+### Fixed
+
+- **A new Claude Code session shows its model on the phone.** The model was read from the session's answers only, so a session with none yet showed "model" beside its effort. Until the first answer it is the model Claude Code's settings start it on (`"model": "opus"`), after the one the environment asks for.
+
+## 0.5.108 — 2026-12-28
+
+### Fixed
+
+- **A session started from the phone opens in WSL when the service was given a wrong distro name.** The WSL service took the distro's name from its own environment first, and one set there by hand ("Ubuntu" for "Ubuntu-24.04") made every start fail with "'Ubuntu' is not a WSL distro of this Windows user". The name a session's terminal recorded, set by WSL itself, now comes first.
+
 ## 0.5.107 — 2026-12-28
 
 ### Added
@@ -567,7 +579,6 @@
 - **Fewer refusals for research.** A link a web page or a search showed is opened as it stands — following a link is reading; an address built from a page's words is still refused, and a read secret still never leaves. A subagent started with a page's words is started: each of its own calls is checked as before.
 - **A here-document a line writes is not read as commands.** `cat > check.sh <<'EOF'` with `sudo` in the script, or Python fed to `python3 -` that names it, was refused as asking for root. A here-document fed to a shell (`bash <<EOF`) is still read.
 
-
 ## 0.5.45 — 2026-12-14
 
 ### Fixed
@@ -706,7 +717,6 @@
 - **WSL: the daemon reaches Windows programs when systemd starts it at boot.** With lingering on, the service starts with no terminal behind it and no `WSL_INTEROP`, so it could not run `wezterm.exe`: every WezTerm session turned read-only, messages were taken but never typed, and Resume fell back to a tmux nobody sees. The daemon now finds a working interop socket itself (init's, else the newest).
 - **Claude Code may keep its notes on the project it works in.** The rule "writes outside the repository" refused Claude Code's own auto-memory (`<config folder>/projects/<project>/memory/*.md`, the config folder being `CLAUDE_CONFIG_DIR` or `~/.claude`). A note in the current project's memory folder now passes; another project's memory, the config folder's settings and hooks, anything else under it, and a path that climbs out with `..` or through a link are still refused.
 - **`axor-wrap connect` keeps the daemon running after a reboot.** On Linux and WSL the systemd user service starts only when the user manager does, which without lingering is at a login, so after a reboot or a WSL restart neither the daemon nor `/run/user/<uid>` was there. Connect now turns lingering on (`loginctl enable-linger`, no sudo). When this user may not, it prints `sudo loginctl enable-linger <user>` and why. `axor-wrap host doctor` shows whether lingering is on.
-
 
 ## 0.5.25 — 2026-12-09
 
@@ -1288,7 +1298,6 @@
   (`~/.claude/plugins/…/skills/<name>`) and Windows paths
   (`C:\Users\…\.claude\skills\<name>`) are refused too now.
 
-
 ## 0.5.8 — 2026-12-04
 
 ### Added
@@ -1326,7 +1335,6 @@
   answer: a spawn there (or at the root of a drive) is refused with "pick a
   project folder". Each session `host` reports now says whether its folder is
   the home folder (`home_folder`), so New session on the phone leaves it out.
-
 
 ## 0.5.6 — 2026-12-04
 
@@ -1485,7 +1493,6 @@ Pair a phone from the console: no terminal. Trees queued from the console's reci
   Now it is said in the log and tried again five seconds later; the sessions
   keep flowing meanwhile.
 
-
 ## 0.5.0 — 2026-12-03
 
 Native Windows: one line in PowerShell, then the console — and the phone.
@@ -1555,7 +1562,6 @@ Native Windows: one line in PowerShell, then the console — and the phone.
 - On Windows the rules read Windows paths (`C:\…`, Git Bash's `/c/…`, any
   case): a write inside the repository is not "outside", `.claude\settings.json`
   is agent config, `.env` a secret.
-
 
 ## 0.4.7 — 2026-12-02
 

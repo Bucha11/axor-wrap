@@ -447,6 +447,18 @@ def model(path: str) -> str:
     return ""
 
 
+def set_model(settings: str) -> str:
+    """The model Claude Code's settings start a session on (``model``: an id or
+    a family, "opus"); "" when they name none. A new session has no answer to
+    name its model yet: this is the one it talks to."""
+    try:
+        held = json.loads(Path(settings).read_text(encoding="utf-8")) if settings else {}
+    except (OSError, ValueError):
+        return ""
+    got = held.get("model") if isinstance(held, dict) else None
+    return got[:128] if isinstance(got, str) and got.strip() else ""
+
+
 def effort(path: str, model_id: str = "", settings: str = "") -> str:
     """A Claude Code session's effort: the newest of its last answer's
     (``effort`` on the line) and an ``/effort`` since, else Claude Code's own

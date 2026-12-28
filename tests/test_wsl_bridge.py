@@ -356,12 +356,14 @@ def test_wsl_records_its_distro_for_the_service(monkeypatch: pytest.MonkeyPatch,
     monkeypatch.setenv(registry.ENV_DIR, str(tmp_path / "host"))
     monkeypatch.delenv("WSL_DISTRO_NAME", raising=False)
     assert windows.wsl_distro() == ""
+    # set by hand for the service, and with no session to say otherwise: taken
+    monkeypatch.setenv("WSL_DISTRO_NAME", "Ubuntu")
+    assert windows.wsl_distro() == "Ubuntu"
     registry.record(parse_event("claude-code", {"hook_event_name": "Stop", "session_id": "s1",
                                                 "cwd": "/w"}),
                     {"WEZTERM_PANE": "2", "WSL_DISTRO_NAME": "Ubuntu-24.04"})
+    # what WSL set in a session's terminal wins over the service's own, set by hand
     assert windows.wsl_distro() == "Ubuntu-24.04"
-    monkeypatch.setenv("WSL_DISTRO_NAME", "Debian")
-    assert windows.wsl_distro() == "Debian"
 
 
 def test_a_session_whose_agent_died_unseen_ends_so_it_can_be_resumed(
