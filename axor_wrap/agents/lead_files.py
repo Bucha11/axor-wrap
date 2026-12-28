@@ -34,7 +34,8 @@ def _json(path: Path) -> dict[str, Any]:
 def prepare(keys: Mapping[str, Any], program: str, launch: Mapping[str, Any]) -> None:
     """Before an issue's program is signed: its root share, by the operator's
     key, and the job its keeper will find. ``launch["lead"]``: agent, lead,
-    reviewer (each a runtime and a model), route, text, neighbours,
+    reviewer (each a runtime and a model), others (more of them, for a lead to
+    choose from beside agent), route, text, neighbours,
     and the root's agents, starts, tokens, hours."""
     from axor_core.federation import org as fo
 
@@ -63,15 +64,19 @@ def alone(spec: Mapping[str, Any], request: Mapping[str, Any], text: str, repo: 
     variants = spec.get("variants") or {}
     [lane] = (spec.get("lanes") or {}).values()
     replicas = lane.get("replicas")
-    who = variants.get(next(iter(replicas), "") if isinstance(replicas, Mapping) else "default") or {}
-    who, reviewer = ({"runtime": str(v.get("runtime") or ""), "model": str(v.get("model") or "")} for v in (who, variants.get("reviewer") or who))
-    for v in (who, reviewer):
+    first = next(iter(replicas), "") if isinstance(replicas, Mapping) else "default"
+    of = variants.get(first) or {}
+    who, reviewer, *others = ({"runtime": str(v.get("runtime") or ""), "model": str(v.get("model") or "")} for v in (
+        of, variants.get("reviewer") or of, *(variants[k] for k in sorted(variants) if k not in (first, "reviewer"))))
+    if len({v["runtime"] for v in (who, *others)}) <= len(others):
+        raise SystemExit("refused: its agents are named by what runs them, so each of those is there once")
+    for v in (who, reviewer, *others):
         if v["runtime"] not in RUNTIMES:
             raise SystemExit(f"refused: a lead, its agents and its reviewer run on {' or '.join(RUNTIMES)} here, not on {v['runtime'] or 'nothing'}")
     asked = int(request.get("slots") or 1)
     # not what is free now: a phone signs the words it was shown, and they are made anew then
     agents = asked if asked > 1 else max(2, min(AGENTS, os.cpu_count() or 2))
-    return {"alone": True, "agent": who, "lead": who, "reviewer": reviewer, "route": [], "text": text, "repo": repo,
+    return {"alone": True, "agent": who, "others": others, "lead": who, "reviewer": reviewer, "route": [], "text": text, "repo": repo,
             "neighbours": neighbours.near(repo), "agents": agents, "starts": max(12, 6 * agents), "tokens": 0, "hours": 24}
 
 
@@ -139,7 +144,7 @@ def shown(program: str) -> list[dict[str, Any]]:
     most = sorted(nodes, key=lambda i: bool(nodes[i]["ended"]))[:100]         # those that run can be stopped: they are not left out
     return [{"id": i, "parent": n["parent"], "kind": n["kind"], "name": n["name"], "state": n["state"], "does": n["does"][:200],
              "paths": [p[:100] for p in n["paths"][:12]], "agents": n.get("there") or n["may"]["agents"], "starts": n["may"]["starts"], "tokens": n["may"]["tokens"],
-             "used": _used(nodes, i), "at": n["at"], "ended": n["ended"], "why": n["why"][:300]} for i, n in nodes.items() if i in most]
+             "runs": n.get("runs", ""), "used": _used(nodes, i), "at": n["at"], "ended": n["ended"], "why": n["why"][:300]} for i, n in nodes.items() if i in most]
 
 
 def unled(program: str) -> None:

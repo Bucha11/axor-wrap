@@ -1841,3 +1841,22 @@ def test_what_came_back_is_counted_past_what_the_log_holds(home):
     old = {**it, "log": [{"what": "ci"}, {"what": "word"}]}
     old.pop("did")                                    # taken before this was counted
     assert factory._line(7, old)["back"] == 1
+
+
+def test_a_swarm_s_agents_may_run_on_both_and_codex_is_left_out_while_its_plan_is_full(monkeypatch):
+    s = _settings(others=[{"runtime": "codex", "model": "gpt-6"}])
+    assert "writes: claude-code; in a swarm also codex gpt-6, as its lead chooses; reviews" in "\n".join(factory_settings.words(s))
+    assert [v["runtime"] for v in factory.spec("swarm", s)["variants"].values()] == ["claude-code", "codex"]
+    assert list(factory.spec("tree", s)["variants"]) == ["default"]
+    with pytest.raises(ValueError, match="a runtime of its own"):
+        _settings(others=[{"runtime": "claude-code", "model": "haiku"}])
+    f, e, it = object.__new__(factory.Factory), {"repo": "acme/app", "settings": s}, {"log": []}
+    for full, others in (("", s["others"]), ("no room", [])):
+        monkeypatch.setattr(factory.codex_use, "full", lambda full=full: full)
+        assert f._share(e, it, "text", [])["others"] == others
+
+
+def test_settings_signed_before_a_choice_was_there_read_as_its_default():
+    old = {k: v for k, v in _settings().items() if k != "others"}
+    factory.keep({"repo": "acme/app", "checkout": "/x", "check": "true", "settings": old})
+    assert factory.entries()[0]["settings"]["others"] == []

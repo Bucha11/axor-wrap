@@ -14,7 +14,7 @@ from axor_core.federation import org as fo
 from axor_core.kernel import org as ko
 
 from axor_wrap import keys as kk
-from axor_wrap.agents import lead_files, lead_run, safe_git, share
+from axor_wrap.agents import context_mcp, lead_files, lead_run, safe_git, share
 from axor_wrap.windows import write_private
 
 
@@ -469,6 +469,36 @@ def test_the_slot_tells_its_host_what_the_whole_tree_took(line, monkeypatch, tmp
     monkeypatch.setattr(lead_run.usage, "of_folder", lambda f: (3, 80))
     line.k.close()                                                # and what they took since the last look
     assert json.loads((tmp_path / "used.json").read_text()) == {"turns": 6, "tokens": 160}
+
+
+def test_a_lead_chooses_what_runs_each_agent_among_those_its_owner_named(line):
+    line.launch(agent={"runtime": "claude-code", "model": "s"}, others=[{"runtime": "codex", "model": "g"}], neighbours=BERLIN)
+    line.keeper()
+    said = json.loads(Path(line.started[0].argv[-1]).read_text())["prompt"]
+    assert "run on claude-code and codex" in said and line.started[0].env["AXOR_LEAD_RUNS"] == "claude-code,codex"
+    line.start("a", ["src/a.py"])
+    line.start("b", ["src/b.py"], runs="codex")
+    ran = {k: (line.k.procs[k].env["AXOR_RUNTIME"], line.k.procs[k].env["AXOR_MODEL"]) for k in "ab"}
+    assert ran == {"a": ("claude-code", "s"), "b": ("codex", "g")}
+    assert "not on qwen" in line.ask("root", "start_agent", name="c", does="c", paths=["docs/**"], runs="qwen")["refused"]
+    assert "its owner" in line.ask("root", "start_agent", name="c", does="c", paths=["docs/**"], runs="codex", where="berlin")["refused"]
+    assert {n["name"]: n["runs"] for n in lead_files.shown("p1")} == {"root": "", "a": "claude-code", "b": "codex"}
+    line.does("b", {}, code=1)                                    # its plan is used up: the same piece on the other
+    line.steps(lambda: line.node("b")["state"] not in lead_run.LIVE or line.k.procs.get("b"))
+    line.ask("root", "stop_agent", name="b", why="a limit")
+    line.steps(lambda: not line.k._busy("b"))
+    line.start("b", ["src/b.py"])
+    assert line.k.procs["b"].env["AXOR_RUNTIME"] == "claude-code"
+
+
+def test_a_lead_with_one_kind_of_agent_is_offered_no_choice(line, monkeypatch):
+    line.keeper()
+    assert "say which with runs" not in json.loads(Path(line.started[0].argv[-1]).read_text())["prompt"]
+    monkeypatch.setenv("AXOR_LEAD_DIR", "x")
+    shown = lambda: context_mcp._lead_tools()[0]["inputSchema"]["properties"]      # noqa: E731
+    assert "runs" not in shown()
+    monkeypatch.setenv("AXOR_LEAD_RUNS", "claude-code,codex")
+    assert shown()["runs"]["enum"] == ["claude-code", "codex"]
 
 
 BERLIN = {"berlin": {"swarm": "theirs", "url": "https://x", "repo": "acme/api"}}

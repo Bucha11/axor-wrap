@@ -102,7 +102,8 @@ def path() -> Path:
 
 
 def entries() -> list[dict]:
-    return [e for e in read_list(path()) if isinstance(e, dict) and e.get("repo") and e.get("checkout")]
+    """What was signed, each choice nobody had to make then as it is by default."""
+    return [{**e, "settings": {**fs.DEFAULTS, **(e.get("settings") or {})}} for e in read_list(path()) if isinstance(e, dict) and e.get("repo") and e.get("checkout")]
 
 
 _lock = threading.Lock()              # the daemon's pass and a signature write the same file
@@ -244,7 +245,8 @@ def spec(mode: str, settings: dict) -> dict:
     (swarm_run reads it; keys asks no reviewer for any of the factory's: who
     leads a swarm has its whole change reviewed, agents/lead_run)."""
     return {"template": {"id": "lead" if mode == "swarm" else mode, "version": "1"}, "pools": ["laptop"],
-            "variants": {"default": fs.variant(settings["agent"])},
+            "variants": {"default": fs.variant(settings["agent"]), **(
+                {f"other-{i + 1}": fs.variant(x) for i, x in enumerate(settings["others"])} if mode == "swarm" else {})},
             "lanes": {"answers": {"replicas": {"default": 1}}}}
 
 
@@ -760,7 +762,8 @@ class Factory:
         """What the lead of an issue may use (agents/lead_files.prepare): what is left to the issue."""
         s = e["settings"]
         agents, most = max(2, s["agents"] or limits.agents_fit()), s["tokens_issue"]
-        return {"agent": s["agent"], "reviewer": self._reviewer(e, it), "route": route, "text": text, "neighbours": neighbours.near(e["repo"]),
+        full = codex_use.full() if any(x["runtime"] == "codex" for x in s["others"]) else ""
+        return {"agent": s["agent"], "others": [x for x in s["others"] if x["runtime"] != "codex" or not full], "reviewer": self._reviewer(e, it), "route": route, "text": text, "neighbours": neighbours.near(e["repo"]),
                 "lead": {"runtime": s["agent"]["runtime"], "model": s["planner"]["model"] or s["agent"]["model"]},
                 "agents": agents, "starts": max(12, 6 * agents), "hours": LEAD_H,
                 "tokens": max(1, most - (it.get("tokens", 0) - it.get("free", 0))) if most else 0}

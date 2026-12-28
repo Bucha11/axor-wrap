@@ -17,6 +17,7 @@ DEFAULTS: dict[str, Any] = {
     "ways": ["single", "tree", "swarm"],                     # what auto may choose
     "agents": 0,               # of a swarm on one issue, at once; 0: as many as fit this machine
     "agent": {"runtime": "claude-code", "model": ""},        # writes
+    "others": [],              # more of them, for the lead of a swarm to choose from; each runtime once
     "reviewer": {"runtime": "claude-code", "model": ""},     # reviews in a swarm
     "planner": {"model": ""},  # reads the issue and decides; leads a swarm
     "approve": "never",        # wait for `@axor go` on the plan: never | big | always
@@ -63,15 +64,18 @@ def read(said: Any) -> dict[str, Any]:  # noqa: ANN401 - a console's JSON
     _that(isinstance(out["ways"], list) and out["ways"] and all(w in WAYS for w in out["ways"]),
           f"ways are some of {', '.join(WAYS)}")
     out["ways"] = [w for w in WAYS if w in out["ways"]]
-    for k in ("agent", "reviewer", "planner"):
-        got = out[k]
+    _that(isinstance(out["others"], list), "others is a list")
+    others = {f"others {i + 1}": x for i, x in enumerate(out["others"])}
+    for k, got in {**{k: out[k] for k in ("agent", "reviewer", "planner")}, **others}.items():
         _that(isinstance(got, Mapping) and set(got) <= {"runtime", "model"}
               and _MODEL.fullmatch(str(got.get("model") or "")), f"{k} is a runtime and a model")
         if k == "planner":
             out[k] = {"model": str(got.get("model") or "")}
             continue
         _that(got.get("runtime") in RUNTIMES, f"{k} runs {' or '.join(RUNTIMES)}")
-        out[k] = {"runtime": got["runtime"], "model": str(got.get("model") or "")}
+        (others if k in others else out)[k] = {"runtime": got["runtime"], "model": str(got.get("model") or "")}
+    out["others"] = list(others.values())
+    _that(len({x["runtime"] for x in (out["agent"], *out["others"])}) > len(others), "each of its agents has a runtime of its own")
     _that(isinstance(out["base"], str) and (not out["base"] or (
         _BRANCH.fullmatch(out["base"]) and ".." not in out["base"])), "base is a branch")
     _that(isinstance(out["notes"], str) and len(out["notes"]) <= 2000, "notes are at most 2000 characters")
@@ -111,6 +115,7 @@ def words(s: Mapping) -> list[str]:
     who = f"by {', '.join(s['who'])} only" if s["who"] else "by whoever may label an issue there"
     agent = " ".join(x for x in (s["agent"]["runtime"], s["agent"]["model"]) if x)
     other = " ".join(x for x in (s["reviewer"]["runtime"], s["reviewer"]["model"]) if x)
+    more = "".join(f"; in a swarm also {' '.join(x for x in (o['runtime'], o['model']) if x)}, as its lead chooses" for o in s["others"])
     ways = f"an agent reads the issue and the code and chooses: {', '.join(s['ways'])}" if s["mode"] == "auto" \
         else f"always {s['mode']}"
     limits = [f"{s['at_once']} issues at once", f"up to {s['agents'] or 'as many as fit this machine,'} agents in a swarm", f"{s['rounds']} rounds each"]
@@ -119,7 +124,7 @@ def words(s: Mapping) -> list[str]:
     if s["tokens_day"]:
         limits.append(f"{s['tokens_day']:,} tokens a day")
     out = [f"the label {s['label']}, put on {who}, is the go; axor:single, axor:tree, axor:swarm name the way",
-           f"way: {ways}; writes: {agent}; reviews in a swarm: {other}",
+           f"way: {ways}; writes: {agent}{more}; reviews in a swarm: {other}",
            f"limits: {', '.join(limits)}",
            "checkpoints: " + {"ask": "the code is checked and a copy of the agent is asked, in a swarm the code only", "look":
                               "the code is checked", "off": "none"}[s["checkpoints"]],

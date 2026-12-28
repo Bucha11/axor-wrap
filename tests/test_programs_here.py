@@ -151,6 +151,23 @@ def test_a_swarm_with_a_lead_starts_without_the_factory(tmp_path, monkeypatch, c
     assert "/v1/programs/bot" in posted
 
 
+def test_a_swarm_of_claude_and_codex_is_said_and_signed_so(tmp_path, monkeypatch, capsys):
+    ask = _led(tmp_path / "app")
+    ask["spec"]["variants"]["other"] = {"runtime": "codex", "provider": "openai", "model": "gpt-6"}
+    _, sign = _signs(tmp_path, monkeypatch, ask)
+    assert sign() == 0 and "starts the others on claude-code and codex" in capsys.readouterr().out
+    job = json.loads((lead_files.folder("bot") / "job.json").read_text())
+    assert (job["agent"]["runtime"], job["others"]) == ("claude-code", [{"runtime": "codex", "model": "gpt-6"}])
+
+
+def test_two_kinds_of_agents_with_one_name_are_refused(tmp_path, monkeypatch):
+    ask = _led(tmp_path / "app")
+    ask["spec"]["variants"]["other"] = {"runtime": "claude-code", "provider": "anthropic", "model": "haiku"}
+    _, sign = _signs(tmp_path, monkeypatch, ask)
+    with pytest.raises(SystemExit, match="there once"):
+        sign()
+
+
 def test_a_lead_is_given_the_whole_work_or_nothing_is_signed(tmp_path, monkeypatch):
     posted, sign = _signs(tmp_path, monkeypatch, _led(tmp_path / "app", workstreams={"api": ["a/**"], "ui": ["b/**"]}))
     with pytest.raises(SystemExit, match="a lead takes the whole work"):

@@ -738,7 +738,8 @@ def _post_launch(call: Any, keys: dict, swarm: str, r: dict,  # noqa: ANN401
              + f"merged into program/{swarm}; {base.name} only by your PR",
              f"  it starts at {base.ref}" + (f" ({base.note})" if base.note else ""),
              f"  agents: {', '.join(runtimes)} (these CLIs, signed in on this machine), "
-             + (f"one leads: it cuts the work and starts the others, {lead['agents']} at once with itself, "
+             + (f"one leads: it cuts the work and starts the others"
+                f"{' on ' + ' and '.join(x['runtime'] for x in (lead['agent'], *lead['others'])) if lead['others'] else ''}, {lead['agents']} at once with itself, "
                 f"{lead['starts']} starts and {lead['hours']} hours at most; one more plans what must be true at the end" if lead else f"{run['slots']} at once"),
              *([f"  it may give pieces to {', '.join(sorted(lead['neighbours']))}"] if lead and lead["neighbours"] else []),
              f"swarm {swarm}:", *describe_spec(old, {**spec, "swarm": swarm}, commands),
@@ -776,7 +777,7 @@ def _post_factory(r: dict, yes: bool | Ask) -> bool:
         settings = factory_settings.read(r.get("settings"))
     except ValueError as exc:
         raise SystemExit(f"refused: {exc}") from None
-    used = sorted({settings["agent"]["runtime"], settings["reviewer"]["runtime"]})
+    used = sorted({x["runtime"] for x in (settings["agent"], settings["reviewer"], *settings["others"])})
     run = programs_here.entry("factory", r, runtimes=used, now=time.time())
     why = run["check"] and program_gate.cannot_start(shlex.split(run["check"]), Path(run["checkout"]))
     if why:

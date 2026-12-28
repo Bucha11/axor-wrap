@@ -106,6 +106,7 @@ LEAD_TOOLS = [
          "does": {**_TEXT, "description": "what this piece must do, with every name, type and format it shares with others"},
          "paths": {"type": "array", "items": _TEXT, "description": "all files it may change, its tests too; globs may be used"},
          "leads": {"type": "boolean", "description": "it leads agents of its own: only for a piece too large for one"},
+         "runs": {**_TEXT, "description": "what runs it, where you have a choice; left out, the first of them"},
          "where": {**_TEXT, "description": "another computer that does it instead, by its name; with leads, a lead there and its agents"},
          "agents": {**_MANY, "description": "for one that leads: agents at once, itself counted; on another computer, of that one's"},
          "neighbours": {"type": "array", "items": _TEXT, "description": "for one that leads: which other computers it may give pieces to, by "
@@ -142,11 +143,14 @@ def _lead_tools() -> list[dict]:
     """What this lead may: of its share only what may come of it is offered."""
     if not os.environ.get("AXOR_LEAD_DIR"):
         return []
+    runs = [x for x in os.environ.get("AXOR_LEAD_RUNS", "").split(",") if x]
     may = set(os.environ.get("AXOR_LEAD_MAY", "").split(","))        # there: a neighbour of it has several agents
-    shown = {"leads": may & {"leads", "there"}, "agents": may & {"leads", "there"}, "starts": "leads" in may, "where": "where" in may,
+    shown = {"leads": may & {"leads", "there"}, "agents": may & {"leads", "there"}, "starts": "leads" in may, "where": "where" in may, "runs": runs,
              "neighbours": {"leads", "where"} <= may}
     first, *rest = LEAD_TOOLS
     schema = {**first["inputSchema"], "properties": {k: v for k, v in first["inputSchema"]["properties"].items() if shown.get(k, True)}}
+    if runs:
+        schema["properties"]["runs"] = {**schema["properties"]["runs"], "enum": runs}
     if "leads" not in may and "leads" in schema["properties"]:
         schema["properties"]["leads"] = {"type": "boolean", "description": "only with where: a lead there does it, with agents of that computer; "
                                          "only for a piece too large for one"}
