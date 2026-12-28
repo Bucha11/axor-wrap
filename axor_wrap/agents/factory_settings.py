@@ -31,7 +31,29 @@ DEFAULTS: dict[str, Any] = {
     "tokens_day": 0,
     "hours": None,             # {"from": 9, "to": 19, "days": [0..6]}: new work only then
     "notes": "",               # what every agent of this repository is told
+    "outside": {},             # what your own tools may hand over (axor_wrap.work): OUTSIDE, as said
+    "engines": {},             # the tools a lead may hand work to (outside-tools §11): ENGINES, as said
 }
+# work handed over by another tool on this computer (Orca, bb, Gnomish, a CLI):
+# an agent may have read a page telling it to, so a swarm waits for a person
+OUTSIDE_WAYS = ("single", "tree", "swarm", "engine")
+DELIVER = ("branch", "pr")
+OUTSIDE: dict[str, Any] = {
+    "from": [],                # tools whose submissions are taken: orca, bb, gnomish, cli, mcp, acp; none: nothing
+    "ways": ["single", "tree"],                              # what they may ask for; auto when it chooses among these only
+    "go": {"single": "never", "tree": "never", "swarm": "always", "engine": "always"},   # a person's go first
+    "at_once": 2,              # items from outside worked on at once, within at_once
+    "tokens_item": 0,          # a ceiling an item; 0: tokens_issue
+    "deliver": ["branch"],     # a branch here, or a pull request
+    "level": "contained",      # the least guard their work may run under (outside-tools §7)
+}
+# the guard a place an agent runs in holds, strongest first; "none" is never enough
+LEVELS = ("per_call", "per_call_in_box", "contained", "result")
+ENGINE_KEYS = {"gnomish": {"on"}, "legion": {"on", "harness", "model", "inference", "dataset"}}
+HARNESSES = ("claude-code", "codex", "pi")
+_ENGINE = re.compile(r"[a-z][a-z0-9_-]{0,31}")
+_DATASET = re.compile(r"[A-Za-z0-9_.-]{1,96}/[A-Za-z0-9_.-]{1,96}")
+_TOOL = re.compile(r"[a-z][a-z0-9-]{0,30}")
 _CHOICES = {"mode": ("auto", *WAYS), "approve": ("never", "big", "always"), "checkpoints": ("ask", "look", "off")}
 _RANGE = {"agents": (0, 20), "at_once": (1, 5), "rounds": (1, 10), "tokens_issue": (0, 10**9), "tokens_day": (0, 10**10)}
 _LABEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9 :._/-]{0,48}")
@@ -75,12 +97,81 @@ def read(said: Any) -> dict[str, Any]:  # noqa: ANN401 - a console's JSON
     _that(isinstance(out["base"], str) and (not out["base"] or (
         _BRANCH.fullmatch(out["base"]) and ".." not in out["base"])), "base is a branch")
     _that(isinstance(out["notes"], str) and len(out["notes"]) <= 2000, "notes are at most 2000 characters")
+    out["outside"] = _outside(out["outside"])
+    out["engines"] = _engines(out["engines"])
     h = out["hours"]
     _that(h is None or (isinstance(h, Mapping) and set(h) == {"from", "to", "days"}
                         and all(isinstance(h[k], int) and 0 <= h[k] <= 24 for k in ("from", "to")) and h["from"] != h["to"]
                         and isinstance(h["days"], list) and h["days"] and set(h["days"]) <= set(range(7))),
           "hours are from and to, 0 to 24, on some days")
     return out
+
+
+def _outside(said: Any) -> dict[str, Any]:  # noqa: ANN401
+    _that(isinstance(said, Mapping), "outside is a map")
+    unknown = set(said) - set(OUTSIDE)
+    if unknown:
+        raise ValueError(f"this axor-wrap does not know outside.{', outside.'.join(sorted(map(str, unknown)))}: update it")
+    out = {**OUTSIDE, **said}
+    _that(isinstance(out["from"], list) and len(out["from"]) <= 20 and all(
+        isinstance(x, str) and _TOOL.fullmatch(x) for x in out["from"]), "outside.from is names of tools")
+    _that(isinstance(out["ways"], list) and all(w in OUTSIDE_WAYS for w in out["ways"]),
+          f"outside.ways are some of {', '.join(OUTSIDE_WAYS)}")
+    _that(isinstance(out["go"], Mapping) and set(out["go"]) <= set(OUTSIDE_WAYS)
+          and all(v in ("never", "big", "always") for v in out["go"].values()),
+          f"outside.go is, for each of {', '.join(OUTSIDE_WAYS)}: never, big or always")
+    _that(isinstance(out["deliver"], list) and out["deliver"] and all(d in DELIVER for d in out["deliver"]),
+          "outside.deliver is branch, pr or both")
+    _that(out["level"] in LEVELS, f"outside.level is one of {', '.join(LEVELS)}")
+    for k, (low, high) in {"at_once": (1, 5), "tokens_item": (0, 10**9)}.items():
+        _that(isinstance(out[k], int) and not isinstance(out[k], bool) and low <= out[k] <= high,
+              f"outside.{k} is {low} to {high}")
+    return {**out, "from": sorted(set(out["from"])), "ways": [w for w in OUTSIDE_WAYS if w in out["ways"]],
+            "go": {**OUTSIDE["go"], **out["go"]}, "deliver": [d for d in DELIVER if d in out["deliver"]]}
+
+
+def _engines(said: Any) -> dict[str, Any]:  # noqa: ANN401
+    """Which engines a lead may hand a piece to: Gnomish, Legion, or a command
+    of the owner's. Read strictly now, though what runs them comes later."""
+    _that(isinstance(said, Mapping) and len(said) <= 20, "engines is a map of at most 20")
+    out: dict[str, Any] = {}
+    for name, e in said.items():
+        _that(isinstance(name, str) and _ENGINE.fullmatch(name), f"engines.{name}: a name is a-z, 0-9, - and _")
+        _that(isinstance(e, Mapping), f"engines.{name} is a map")
+        keys = ENGINE_KEYS.get(name, {"on", "command"})
+        unknown = set(e) - keys
+        if unknown:
+            raise ValueError(f"this axor-wrap does not know engines.{name}.{', '.join(sorted(map(str, unknown)))}: update it")
+        on = e.get("on", False)
+        _that(isinstance(on, bool), f"engines.{name}.on is true or false")
+        one: dict[str, Any] = {"on": on}
+        if name == "legion":
+            one.update(harness=e.get("harness", "claude-code"), model=e.get("model", ""),
+                       inference=e.get("inference", ""), dataset=e.get("dataset", ""))
+            _that(one["harness"] in HARNESSES, f"engines.legion.harness is one of {', '.join(HARNESSES)}")
+            _that(all(isinstance(one[k], str) and len(one[k]) <= 300 for k in ("model", "inference", "dataset")),
+                  "engines.legion: model, inference and dataset are words")
+            _that(not on or _DATASET.fullmatch(one["dataset"]), "engines.legion.dataset is yours: you/name")
+        elif name != "gnomish":
+            command = e.get("command", "")
+            _that(isinstance(command, str) and 0 < len(command.strip()) <= 2000,
+                  f"engines.{name}.command is the command that runs it")
+            one["command"] = command.strip()
+        out[name] = one
+    return out
+
+
+def holds(level: str, least: str) -> bool:
+    """Whether work under the guard ``level`` may be taken where ``least`` is asked."""
+    return level in LEVELS and LEVELS.index(level) <= LEVELS.index(least)
+
+
+def go_for(outside: Mapping, way: str, big: bool) -> bool:
+    """Whether a person's go is needed before an item from outside is worked
+    on this way. ``big``: the planner judged it large (a swarm's work, or three
+    checkpoints); a way named by the caller is big as a swarm or an engine is."""
+    rule = outside["go"]["engine" if way.startswith("engine") else way]
+    return rule == "always" or (rule == "big" and big)
 
 
 def _that(holds: Any, why: str) -> None:  # noqa: ANN401
@@ -136,4 +227,19 @@ def words(s: Mapping) -> list[str]:
                    + ", ".join("Mon Tue Wed Thu Fri Sat Sun".split()[d] for d in sorted(h["days"])))
     if s["notes"]:
         out.append(f"its agents are also told: {s['notes']}")
+    o = s["outside"]
+    if o["from"]:
+        go = [w for w in o["ways"] if o["go"]["engine" if w == "engine" else w] != "never"]
+        out.append(f"from your tools on this computer ({', '.join(o['from'])}): work as "
+                   + (", ".join(o["ways"]) or "no way at all") + f", {o['at_once']} at once"
+                   + (f", {o['tokens_item']:,} tokens an item" if o["tokens_item"] else "")
+                   + "; delivered as " + " or ".join({"branch": "a branch here", "pr": "a pull request"}[d] for d in o["deliver"])
+                   + f"; under a guard of at least {o['level']}")
+        out.append("  its text is outside text until a person gives the go"
+                   + ("; a person's go first for " + ", ".join(f"{w} ({o['go'][w]})" for w in go) if go else ""))
+    else:
+        out.append("from your tools on this computer: nothing is taken")
+    on = [n for n, e in s["engines"].items() if e["on"]]
+    if on:
+        out.append("a lead may hand pieces to the engines " + ", ".join(on))
     return out

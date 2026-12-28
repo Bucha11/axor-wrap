@@ -65,6 +65,7 @@ def main(argv: list[str] | None = None) -> int:
         "swarm": _cmd_swarm,
         "program": _cmd_program,
         "neighbour": _cmd_neighbour,
+        "work": _cmd_work,
     }[args.command]
     return handler(args)
 
@@ -167,6 +168,11 @@ def _build_parser() -> argparse.ArgumentParser:
                           help="also put a `claude`/`codex`/`qwen` first on PATH that starts the "
                                "agent inside `axor-wrap session`, so your phone can type "
                                "into it in any terminal (axor-wrap host)")
+    p_agents.add_argument("--work", action="store_true",
+                          help="also give it axor_work (MCP): hand work to this computer's factory, and follow it")
+    from axor_wrap.work import cli as work_cli
+
+    work_cli.add(sub)
     p_tree = sub.add_parser("tree", help="run a tree of coding agents (axor.tree.yaml)")
     p_tree.add_argument("action", choices=["run", "check"])
     p_tree.add_argument("spec", type=Path, nargs="?", default=Path("axor.tree.yaml"))
@@ -289,6 +295,8 @@ def _build_parser() -> argparse.ArgumentParser:
     pr_fin.add_argument("--title", default="", help="its PR's title")
     pr_fin.add_argument("--draft", action="store_true", help="open its PR as a draft")
     pr_fin.add_argument("--report", action="store_true", help="say on the program's page how it goes")
+    pr_fin.add_argument("--into", default="", help="a branch here takes the head, and nothing is pushed "
+                                                   "(work handed over on this computer)")
     pr_gw = pr_sub.add_parser("gateway", help="the program's gateway: members join, legs go "
                                               "to them, the program gate trains their heads")
     pr_gw.add_argument("program")
@@ -625,7 +633,7 @@ def _cmd_program(args: argparse.Namespace) -> int:
                                                       sandbox=program.ceiling.sandbox),
                                         approve=approve,
                                         remote=args.remote, base=args.base, closes=args.closes,
-                                        title=args.title, draft=args.draft,
+                                        title=args.title, draft=args.draft, into=args.into,
                                         # who types y has read it; --yes is a process that has not
                                         allowed={p: blob for blob, _, p in (x.partition(":") for x in args.allow)}
                                         if args.yes else None)
@@ -705,6 +713,12 @@ def _cmd_neighbour(args: argparse.Namespace) -> int:
     return neighbours.run(args)
 
 
+def _cmd_work(args: argparse.Namespace) -> int:
+    from axor_wrap.work import cli as work_cli
+
+    return work_cli.run(args)
+
+
 def _cmd_hook(args: argparse.Namespace) -> int:
     from axor_wrap.agents.client import hook_main
 
@@ -713,6 +727,7 @@ def _cmd_hook(args: argparse.Namespace) -> int:
 
 def _cmd_agents(args: argparse.Namespace) -> int:
     from axor_wrap.agents.install import (
+        WORK_NAME,
         agent_on_path,
         install,
         install_mcp,
@@ -726,6 +741,8 @@ def _cmd_agents(args: argparse.Namespace) -> int:
         mcp = uninstall_mcp(args.agent, args.project, user=args.user)
         if mcp:
             print(f"removed the axor_pair MCP server from {mcp}")
+        if args.work and (mcp := uninstall_mcp(args.agent, args.project, user=args.user, name=WORK_NAME)):
+            print(f"removed the axor_work MCP server from {mcp}")
         if args.agent == "claude-code" and args.user:
             from axor_wrap import mcp_gate
 
@@ -749,6 +766,10 @@ def _cmd_agents(args: argparse.Namespace) -> int:
     print(f"axor hooks written to {path}")
     mcp = install_mcp(args.agent, args.project, user=args.user)
     print(f"axor_pair (agents of a pair write to each other) registered in {mcp}")
+    if args.work:
+        mcp = install_mcp(args.agent, args.project, user=args.user, name=WORK_NAME)
+        print(f"axor_work (hand work to this computer's factory, and follow it) registered in {mcp}; "
+              "the factory takes it only from tools its settings name (From your tools)")
     if args.agent == "claude-code" and not args.user:
         print("Claude Code asks once before it starts a project's MCP servers: approve "
               "axor_pair when it does.")

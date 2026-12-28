@@ -47,7 +47,7 @@ from typing import Any
 
 from axor_wrap.agents import base_branch, exchange, lead_files, live, open_prs, proc_groups, safe_git, usage
 from axor_wrap.agents.events import OWN_PROGRAM
-from axor_wrap.agents.factory import OURS, OUTSIDE
+from axor_wrap.agents.factory import OURS_ALL, OUTSIDE_ALL
 from axor_wrap.agents.operator_keys import MachinePolicy
 from axor_wrap.windows import read_list, write_private
 
@@ -865,7 +865,7 @@ class SwarmHost:
                 clean = peer[1].get("clean") is True
                 own = (peer[1]["peer"] == self.own_peer or clean) and a.task \
                     and not a.task.get("read_outside") \
-                    and (feature.startswith(OURS) or not feature.startswith(OUTSIDE)) and not any(
+                    and (feature.startswith(OURS_ALL) or not feature.startswith(OUTSIDE_ALL)) and not any(
                     isinstance(a.task.get(k), dict) and a.task[k].get("outside")
                     for k in ("previous", "review"))
                 # or for another swarm of this operator's, or of one an org admin
