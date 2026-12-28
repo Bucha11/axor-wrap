@@ -114,6 +114,43 @@ def test_changes_in_words():
     assert keys.describe_command("stop", {}, None, slots).endswith("reaches 2 of 2 agents running")
 
 
+CLAUDE, CODEX = {"runtime": "claude-code", "provider": "anthropic"}, {"runtime": "codex", "provider": "openai", "model": "g"}
+LED = {"swarm": "bot", "pools": ["laptop"], "agents": 10, "run_tokens": 1_000_000, "lead": "lead@1", "templates": {"lead@1": CLAUDE, "codex@1": CODEX},
+       "lanes": {"api": {"template": "codex@1", "share": 60, "tokens": 40, "paths": ["api/**"], "hosts": ["self", "bob"]},
+                 "web": {"template": "lead@1", "share": 60, "tokens": 40}}}
+
+
+def test_a_new_version_of_the_lanes_says_what_of_each_changes():
+    new = {**LED, "agents": 20, "lanes": {"api": {**LED["lanes"]["api"], "share": 30, "tokens": 45}, "docs": {"template": "lead@1", "share": 10, "tokens": 5}},
+           "assign": [{"paths": ["api/v1/**"], "lane": "api"}]}
+    assert keys.describe_spec(LED, new) == [
+        "at once: 10 agents with the one that leads → 20 agents with the one that leads; 60 starts at most → 120 starts at most",
+        "lane api: up to 6 at once (60% of 10) → up to 6 at once (30% of 20); 400,000 tokens (40%) → 450,000 tokens (45%)",
+        "lane web removed: its agents stop",
+        "lane docs added: claude-code; up to 2 at once (10% of 20); 50,000 tokens (5%); on this computer; writes in **",
+        "by rule added: api/v1/** only to lane api"]
+    assert keys.describe_spec(LED, LED) == ["no change"]
+
+
+def test_a_command_on_the_lanes_is_said_by_what_comes_of_it():
+    old = {**LED, "seq": 3}
+    before = [{"doc": {"body": {"action": "scale_down", "swarm": "bot", "spec_seq": 3, "selector": {"lane": "api"}, "params": {"share": 50}}}}]
+    say = lambda action, selector, params=None: keys._describe_on_lanes(old, before, action, selector, params)  # noqa: E731
+    assert say("scale_down", {"lane": "api"}, {"share": 20, "hosts": ["self"]})[1:] == [
+        "  lane api: up to 5 at once (50% of 10) → up to 2 at once (20% of 10); on this computer, else bob → on this computer"]
+    assert say("throttle", {}, {"run_tokens": 500_000})[1].startswith("  at once: 1,000,000 tokens at most → 500,000 tokens at most")
+    assert say("pause", {"lane": "api"}) == ["pause on lane api: nothing new begins; who runs goes on"]
+    assert "who runs stops" in say("stop", {})[0] and say("recycle", {}) is None
+    for action, selector, params in (("scale_down", {"lane": "api"}, {"share": 55}), ("scale_down", {"lane": "gone"}, {"share": 5}), ("throttle", {}, {"agents": 2})):
+        with pytest.raises(SystemExit, match="not signed"):
+            say(action, selector, params)
+    assert keys._describe_on_lanes({"swarm": "bot", **SPEC, "seq": 1}, [], "pause", {}, None) is None
+
+
+def test_a_lane_s_computers_and_files_are_said_as_lists():
+    assert [keys._param(k, v) for k, v in (("hosts", "self, bob"), ("paths", "api/**"), ("share", "20%"), ("agents", "4"))] == [["self", "bob"], ["api/**"], 20, 4]
+
+
 def test_signing_one_swarm_never_makes_another_out_of_date(owner, tmp_path):
     now = int(time.time())
     a = keys.sign_spec(owner, "bot", SPEC, 1, now=now)

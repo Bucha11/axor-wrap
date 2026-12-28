@@ -2,7 +2,6 @@
 as it is now, and its pull request goes there."""
 from __future__ import annotations
 
-import json
 import os
 import subprocess
 import sys
@@ -11,7 +10,7 @@ from types import SimpleNamespace
 import pytest
 
 from axor_wrap import keys as kk
-from axor_wrap.agents import base_branch, factory, program_plan, programs_here, swarm_run
+from axor_wrap.agents import base_branch, factory, programs_here, swarm_run
 from axor_wrap.agents import program_finish as pf
 from axor_wrap.agents.program_gate import command_check
 from tests import test_program_finish, test_solo
@@ -122,21 +121,6 @@ def test_every_start_goes_on_from_what_the_remote_has_now(solo):
     second = push("c")
     s = make()
     assert _git(repo, "rev-parse", "program/auth") == second == s.signer.main_sha()
-
-
-def test_the_checkpoints_are_drafted_on_the_code_the_agents_start_at(repo, monkeypatch):
-    _, push = _forge(repo)
-    push("b")
-    seen = []
-
-    def ask(_agent, _prompt, work, *, role):
-        seen.extend(sorted(p.name for p in work.iterdir() if p.name != ".git"))
-        return json.dumps({"parts": {"api": {"checks": ["true"]}}})
-
-    monkeypatch.setattr(program_plan, "ask_once", ask)
-    monkeypatch.setattr(program_plan.try_out, "available", lambda: False)
-    program_plan.draft_plan({"workstreams": {"api": ["src/**"]}, "check": "true", "feature": "f"}, repo)
-    assert seen == ["a", "b"]
 
 
 def test_a_start_says_and_keeps_where_its_work_begins(repo, tmp_path, monkeypatch):

@@ -231,7 +231,10 @@ def _build_parser() -> argparse.ArgumentParser:
                             "swarm")
     k_cmd.add_argument("--param", action="append", default=[], metavar="KEY=VALUE",
                        help="scale_down replicas=N; throttle open_prs=N, "
-                            "open_prs_per_agent=N or tokens_per_hour=N")
+                            "open_prs_per_agent=N or tokens_per_hour=N; where an agent leads: "
+                            "scale_down agents=N or spawns_total=N, throttle run_tokens=N, and of "
+                            "one lane scale_down share=P, min=N, hosts=A,B or paths=A,B, "
+                            "throttle tokens=P")
     k_cmd.add_argument("--yes", action="store_true", help="sign without asking")
     k_req = k_sub.add_parser("requests", help="what the console asked you to sign")
     k_req.add_argument("swarm", nargs="?", default="")
@@ -245,11 +248,11 @@ def _build_parser() -> argparse.ArgumentParser:
     n_join = n_sub.add_parser("join", help="in your clone: this computer does pieces for a colleague's lead")
     n_join.add_argument("code", nargs="?", default="", help="the code they sent back (none: begin, and be asked for it)")
     n_join.add_argument("--as", dest="name", default="", help="your name, where no keys are here yet")
-    n_join.add_argument("--agents", type=int, choices=range(1, 21), default=2, metavar="N", help="at once, at most (default: 2)")
+    n_join.add_argument("--agents", type=int, choices=range(1, 65), default=2, metavar="N", help="at once, at most (default: 2)")
     n_join.add_argument("--runtime", choices=["claude-code", "codex"], default="", help="none: the one installed here")
     n_join.add_argument("--model", default="")
-    n_join.add_argument("--at", default="", metavar="HOST[:PORT]", help="where they reach this computer, or the URL of what "
-                        "leads to it (none: its address on the network, port 8470)")
+    n_join.add_argument("--at", default="", metavar="HOST[:PORT]", help="have them reach this computer directly, at this address "
+                        "or URL (none: through the console, sealed; no port is opened)")
     n_join.add_argument("--listen", default="", metavar="HOST:PORT", help="where it is taken here, when that is another place")
     n_join.add_argument("--checkout", type=Path, default=Path.cwd())
     n_join.add_argument("--yes", action="store_true", help="do not ask")
@@ -258,6 +261,12 @@ def _build_parser() -> argparse.ArgumentParser:
     n_add.add_argument("--name", default="", help="what leads call it (none: the colleague's name)")
     n_add.add_argument("--yes", action="store_true", help="do not ask")
     n_sub.add_parser("list", help="who does pieces for whom, and whether they answer")
+    n_sign = n_sub.add_parser("sign", help="a request about a neighbour that waits in the console: shown in words, then yes or no")
+    n_sign.add_argument("id")
+    n_sign.add_argument("--agents", type=int, choices=range(1, 65), default=2, metavar="N", help="at once, at most (default: 2)")
+    n_sign.add_argument("--runtime", default="", metavar="claude-code[,codex]", help="none: the one installed here")
+    n_sign.add_argument("--model", default="")
+    n_sign.add_argument("--yes", action="store_true", help="do not ask")
     n_rm = n_sub.add_parser("remove", help="end it, with a neighbour or with whom you do pieces for")
     n_rm.add_argument("name")
     n_serve = n_sub.add_parser("serve", help="(internal) what the background service runs")

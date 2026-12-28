@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import base64
 import contextlib
+import dataclasses
 import hashlib
 import ipaddress
 import json
@@ -40,23 +41,26 @@ import sys
 import threading
 import time
 import zlib
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
 from axor_wrap import keys as kk
+from axor_wrap import relay
 from axor_wrap.windows import write_private
 
 log = logging.getLogger(__name__)
 LANE, FROM, POOL, HOST = "pieces", "leads", "laptop", "local"
 PORT = 8470
 MOST = 1 << 16                # of a code, opened
-PASS_S, AGAIN_S, DAEMON_S, SWEEP_S = 15.0, 60.0, 40.0, 3600.0
+PASS_S, AGAIN_S, DAEMON_S, SWEEP_S, OFFER_S = 15.0, 60.0, 40.0, 3600.0, 7 * 86_400.0
+ASKS = "@neighbour"           # what the console calls a request about one, where it names a swarm
 PROVIDERS = {"claude-code": "anthropic", "codex": "openai"}
 _HEX = r"[0-9a-f]{64}"
+AGENTS = 64                   # agents at once that one computer gives, as many as a swarm of its own may have
 _OFFER = {"operator": r"[a-z0-9][a-z0-9._-]{0,63}", "swarm": r"[a-z0-9][a-z0-9-]{0,62}", "public_key": _HEX,
-          "url": r"https?://[A-Za-z0-9._:/\[\]-]{1,200}", "repo": r"[a-z0-9_-][a-z0-9._-]{0,99}/(?!\.\.?$)[a-z0-9._-]{1,100}",
+          "url": rf"https?://[A-Za-z0-9._:/\[\]-]{{1,200}}|{relay.ADDRESS}", "repo": r"[a-z0-9_-][a-z0-9._-]{0,99}/(?!\.\.?$)[a-z0-9._-]{1,100}",
           "root": rf"(?:sha256:{_HEX})?"}
 _ASKER = {"operator": _OFFER["operator"], "swarm": _OFFER["swarm"], "public_key": _HEX}
 
@@ -69,14 +73,14 @@ def _path() -> Path:
 
 def _kept() -> dict[str, Any]:
     """``theirs``: whom leads here may give a piece, by name. ``mine``: the
-    swarms here that do pieces for others. ``offer``: a ``join`` that waits."""
+    swarms here that do pieces for others. ``offers``: what waits for an answer, by number."""
     try:
         got = json.loads(_path().read_text(encoding="utf-8"))
     except FileNotFoundError:
         got = {}
     except (OSError, ValueError) as exc:
         raise SystemExit(f"{_path()} cannot be read: {exc}") from None
-    return {"theirs": {}, "mine": {}, "offer": None, **got}
+    return {"theirs": {}, "mine": {}, "offers": {}, **got}
 
 
 def near(repo: str) -> dict[str, dict[str, Any]]:
@@ -86,6 +90,21 @@ def near(repo: str) -> dict[str, dict[str, Any]]:
     except SystemExit as exc:                # the work goes on without them
         log.warning("no neighbour is asked: %s", exc)
         return {}
+
+
+def told(repo: str) -> list[dict[str, Any]]:
+    """The same, as the console is told it. ``box``: where the plane sees
+    whether that computer is connected ("": it is asked directly)."""
+    return [{"name": k, "operator": v["operator"], "agents": v["agents"], "runs": v.get("runs", []),
+             "box": v["url"][len(relay.SCHEME):].partition(".")[0] if relay.is_one(v["url"]) else ""} for k, v in near(repo).items()]
+
+
+def told_for(repo: str) -> list[str]:
+    """Whose leads this computer does pieces of ``repo`` for."""
+    try:
+        return sorted({a["operator"] for e in _kept()["mine"].values() if e["repo"] == repo.lower() for a in e["askers"]})
+    except SystemExit:
+        return []
 
 
 # ── the codes ──
@@ -151,10 +170,11 @@ def _can_listen(host: str, port: int) -> str:
         return str(exc)
 
 
-def _where(at: str, listen: str, was: str) -> tuple[str, str]:
-    """The URL others ask, and the ``host:port`` it is taken at here."""
-    if not at and not listen and was:
-        return was, urlsplit(was).netloc
+def _where(at: str, listen: str, sk: str) -> tuple[str, str]:
+    """The address others ask, and the ``host:port`` it is taken at here ("":
+    through the console, so nothing here listens to the network)."""
+    if not at and not listen:
+        return relay.address(sk), ""
     url = at if "://" in at else f"http://{at or _address()}"
     parts = urlsplit(url)
     if not parts.hostname:
@@ -172,47 +192,62 @@ def _runtime(said: str) -> str:
     return got
 
 
-def offer(checkout: Path, *, name: str = "", at: str = "", listen: str = "", agents: int = 2, runtime: str = "",
-          model: str = "") -> dict[str, Any]:
-    """What this computer offers, looked at first: it can run agents, and its
-    git may write to the repository. Kept until the answer comes."""
-    from axor_core.federation import org as fo
-
+def _can(checkout: Path, *, name: str = "", agents: int = 2, runtime: str = "", model: str = "",
+         others: Sequence[str] = ()) -> dict[str, Any]:
+    """What this computer could offer, looked at and nothing made: it can run
+    agents, and its git may write to the repository."""
     from axor_wrap.agents import exchange, programs_here
     from axor_wrap.agents.repo import repo_identity
-    from axor_wrap.agents.swarm_run import federation_key
 
     top = subprocess.run(["git", "-C", str(checkout), "rev-parse", "--show-toplevel"], capture_output=True, text=True)
     if top.returncode:
         raise SystemExit(f"{checkout} is not a git checkout: run this in your clone of the repository")
     checkout, runtime = Path(top.stdout.strip()), _runtime(runtime)
+    others = [r for r in PROVIDERS if r in others and r != runtime]
     ident, repo = repo_identity(str(checkout))
     if not ident.startswith("r-") or not re.fullmatch(_OFFER["repo"], repo):
         raise SystemExit(f"{checkout} has no remote named origin that names a repository")
-    if why := programs_here.cannot_run_here([runtime]):
+    if why := programs_here.cannot_run_here([runtime, *others]):
         raise SystemExit(why)
     if why := exchange.cannot_send(checkout):
         raise SystemExit(f"this computer may not write to {repo}, and the work goes back through it: {why}")
-    kept = _kept()
     try:
         keys = kk.load(pending=True)
     except SystemExit:
         if not re.fullmatch(_OFFER["operator"], name):
             raise SystemExit("say who you are, a plain lowercase name: axor-wrap neighbour join --as bob") from None
+        keys = {}
+    if name and name != keys.get("operator", name):
+        raise SystemExit(f"the keys on this computer are {keys['operator']}'s, not {name}'s")
+    return {"checkout": str(checkout), "repo": repo, "agents": agents, "runtime": runtime, "model": model, "others": others,
+            "operator": keys.get("operator") or name, "keys": keys}
+
+
+def offer(checkout: Path, *, name: str = "", at: str = "", listen: str = "", agents: int = 2, runtime: str = "",
+          model: str = "", others: Sequence[str] = (), asked: str = "") -> dict[str, Any]:
+    """What this computer offers (:func:`_can`), with its keys, made where none
+    are. Kept until the answer comes. ``asked``: the request in the console."""
+    from axor_core.federation import org as fo
+
+    from axor_wrap.agents.swarm_run import federation_key
+
+    can, kept = _can(checkout, name=name, agents=agents, runtime=runtime, model=model, others=others), _kept()
+    if not (keys := can.pop("keys")):
         kk.request("", name)
         keys = kk.load(pending=True)
-    if name and name != keys["operator"]:
-        raise SystemExit(f"the keys on this computer are {keys['operator']}'s, not {name}'s")
+    repo = can["repo"]
     swarm = f"{_slug(keys['operator'], 20)}-{_slug(repo.split('/')[1], 30)}-{_here()}"
-    url, listen = _where(at, listen, (kept["mine"].get(swarm) or {}).get("url", ""))
-    if swarm not in kept["mine"] and (why := _can_listen(*_split(listen))):
+    url, listen = _where(at, listen, federation_key(swarm))
+    if listen and (kept["mine"].get(swarm) or {}).get("listen") != listen and (why := _can_listen(*_split(listen))):
         raise SystemExit(f"nothing can listen at {listen} here: {why}\nsay with --at where others reach this computer, "
                          "and with --listen HOST:PORT where that arrives")
     pub = {k: fo.public_of(keys["sk"][k]) for k in ("operator", "org_fresh")} if keys.get("pending") else {}
     said = {"v": 1, "kind": "neighbour_offer", "operator": keys["operator"], "swarm": swarm, "repo": repo, "url": url,
             "public_key": fo.public_of(federation_key(swarm)), "agents": agents, "root": keys.get("pinned", ""),
-            "request": {f"{k}_pub": v for k, v in pub.items()} or None}
-    kept["offer"] = {"said": said, "checkout": str(checkout), "listen": listen, "runtime": runtime, "model": model}
+            "runs": [can["runtime"], *can["others"]], "request": {f"{k}_pub": v for k, v in pub.items()} or None}
+    now = time.time()
+    kept["offers"] = {**{k: v for k, v in kept["offers"].items() if v["at"] > now - OFFER_S and (v["asked"] != asked or not asked)},
+                      number(said): {**can, "said": said, "listen": listen, "asked": asked, "at": now}}
     write_private(_path(), kept)
     return said
 
@@ -237,18 +272,42 @@ def _promoted(statement: Any, root: Any, pair: set[str], now: float) -> bool:  #
         return False
 
 
-def join(code: str, call: Callable, *, ask: Callable[[list[str]], bool]) -> dict[str, Any] | None:
+def _proved(said: Mapping[str, Any], keys: Mapping[str, Any], swarm: str, promotion: Mapping[str, Any]) -> bool:
+    """Whether who asks showed whose swarm theirs is, and that is who an admin
+    of the organization here joined to us: no yes would say more."""
+    from axor_core.federation import org_peer
+
+    from axor_wrap.agents.signed import OrgTrust
+
+    trust = OrgTrust(keys["pinned"])
+    trust.ingest({"root": [keys["genesis"]]})
+    org = trust.org({"namespace": kk.namespace(keys, swarm)})
+    try:
+        return org is not None and org_peer.standing(
+            dataclasses.replace(org, promotions=((promotion["doc"], promotion["chain"]),)), said["chain"],
+            said["asker"]["public_key"], int(time.time())) == org_peer.INTRA
+    except (TypeError, KeyError, ValueError, AttributeError):
+        return False
+
+
+class Again(SystemExit):
+    """What was said yes to does not cover this answer: its owner is asked once more."""
+
+
+def join(code: str, call: Callable, *, ask: Callable[[list[str]], bool] | None) -> dict[str, Any] | None:
     """The answer to what this computer offered: its keys are whole, its swarm
-    is signed. None: not wanted. Nothing is changed before the yes."""
+    is signed. None: not wanted. Nothing is changed before the yes. ``ask``
+    None: its owner said yes in the console to who asked; :class:`Again` where
+    this answer needs more than that."""
     from axor_core.federation import org as fo
     from axor_core.kernel import org as ko
 
     kept, said = _kept(), unpack(code, "neighbour_answer")
-    if (mine := kept["offer"]) is None:
+    if not kept["offers"]:
         raise SystemExit("this computer offered nothing: run `axor-wrap neighbour join` in your clone first")
+    if (mine := kept["offers"].get(str(said.get("offer")))) is None:
+        raise SystemExit("this answers another code than any this computer gave")
     offered, asker, now = mine["said"], said.get("asker"), time.time()
-    if said.get("offer") != number(offered):
-        raise SystemExit("this answers another code than the last one this computer printed")
     if not _shaped(asker, _ASKER):
         raise SystemExit("the code does not say plainly whose lead asks")
     keys, invited, promoted = kk.load(pending=True), said.get("invite"), said.get("promotion")
@@ -265,12 +324,15 @@ def join(code: str, call: Callable, *, ask: Callable[[list[str]], bool]) -> dict
         if not trusted:
             raise SystemExit("the code says you two trust each other, and no admin of your organization signed that")
     swarm, runtime = offered["swarm"], mine["runtime"]
-    if not ask([
+    if ask is None:
+        if keys.get("pending"):
+            raise Again("your keys would join their organization")
+        if not trusted or not _proved(said, keys, swarm, promoted):
+            raise Again("no admin of one organization joined you two, so what they send is read as text from outside")
+    elif not ask([
             f"{asker['operator']}'s leads may give this computer pieces of work in {offered['repo']}",
-            f"up to {offered['agents']} agents at once do them, in worktrees of {mine['checkout']}: {runtime} {mine['model']}".rstrip()
-            + ", signed in as you, on your limits",
-            *(["a large piece gets a lead here that starts others, all within that number"] if offered["agents"] > 1 else []),
-            f"what they made goes back through the repository's origin; it is asked for at {offered['url']}",
+            *_work(mine),
+            f"what they made goes back through the repository's origin; it is asked for {relay.said(offered['url'])}",
             *([f"your keys join the organization {invited.get('org')}"] if keys.get("pending") else []),
             _trust(asker["operator"], trusted),
             f"the number {asker['operator']} sees beside this code: {number(said)}"]):
@@ -281,12 +343,20 @@ def join(code: str, call: Callable, *, ask: Callable[[list[str]], bool]) -> dict
         kk.keep_promotion(promoted)
     askers = {**{a["swarm"]: a for a in (kept["mine"].get(swarm) or {}).get("askers", [])}, asker["swarm"]: dict(asker)}
     _sign(call, keys, swarm, offered["agents"], runtime, mine["model"], askers.values())
+    del kept["offers"][number(offered)]
     kept["mine"][swarm] = {
         "checkout": mine["checkout"], "repo": offered["repo"], "url": offered["url"], "listen": mine["listen"], "agents": offered["agents"],
-        "runtime": runtime, "model": mine["model"], "askers": list(askers.values()), "at": now}
-    kept["offer"] = None
+        "runtime": runtime, "model": mine["model"], "others": mine["others"], "askers": list(askers.values()), "at": now}
     write_private(_path(), kept)
     return {"swarm": swarm, **kept["mine"][swarm]}
+
+
+def _work(can: Mapping[str, Any]) -> list[str]:
+    """What an offer costs its owner, in words."""
+    agents, runs = can["agents"], " ".join(x for x in (can["runtime"], can["model"]) if x)
+    return [f"up to {agents} agent{'s' if agents > 1 else ''} at once {'do' if agents > 1 else 'does'} them, in worktrees of "
+            f"{can['checkout']}: {' and '.join([runs, *can['others']])}, signed in as you, on your limits",
+            *(["a large piece gets a lead here that starts others, all within that number"] if agents > 1 else [])]
 
 
 def _trust(who: str, trusted: bool) -> str:
@@ -316,7 +386,8 @@ def add(code: str, *, name: str = "", ask: Callable[[list[str]], bool]) -> tuple
 
     said, keys = unpack(code, "neighbour_offer"), kk.load()
     who, request, agents = said.get("operator"), said.get("request"), said.get("agents")
-    if not _shaped(said, _OFFER) or not isinstance(agents, int) or isinstance(agents, bool) or not 1 <= agents <= 20 \
+    if not _shaped(said, _OFFER) or not isinstance(agents, int) or isinstance(agents, bool) or not 1 <= agents <= AGENTS \
+            or not isinstance(runs := said.get("runs"), list) or not runs or not all(r in PROVIDERS for r in runs) \
             or bool(said["root"]) == isinstance(request, dict):
         raise SystemExit("the code does not say plainly what is offered")
     name, kept = name or _slug(who, 30), _kept()
@@ -332,8 +403,8 @@ def add(code: str, *, name: str = "", ask: Callable[[list[str]], bool]) -> tuple
     trusted = same and (admin or kk.promotion_with(keys, who) is not None)
     if not ask([
             f"leads on this computer may give pieces of {said['repo']} to {who}'s computer, by the name {name}",
-            f"up to {agents} agents there do them, on {who}'s account and limits"
-            + (", a large piece under a lead of its own" if agents > 1 else "") + f"; it is asked at {said['url']}",
+            f"up to {agents} agents there do them ({' and '.join(runs)}), on {who}'s account and limits"
+            + (", a large piece under a lead of its own" if agents > 1 else "") + f"; it is asked {relay.said(said['url'])}",
             "a lead's branch goes there through the repository's origin, before any pull request; the work passes the checks here",
             *([f"{who} becomes a member of your organization {keys['org']} for a year: they sign for their own swarms and computers"]
               if request else []),
@@ -350,8 +421,11 @@ def add(code: str, *, name: str = "", ask: Callable[[list[str]], bool]) -> tuple
     answer = {"v": 1, "kind": "neighbour_answer", "offer": number(said), "promotion": promotion,
               "invite": kk.invite(keys, {**request, "kind": "operator_request", "org": keys["org"], "operator": who}) if request else None,
               "asker": {"operator": keys["operator"], "swarm": ours, "public_key": fo.public_of(federation_key(ours))}}
-    kept["theirs"][name] = {**{k: said[k] for k in ("operator", "swarm", "public_key", "url", "repo", "agents")}, "ours": ours, "at": time.time()}
+    kept["theirs"][name] = {**{k: said[k] for k in ("operator", "swarm", "public_key", "url", "repo", "agents", "runs")},
+                            "ours": ours, "at": time.time()}
     write_private(_path(), kept)
+    # that the swarm is ours: who joins needs no second yes for what this proves
+    answer["chain"] = gateway_to(name, said["repo"])[1].get("chain")
     return name, answer
 
 
@@ -375,17 +449,137 @@ def gateway_to(name: str, repo: str) -> tuple[Any, dict[str, Any], dict[str, Any
 
 def answers(name: str, to: Mapping[str, Any]) -> str:
     """How it is with a neighbour now, in words."""
-    from axor_core.federation.peer_http import HttpPeerTransport, PeerRefused
+    from axor_core.federation.peer_http import PeerRefused
 
     try:
         gateway, _, _ = gateway_to(name, to["repo"])
-        card = HttpPeerTransport(gateway, to["swarm"], to["url"], timeout=5.0).card()
+        card = relay.transport(gateway, to["swarm"], to["url"], timeout=5.0).card()
         grant = gateway.open(to["swarm"], card, now=time.time(), chain=card.get("chain") if isinstance(card, dict) else None)
     except (PeerRefused, ValueError) as exc:
         return f"does not answer: {str(exc)[:200]}"
     if gateway.entry_lanes(to["swarm"]) == ():
         return f"answers, and is not known by its key: {', '.join(grant.evidence)[:200]}"
     return "answers, trusted" if gateway.standing(to["swarm"]) == "intra" else "answers; what it says is read as text from outside"
+
+
+# ── asked for in the console: it carries the codes, and each of the two says yes on their own computer ──
+
+def _clone_of(repo: str, rid: str) -> Path:
+    from axor_wrap.agents.repo import repo_identity
+    from axor_wrap.daemon import known_repos
+
+    for p in (Path.cwd(), *known_repos()):
+        if repo_identity(str(p))[1].lower() == repo.lower():
+            return p
+    raise SystemExit(f"no clone of {repo} is known on this computer: clone it, and run in it `axor-wrap neighbour sign {rid}`")
+
+
+def _asked(call: Callable, rid: str) -> dict[str, Any]:
+    from axor_wrap.machine import machine_id
+
+    got, here = call("GET", f"/v1/neighbours/{rid}", None), machine_id()
+    mine = got["state"] in ("asked", "answered", "again", "ending")
+    if got["state"] == "joined":
+        raise SystemExit("this is done: that computer does pieces already")
+    if (got["machine_id"] == here) is not mine:
+        raise SystemExit(f"this waits for {got['host'] if mine else 'the computer whose leads give the pieces'}, not for this one")
+    return got
+
+
+def sign(call: Callable, rid: str, ask: Callable[[list[str]], bool], how: Mapping[str, Any] | None = None) -> str | None:
+    """A request about a neighbour that the console carries: shown in this
+    computer's words, and done with a yes. What to tell its owner then; None:
+    they said no. ``how``: agents, runtimes and model its owner gives."""
+    r, how = _asked(call, rid), how or {}
+    who, at = str(r["who"]), f"/v1/neighbours/{rid}"
+    if r["state"] == "ending":
+        name = str(r["name"])
+        if not ask([f"it ends between this computer and {name}: no pieces of work go either way any more",
+                    "what runs there or here for the other is given up"]):
+            call("POST", f"{at}/close", {})
+            return None
+        out = remove(name, lambda: call)
+        call("POST", f"{at}/close", {})
+        return "; ".join(out)
+    if r["state"] == "offered":
+        got = add(str(r["offer"]), ask=ask)
+        if got is None:
+            call("POST", f"{at}/close", {})
+            return None
+        call("POST", f"{at}/answer", {"code": pack(got[1]), "name": got[0]})
+        return f"the number of your answer: {number(got[1])}. Should {who} be asked once more, they see the same one"
+    if r["state"] != "asked":
+        got = join(str(r["answer"]), call, ask=ask)
+        call("POST", f"{at}/{'joined' if got else 'close'}", {})
+        return "this computer does pieces for them now" if got else None
+    runs = [x for x in how.get("runtimes") or [] if x in PROVIDERS]
+    agents = how.get("agents")
+    want = {"name": _name(str(r["name"])), "agents": agents if isinstance(agents, int) and 1 <= agents <= AGENTS else 2,
+            "runtime": runs[0] if runs else "", "others": runs[1:], "model": str(how.get("model") or "")[:100]}
+    checkout = _clone_of(str(r["repo"]), rid)
+    can = _can(checkout, **want)
+    if not ask([f"{who} (so the console says) asks this computer to do pieces of work in {can['repo']}", *_work(can),
+                "what they made goes back through the repository's origin; it is asked for through the console, sealed so that "
+                "it cannot be read there",
+                *([] if can["keys"] else [f"keys are made on this computer, in the name {can['operator']}"]),
+                "nothing runs before they say yes on their computer too"
+                + ("" if can["keys"] else ", and you are asked once more then: your keys join their organization")]):
+        call("POST", f"{at}/close", {})
+        return None
+    said = offer(checkout, **want, asked=rid)
+    call("POST", f"{at}/offer", {"code": pack(said)})
+    return f"the number of your offer: {number(said)}. {who} sees the same one on their computer, or it is not yours"
+
+
+def _name(hint: str) -> str:
+    """Whose keys are here, or the name the console has for who is asked."""
+    try:
+        return str(kk.load(pending=True)["operator"])
+    except SystemExit:
+        return hint
+
+
+class Shown(Exception):
+    pass
+
+
+def shown(call: Callable, rid: str, how: Mapping[str, Any] | None = None) -> list[str]:
+    """What :func:`sign` would ask, nothing done."""
+    def ask(lines: list[str]) -> bool:
+        raise Shown(lines)
+
+    try:
+        sign(call, rid, ask, how)
+    except Shown as got:
+        return got.args[0]
+    raise SystemExit("nothing was asked")
+
+
+def settle(call: Callable) -> None:
+    """The answers that came to what this computer offered in the console: done
+    where the yes given covers them, else their owner is asked once more."""
+    from axor_wrap.worker import WorkerError
+
+    for key, mine in _kept()["offers"].items():
+        if not (rid := mine["asked"]):
+            continue
+        at = f"/v1/neighbours/{rid}"
+        try:
+            r = call("GET", at, None)
+        except WorkerError as exc:
+            if exc.status == 404:                # taken back
+                kept = _kept()
+                kept["offers"].pop(key, None)
+                write_private(_path(), kept)
+            continue
+        if r["state"] != "answered":
+            continue
+        try:
+            join(str(r["answer"]), call, ask=None)
+            call("POST", f"{at}/joined", {})
+            log.info("this computer does pieces of %s for %s now", mine["repo"], r["who"])
+        except SystemExit as exc:
+            call("POST", f"{at}/again", {"why": str(exc)[:300]})
 
 
 # ── the end of it, by either ──
@@ -438,7 +632,8 @@ def serve(swarm: str) -> int:
         raise SystemExit(f"{swarm} does no pieces here")
     if (only := swarm_run.only_one(f"neighbour-{swarm}")) is None:
         raise SystemExit(f"{swarm} runs on this computer already")
-    call, keys, (host, port) = kk._plane(), kk.load(), _split(e["listen"])
+    call, keys, through = kk._plane(), kk.load(), relay.is_one(e["url"])
+    host, port = ("127.0.0.1", 0) if through else _split(e["listen"])
     docs, trust = call("GET", f"/v1/swarms/{swarm}/documents", None), OrgTrust(keys["pinned"])
     trust.ingest({"root": [keys["genesis"]]})
     body, limits = trust.spec(swarm, docs, owner=keys["operator"]), sg.InForce(trust, swarm, call)
@@ -447,18 +642,21 @@ def serve(swarm: str) -> int:
         card=lambda: sg.card_of(swarm, docs, endpoint=e["url"]),
         held=lambda item: sg.held_back(limits(), item), org=lambda: trust.org(body))
     signer = swarm_run.make_signer(keys, swarm, {HOST: HostInfo(POOL)}, repo=e["repo"], main_sha=lambda: "")
+    here = {e["runtime"]: e["model"], **dict.fromkeys(e.get("others", []), "")}       # the usual first
     works = swarm_run.SwarmHost(trust, swarm, HOST, POOL, e["agents"], call,
-                                swarm_run.variant_agent((e["runtime"],), Path(e["checkout"])),
+                                swarm_run.variant_agent(tuple(here), Path(e["checkout"])),
                                 cursor_path=swarm_run.state_dir(swarm) / f"host-{HOST}.json", inbox=sg.inbox_for(swarm),
                                 workdir=Path(e["checkout"]), owner=keys["operator"],
-                                led=lambda peer, task, free: lead_files.part(
-                                    keys, {"runtime": e["runtime"], "model": e["model"]}, e["checkout"], peer, task, free))
+                                here=here, led=lambda peer, task, free: lead_files.part(keys, here, e["checkout"], peer, task, free))
     if works.cleared:
         signer.ended(HOST)
     signer.meter = works.meter
-    for part in (lambda: swarm_run.run_signer(signer, call), lambda: sg.run_gateway(service)):
+    parts = [lambda: swarm_run.run_signer(signer, call), lambda: sg.run_gateway(service)]
+    if through:
+        parts.append(relay.Box(swarm_run.federation_key(swarm), service.server.url, call).run)
+    for part in parts:
         threading.Thread(target=part, daemon=True).start()
-    log.info("%s does pieces of %s, asked at %s", swarm, e["repo"], e["url"])
+    log.info("%s does pieces of %s, asked %s", swarm, e["repo"], relay.said(e["url"]))
     try:
         swarm_run.run_host(works)
     finally:
@@ -470,8 +668,9 @@ class Serving:
     """Keeps this computer's swarms for others running, one process each: by
     the daemon, or by who joined where none runs."""
 
-    def __init__(self, *, spawn: Callable[[str], Any] | None = None, clock: Callable[[], float] = time.monotonic) -> None:
-        self.spawn, self.clock = spawn or _spawn, clock
+    def __init__(self, *, spawn: Callable[[str], Any] | None = None, clock: Callable[[], float] = time.monotonic,
+                 call: Callable | None = None) -> None:
+        self.spawn, self.clock, self.call = spawn or _spawn, clock, call
         self.running: dict[str, tuple[Any, dict]] = {}
         self.started: dict[str, float] = {}
         self.swept = float("-inf")
@@ -482,6 +681,8 @@ class Serving:
         if self.clock() - self.swept >= SWEEP_S:
             self.swept = self.clock()
             lead_files.sweep()
+        if any(o["asked"] for o in _kept()["offers"].values()):
+            settle(self.call or kk._plane())
         wanted = _kept()["mine"]
         for swarm, (proc, was) in list(self.running.items()):
             if wanted.get(swarm) != was:
@@ -565,7 +766,7 @@ def run(args: Any) -> int:  # noqa: ANN401
     from axor_wrap.worker import WorkerError
 
     try:
-        return {"join": _run_join, "add": _run_add, "list": _run_list, "remove": _run_remove,
+        return {"join": _run_join, "add": _run_add, "list": _run_list, "remove": _run_remove, "sign": _run_sign,
                 "serve": lambda a: serve(a.swarm)}[args.neighbour_command](args)
     except (WorkerError, OSError) as exc:
         print(f"error: {exc}", file=sys.stderr)
@@ -616,6 +817,13 @@ def _run_add(args: Any) -> int:  # noqa: ANN401
     print(f"\nsend this back to them; they give it to `axor-wrap neighbour join`:\n\n{pack(answer)}\n\n"
           f"its number, which they see too: {number(answer)}\n\nwhen they took it, `axor-wrap neighbour list` says that {name} answers")
     return 0
+
+
+def _run_sign(args: Any) -> int:  # noqa: ANN401
+    got = sign(kk._plane(), args.id, _ask("yes?", yes=args.yes), {
+        "agents": args.agents, "runtimes": args.runtime.split(",") if args.runtime else [], "model": args.model})
+    print(got or "declined")
+    return 0 if got else 1
 
 
 def _run_list(_args: Any) -> int:  # noqa: ANN401

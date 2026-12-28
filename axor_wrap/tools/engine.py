@@ -39,6 +39,22 @@ SAID = 4_000
 KINDS = ("gnomish", "legion")         # an engine of its own; any other name is a command
 
 
+# a lane of a swarm whose template is so named is run by that engine (outside-tools §11.1). The template
+# itself says what the engine drives (axor-core reads only real runtimes there), so a ceiling holds it too
+_TEMPLATE = re.compile(r"engine-([a-z][a-z0-9_-]{0,31})@[A-Za-z0-9][A-Za-z0-9._-]{0,31}")
+
+
+def template_of(name: str) -> str:
+    """The name of the template of a lane ``name`` runs."""
+    return f"engine-{name}@1"
+
+
+def of_template(template: str) -> str:
+    """The engine a lane's template names ("": an agent of axor's runs it)."""
+    m = _TEMPLATE.fullmatch(template or "")
+    return m.group(1) if m else ""
+
+
 class Refused(Exception):
     """An engine that may not do this piece, and why, in words for the lead."""
 

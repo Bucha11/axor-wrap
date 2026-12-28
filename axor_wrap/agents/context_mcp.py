@@ -95,27 +95,18 @@ HELP_TOOL = {
                    "leave what you have in a state that holds and end; the lead gives what is left out anew.",
     "inputSchema": {"type": "object", "properties": {"why": {"type": "string"}, "left": {"type": "string"}},
                     "required": ["why", "left"]}}
-_TEXT, _MANY = {"type": "string"}, {"type": "integer", "minimum": 1}
+_TEXT = {"type": "string"}
 LEAD_TOOLS = [
     {"name": "start_agent",
      "description": "Start an agent on a piece of your work, in a worktree of its own that begins at your branch. It knows the "
-                    "task and what you write in \"does\", nothing else. A name that ended before goes on from what that one "
+                    "task and what you write in \"task\", nothing else. What runs it, and where, its lane settles. A name that ended before goes on from what that one "
                     "left. It answers at once: started, or why not. What the agent made comes with collect.",
      "inputSchema": {"type": "object", "properties": {
          "name": {**_TEXT, "description": "short, like parser-errors"},
-         "does": {**_TEXT, "description": "what this piece must do, with every name, type and format it shares with others"},
-         "paths": {"type": "array", "items": _TEXT, "description": "all files it may change, its tests too; globs may be used"},
-         "leads": {"type": "boolean", "description": "it leads agents of its own: only for a piece too large for one"},
-         "where": {**_TEXT, "description": "another computer that does it instead, by its name; with leads, a lead there and its agents"},
-         "agents": {**_MANY, "description": "for one that leads: agents at once, itself counted; on another computer, of that one's"},
-         "neighbours": {"type": "array", "items": _TEXT, "description": "for one that leads: which other computers it may give pieces to, by "
-                        "name; left out, those you may"},
-         "starts": {**_MANY, "description": "for one that leads: agents it may start altogether"},
-         "tokens": {**_MANY, "description": "at most; left out, a fair part of yours"},
-         "minutes": {**_MANY, "description": "at most"},
-         "engine": {**_TEXT, "description": "another tool does the piece instead of an agent, by its name; it does it whole by itself "
-                    "(no leads, no where) and hears from you only when it asks"}},
-         "required": ["name", "does", "paths"]}},
+         "task": {**_TEXT, "description": "what this piece must do, with every name, type and format it shares with others"},
+         "lane": {**_TEXT, "description": "who does it: one of your lanes"},
+         "paths": {"type": "array", "items": _TEXT, "description": "all files it may change, its tests too; globs may be used"}},
+         "required": ["name", "task", "lane", "paths"], "additionalProperties": False}},
     {"name": "send_context",
      "description": "Tell an agent you started something it should know now, or answer its question. It hears it with its next tool result.",
      "inputSchema": {"type": "object", "properties": {"name": _TEXT, "text": _TEXT}, "required": ["name", "text"]}},
@@ -141,21 +132,13 @@ MAX_QUESTION = 2000
 
 
 def _lead_tools() -> list[dict]:
-    """What this lead may: of its share only what may come of it is offered."""
+    """What a lead may call, with the lanes it may start agents in."""
     if not os.environ.get("AXOR_LEAD_DIR"):
         return []
-    may = set(os.environ.get("AXOR_LEAD_MAY", "").split(","))        # there: a neighbour of it has several agents
-    engines = [x for x in os.environ.get("AXOR_LEAD_ENGINES", "").split(",") if x]
-    shown = {"leads": may & {"leads", "there"}, "agents": may & {"leads", "there"}, "starts": "leads" in may, "where": "where" in may,
-             "neighbours": {"leads", "where"} <= may, "engine": bool(engines)}
     first, *rest = LEAD_TOOLS
-    schema = {**first["inputSchema"], "properties": {k: v for k, v in first["inputSchema"]["properties"].items() if shown.get(k, True)}}
-    if engines:
-        schema["properties"]["engine"] = {**schema["properties"]["engine"], "enum": engines}
-    if "leads" not in may and "leads" in schema["properties"]:
-        schema["properties"]["leads"] = {"type": "boolean", "description": "only with where: a lead there does it, with agents of that computer; "
-                                         "only for a piece too large for one"}
-    return [{**first, "inputSchema": schema}, *rest]
+    said = first["inputSchema"]["properties"]
+    lanes = [x for x in os.environ.get("AXOR_LEAD_LANES", "").split(",") if x]
+    return [{**first, "inputSchema": {**first["inputSchema"], "properties": {**said, "lane": {**said["lane"], "enum": lanes}}}}, *rest]
 
 
 def _search(store: ContextStore, query: str, limit: int) -> dict:
@@ -251,6 +234,10 @@ def handle(store_path: str, request: dict, ask_file: str = "") -> dict | None:
                 "content": [{"type": "text", "text": json.dumps(body, ensure_ascii=False)}],
                 "isError": "error" in body}}
         if params.get("name") in {t["name"] for t in LEAD_TOOLS} and os.environ.get("AXOR_LEAD_DIR"):
+            may = next(x for x in LEAD_TOOLS if x["name"] == params["name"])["inputSchema"]
+            if may.get("additionalProperties") is False and (odd := sorted(set(args) - set(may["properties"]))):
+                return {"jsonrpc": "2.0", "id": rid, "error": {"code": -32602, "message":
+                        f"{params['name']} takes {', '.join(may['properties'])}, not {', '.join(odd)[:200]}"}}
             body = {"provenance": {"untrusted": False, "sources": []},
                     **(_handed(os.environ["AXOR_LEAD_DIR"], {"do": params["name"], "args": args})
                        or {"error": "Nobody answered. End your turn: another begins when there is something for you."})}

@@ -236,7 +236,7 @@ def main() -> int:
     from axor_wrap.agents import factory
 
     # the pieces this computer does for colleagues' leads
-    theirs = threading.Thread(target=neighbours.Serving().run, name="axor-neighbours", daemon=True, args=(stop,))
+    theirs = threading.Thread(target=neighbours.Serving(call=http).run, name="axor-neighbours", daemon=True, args=(stop,))
     theirs.start()
     line = factory.Factory(http)
     threading.Thread(target=factory.run, name="axor-factory", daemon=True, args=(line, stop)).start()

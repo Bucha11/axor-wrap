@@ -80,7 +80,7 @@ AGENT_NAMES = {"claude-code": "Claude Code", "codex": "Codex", "qwen-code": "Qwe
 EVAL_AGENTS = ("claude-code", "codex")
 _INSTALL_HINT = "pip install 'axor-wrap[eval]'"
 KINDS = ("skill_eval", "tree_run", "setup_health", "skill_check", "skill_try", "skill_share",
-         "recipe_draft", "program_plan", "tool_check", "tool_connect", "tool_disconnect")
+         "recipe_draft", "tool_check", "tool_connect", "tool_disconnect")
 # the console adds and removes the person's tools (axor_wrap.tools.jobs)
 TOOL_JOBS = ("tool_connect", "tool_disconnect")
 # the kinds that run through axor-eval, and the module each needs
@@ -191,7 +191,7 @@ def agents_of(kind: str, spec: dict) -> list[str]:
         nodes = spec.get("nodes") if isinstance(spec.get("nodes"), dict) else {}
         return sorted({n.get("agent") for n in nodes.values()
                        if isinstance(n, dict) and n.get("agent") in AGENT_BINARIES})
-    if kind in ("skill_eval", "setup_health", "skill_try", "recipe_draft", "program_plan"):
+    if kind in ("skill_eval", "setup_health", "skill_try", "recipe_draft"):
         agent = spec.get("agent") or "claude-code"
         return [agent] if agent in AGENT_BINARIES else []
     return []
@@ -412,15 +412,6 @@ def run_recipe_draft(job: dict) -> dict:
     if agent not in AGENT_BINARIES:
         raise ValueError(f"agent is one of {', '.join(AGENT_BINARIES)}")
     return draft_recipe(str(spec.get("text") or ""), agent=agent)
-
-
-def run_program_plan(job: dict, root: Path) -> dict:
-    """Checkpoints for a swarm's work (axor_wrap.agents.program_plan):
-    {checks, asks, agent}, for the console's Start form."""
-    from axor_wrap.agents.program_plan import draft_plan
-
-    spec = job.get("spec") or {}
-    return draft_plan(spec, root, agent=spec.get("agent") or "claude-code")
 
 
 def drop_paid_fallbacks(spec: Any, plane_url: str, key: str) -> str:  # noqa: ANN401 - TreeSpec
@@ -811,7 +802,6 @@ class Worker:
                  run_health: Callable[..., str] = run_setup_health,
                  run_skill: Callable[..., dict] = run_skill_job,
                  run_draft: Callable[..., dict] = run_recipe_draft,
-                 run_plan: Callable[..., dict] = run_program_plan,
                  run_tool_check: Callable[..., dict] = run_tool_check,
                  run_tool_job: Callable[..., dict] = run_tool_job,
                  tools: Callable[[], list[dict]] | None = None,
@@ -831,7 +821,6 @@ class Worker:
         self.run_health = run_health
         self.run_skill = run_skill
         self.run_draft = run_draft
-        self.run_plan = run_plan
         self.run_tool_check = run_tool_check
         self.run_tool_job = run_tool_job
         self._tools = tools
@@ -874,6 +863,7 @@ class Worker:
     def repos(self) -> list[dict]:
         """The repositories this worker serves, as its heartbeat says them;
         ``hooks_off``: its files that switch an agent's hooks off."""
+        from axor_wrap import neighbours
         from axor_wrap.agents import factory
         from axor_wrap.agents.hooks_on import switched_off, warning
         from axor_wrap.agents.repo_checks import checks
@@ -881,7 +871,10 @@ class Worker:
         out, off, here = [], {}, [Path(p) for p in self._repos()]
         for p in here:
             files = switched_off(p)
-            out.append({"path": str(p), "label": self._label(p), "skills": skills_in(p),
+            label = self._label(p)
+            out.append({"path": str(p), "label": label, "skills": skills_in(p),
+                        **({"neighbours": near} if (near := neighbours.told(label)) else {}),
+                        **({"pieces_for": who} if (who := neighbours.told_for(label)) else {}),
                         **({"checks": found} if (found := checks(p, here)) else {}),
                         **({"hooks_off": files} if files else {}),
                         **({"factory": set_up} if (set_up := factory.of(str(p))) else {})})
@@ -1221,8 +1214,6 @@ class Worker:
                     result = self.run_skill(job, root, self.plane_url, self.key)
                 elif kind == "recipe_draft":
                     result = self.run_draft(job)
-                elif kind == "program_plan":
-                    result = self.run_plan(job, root)
                 elif kind == "tool_check":
                     result = self.run_tool_check(job)
                 elif kind in TOOL_JOBS:

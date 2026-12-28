@@ -16,9 +16,11 @@ from __future__ import annotations
 import contextlib
 import dataclasses
 import hashlib
+import http.client
 import json
 import logging
 import time
+import urllib.error
 from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
@@ -29,6 +31,7 @@ from axor_wrap.windows import write_private
 log = logging.getLogger(__name__)
 POLL_S = 2.0
 PUT_AGAIN_S, PUTS = 30.0, 5      # work the remote did not take is sent again so often
+LOST_S = 900.0           # how long a peer that took a task may be out of reach before it is given up
 RENEW_S = 60.0           # how often a sender says it still stands behind its task (a lease is 15 minutes)
 
 
@@ -421,6 +424,13 @@ def lease_until(path: Path | str) -> float | None:
     except (OSError, ValueError, KeyError, TypeError):
         return 0.0
 
+def _away(exc: Exception) -> bool:
+    """Whether a peer was not reached, and not: it refused."""
+    cause = exc.__cause__
+    return bool(getattr(exc, "away", False)) or (
+        isinstance(cause, OSError | http.client.HTTPException) and not isinstance(cause, urllib.error.HTTPError))
+
+
 def ask(gateway: Any, peer: str, url: str, *, from_lane: str, lane: str,  # noqa: ANN401
         text: str, wait_s: float, clock: Callable[[], float] = time.time,
         sleep: Callable[[float], None] = time.sleep, poll_s: float = POLL_S,
@@ -432,10 +442,14 @@ def ask(gateway: Any, peer: str, url: str, *, from_lane: str, lane: str,  # noqa
     ``part_of``: the task here this is a part of; it ends with that one.
     ``ended``: whether whoever asks wants it no more. ``root``: where
     ``text`` came from (a CausalRoot); None: it is this operator's own word."""
-    from axor_core.federation.peer_http import HttpPeerTransport
+    from axor_core.federation.peer_http import PeerRefused
     from axor_core.taint.causal_root import CausalRoot
 
-    client = HttpPeerTransport(gateway, peer, url, clock=clock)
+    from axor_wrap import relay
+
+    client = relay.transport(gateway, peer, url, clock=clock)
+    if relay.is_one(url):
+        poll_s = max(poll_s, relay.POLL_S)
     theirs = client.card()
     grant = gateway.open(peer, theirs, now=clock(), chain=theirs.get("chain") if isinstance(theirs, dict) else None)
     if card is not None and hasattr(client, "greet"):
@@ -446,7 +460,7 @@ def ask(gateway: Any, peer: str, url: str, *, from_lane: str, lane: str,  # noqa
         part_of.look()
         task = client.submit(from_lane, lane, text, part_of.task.verdict.root, because=part_of.task)
     deadline = clock() + wait_s
-    again = clock() + RENEW_S
+    again, heard = clock() + RENEW_S, clock()
     while True:
         if ended() or (part_of is not None and part_of.look()):
             client.cancel(task)
@@ -455,7 +469,12 @@ def ask(gateway: Any, peer: str, url: str, *, from_lane: str, lane: str,  # noqa
         if clock() >= again and hasattr(client, "renew"):
             again = clock() + RENEW_S
             client.renew(task)
-        got = client.result(task)
+        try:
+            got, heard = client.result(task), clock()
+        except PeerRefused as exc:
+            if not _away(exc) or clock() - heard > LOST_S:
+                raise
+            got = None                   # a network that blinks does not undo an hour's work
         if got is not None:
             body, verdict = got
             return {"peer": peer, "task_id": task.task_id, "channel": grant.level,

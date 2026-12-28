@@ -22,7 +22,7 @@ from axor_wrap.agents import lead_files, lead_run, safe_git
 from axor_wrap.tools import command, engine, gnomish, legion, yamlish
 from axor_wrap.windows import write_private
 from tests import engine_stand as stand
-from tests.test_lead_run import Line, Proc
+from tests.test_lead_run import CLAUDE, Line, Proc, lanes
 
 PIPELINE = "stages:\n  - implement\n  - deliver\n"
 TEST = "def test_one():\n    assert True\n"
@@ -218,6 +218,15 @@ def test_a_killed_leaf_leaves_nothing_of_its_tool_running(tools):
 
 # ── the keeper runs an engine leaf ──
 
+# lanes whose template names an engine (outside-tools §11.1): what it drives is a runtime axor-core knows
+ENGINE_LANES = lanes(
+    work={"tokens": 50}, gnomish={"template": "engine-gnomish@1", "share": 25, "min": 1, "tokens": 10},
+    legion={"template": "engine-legion@1", "share": 25, "min": 1, "tokens": 5}, orca={"template": "engine-orca@1", "share": 25, "tokens": 5},
+    gleads={"template": "engine-gnomish@1", "share": 25, "tokens": 5, "spawn_into": ["work"], "max_depth": 1},
+    fixer={"template": "engine-fixer@1", "share": 25, "min": 1, "tokens": 5},
+    templates={"engine-gnomish@1": CLAUDE, "engine-legion@1": {**CLAUDE, "account_class": "api"}, "engine-orca@1": CLAUDE,
+               "engine-fixer@1": CLAUDE})
+
 @pytest.fixture
 def line(tools, monkeypatch, tmp_path):
     monkeypatch.setenv("AXOR_SWARM", "p1")
@@ -244,7 +253,7 @@ def line(tools, monkeypatch, tmp_path):
 
     got.spawn = spawn
     got.launch(engines={"gnomish": {"on": True}, "legion": {"harness": "claude-code", "model": "m", "dataset": "ada/tasks"}},
-               outside={"level": "contained"})
+               outside={"level": "contained"}, composition=ENGINE_LANES)
     got.t = tools
     yield got
     if got.k is not None:
@@ -259,11 +268,14 @@ def test_the_keeper_runs_an_engine_leaf_to_its_gated_commit(line):
     _runs(line.t, {"exit": 0, "files": {"src/a.py": "by gnomish\n"}})
     k = line.keeper()
     [lead] = line.started
-    assert lead.env["AXOR_LEAD_ENGINES"] == "gnomish"                 # Legion is set up but not on
-    assert "engine, one of gnomish" in json.loads(Path(lead.argv[-1]).read_text())["prompt"]
-    line.start("cache", ["src/**"], engine="gnomish")
+    assert "gnomish" in lead.env["AXOR_LEAD_LANES"].split(",")      # an engine is what a lane runs: the lead chooses the lane
+    prompt = json.loads(Path(lead.argv[-1]).read_text())["prompt"]
+    assert "  - gnomish: up to " in prompt and "gnomish is another tool: it does a piece whole by itself" in prompt
+    line.start("cache", ["src/**"], lane="gnomish")
     n = line.node("cache")
-    assert (n["engine"], n["level"], n["paid"], n["counted"]) == ("gnomish", "contained", "subscription", False)
+    assert (n["engine"], n["level"], n["paid"], n["counted"], n["lane"]) == ("gnomish", "contained", "subscription", False, "gnomish")
+    [lane] = [x for x in k._composed()["lanes"] if x["name"] == "gnomish"]
+    assert lane["engine"] == "gnomish" and lane["runs"] == "claude-code" and lane["live"] == 1
     assert line.started[-1].env["AXOR_ENGINE"] == "gnomish" and "do cache" in line.started[-1].env["AXOR_ENGINE_DOES"]
     assert _until(line, "cache", "merged", "refused", "failed", "empty"), line.node("cache")
     assert line.node("cache")["state"] == "merged", line.node("cache")
@@ -273,6 +285,29 @@ def test_the_keeper_runs_an_engine_leaf_to_its_gated_commit(line):
     assert shown["used"] == 1015
     assert [x for x in lead_files.shown("p1") if x["kind"] == "root"][0]["level"] == "per_call"
     assert k._total()[1] >= 1015
+    # what it reported is its lane's, and holds against the lane's part of the tokens
+    lanes_ = {x["name"]: x for x in k._composed()["lanes"]}
+    assert lanes_["gnomish"]["used"] == 1015 and lanes_["work"]["used"] == 0
+    assert k._left("root")["left"]["lanes"]["gnomish"]["tokens"] == comp_tokens(k, "gnomish") - 1015
+
+
+def comp_tokens(k, lane):
+    from axor_core.kernel import composition as comp
+
+    return comp.lane_tokens(k.comp, lane)
+
+
+def test_an_engine_that_says_no_tokens_is_not_counted_and_its_lane_shows_none_taken(line):
+    k = line.keeper()
+    k.job["engines"] = {**k.job["engines"], "fixer": {"on": True, "command": "echo fixed > src/a.py"}}
+    k.job["outside"] = {"level": "result"}
+    line.start("cache", ["src/**"], lane="fixer")
+    assert _until(line, "cache", "merged", "refused", "failed", "empty"), line.node("cache")
+    assert line.node("cache")["state"] == "merged", line.node("cache")
+    assert line.file("lead/p1/root", "src/a.py") == "fixed"
+    [shown] = [x for x in lead_files.shown("p1") if x["name"] == "cache"]
+    assert (shown["engine"], shown["level"], shown["counted"], shown["used"]) == ("fixer", "result", False, 0)
+    assert {x["name"]: x for x in k._composed()["lanes"]}["fixer"]["used"] == 0
 
 
 @pytest.mark.parametrize(("step", "state", "words"), [
@@ -283,7 +318,7 @@ def test_the_keeper_runs_an_engine_leaf_to_its_gated_commit(line):
 def test_what_an_engine_made_takes_the_gate_like_any_leaf_s(line, step, state, words):
     _runs(line.t, step)
     line.keeper()
-    line.start("cache", ["src/**", "tests/**"], engine="gnomish")
+    line.start("cache", ["src/**", "tests/**"], lane="gnomish")
     assert _until(line, "cache", "merged", "refused", "failed", "empty")
     assert line.node("cache")["state"] == state, line.node("cache")
     assert words in line.tell("root") or words in line.node("cache")["why"]
@@ -294,7 +329,7 @@ def test_an_engine_s_question_reaches_its_lead_and_send_context_answers_it(line)
     _runs(line.t, {"exit": 10, "status": {"lastEscalation": {"type": "decisionNeeded", "question": "Which cache?"}}},
           {"exit": 0, "files": {"src/a.py": "lru\n"}})
     line.keeper()
-    line.start("cache", ["src/**"], engine="gnomish")
+    line.start("cache", ["src/**"], lane="gnomish")
     assert "hears only an answer" in line.ask("root", "send_context", name="cache", text="hurry")["refused"]
     assert _soon(lambda: (line.k.step(), "Which cache?" in line.tell("root"))[1], 60)
     assert line.ask("root", "send_context", name="cache", text="lru") == {"told": "cache", "provenance": {"untrusted": False, "sources": []}}
@@ -304,16 +339,18 @@ def test_an_engine_s_question_reaches_its_lead_and_send_context_answers_it(line)
 
 def test_an_engine_that_may_not_do_a_piece_is_refused_before_it_starts(line, monkeypatch):
     line.keeper()
-    refused = lambda **a: line.ask("root", "start_agent", **{"name": "x", "does": "it", "paths": ["src/a.py"], **a}).get("refused", "")  # noqa: E731
-    assert "Legion is not turned on" in refused(engine="legion") and "API keys" in refused(engine="legion")
-    assert "no engine 'orca'" in refused(engine="orca")
-    assert "leave leads and where out" in refused(engine="gnomish", leads=True)
+    refused = lambda lane: line.ask("root", "start_agent", name="x", task="it", lane=lane, paths=["src/a.py"]).get("refused", "")  # noqa: E731
+    assert "Legion is not turned on" in refused("legion") and "API keys" in refused("legion")
+    assert "no engine 'orca'" in refused("orca")
+    assert "may neither start others nor name another computer" in refused("gleads")
+    assert "not engine" in line.ask("root", "start_agent", name="x", task="it", lane="gnomish", paths=["src/a.py"], engine="gnomish")["refused"]
     line.k.job["outside"] = {"level": "per_call_in_box"}
-    assert "works at the level contained" in refused(engine="gnomish")
+    assert "works at the level contained" in refused("gnomish")
     line.k.job["outside"] = {"level": "contained"}
     stand.plan(line.t.plan, runs=[], doctor=1)
-    assert "gnomish doctor does not pass" in refused(engine="gnomish")
+    assert "gnomish doctor does not pass" in refused("gnomish")
     assert sum(p.kind == "leaf" for p in line.started) == 0
+    assert not [e for e in line.k.state["decided"] if e["lane"] in ("gnomish", "legion", "orca", "gleads")]     # refused before it is admitted
 
 
 # ── Legion ──
@@ -490,19 +527,14 @@ def test_gnomish_s_check_runs_one_task_in_a_home_of_its_own_and_records_the_leve
     assert json.loads(capsys.readouterr().out)["level"] == "none" and gnomish.Gnomish({"on": True}, t.repo).level == "none"
 
 
-def test_the_lead_is_offered_engine_only_where_the_settings_turn_one_on(monkeypatch, tmp_path):
+def test_the_lead_names_an_engine_by_its_lane_and_has_no_word_for_one(monkeypatch, tmp_path):
     from axor_wrap.agents import context_mcp
 
-    def props():
-        tools_ = {t["name"]: t for t in context_mcp.handle("", {"id": 1, "method": "tools/list"})["result"]["tools"]}
-        return tools_["start_agent"]["inputSchema"]["properties"]
-
     monkeypatch.setenv("AXOR_LEAD_DIR", str(tmp_path))
-    monkeypatch.setenv("AXOR_LEAD_MAY", "leads")
-    monkeypatch.delenv("AXOR_LEAD_ENGINES", raising=False)
-    assert "engine" not in props()
-    monkeypatch.setenv("AXOR_LEAD_ENGINES", "gnomish,fixer")
-    assert props()["engine"]["enum"] == ["gnomish", "fixer"]
+    monkeypatch.setenv("AXOR_LEAD_LANES", "work,gnomish")
+    tools_ = {t["name"]: t for t in context_mcp.handle("", {"id": 1, "method": "tools/list"})["result"]["tools"]}
+    props = tools_["start_agent"]["inputSchema"]["properties"]
+    assert "engine" not in props and props["lane"]["enum"] == ["work", "gnomish"]
 
 
 # ── the Gnomish image (§8.3) ──
@@ -644,6 +676,36 @@ def test_single_with_an_engine_is_its_work_then_an_axor_review(tmp_path, monkeyp
     it = {"round": 0, "title": "t", "body": "b", "program": "p9", "mode": "single", "log": []}
     line.f._start(e, 8, it)
     assert it["stage"] == "stuck" and "works at the level result" in it["why"] and len(line.started) == 1
+
+
+def test_a_factory_swarm_has_a_lane_for_each_engine_turned_on_that_axor_core_signs(tmp_path, monkeypatch):
+    from axor_core.kernel import composition as comp
+    from axor_core.kernel import swarm as sw
+
+    from axor_wrap import keys as kk
+    from axor_wrap.agents import factory_settings as fs
+
+    s = fs.read({"engines": {"gnomish": {"on": True}, "legion": {"harness": "codex", "dataset": "ada/tasks", "on": True},
+                             "fixer": {"on": False, "command": "fix"}}, "tokens_issue": 1_000_000})
+    said = fs.lanes(s, agents=8, tokens=1_000_000, near=["bob"])
+    c = sw.parse_spec({"swarm": "p1", "pools": ["laptop"], **said}, 1).composition      # as the kernel reads what is signed
+    assert set(c.lanes) == {"claude-code", "gnomish", "legion", "parts", "review"}           # fixer is not on
+    assert engine.of_template(c.lanes["gnomish"].template) == "gnomish" and c.lanes["gnomish"].hosts == (comp.SELF,)
+    assert c.templates[c.lanes["legion"].template] == {"runtime": "codex", "provider": "openai", "model": "", "account_class": "api"}
+    assert "gnomish" in c.lanes["parts"].spawn_into and sum(r.tokens for r in c.lanes.values()) <= 100
+    assert "gnomish, a tool outside axor, does each piece whole" in kk._composed(c)["lane gnomish"][0]
+    with pytest.raises(ValueError, match="name of a lane"):
+        fs.read({"engines": {"review": {"on": True, "command": "x"}}})
+    # the lead of an issue's swarm is given the engines' settings with the lanes, and they are signed with it
+    from axor_wrap.agents import factory
+
+    monkeypatch.setattr(factory.neighbours, "near", lambda _r: {})
+    f = object.__new__(factory.Factory)
+    got = f._share({"repo": "acme/app", "settings": s}, {"log": []}, "text", [])
+    assert got["engines"] == s["engines"] and got["outside"] == s["outside"] and "gnomish" in got["composition"]["lanes"]
+    # a swarm without the factory has no settings for an engine: its lane is refused when it is signed
+    with pytest.raises(SystemExit, match="an engine's lane is the factory's"):
+        lead_files.alone(said, "do it", "a/r")
 
 
 def test_the_program_run_of_an_engine_names_it_and_its_settings():

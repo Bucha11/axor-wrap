@@ -98,7 +98,7 @@ def machine_traits() -> dict[str, Any]:
 
     return {"platform": platform.system().lower() or "unknown",
             "capabilities": ["remote_sessions", "tree_worktrees", "step_accounts",
-                             "github_writers"]}
+                             "github_writers", "neighbours"]}
 
 
 def runtime_dir() -> str:
@@ -407,19 +407,19 @@ def wsl_wezterm() -> str:
 
 
 def wsl_distro() -> str:
-    """WSL: this distro's name, for ``wsl.exe -d``. A service started by
-    systemd has no WSL_DISTRO_NAME: the newest session a hook recorded here
-    names it; "" (the user's default distro) when none does."""
-    name = os.environ.get("WSL_DISTRO_NAME", "")
-    if name:
-        return name
+    """WSL: this distro's name, for ``wsl.exe -d``. A session a hook recorded
+    here names it first: WSL itself set that in the session's terminal. A
+    service started by systemd has none of its own, so one in its environment
+    was written by hand, and a wrong one ("Ubuntu" for "Ubuntu-24.04") made
+    every session started from the phone fail; it counts only when no session
+    says. "" (the user's default distro) when nothing does."""
     from axor_wrap.remote import registry
 
-    for rec in registry.load_all():
+    for rec in registry.load_all():   # newest first
         name = str((rec.get("terminal") or {}).get("WSL_DISTRO_NAME") or "")
         if name:
             return name
-    return ""
+    return os.environ.get("WSL_DISTRO_NAME", "")
 
 
 def process_running(tag: str) -> str:

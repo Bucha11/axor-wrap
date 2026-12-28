@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "axor-wrap"
-version = "0.5.107"
+version = "0.5.110"
 description = "Wrap engine for the Axor ecosystem: scan agent code, emit tool manifests, compile governance, wrap the runtime"
 readme = { file = "README.md", content-type = "text/markdown" }
 license = { text = "Apache-2.0" }
@@ -40,10 +40,10 @@ dependencies = [
     # 0.13: a fix to replay and a new integrity signal (code fetched by name),
     # no contract change this package relies on. Ceiling only again.
     #
-    # The floor is 0.13.15: with an older kernel two computers of one
-    # organization do not trust each other's work, and an upgrade of this
-    # package alone would leave the old one in place.
-    "axor-core>=0.13.15,<0.14",
+    # The floor is 0.13.16: its kernel/composition.py admits the agents of a
+    # swarm, and an upgrade of this package alone would leave an older kernel
+    # in place.
+    "axor-core>=0.13.16,<0.14",
     # the checkpoints of an agent's work ask a copy of it through its expectation probes
     "axor-probe>=0.3.0,<0.4",
     # what misled agents is traced by its rule P5; path_roots and WRITE_LOCAL came in 0.5

@@ -8,7 +8,7 @@
 - **T3 Code hands work to axor too, and axor guards the agents it starts.** `axor-wrap tools connect t3code` writes three entries into T3 Code's settings (`~/.t3/userdata/settings.json`, which it reads again at once) and leaves yours as they were: axor as a provider beside Claude and Codex (a local ACP command, `axor-wrap work acp --from t3code`), axor's work tools for every agent it starts (`axor_work`), and `AXOR_LAUNCHER=t3code` in its Claude and Codex providers, so their sessions say T3 Code started them. Then axor's guard, also in each Claude or Codex home a provider points at. What takes an agent past the guard is said by name: a provider's binary path, a home without axor's hooks, `--bare` or `--setting-sources` without `user`, Codex hooks switched off, a PATH of its own, T3 Code's own Codex, or the same in T3 Code's environment. The check runs its agents as T3 Code threads in new worktrees of a scratch project, removed after. `disconnect` takes out only axor's entries. Tested with T3 Code 0.1.17.
 - **`axor-wrap work mcp|acp --from <tool>`** says which tool started them, so what they hand over is from that tool.
 - **The console can add and remove your tools with a click.** The daemon takes two new jobs, `tool_connect` and `tool_disconnect`, and lists both in its heartbeat. They run the same steps as `axor-wrap tools connect|disconnect <tool> --yes`: your confirm in the console counts as the yes. Each step's words go to the console as they happen. A done job reports the level the heartbeat will show, each step and whether it was done, and why the level is not higher. For Orca and bb you can limit the guard and the check to the runtimes you name. Orca's approval of the plugin stays yours alone: the job stops and asks you for the fingerprint, and a later job installs with `--approve` only if Orca still shows that same fingerprint. An old or wrong one is refused. Gnomish builds its image and, only with `write`, changes its project file. Disconnecting Gnomish puts back the copy connect kept, but only if the file has not changed since; otherwise it refuses and says why. `axor-wrap tools disconnect gnomish` does this too now. Legion is connected as an engine only once you have read its words (`read_words`; in a terminal it shows them and asks), and its check runs. A job's spec is checked against this contract and refused outside it, and nothing in it is ever run as a command.
-- **Another tool can do a piece: Gnomish, Legion, or a command you name** (outside-tools §11). A lead passes `engine` to `start_agent`, or the factory's `agent: {"runtime": "engine:<name>"}` has one do a whole issue in `single`, which an axor agent then reviews. What it hands back is outside text and takes the lead's gate like any leaf's: its paths only, one commit, the check, no test lost. Its questions reach the lead and the answer resumes it; a quota hold is waited out; a stop ends its process group and removes its boxes. A tool below `outside.level` is refused before it starts, and the tree shows each node's engine, level and whether axor counted its tokens.
+- **Another tool can do a piece: Gnomish, Legion, or a command you name** (outside-tools §11). In a swarm an engine is what a lane runs: a lane whose template is `engine-<name>@1` (it says what the engine drives, Gnomish Claude Code, Legion its harness), and the lead gives it a piece by choosing that lane, as it chooses any. The factory's swarm has a lane for each engine its settings turn on, and its lane's part of the tokens counts what the engine reports. Or the factory's `agent: {"runtime": "engine:<name>"}` has one do a whole issue in `single`, which an axor agent then reviews. What it hands back is outside text and takes the lead's gate like any leaf's: its paths only, one commit, the check, no test lost. Its questions reach the lead and the answer resumes it; a quota hold is waited out; a stop ends its process group and removes its boxes. A tool below `outside.level`, or not turned on, is refused before anything is signed for it, and the tree shows each node's engine, level and whether axor counted its tokens. A swarm started without the factory has no engine settings: a lane that names an engine is refused when it is signed.
 - **Legion runs only on your own keys.** It is refused unless `engines.legion.on` is set, its pieces go to your own private Hugging Face dataset as Harbor tasks, and a trial that changed files outside the piece's paths fails it. axor ships none of Legion's code; it calls its CLI.
 - **`axor-wrap tools connect gnomish --image [--write]` builds Gnomish's box image with axor in it.** Its Claude Code runs axor's hooks as managed ones beside Gnomish's, and the sidecar in the box (`AXOR_SIDECAR_LOCAL=1`) judges each call on the signed policy in `AXOR_POLICY`, refusing every call without a valid one. `axor-wrap tools check gnomish|legion` measures the level a tool works at: Gnomish's check runs one task that tries to read a canary secret.
 - **A page read in one worktree is still outside text in the others.** Every worktree of a repository, wherever on disk (Orca's, bb's, a swarm's lanes), writes what it marked to one journal, `~/.axor/provenance/repo-<key>.jsonl`, and reads what the others wrote before it decides. An agent that Orca, bb, Gnomish or Legion started, or a node of a run, that reads a file an agent in another worktree wrote after reading a page, is judged as having read that page. A session you started yourself is still not marked by what another one read. The daemon trims the journal once a day of files no worktree has any more.
@@ -21,6 +21,46 @@
 - **ACP apps get axor as an agent**: `axor-wrap work acp` speaks the Agent Client Protocol on stdio, as bb and others start one. Each session is a checkout, its modes are the ways you allowed, and a go shows as a permission it cannot grant. It says where you give the go instead.
 - **The console's Engines settings are read** (Gnomish, Legion, a command of yours), though nothing runs them yet.
 - **A Gnomish stage can hand its work to axor.** `axor-wrap work gnomish` is a Gnomish `program` executor: name it in `.gnomish/config.yaml` (`program: ["axor-wrap", "work", "gnomish"]`, `settings: {way: tree}`) and give a stage `executor: {type: program, name: axor}`. The stage's work goes to the factory of its repository as an item from Gnomish, with the ways, checks, ceilings and go of your settings, and the stage waits while it is worked on. What the agents ask comes to you through axor, as an issue's does. When the checks pass, the work goes into the stage's working copy as one commit on its branch, and only when nothing changed there meanwhile but Gnomish's own record; otherwise the stage fails with "the stage's working copy changed under it". A stuck item fails the stage, one over its ceiling of tokens fails it as out of budget. Allow it with "From your tools": Gnomish, delivered into its working copy (`outside.deliver` takes `into`, for Gnomish alone). The stage needs Gnomish's host binding (`factory.bindings.default: host`): in Gnomish's container there is no axor to reach, and it says so.
+
+## 0.5.110 — 2026-12-28
+
+### Added
+
+- **You sign who does what in a swarm; its lead only says what is done.** A swarm is signed as **lanes**. Each has a template (what runs, on which model), a share of the agents, a part of the tokens, the files its agents may write and the computers they may run on. The lead starts an agent with a name, a task, a lane and files, and has no word for a model, a computer or a budget. Ordinary code picks the computer from the lane, and refuses what is over. Rules may fix the lane of some files (`assign`), whatever the lead asks for.
+- **What is refused is refused twice.** The keeper asks the one function in axor-core that admits an agent, and the signer of its share asks it again from what was signed. Every decision is written down (`~/.axor/leads/<swarm>.tree/trace.jsonl`) and can be replayed.
+- **Tokens hold.** A swarm has a number of tokens for the whole run, and each lane a part of it. They are counted every 20 seconds: a lane that used up its own is stopped, and the others go on. A colleague's computer holds each piece to what was set aside for it and says what it took.
+- **A swarm at work can be changed.** A command lowers the agents, tokens, computers or files of a lane, or holds or stops one lane. A new version of the spec may raise them and may add lanes. Neither starts the work anew, and a lower number ends nobody.
+- **A lane whose agents only read** (`review`): the lead may start one to look at something, and one of them reviews the whole.
+- **A colleague's computer is reached through the control plane: no VPN, no open port.** `neighbour join` used to need an address the other computer could reach. Now both hold a connection out to the control plane, and what they say to each other is sealed for the other one: the plane sees which computers talk, when and how much, and not what. `--at HOST:PORT` still has them talk directly.
+- **It is added from the console, with a yes on each computer.** New swarm → "Add a colleague's computer". Each of the two computers shows in its own words what its owner agrees to, in `axor-wrap neighbour sign <id>` or on a paired phone, and signs with its own keys. The numbers to compare are shown as before. Either ends it from the console too. A swarm gives pieces only to the computers its lanes name.
+- **Claude Code and Codex work in one swarm**, each in a lane of its own. A colleague may give both as well (`--runtime claude-code,codex`). The factory's settings have `others` for the same; there, the Codex lane is left out while its limit is spent.
+
+### Changed
+
+- **A factory's issue may take 5,000,000 tokens unless you say otherwise** (`tokens_issue`; there was no limit). A swarm needs a number of 100,000 or more; with less left, the issue waits for you.
+- **A swarm that an earlier version started has to be started again.** Its branch and its work stay.
+- **It needs axor-core 0.13.16**, so an upgrade brings the kernel that reads lanes.
+- **A colleague's computer, and the factory's swarm, may have up to 64 agents at once**, as a swarm of your own. It was 20.
+
+### Fixed
+
+- **A short break of the network no longer fails a piece a colleague's computer has.** The lead waits up to 15 minutes for it to be back.
+
+### Removed
+
+- **The `program_plan` job**, which proposed checks for parts cut by hand. The console asks for none any more.
+
+## 0.5.109 — 2026-12-28
+
+### Fixed
+
+- **A new Claude Code session shows its model on the phone.** The model was read from the session's answers only, so a session with none yet showed "model" beside its effort. Until the first answer it is the model Claude Code's settings start it on (`"model": "opus"`), after the one the environment asks for.
+
+## 0.5.108 — 2026-12-28
+
+### Fixed
+
+- **A session started from the phone opens in WSL when the service was given a wrong distro name.** The WSL service took the distro's name from its own environment first, and one set there by hand ("Ubuntu" for "Ubuntu-24.04") made every start fail with "'Ubuntu' is not a WSL distro of this Windows user". The name a session's terminal recorded, set by WSL itself, now comes first.
 
 ## 0.5.107 — 2026-12-28
 
@@ -562,7 +602,6 @@
 - **Fewer refusals for research.** A link a web page or a search showed is opened as it stands — following a link is reading; an address built from a page's words is still refused, and a read secret still never leaves. A subagent started with a page's words is started: each of its own calls is checked as before.
 - **A here-document a line writes is not read as commands.** `cat > check.sh <<'EOF'` with `sudo` in the script, or Python fed to `python3 -` that names it, was refused as asking for root. A here-document fed to a shell (`bash <<EOF`) is still read.
 
-
 ## 0.5.45 — 2026-12-14
 
 ### Fixed
@@ -701,7 +740,6 @@
 - **WSL: the daemon reaches Windows programs when systemd starts it at boot.** With lingering on, the service starts with no terminal behind it and no `WSL_INTEROP`, so it could not run `wezterm.exe`: every WezTerm session turned read-only, messages were taken but never typed, and Resume fell back to a tmux nobody sees. The daemon now finds a working interop socket itself (init's, else the newest).
 - **Claude Code may keep its notes on the project it works in.** The rule "writes outside the repository" refused Claude Code's own auto-memory (`<config folder>/projects/<project>/memory/*.md`, the config folder being `CLAUDE_CONFIG_DIR` or `~/.claude`). A note in the current project's memory folder now passes; another project's memory, the config folder's settings and hooks, anything else under it, and a path that climbs out with `..` or through a link are still refused.
 - **`axor-wrap connect` keeps the daemon running after a reboot.** On Linux and WSL the systemd user service starts only when the user manager does, which without lingering is at a login, so after a reboot or a WSL restart neither the daemon nor `/run/user/<uid>` was there. Connect now turns lingering on (`loginctl enable-linger`, no sudo). When this user may not, it prints `sudo loginctl enable-linger <user>` and why. `axor-wrap host doctor` shows whether lingering is on.
-
 
 ## 0.5.25 — 2026-12-09
 
@@ -1283,7 +1321,6 @@
   (`~/.claude/plugins/…/skills/<name>`) and Windows paths
   (`C:\Users\…\.claude\skills\<name>`) are refused too now.
 
-
 ## 0.5.8 — 2026-12-04
 
 ### Added
@@ -1321,7 +1358,6 @@
   answer: a spawn there (or at the root of a drive) is refused with "pick a
   project folder". Each session `host` reports now says whether its folder is
   the home folder (`home_folder`), so New session on the phone leaves it out.
-
 
 ## 0.5.6 — 2026-12-04
 
@@ -1480,7 +1516,6 @@ Pair a phone from the console: no terminal. Trees queued from the console's reci
   Now it is said in the log and tried again five seconds later; the sessions
   keep flowing meanwhile.
 
-
 ## 0.5.0 — 2026-12-03
 
 Native Windows: one line in PowerShell, then the console — and the phone.
@@ -1550,7 +1585,6 @@ Native Windows: one line in PowerShell, then the console — and the phone.
 - On Windows the rules read Windows paths (`C:\…`, Git Bash's `/c/…`, any
   case): a write inside the repository is not "outside", `.claude\settings.json`
   is agent config, `.env` a secret.
-
 
 ## 0.4.7 — 2026-12-02
 

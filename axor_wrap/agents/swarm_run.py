@@ -345,13 +345,18 @@ class SwarmHost:
 
     ``start(env)`` starts an agent and returns a handle with ``poll()`` and
     ``terminate()`` (a Popen in real use)."""
+    # what this computer runs for a colleague's lead, whose lanes say which: runtime -> its
+    # owner's model for it (lead_files.runs_here); None: what the spec says
+    here: dict[str, str] | None = None
+
 
     def __init__(self, trust: Any, swarm: str, name: str, pool: str, slots: int,  # noqa: ANN401
                  call: Callable, start: Callable[[dict], Any],
                  clock: Callable[[], float] = time.time,
                  cursor_path: Path | None = None, inbox: Any = None,  # noqa: ANN401
                  workdir: Path | None = None, own_peer: str = "", owner: str = "",
-                 led: Callable[[str, dict, int], tuple[str, int]] | None = None) -> None:
+                 led: Callable[[str, dict, int], tuple[str, int]] | None = None, here: dict[str, str] | None = None) -> None:
+        self.here = here
         # (peer, task, agents free) -> a piece as a lead's own program here, and how many agents
         # it takes (lead_files.part); None: one agent does whatever is asked
         self.led = led
@@ -561,7 +566,7 @@ class SwarmHost:
                 said = {"verdict": "", "why": "what its run said could not be read"} \
                     if isinstance(a.task.get("review"), dict) else None
         said = {k: v for k, v in said.items() if k != "asks"} if isinstance(said, dict) else {}
-        got = {**{k: v for k, v in said.items() if k != exchange.PUT},
+        got = {**({"used": {"": a.run[1]}} if self.here is not None else {}), **{k: v for k, v in said.items() if k != exchange.PUT},
                **checkout_result(a.tree or self.workdir or Path.cwd(), code)}
         return self._to_go(a, got) if code == 0 and a.tree is not None else got
 
@@ -620,6 +625,8 @@ class SwarmHost:
         body = self.trust.spec(self.swarm, docs, owner=self.owner, now=int(self.clock()))
         self.effective = self.trust.in_force(self.swarm, docs, body, now=int(self.clock()))
         self._owner_ns = "/".join(body["namespace"].split("/")[:2])
+        if self.effective.composition is not None:       # whom its lead starts is held to it too (agents/lead_run)
+            lead_files.tell(self.swarm, docs)
         self.focus = {k: str(v.get("focus", "")) for k, v in body["lanes"].items()}
         # lanes a peer (a program's gateway) gives tasks to: an agent per task
         self.task_lanes = {str(lane) for p in (body.get("peers") or {}).values()
@@ -760,6 +767,8 @@ class SwarmHost:
             self._stop(slot, f"the program's owner: {', '.join(sorted(held))}")
         elif a.proc.poll() is None and now > a.until:
             self._stop(slot, "its lease lapsed")
+        elif a.proc.poll() is None and self.here is not None and a.agents == 1 and _over(a):
+            self._over_its_tokens(slot, a)
         elif a.proc.poll() is not None:
             code = a.proc.poll()
             log.info("%s exited (%s)", slot, code)
@@ -778,6 +787,17 @@ class SwarmHost:
             a.proc, a.peer_task, a.labels = None, "", dict(a.base_labels)
             if now <= a.until:
                 self._run(slot, a)
+
+    def _over_its_tokens(self, slot: str, a: _Agent) -> None:
+        """A colleague's piece took what their lane set aside for it: it ends, and they hear why."""
+        self._end(a.proc)
+        self._commit(a)
+        self.inbox.finish(a.peer_task, {"claim": "fail", "digest": "", "outside": False, "used": {"": a.run[1]},
+                                        "why": f"the {a.task['tokens']:,} tokens set aside for it are used up"}, a.labels)
+        if a.result is not None:
+            a.result.unlink(missing_ok=True)
+        self._drop_tree(a)
+        a.proc, a.peer_task, a.labels = None, "", dict(a.base_labels)
 
     def _team_hosts(self) -> list[str]:
         """The hosts the team's policy opens to an agent that starts now, taken
@@ -908,10 +928,20 @@ class SwarmHost:
                                               env.get("AXOR_RUNTIME", ""))
                 if a.tree is not None:
                     env["AXOR_WORKTREE"] = str(a.tree)
-                if leads:
-                    program, a.agents = self.led(peer[1]["peer"], a.task, free)
-                    log.info("%s is led here, with %d agents", peer[0], a.agents)
-                    env.update({"AXOR_TEMPLATE": f"{LED}1", "AXOR_TASK": json.dumps({**a.task, "program": program}, sort_keys=True)})
+                try:
+                    if leads:
+                        program, a.agents = self.led(peer[1]["peer"], a.task, free)
+                        log.info("%s is led here, with %d agents", peer[0], a.agents)
+                        env.update({"AXOR_TEMPLATE": f"{LED}1", "AXOR_TASK": json.dumps({**a.task, "program": program}, sort_keys=True)})
+                    elif self.here is not None:
+                        who = lead_files.runs_here(a.task, self.here)
+                        env.update({"AXOR_RUNTIME": who["runtime"], "AXOR_MODEL": who["model"]})
+                except (ValueError, TypeError, KeyError, AttributeError) as exc:
+                    log.warning("%s is not begun: %s", peer[0], exc)
+                    self.inbox.finish(peer[0], {"claim": "fail", "digest": "", "outside": False, "used": {"": 0}, "why": str(exc)[:500]})
+                    self._drop_tree(a)
+                    a.labels = dict(a.base_labels)
+                    return
             env["AXOR_EGRESS"] = ",".join(sorted({*filter(None, env.get("AXOR_EGRESS", "").split(",")),
                                                   *self._team_hosts()}))
             a.proc = self.start(env)
@@ -940,6 +970,11 @@ class SwarmHost:
             proc.kill()
         self._dying.clear()
         self._save()
+
+
+def _over(a: _Agent) -> bool:
+    most = a.task.get("tokens")
+    return isinstance(most, int) and not isinstance(most, bool) and 0 < most <= a.run[1]
 
 
 def _killpg(pgid: int, sig: int) -> None:
@@ -1056,6 +1091,7 @@ def _agent_main(workdir: str) -> int:
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))   # a fence: clean up, then go
     task, result = task_of(os.environ.pop("AXOR_TASK", "")), os.environ.pop("AXOR_RESULT", "")
     review = isinstance(task.get("review"), dict)
+    reads = task.get("reads") is True               # of a lead's lane whose agents only read: what it found is its work
     if not review and os.environ.get("AXOR_TEMPLATE", "").startswith(LED):
         from axor_wrap.agents import lead_run
 
@@ -1079,7 +1115,7 @@ def _agent_main(workdir: str) -> int:
     # a node's name is a plain identifier: build/c/0 is build_c_0
     node = NodeSpec(name=re.sub(r"[^A-Za-z0-9_]", "_", os.environ.get("AXOR_SLOT", "agent")),
                     agent=runtime, model=os.environ.get("AXOR_MODEL", ""),
-                    access="read" if review else "write", timeout=RUN_MAX_S)
+                    access="read" if review or reads else "write", timeout=RUN_MAX_S)
     # one agent, or one that goes through a tree of steps, may use its CLI's subagents; those of a swarm may not
     alone = os.environ.get("AXOR_TEMPLATE", "").startswith(("single@", "tree@"))
     if not alone:
@@ -1094,7 +1130,7 @@ def _agent_main(workdir: str) -> int:
     if telling is not None:
         telling.daemon = True
         telling.start()
-    watch = None if review or runtime != "claude-code" else _checkpoints(workdir, task)
+    watch = None if review or reads or runtime != "claude-code" else _checkpoints(workdir, task)
     if watch is not None:
         os.environ.update(AXOR_GATE_DIR=watch.folder, MCP_TOOL_TIMEOUT="1900000")
         watch.start()
@@ -1119,7 +1155,7 @@ def _agent_main(workdir: str) -> int:
     if result:
         answer = "\n".join(str(r.get("output") or "") for r in runs)
         # a review's words go to the author whole, as far as they fit
-        why = (answer.strip()[:4000] if review else answer.strip()[-1500:]) if done else \
+        why = (answer.strip()[:4000] if review or reads else answer.strip()[-1500:]) if done else \
             "; ".join(dict.fromkeys(str(r["reason"]) for r in runs if r.get("reason")))[:1300]
         said: dict = {"why": why or "its run failed",
                       # its words may be a page's: nobody's own task carries them
