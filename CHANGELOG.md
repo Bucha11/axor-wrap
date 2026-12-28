@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.5.109 — 2026-12-28
+
+### Fixed
+
+- **A new Claude Code session shows its model on the phone.** The model was read from the session's answers only, so a session with none yet showed "model" beside its effort. Until the first answer it is the model Claude Code's settings start it on (`"model": "opus"`), after the one the environment asks for.
+
 ## 0.5.108 — 2026-12-28
 
 ### Fixed

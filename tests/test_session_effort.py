@@ -6,7 +6,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from axor_wrap.remote.transcript import effort, model
+from axor_wrap.remote.transcript import effort, model, set_model
 
 
 def _lines(path: Path, *texts: str) -> str:
@@ -66,3 +66,35 @@ def test_the_effort_is_the_answers_and_not_a_quote_of_the_words(tmp_path: Path) 
     assert effort(_write(t, _answer("claude-opus-5-6", "medium"), quote)) == "medium"
     assert effort(_write(t, _answer("claude-opus-5-6", "medium"),
                          _said("Set effort level to low (this session only)"), quote)) == "low"
+
+
+def test_a_new_session_shows_the_model_its_settings_start_it_on(tmp_path: Path) -> None:
+    settings = tmp_path / "settings.json"
+    settings.write_text(json.dumps({"model": "opus", "effortLevel": "xhigh"}))
+    assert model(_lines(tmp_path / "s.jsonl", "hello")) == ""        # no answer yet
+    assert set_model(str(settings)) == "opus"
+    for held in ({}, {"model": ""}, {"model": 5}, []):
+        settings.write_text(json.dumps(held))
+        assert set_model(str(settings)) == ""
+    assert set_model(str(tmp_path / "none.json")) == ""
+
+
+def test_the_phone_is_told_the_settings_model_of_a_session_with_no_answer(tmp_path: Path) -> None:
+    from types import SimpleNamespace
+
+    from axor_wrap.remote.host import Host
+
+    base = tmp_path / "claude"
+    base.mkdir()
+    (base / "settings.json").write_text(json.dumps({"model": "opus", "effortLevel": "xhigh"}))
+    t = _lines(tmp_path / "s.jsonl", "hello")
+    host = SimpleNamespace(_clock=lambda: 0.0, _models={}, _efforts={},
+                           _just_commanded=lambda sid: False, _claude_settings=Host._claude_settings)
+    host._model = lambda *a, **k: Host._model(host, *a, **k)
+    ins = {"claude_config_dir": str(base)}
+    assert Host._model(host, "s1", t, ins) == "opus"
+    assert Host._effort(host, "s1", t, ins) == "xhigh"
+    # what the environment asks for comes first, as Claude Code takes it
+    assert Host._model(host, "s2", t, {**ins, "model": "claude-sonnet-5-6"}) == "claude-sonnet-5-6"
+    # another agent's settings are not Claude Code's
+    assert Host._model(host, "s3", t, ins, "codex") == ""
