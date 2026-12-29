@@ -23,6 +23,11 @@ its agents about the task at each, as the swarm cut at checkpoints did before
 
 ## Unreleased
 
+### Changed
+
+- **A session's chat reaches the console as it is written.** It went out once a round, after every terminal was looked at, and behind the heartbeat, the MCP gates and pushes: 5-30 seconds of messages came at once. The transcripts are read every 0.2 seconds on their own now; a round lists WezTerm's panes once, not twice for every session (nine sessions: 1.6 s to 0.13 s); and the connection to the plane is kept open between requests (0.37 s to 0.07 s each).
+- **After the plane or the network was away, the laptop is back within 5 seconds of it**, not up to 30.
+
 ### Added
 
 - **Paseo hands work to axor too.** `axor-wrap tools connect paseo` adds axor as a provider in Paseo, installs axor's Paseo plugin (axor's work tools for every agent, which then says Paseo started it) and axor's guard; what takes an agent past the guard is said by name. Tested with Paseo 0.23.0.
