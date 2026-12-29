@@ -89,7 +89,7 @@ def test_a_runners_job_reports_with_its_own_key_never_the_runners(
     monkeypatch.setenv("AXOR_INGEST_KEY", RUNNER_KEY)
     seen: dict = {}
 
-    def run_tree(job, root, url, key, *, on_start, ask, on_note, on_result):  # noqa: ANN001, ANN202
+    def run_tree(job, root, url, key, *, on_start, ask, on_note, on_result, **_):  # noqa: ANN001, ANN202
         seen["agent"], seen["key"] = _agent_env(), key
         on_note(f"the agent printed {JOB_KEY} and {RUNNER_KEY}")
         return "tree-1"
@@ -117,7 +117,7 @@ def test_an_older_plane_without_a_job_key_runs_the_job_as_before_said_so(
     monkeypatch.setenv("AXOR_INGEST_KEY", RUNNER_KEY)
     seen: dict = {}
 
-    def run_tree(job, root, url, key, *, on_start, ask, on_note, on_result):  # noqa: ANN001, ANN202
+    def run_tree(job, root, url, key, *, on_start, ask, on_note, on_result, **_):  # noqa: ANN001, ANN202
         seen["agent"] = _agent_env()
         return "tree-1"
 
@@ -131,7 +131,7 @@ def test_an_older_plane_without_a_job_key_runs_the_job_as_before_said_so(
 def test_a_laptops_job_is_not_a_runners(tmp_path: Path, here: None) -> None:
     seen: dict = {}
 
-    def run_tree(job, root, url, key, *, on_start, ask, on_note, on_result):  # noqa: ANN001, ANN202
+    def run_tree(job, root, url, key, *, on_start, ask, on_note, on_result, **_):  # noqa: ANN001, ANN202
         seen["agent"] = _agent_env()
         return "tree-1"
 
@@ -348,7 +348,7 @@ def test_a_tree_waiting_for_its_owner_stops_when_the_key_is_refused(
     stopped: list[str] = []
     seen: dict = {}
 
-    def run_tree(job, root, url, key, *, on_start, ask, on_note, on_result):  # noqa: ANN001, ANN202
+    def run_tree(job, root, url, key, *, on_start, ask, on_note, on_result, **_):  # noqa: ANN001, ANN202
         import asyncio
 
         seen["answer"] = asyncio.run(ask({"node": "plan", "plan": "do it"}))
@@ -365,7 +365,7 @@ def test_a_tree_waiting_for_its_owner_stops_when_the_key_is_refused(
 def test_a_plane_outage_is_not_a_refused_key(tmp_path: Path, here: None) -> None:
     stopped: list[str] = []
 
-    def run_tree(job, root, url, key, *, on_start, ask, on_note, on_result):  # noqa: ANN001, ANN202
+    def run_tree(job, root, url, key, *, on_start, ask, on_note, on_result, **_):  # noqa: ANN001, ANN202
         on_start("tree-1", 1)
         return "tree-1"
 

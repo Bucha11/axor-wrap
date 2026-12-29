@@ -105,7 +105,7 @@ def test_a_runner_job_gets_its_token_alone_and_nothing_is_left(
     plane = Plane({"GH_TOKEN": issued.seal(key.public_b64(), "m-runner", "GH_TOKEN", TOKEN)})
     seen: dict = {}
 
-    def run_tree(job, root, url, k, *, on_start, ask, on_note, on_result):  # noqa: ANN001, ANN202
+    def run_tree(job, root, url, k, *, on_start, ask, on_note, on_result, **_):  # noqa: ANN001, ANN202
         seen["agent"] = _agent_env()
         seen["beside"] = accounts.own_environ()       # a session from the phone meanwhile
         # an agent that printed it anyway: what goes back is redacted
@@ -196,7 +196,7 @@ def test_a_laptops_job_keeps_its_owners_environment_and_is_issued_nothing(
                   runner=False)
     seen: dict = {}
 
-    def run_tree(job, root, url, k, *, on_start, ask, on_note, on_result):  # noqa: ANN001, ANN202
+    def run_tree(job, root, url, k, *, on_start, ask, on_note, on_result, **_):  # noqa: ANN001, ANN202
         seen["agent"] = _agent_env()
         return "tree-1"
 

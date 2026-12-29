@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- **A recipe run is written to as it works, as in a chat.** The console sends what its owner writes (`POST /v1/machine-jobs/{id}/message`, CP 0.7.160); the worker hears it on the job's progress, every 10 seconds while a tree runs, and says which messages it took (`heard`). The step at work when a message came goes again with it once it ends, and its answer is taken from the run after; every step that starts later reads all of them in its task.
+
 ## 0.5.112 — 2026-12-29
 
 A swarm that an agent leads walks its checkpoints again as it works, and asks

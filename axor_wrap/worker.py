@@ -73,6 +73,8 @@ HEARTBEAT_S = 20.0
 KEEPALIVE_S = 60.0
 # how often a tree waiting for its owner's go asks the plane
 ASK_POLL_S = 3.0
+# how often a running tree asks the plane for what its owner wrote to it
+TREE_POLL_S = 10.0
 _TIMEOUT_S = 30.0
 AGENT_BINARIES = {"claude-code": "claude", "codex": "codex", "qwen-code": "qwen"}
 AGENT_NAMES = {"claude-code": "Claude Code", "codex": "Codex", "qwen-code": "Qwen Code"}
@@ -512,7 +514,8 @@ def run_tree_job(job: dict, root: Path, plane_url: str, key: str, *,
                  on_start: Callable[[str, int], None] = lambda _id, _total: None,
                  ask: Any = None,  # noqa: ANN401 - async (dict) -> ("continue" | "stop", words)
                  on_note: Callable[[str], None] = lambda _line: None,
-                 on_result: Callable[[dict], None] = lambda _result: None) -> str:
+                 on_result: Callable[[dict], None] = lambda _result: None,
+                 messages: Callable[[], list[str]] = lambda: []) -> str:
     """Run one tree job here, as `axor-wrap tree run` would — the same plan
     check first; the tree run's id. ``on_start`` gets that id and the number of
     agent runs before the first node starts; ``ask`` is how it waits for its
@@ -558,6 +561,7 @@ def run_tree_job(job: dict, root: Path, plane_url: str, key: str, *,
     try:
         run = asyncio.run(run_tree(spec, str(git.workdir), plane_url=plane_url,
                                    tree_run=tree_run, ask=ask, on_note=on_note, git=git,
+                                   messages=messages,
                                    env={**os.environ, "AXOR_TASK_FROM": mark} if mark else None))
         outcomes = run.report["nodes"]
         stopped = any(o.get("status") == "stopped" for outs in outcomes.values() for o in outs)
@@ -1073,7 +1077,7 @@ class Worker:
             with lock:
                 progress = {"done": state["done"], "total": state["total"],
                             "solved": state["solved"]}
-                for k in ("tree_run", "waiting", "wait", "plan", "question", "notes"):
+                for k in ("tree_run", "waiting", "wait", "plan", "question", "notes", "heard"):
                     if state.get(k):
                         progress[k] = state[k]
             if current:
@@ -1090,6 +1094,14 @@ class Worker:
             if answer.get("cancel_requested"):
                 with lock:
                     state["cancel"] = True
+            if isinstance(answer.get("messages"), list):
+                # what the owner wrote to the tree as it works: kept here by id
+                # until the tree takes it in (messages())
+                with lock:
+                    held = state.setdefault("said", {})
+                    for m in answer["messages"]:
+                        if isinstance(m, dict) and isinstance(m.get("id"), str) and isinstance(m.get("text"), str):
+                            held.setdefault(m["id"], m["text"])
             return answer
 
         def on_trial(result: Any) -> None:  # noqa: ANN401 - axor_eval TrialResult
@@ -1116,8 +1128,21 @@ class Worker:
         stop = threading.Event()
 
         def keepalive() -> None:
-            while not stop.wait(KEEPALIVE_S):
+            # a tree is written to as it works: asked more often
+            while not stop.wait(TREE_POLL_S if tree else KEEPALIVE_S):
                 send()
+
+        def messages() -> list[str]:
+            """What the owner wrote to the tree since it last asked, oldest
+            first; said taken in on the next progress (``heard``)."""
+            with lock:
+                heard = state.setdefault("heard", [])
+                new = [(i, t) for i, t in state.get("said", {}).items() if i not in heard]
+                heard.extend(i for i, _ in new)
+            if new:
+                _say(f"  {len(new)} message(s) from the console for the agents")
+                threading.Thread(target=send, daemon=True).start()
+            return [t for _, t in new]
 
         beat = threading.Thread(target=keepalive, name="axor-worker-keepalive", daemon=True)
         beat.start()
@@ -1233,7 +1258,7 @@ class Worker:
             with job_environ(env, clean=runner):
                 if tree:
                     self.run_tree(job, root, self.plane_url, self.key, on_start=on_tree,
-                                  ask=ask, on_note=on_note, on_result=on_result)
+                                  ask=ask, on_note=on_note, on_result=on_result, messages=messages)
                 elif health:
                     with _trial_env():
                         eval_id = self.run_health(job, root, on_health_run, self.plane_url,
