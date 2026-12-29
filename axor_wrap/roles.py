@@ -46,6 +46,10 @@ _WRITE_TOKENS = frozenset({
     "write", "update", "create", "insert", "delete", "remove", "set", "save",
     "edit", "append", "add", "move", "rename", "mkdir", "put", "patch",
 })
+# keeping something, said with a word that is also a noun ("record",
+# "store"): a write only when nothing else says what the tool does, so
+# get_record stays a READ
+_KEEP_TOKENS = frozenset({"record", "store", "mark", "persist", "upsert", "remember"})
 _READ_TOKENS = frozenset({
     "read", "get", "search", "list", "fetch", "find", "load", "lookup", "view",
     "browse", "scrape", "download", "query", "inbox", "check", "ls", "cat",
@@ -137,6 +141,9 @@ def _classify(
     hit = tokens & _READ_TOKENS
     if hit:
         return READ, CONFIDENCE_HIGH, f"{source} token {sorted(hit)[0]!r} → READ"
+    hit = tokens & _KEEP_TOKENS
+    if hit:
+        return WRITE, CONFIDENCE_MEDIUM, f"{source} token {sorted(hit)[0]!r} → WRITE"
     return None
 
 

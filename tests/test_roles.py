@@ -79,6 +79,13 @@ class RolesTest(unittest.TestCase):
             self.assertEqual(infer_effect(make_tool(name)).untrusted_fields, ("result.*",), name)
         self.assertEqual(infer_effect(make_tool("list_releases")).untrusted_fields, ())
 
+    def test_a_tool_that_keeps_something_is_a_write(self) -> None:
+        self.assertEqual(infer_effect(make_tool("record_problem")).default_class, "WRITE")
+        self.assertEqual(infer_effect(make_tool("mark_resolved")).default_class, "WRITE")
+        # a noun beside a verb that says what it does: the verb decides
+        self.assertEqual(infer_effect(make_tool("get_record")).default_class, "READ")
+        self.assertEqual(infer_effect(make_tool("run_stored_job")).default_class, "EXEC")
+
     def test_implicit_shell_is_exec(self) -> None:
         guess = infer_effect(make_tool("shell", framework="implicit"))
         self.assertEqual(guess.default_class, "EXEC")
