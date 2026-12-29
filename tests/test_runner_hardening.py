@@ -379,10 +379,10 @@ def test_a_plane_outage_is_not_a_refused_key(tmp_path: Path, here: None) -> None
 def test_the_plane_clients_error_says_its_status(monkeypatch: pytest.MonkeyPatch) -> None:
     import io
 
-    def refuse(req, timeout):  # noqa: ANN001, ANN202
+    def refuse(self, req):  # noqa: ANN001, ANN202
         raise urllib.error.HTTPError(req.full_url, 401, "Unauthorized", {}, io.BytesIO(b"no"))
 
-    monkeypatch.setattr(w.urllib.request, "urlopen", refuse)
+    monkeypatch.setattr(w._Kept, "ask", refuse)
     with pytest.raises(w.WorkerError) as err:
         w.http_client("https://plane.test", "k")("POST", "/v1/x", {})
     assert err.value.status == 401 and err.value.refused

@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.5.113 — 2026-12-30
+
+### Changed
+
+- **A session's chat reaches the console as it is written.** It went out once a round, after every terminal was looked at, and behind the heartbeat, the MCP gates and pushes: 5-30 seconds of messages came at once. The transcripts are read every 0.2 seconds on their own now; a round lists WezTerm's panes once, not twice for every session (nine sessions: 1.6 s to 0.13 s); and the connection to the plane is kept open between requests (0.37 s to 0.07 s each).
+- **After the plane or the network was away, the laptop is back within 5 seconds of it**, not up to 30.
+
 ## 0.5.112 — 2026-12-29
 
 A swarm that an agent leads walks its checkpoints again as it works, and asks
