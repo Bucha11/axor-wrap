@@ -580,7 +580,8 @@ class Keeper:
                 "gate": q["gate"], "verdict": "misread", "at": round(self.clock()), "saw": f"{n['name']}: {q['text']} {a}"[:500],
                 "wrong": [{"question": q["key"], "said": a, "fact": f"{q['text']} {q['expected']}", "sure": bool(q.get("sure")),
                            "who": n["name"]}]})
-        n["knows"] = sorted({*n.get("knows", []), *(q["key"] for q, _ in wrong)})
+        # what is not confirmed it is told once; a confirmed one it is asked again, until a copy has it right
+        n["knows"] = sorted({*n.get("knows", []), *(q["key"] for q, _ in wrong if not q.get("sure"))})
         return wrong
 
     @staticmethod

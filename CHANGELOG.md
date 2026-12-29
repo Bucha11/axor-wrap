@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- **A confirmed question got wrong is asked again of the piece's next attempt** (`agents/lead_run`). It was put among what the agent had been told, and those are not asked again: the next attempt went in unasked, after one try instead of the checkpoint's `attempts`. Now only a question that is not confirmed is told once and asked no more; a confirmed one is asked at each attempt until a copy has it right or the attempts are spent. Seen on a live swarm.
+- **A copy of a Claude session counts the cache it wrote** (`agents/runners`): what asking it took read 34 tokens where it took over 4,000.
+
 ## 0.5.112 — 2026-12-29
 
 A swarm that an agent leads walks its checkpoints again as it works, and asks

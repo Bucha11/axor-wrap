@@ -1181,11 +1181,10 @@ def test_a_piece_whose_copy_has_a_confirmed_point_wrong_goes_again_and_what_is_n
     assert "kept between runs" in said and "by the task it is no" in said and "exactly 100" not in said
     assert [w["verdict"] for w in line.walked] == ["misread", "misread"] and line.walked[0]["wrong"][0]["sure"] is True
     assert sorted(line.node("root")["knows"]) == ["one.q1"]          # the lead is asked that one no more
-    # what it was told it is not asked again: it goes on to its gate
-    assert not (Path(line.node("a")["box"]) / "asks.json").exists() or \
-        [q["key"] for q in json.loads((Path(line.node("a")["box"]) / "asks.json").read_text())["asks"]] == []
-    line.does("a", {"src/a.py": "cached well\n"})
-    assert line.at("a", "merged")
+    # what is not confirmed it was told, and is not asked again; the confirmed one is, until a copy has it right
+    assert [q["key"] for q in json.loads((Path(line.node("a")["box"]) / "asks.json").read_text())["asks"]] == ["one.q0"]
+    line.does("a", {"src/a.py": "cached well\n"}, asked={"one.q0": "no"})
+    assert line.at("a", "merged") and line.node("a")["misreads"] == 1
 
 
 def test_a_confirmed_point_got_wrong_again_and_again_holds_the_piece_no_longer(line):
@@ -1196,6 +1195,7 @@ def test_a_confirmed_point_got_wrong_again_and_again_holds_the_piece_no_longer(l
     for i in range(lead_run.MISREADS):
         line.does("a", {"src/a.py": f"cached {i}\n"}, asked={"one.q0": "yes"})
         assert line.steps(lambda: len([p for p in line.started if p.kind == "leaf"]) == i + 2)
+        assert "one.q0" in [q["key"] for q in json.loads((Path(line.node("a")["box"]) / "asks.json").read_text())["asks"]]
     line.does("a", {"src/a.py": "cached at last\n"}, asked={"one.q0": "yes"})
     assert line.at("a", "merged")
     assert "goes on to its gate" in line.tell("root")
