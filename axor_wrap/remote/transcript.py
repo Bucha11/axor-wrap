@@ -534,6 +534,13 @@ class Reader:
         """Where the last read stopped."""
         return cursor_at(self.path, self.offset)
 
+    def grew(self) -> bool:
+        """Whether the file is not where the last read stopped."""
+        try:
+            return os.path.getsize(self.path) != self.offset
+        except OSError:
+            return False
+
     def read(self) -> list[dict[str, Any]]:
         try:
             size = os.path.getsize(self.path)

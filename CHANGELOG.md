@@ -1,10 +1,16 @@
 # Changelog
 
-## Unreleased
+## 0.5.114 — 2026-12-30
 
 ### Added
 
 - **A recipe run is written to as it works, as in a chat.** The console sends what its owner writes (`POST /v1/machine-jobs/{id}/message`, CP 0.7.160); the worker hears it on the job's progress, every 10 seconds while a tree runs, and says which messages it took (`heard`). The step at work when a message came goes again with it once it ends, and its answer is taken from the run after; every step that starts later reads all of them in its task.
+## 0.5.113 — 2026-12-30
+
+### Changed
+
+- **A session's chat reaches the console as it is written.** It went out once a round, after every terminal was looked at, and behind the heartbeat, the MCP gates and pushes: 5-30 seconds of messages came at once. The transcripts are read every 0.2 seconds on their own now; a round lists WezTerm's panes once, not twice for every session (nine sessions: 1.6 s to 0.13 s); and the connection to the plane is kept open between requests (0.37 s to 0.07 s each).
+- **After the plane or the network was away, the laptop is back within 5 seconds of it**, not up to 30.
 
 ## 0.5.112 — 2026-12-29
 

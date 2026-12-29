@@ -50,16 +50,20 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import http.client
 import importlib
+import io
 import json
 import os
 import re
+import selectors
 import shutil
 import sys
 import tempfile
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
 from collections.abc import Callable
@@ -76,6 +80,8 @@ ASK_POLL_S = 3.0
 # how often a running tree asks the plane for what its owner wrote to it
 TREE_POLL_S = 10.0
 _TIMEOUT_S = 30.0
+_CONNECT_S = 10.0        # to reach the plane at all: a network that is gone is said sooner
+_KEEP_S = 30.0           # a connection unused this long is not trusted: proxies close theirs
 AGENT_BINARIES = {"claude-code": "claude", "codex": "codex", "qwen-code": "qwen"}
 AGENT_NAMES = {"claude-code": "Claude Code", "codex": "Codex", "qwen-code": "Qwen Code"}
 # the agents axor-eval runs (skill evals, context health): not Qwen Code yet
@@ -146,25 +152,85 @@ Http = Callable[[str, str, dict | None], dict]
 
 
 def http_client(url: str, key: str) -> Http:
-    """A JSON client for the plane, on the machine's saved key."""
+    """A JSON client for the plane, on the machine's saved key. Each thread
+    keeps its connection open between calls: a new one cost 0.3 s of TLS on
+    every chat line (_Kept)."""
     base = url.rstrip("/")
+    kept = _Kept(base)
 
     def call(method: str, path: str, body: dict | None = None) -> dict:
         data = json.dumps(body).encode() if body is not None else None
         req = urllib.request.Request(base + path, data=data, method=method, headers={
             "Authorization": f"Bearer {key}", "Content-Type": "application/json"})
         try:
-            with urllib.request.urlopen(req, timeout=_TIMEOUT_S) as resp:  # noqa: S310 - the owner's plane
-                raw = resp.read()
+            raw = kept.ask(req)
         except urllib.error.HTTPError as exc:
             detail = exc.read().decode(errors="replace")[:300]
             raise WorkerError(f"{method} {path}: HTTP {exc.code} {detail}",
                               status=exc.code) from exc
-        except (urllib.error.URLError, OSError) as exc:
+        except (urllib.error.URLError, OSError, http.client.HTTPException) as exc:
             raise WorkerError(f"{method} {path}: {exc}") from exc
         return json.loads(raw) if raw else {}
 
     return call
+
+
+def _closed(conn: http.client.HTTPConnection) -> bool:
+    """An idle connection with something to read: its end, sent by the server."""
+    with selectors.DefaultSelector() as sel:
+        sel.register(conn.sock, selectors.EVENT_READ)
+        return bool(sel.select(0))
+
+
+class _Kept:
+    """One open connection to the plane a thread, reused while it is fresh.
+    Through a proxy, or for an answer that sends elsewhere, urllib asks."""
+
+    def __init__(self, base: str) -> None:
+        self._at = urllib.parse.urlsplit(base)
+        self._local = threading.local()
+
+    def _direct(self) -> bool:
+        return self._at.scheme in ("http", "https") and (
+            self._at.scheme not in urllib.request.getproxies()
+            or bool(urllib.request.proxy_bypass(self._at.hostname or "")))
+
+    def _open(self) -> http.client.HTTPConnection:
+        make = http.client.HTTPSConnection if self._at.scheme == "https" \
+            else http.client.HTTPConnection
+        conn = make(self._at.hostname or "", self._at.port, timeout=_CONNECT_S)
+        conn.connect()
+        conn.sock.settimeout(_TIMEOUT_S)
+        return conn
+
+    def ask(self, req: urllib.request.Request) -> bytes:
+        if not self._direct():
+            with urllib.request.urlopen(req, timeout=_TIMEOUT_S) as resp:  # noqa: S310 - the owner's plane
+                return resp.read()
+        conn, used = getattr(self._local, "kept", None) or (None, 0.0)
+        self._local.kept = None         # put back only after a whole answer
+        if conn is not None and (time.monotonic() - used > _KEEP_S or _closed(conn)):
+            conn.close()
+            conn = None
+        conn = conn or self._open()
+        try:
+            conn.request(req.get_method(), req.selector, req.data, dict(req.header_items()))
+            resp = conn.getresponse()
+            raw = resp.read()
+        except BaseException:
+            conn.close()
+            raise
+        if resp.will_close:
+            conn.close()
+        else:
+            self._local.kept = (conn, time.monotonic())
+        if resp.status in (301, 302, 303, 307, 308):
+            with urllib.request.urlopen(req, timeout=_TIMEOUT_S) as again:  # noqa: S310 - the owner's plane
+                return again.read()
+        if resp.status >= 400:
+            raise urllib.error.HTTPError(req.full_url, resp.status, resp.reason, resp.headers,
+                                         io.BytesIO(raw))
+        return raw
 
 
 def machine_id(root: Path) -> str:

@@ -694,7 +694,7 @@ def test_a_failed_heartbeat_is_said_and_tried_again_never_fatal(
                 clock=lambda: float(next(clock)), beat=beat)
     monkeypatch.setattr(host, "tick", lambda: next(ticks) and [])
     host.run(stop)                       # returns: it did not raise
-    assert len(beats) == 2 and next(ticks) >= 1
+    assert len(beats) == 2
     assert "heartbeat: POST /v1/machines/heartbeat: HTTP 500" in capsys.readouterr().err
 
 
@@ -722,7 +722,113 @@ def test_a_slow_round_is_said_with_what_took_the_time(
     monkeypatch.setattr(host, "tick", slow_tick)
     host.run(stop)
     err = capsys.readouterr().err
-    assert "slow round: heartbeat 0.0s · mcp 0.0s · sessions 0.1s" in err
+    assert "slow round: sessions 0.1s" in err
+
+
+def test_nine_sessions_ask_the_terminal_for_its_panes_once_a_round() -> None:
+    for n in range(9):
+        registry.record(_event(session=f"s{n}"), ENV)
+    run = _Runner()
+    host = _host(_Plane(), run)
+
+    def lists() -> int:
+        return sum(1 for argv, _ in run.calls if argv[2:3] == ["list"])
+
+    assert all(s["controllable"] for s in host.snapshot())
+    assert lists() == 1
+    host._alive.clear()                                       # noqa: SLF001 - the next look is due
+    run.answers["list"] = "[]"
+    assert not any(s["controllable"] for s in host.snapshot())     # a new round looks again
+    assert lists() == 2
+
+
+def _say_in(t: Path, uid: str, text: str) -> None:
+    _jsonl(t, [{"type": "assistant", "uuid": uid, "message": {"role": "assistant", "content": text}}])
+
+
+def test_the_chat_goes_out_while_a_round_and_a_heartbeat_hang(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The chat waited for whatever else the round did: 5-30 s of one message
+    after another, then all at once."""
+    import threading
+
+    from axor_wrap.remote import host as host_mod
+
+    monkeypatch.setattr(host_mod, "INBOX_WAIT_S", 0)
+    monkeypatch.setattr(host_mod, "CHAT_S", 0.01)
+    monkeypatch.setattr(host_mod, "TICK_S", 0.01)
+    t = tmp_path / "s.jsonl"
+    _say_in(t, "a1", "one")
+    registry.record(_event(transcript=str(t)), ENV)
+    plane, stop, hang = _Plane(), threading.Event(), threading.Event()
+    host = _host(plane, _Runner())
+    host._beat = lambda sessions=0: hang.wait(10)             # noqa: SLF001
+    real, rounds = host.snapshot, []
+
+    def snapshot() -> list:
+        rounds.append(1)
+        if len(rounds) > 1:
+            hang.wait(10)
+        return real()
+
+    monkeypatch.setattr(host, "snapshot", snapshot)
+    loop = threading.Thread(target=host.run, args=(stop,), daemon=True)
+    loop.start()
+
+    def said() -> list[str]:
+        return [e["text"] for f in list(plane.posted) if f["type"] == "chat" for e in f["events"]]
+
+    def wait_for(texts: list[str]) -> None:
+        until = time.monotonic() + 5
+        while said() != texts and time.monotonic() < until:
+            time.sleep(0.01)
+        assert said() == texts
+
+    wait_for(["one"])
+    while len(rounds) < 2:
+        time.sleep(0.01)
+    _say_in(t, "a2", "two")
+    wait_for(["one", "two"])
+    _say_in(t, "a3", "three")
+    wait_for(["one", "two", "three"])
+    stop.set()
+    hang.set()
+    loop.join(5)
+    assert said() == ["one", "two", "three"]                  # and none of it twice
+
+
+def test_the_chat_of_an_account_no_profile_names_any_more_stops(tmp_path: Path) -> None:
+    t = tmp_path / "s.jsonl"
+    _say_in(t, "a1", "one")
+    registry.record(_event(transcript=str(t)), ENV)
+    plane = _Plane()
+    host = _host(plane, _Runner())
+    host.tick()
+    host._load_profiles = lambda: [{"name": "work", "match": {"claude_config_dir": "/elsewhere"}}]  # noqa: SLF001
+    host.tick()
+    plane.posted.clear()
+    _say_in(t, "a2", "two")
+    assert host.send_chat() == [] and plane.posted == []
+
+
+def test_chat_the_plane_did_not_take_starts_over_with_the_next_round(tmp_path: Path) -> None:
+    t = tmp_path / "s.jsonl"
+    _say_in(t, "a1", "one")
+    registry.record(_event(transcript=str(t)), ENV)
+    plane = _Plane()
+    host = _host(plane, _Runner())
+    host.tick()
+    up, host.http = host.http, lambda *a: (_ for _ in ()).throw(OSError("502"))
+    _say_in(t, "a2", "two")
+    with pytest.raises(OSError):
+        host.send_chat()
+    host.http = up
+    plane.posted.clear()
+    _say_in(t, "a3", "three")
+    assert host.send_chat() == []                             # never with "two" missing
+    host.tick()
+    (chat,) = [f for f in plane.posted if f["type"] == "chat"]
+    assert chat["reset"] and [e["text"] for e in chat["events"]] == ["one", "two", "three"]
 
 
 # ── a name for a session, and one taken off the list ────────────────────────
