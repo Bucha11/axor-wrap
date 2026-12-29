@@ -23,7 +23,7 @@ import subprocess
 from collections.abc import Callable, Iterable, Mapping
 from contextlib import closing
 from dataclasses import dataclass, field
-from itertools import takewhile
+from itertools import combinations, takewhile
 from pathlib import Path
 from typing import Any
 
@@ -42,6 +42,10 @@ DECLARED = re.compile(
     r"(?:def|class|function|func|fn|type|interface|struct|enum|trait|object|record|module)\s+(?:\([^)]*\)\s*)?([A-Za-z_]\w{3,})")
 RETURNS = re.compile(r"^\s*(?:/?\*+\s*)?(?:(?:Returns|Yields|Raises):?\s*$|@returns?\b|:returns?:)")
 # what every list, text or promise has too: ``x.get`` names nobody's own
+MAP = 8_000                   # characters of the map one agent reads
+STRONG = 3                    # names, and one in TENTH of what is declared, each of two pieces takes of the other
+TENTH = 10
+TEST = re.compile(r"(^|/)(tests?|__tests__|spec)/|(^|[/._-])(test|spec)[._-]|[._-](test|spec)\.", re.IGNORECASE)
 COMMON = frozenset(n for t in (dict, list, set, str, bytes, int, float, tuple) for n in dir(t)) | frozenset((
     "push", "shift", "unshift", "slice", "concat", "map", "filter", "forEach", "reduce", "some", "every", "includes", "find", "has",
     "indexOf", "then", "catch", "finally", "next", "call", "apply", "bind", "toString", "trim", "test", "exec", "match", "read",
@@ -516,3 +520,71 @@ def beside(repo: Path, ref: str, mine: str, is_mine: Callable[[str], bool]) -> G
     """:func:`graph` of ``ref`` with one piece's own files as they are at ``mine``."""
     there = {f: b for f, b in _there(repo, ref).items() if not is_mine(f)}
     return Graph(_sources(repo, there | {f: b for f, b in _there(repo, mine).items() if is_mine(f)}))
+
+
+# ── what is told of it ───────────────────────────────────────────────────────
+
+def _some(names: Iterable[str], most: int) -> str:
+    names = list(names)
+    return ", ".join(names[:most]) + (f" and {len(names) - most} more" if len(names) > most else "")
+
+
+def outline(known: Graph, text: str, most: int = MAP) -> str:
+    """The map for one who cuts the work ``text`` asks for: a line a file, those
+    it names and their neighbours first, then those that most others use."""
+    code = {f for f, s in known.files.items() if s.declared and not TEST.search(f)}
+    if len(code) < 2:
+        return ""
+    words, paths = used(text), set(re.findall(r"[\w./-]+\.\w+", text))
+    named = {f for f in code if any(f"/{f}".endswith(f"/{p.lstrip('./')}") for p in paths)} \
+        | {known.where[w][0] for w in words if len(known.where.get(w, ())) == 1 and w not in COMMON}
+    near = {g for f in named for g in (*known.uses.get(f, ()), *known.users.get(f, ()))}
+    order = sorted(code, key=lambda f: (f not in named, f not in near, -len(known.users.get(f, ())), f))
+    lines, size = [], 0
+    for f in order:
+        to, by = known.uses[f], known.users.get(f, {})
+        uses = sorted((g for g in to if g in code), key=lambda g: (-len(to[g]), g))
+        taken = [n for names in by.values() for n in names]       # what others take of it says most of what it is
+        own = sorted((n for n in known.files[f].declared if not n.startswith("__")), key=lambda n: (-taken.count(n), n.startswith("_")))
+        line = f"{f} declares {_some(own, 6)}"
+        if uses:
+            line += "; uses " + _some((f"{g} (which uses it too)" if g in by else g for g in uses), 5)
+        if users := sorted(g for g in by if g in code and g not in to):
+            line += f"; used by {_some(users, 4)}"
+        if size + len(line) > most:
+            break
+        lines.append(line)
+        size += len(line) + 1
+    left = f"\n({len(order) - len(lines)} more files are not in this list)" if len(order) > len(lines) else ""
+    return "which file uses which now, read from the code:\n" + "\n".join(lines) + left
+
+
+def tangled(known: Graph, pieces: Mapping[str, list[str]]) -> str:
+    """Two pieces that each take much of what the other declares, or ""."""
+    from axor_core.kernel.program_gate import matches
+
+    of: dict[str, str] = {}
+    for f in known.files:
+        if not TEST.search(f) and (w := next((w for w, paths in pieces.items() if matches(f, paths)), None)):
+            of[f] = w
+    takes: dict[tuple[str, str], set[str]] = {}
+    for f, w in of.items():
+        for g, names in known.uses[f].items():
+            if of.get(g, w) != w:
+                takes.setdefault((w, of[g]), set()).update(names)
+    size = {w: sum(len(known.files[f].declared) for f, v in of.items() if v == w) for w in pieces}
+    for a, b in combinations(pieces, 2):
+        ab, ba = takes.get((a, b), set()), takes.get((b, a), set())
+        if len(ab) >= max(STRONG, size[b] / TENTH) and len(ba) >= max(STRONG, size[a] / TENTH):
+            return f"{a} uses {_some(sorted(ab), 4)} of {b}, and {b} uses {_some(sorted(ba), 4)} of {a}"
+    return ""
+
+
+def seams(known: Graph, pieces: Mapping[str, list[str]], most: int = 12) -> list[str]:
+    """Where pieces meet: what the files of one take of another's, for who looks at the whole."""
+    from axor_core.kernel.program_gate import matches
+
+    of = {f: w for f in known.files if not TEST.search(f) for w, paths in pieces.items() if matches(f, paths)}
+    said = [f"{of[f]}'s {f} uses {_some(sorted(names), 5)} of {of[g]}'s {g}" for f in sorted(of)
+            for g, names in sorted(known.uses[f].items()) if names and of.get(g, of[f]) != of[f]]
+    return said[:most] + ([f"and {len(said) - most} more"] if len(said) > most else [])

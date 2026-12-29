@@ -16,7 +16,7 @@ from axor_core.kernel import org as ko
 from axor_core.kernel import swarm as sw
 
 from axor_wrap import keys as kk
-from axor_wrap.agents import context_mcp, lead_files, lead_run, safe_git, share
+from axor_wrap.agents import context_mcp, lead_files, lead_run, probing, safe_git, share
 from axor_wrap.windows import write_private
 
 
@@ -838,6 +838,9 @@ def test_the_lead_s_tools_are_offered_as_far_as_its_share_goes(line, monkeypatch
     schema = tools()["start_agent"]["inputSchema"]
     assert set(schema["properties"]) == {"name", "task", "lane", "paths"} == set(schema["required"]) and schema["additionalProperties"] is False
     assert schema["properties"]["lane"]["enum"] == ["work", "parts"]
+    assert "report_checkpoint" not in tools()                     # only who leads the whole, while it has checkpoints
+    monkeypatch.setenv("AXOR_LEAD_ROUTE", "1")
+    assert tools()["report_checkpoint"]["inputSchema"]["required"] == ["gate"]
 
 
 def test_a_leaf_s_question_waits_for_its_lead_and_a_late_answer_still_comes(line, monkeypatch, tmp_path):
@@ -1004,7 +1007,9 @@ def test_without_the_factory_checkpoints_are_planned_beside_the_work_and_the_end
     plan.over = 0
     with pytest.raises(lead_run.Over) as end:
         line.steps()
-    assert end.value.done and looked and line.k._route() == (route or [])
+    # what is walked is what its owner's key signed of the plan
+    assert end.value.done and looked and [g["goal"] for g in line.k._route()] == [g["goal"] for g in route or []]
+    assert bool(route) is ("pinned" in line.k.state)
     if route:
         [said] = [e for e in line.node("root")["events"] if e["what"] == "checkpoints"]
         assert "the cache holds" in said["text"] and '"proof"' in said["text"]
@@ -1041,3 +1046,371 @@ def test_the_tree_of_a_swarm_that_is_in_goes_after_a_week_and_no_other(line, mon
     write_private(state, {"phase": "handed", "nodes": {}})
     lead_files.sweep(late)
     assert job.exists()
+
+
+ONE = {"id": "one", "goal": "a is cached", "world": [{"kind": "tests_pass", "args": {}}], "outputs": [], "questions": []}
+TWO = {"id": "two", "goal": "a test shows it", "world": [{"kind": "file_exists", "args": {"path": "$out.proof"}}],
+       "outputs": [{"name": "proof", "kind": "test"}], "questions": []}
+
+
+def test_checkpoints_are_looked_at_as_pieces_go_in_and_who_works_then_hears_what_code_checked(line, monkeypatch):
+    monkeypatch.setattr(lead_run.checkpoints, "walked", lambda _p, _w, said: line.walked.append(said))
+    line.walked, there, looked = [], set(), []
+    line.launch(route=[ONE, TWO])
+    line.keeper()
+    assert line.started[0].env["AXOR_LEAD_ROUTE"] == "1"
+    prompt = json.loads(Path(line.started[0].argv[-1]).read_text())["prompt"]
+    assert "1. one: a is cached; 2. two: a test shows it" in prompt and "report_checkpoint" in prompt
+    line.k.look_gate = lambda head, gate: looked.append((head, gate["id"])) or {"there": gate["id"] in there, "saw": f"saw {gate['id']}"}
+    line.start("a", ["src/a.py"])
+    line.start("b", ["src/b.py"])
+    line.does("a", {"src/a.py": "cached\n"})
+    assert line.steps(lambda: looked)
+    assert line.steps(lambda: line.k.along is None) and not line.k.state.get("reached")
+    assert looked == [(_git(line.repo, "rev-parse", "lead/p1/root"), "one")]
+    line.k.step()
+    assert len(looked) == 1                                       # the same head is not looked at twice
+    there.add("one")
+    line.does("b", {"src/b.py": "new b\n"})
+    assert line.steps(lambda: "one" in (line.k.state.get("reached") or {}))
+    assert [w["verdict"] for w in line.walked] == ["not_yet", "reached"]
+    assert "one is reached. Next: two: a test shows it" in line.tell("root")
+    assert len(looked) == 2                                       # two waits for its output's name
+    line.start("c", ["docs/**"])
+    task = json.loads(line.k.procs["c"].env["AXOR_TASK"])["feature"]
+    assert "checkpoint one is reached (a is cached): saw one" in task and "src/a.py, src/b.py" in task
+    assert "two" in line.ask("root", "report_checkpoint", gate="one")["refused"]      # one is reached: two is open
+    assert "name the output proof" in line.ask("root", "report_checkpoint", gate="two")["refused"]
+    assert "no checkpoint 'three'" in line.ask("root", "report_checkpoint", gate="three")["refused"]
+    assert "looked at" in line.ask("root", "report_checkpoint", gate="two", outputs={"proof": "tests/test_a.py"})["looked"]
+    assert line.steps(lambda: len(looked) == 3 and line.k.along is None)
+    assert "two is not reached, though you said it is: saw two" in line.tell("root") and line.walked[-1]["verdict"] == "belief_gap"
+    there.add("two")
+    line.ask("root", "report_checkpoint", gate="two", outputs={})               # named before: it holds
+    assert line.steps(lambda: "two" in (line.k.state.get("reached") or {}))
+    assert "That was the last checkpoint" in line.tell("root")
+    assert "all checkpoints are reached" in line.ask("root", "report_checkpoint", gate="two")["refused"]
+    tells = [json.loads(f.read_text()) for f in Path(line.node("c")["box"]).glob("tell-*.json")]
+    assert any("checkpoint two is reached" in t["text"] and "the test \"proof\" is tests/test_a.py" in t["text"] for t in tells)
+
+
+def test_a_lead_without_checkpoints_has_none_to_report(line):
+    line.keeper()
+    assert line.started[0].env["AXOR_LEAD_ROUTE"] == ""
+    assert "no checkpoints" in line.ask("root", "report_checkpoint", gate="one")["refused"]
+    line.start("a", ["src/a.py"])
+    line.does("a", {"src/a.py": "x\n"})
+    assert line.at("a", "merged") and line.k.along is None
+
+
+def test_the_checkpoint_is_looked_at_by_code_on_the_branch_without_running_the_check_again(line, monkeypatch):
+    again = []
+    monkeypatch.setattr("axor_wrap.agents.program_gate.command_check", lambda argv: lambda tree, gate: again.append(gate) or (True, "ran"))
+    line.launch(route=[ONE, TWO])
+    line.keeper()
+    line.start("a", ["src/a.py", "tests/**"])
+    line.does("a", {"src/a.py": "cached\n", "tests/test_a.py": "def test_a():\n    pass\n"})
+    assert line.steps(lambda: "one" in (line.k.state.get("reached") or {}))
+    assert "the project's check passed as it went in" in line.k.state["reached"]["one"]["saw"] and not again
+    line.ask("root", "report_checkpoint", gate="two", outputs={"proof": "tests/test_b.py"})
+    assert line.steps(lambda: line.k.state.get("along_at") == _git(line.repo, "rev-parse", "lead/p1/root"))
+    said = line.tell("root")
+    assert "two is not reached, though you said it is" in said and "tests/test_b.py" in said
+    line.ask("root", "report_checkpoint", gate="two", outputs={"proof": "tests/test_a.py"})
+    assert line.steps(lambda: "two" in (line.k.state.get("reached") or {}))
+    assert "tests/test_a.py" in line.k.state["reached"]["two"]["saw"] and not again
+
+
+def test_a_lead_of_a_part_hears_the_checkpoint_and_reports_none(line):
+    line.launch(route=[ONE])
+    line.keeper()
+    line.k.look_gate = lambda head, gate: {"there": True, "saw": "green"}
+    line.start("api", ["src/b.py"], lane="parts")
+    assert line.k.procs["api"].env["AXOR_LEAD_ROUTE"] == ""
+    assert "who leads it reports them" in line.ask("api", "report_checkpoint", gate="one")["refused"]
+    line.start("a", ["src/a.py"])
+    line.does("a", {"src/a.py": "new a\n"})
+    assert line.steps(lambda: "one" in (line.k.state.get("reached") or {}))
+    assert "checkpoint one is reached (a is cached): green" in line.tell("api")
+
+
+def test_the_questions_of_a_checkpoint_reach_no_agent(line):
+    held_out = "Does an order of exactly 100 get the discount?"
+    gate = {**ONE, "questions": [{"id": "q0", "text": held_out, "schema": "yesno", "expected": "no", "sure": True}]}
+    line.launch(route=[gate, TWO])
+    line.keeper()
+    line.k.look_gate = lambda head, g: {"there": True, "saw": "green"}
+    line.start("a", ["src/a.py"])
+    line.start("b", ["src/b.py"])
+    line.does("a", {"src/a.py": "x\n"})
+    assert line.steps(lambda: "one" in (line.k.state.get("reached") or {}))
+    line.start("c", ["docs/**"])
+    seen = [json.loads(Path(p.argv[-1]).read_text())["prompt"] for p in line.started if p.kind == "root"]
+    seen += [json.dumps(p.env) for p in line.started]
+    # what the box holds for the process beside an agent: never the answers (agents/probing)
+    boxed = [f for n in line.k.nodes.values() if n["box"] for f in Path(n["box"]).glob("*.json")]
+    asked = [f.read_text() for f in boxed if f.name == "asks.json" or f.name.startswith("probe-")]
+    assert asked and not [x for x in asked if "expected" in x or '"no"' in x]
+    seen += [f.read_text() for f in boxed if f.name != "asks.json" and not f.name.startswith("probe-")]
+    seen += [f.read_text(errors="replace") for n in line.k.nodes.values() if n["tree"]
+             for f in Path(n["tree"]).rglob("*") if f.is_file() and ".git" not in f.parts]
+    seen += [line.tell("root")]
+    assert seen and not [x for x in seen if held_out in x or "exactly 100" in x]
+
+
+ASKED = {**ONE, "questions": [
+    {"id": "q0", "text": "Does an order of exactly 100 get the discount?", "schema": "yesno", "expected": "no", "sure": True},
+    {"id": "q1", "text": "Is the cache kept between runs?", "schema": "yesno", "expected": "no"}]}
+
+
+def test_a_piece_whose_copy_has_a_confirmed_point_wrong_goes_again_and_what_is_not_confirmed_its_lead_hears(line, monkeypatch):
+    monkeypatch.setattr(lead_run.checkpoints, "walked", lambda _p, _w, said: line.walked.append(said))
+    line.walked = []
+    line.launch(route=[ASKED, TWO])
+    line.keeper()
+    line.k.look_gate = lambda head, g: {"there": False, "saw": "not yet"}
+    line.start("a", ["src/a.py"])
+    asks = json.loads((Path(line.node("a")["box"]) / "asks.json").read_text())["asks"]
+    assert [q["key"] for q in asks] == ["one.q0", "one.q1"] and all(set(q) == {"key", "text", "schema"} for q in asks)
+    line.does("a", {"src/a.py": "cached\n"}, asked={"one.q0": "yes", "one.q1": "yes"}, read=[])
+    assert line.steps(lambda: len([p for p in line.started if p.kind == "leaf"]) == 2)
+    again = json.loads(line.k.procs["a"].env["AXOR_TASK"])["previous"]["why"][0]
+    assert "exactly 100" in again and "by the task it is no" in again and "kept between runs" not in again
+    assert line.node("a")["state"] == "running" and line.node("a")["misreads"] == 1
+    said = line.tell("root")
+    assert "kept between runs" in said and "by the task it is no" in said and "exactly 100" not in said
+    assert [w["verdict"] for w in line.walked] == ["misread", "misread"] and line.walked[0]["wrong"][0]["sure"] is True
+    assert sorted(line.node("root")["knows"]) == ["one.q1"]          # the lead is asked that one no more
+    # what it was told it is not asked again: it goes on to its gate
+    assert not (Path(line.node("a")["box"]) / "asks.json").exists() or \
+        [q["key"] for q in json.loads((Path(line.node("a")["box"]) / "asks.json").read_text())["asks"]] == []
+    line.does("a", {"src/a.py": "cached well\n"})
+    assert line.at("a", "merged")
+
+
+def test_a_confirmed_point_got_wrong_again_and_again_holds_the_piece_no_longer(line):
+    line.launch(route=[ASKED, TWO])
+    line.keeper()
+    line.k.look_gate = lambda head, g: {"there": False, "saw": "not yet"}
+    line.start("a", ["src/a.py"])
+    for i in range(lead_run.MISREADS):
+        line.does("a", {"src/a.py": f"cached {i}\n"}, asked={"one.q0": "yes"})
+        assert line.steps(lambda: len([p for p in line.started if p.kind == "leaf"]) == i + 2)
+    line.does("a", {"src/a.py": "cached at last\n"}, asked={"one.q0": "yes"})
+    assert line.at("a", "merged")
+    assert "goes on to its gate" in line.tell("root")
+
+
+def test_at_a_reached_checkpoint_the_copies_of_all_at_work_are_asked_and_one_with_it_wrong_hears(line):
+    line.launch(route=[ASKED, TWO])
+    line.keeper()
+    line.k.look_gate = lambda head, g: {"there": g["id"] == "one", "saw": "green"}
+    line.start("a", ["src/a.py"])
+    line.start("b", ["src/b.py"])
+    line.start("c", ["docs/**"])
+    line.does("a", {"src/a.py": "x\n"}, asked={"one.q0": "no", "one.q1": "no"}, asked_tokens=40)
+    assert line.steps(lambda: "one" in (line.k.state.get("reached") or {}))
+    line.k.step()
+    probes = line.k.state["probes"]["one"]["nodes"]
+    assert set(probes) == {"b", "c"} | ({"root"} if "root" in line.k.procs else set())
+    sent = json.loads((Path(line.node("b")["box"]) / "probe-one.json").read_text())["questions"]
+    assert [q["text"] for q in sent] == [q["text"] for q in ASKED["questions"]] and "expected" not in json.dumps(sent)
+    write_private(Path(line.node("b")["box"]) / "probed-one.json", {"answers": {"one.q0": "yes", "one.q1": "no"}, "tokens": 100})
+    assert line.steps(lambda: "b" not in (line.k.state.get("probes") or {}).get("one", {}).get("nodes", {}))
+    # its owner's page: what was signed, how far it went, who answered what, and what asking took
+    line.k._save()
+    shown = lead_files.route_shown("p1")
+    assert shown["version"] == 1 and shown["refused"] is None and shown["tokens"] == 140
+    assert [g["state"] for g in shown["gates"]] == ["reached", "open"] and shown["gates"][0]["saw"] == "green"
+    [q0, _] = shown["gates"][0]["questions"]
+    assert q0["sure"] and q0["expected"] == "no"
+    assert {(a["who"], a["said"], a["right"]) for a in shown["answers"] if a["key"] == "one.q0"} == {("a", "no", True), ("b", "yes", False)}
+    assert {(a["who"], a["right"]) for a in shown["answers"] if a["key"] == "one.q1"} == {("a", True), ("b", True)}
+    assert any("exactly 100" in m for m in shown["misled"])
+    told = [json.loads(f.read_text())["text"] for f in Path(line.node("b")["box"]).glob("tell-*.json")]
+    assert any("exactly 100" in t and "by the task it is no" in t for t in told)
+    (Path(line.node("c")["box"]) / probing.ASKS).unlink()
+    write_private(Path(line.node("c")["box"]) / "probed-one.json", {"why": probing.NO_COPY})
+    assert "one.q0" in [q["key"] for q in probing.asks(line.node("b")["box"])]       # held: asked again when it is done
+    assert line.node("b")["asked"]["one.q1"]["right"] is True
+    # Codex makes no copy of a session: its piece is asked when it is done
+    assert line.steps(lambda: "c" not in (line.k.state.get("probes") or {}).get("one", {}).get("nodes", {}))
+    assert [q["key"] for q in probing.asks(line.node("c")["box"])] == ["one.q0", "one.q1"]
+
+
+def test_a_lead_between_two_sessions_is_asked_in_its_next(line):
+    line.launch(route=[ASKED, TWO])
+    line.keeper()
+    line.k.look_gate = lambda head, g: {"there": g["id"] == "one", "saw": "green"}
+    line.start("a", ["src/a.py"])
+    line.k.procs["root"].code = 0                                # its session ends: its agents work
+    assert line.steps(lambda: "root" not in line.k.procs)
+    line.does("a", {"src/a.py": "x\n"})
+    assert line.steps(lambda: "one" in (line.k.state.get("reached") or {}))
+    assert line.steps(lambda: "root" in line.k.procs)            # the checkpoint is news to it
+    line.k.step()
+    box = Path(line.node("root")["box"])
+    assert (box / "probe-one.json").exists() and line.k.state["probes"]["one"]["nodes"]["root"]["box"] == str(box)
+    write_private(box / "probed-one.json", {"answers": {"one.q0": "yes", "one.q1": "no"}})
+    assert line.steps(lambda: not line.k.state.get("probes"))
+    assert "by the task it is no" in line.tell("root")
+
+
+def _tangled_code(line):
+    (line.repo / "src/a.py").write_text("from src.b import x1, x2, x3\n\n\ndef y1():\n    return x1()\n\n\ndef y2():\n    return x2()\n\n\n"
+                                        "def y3():\n    return x3()\n")
+    (line.repo / "src/b.py").write_text("from src.a import y1, y2, y3\n\n\ndef x1():\n    return y1\n\n\ndef x2():\n    return y2\n\n\n"
+                                        "def x3():\n    return y3\n")
+    _git(line.repo, "commit", "-qam", "code")
+    _git(line.repo, "branch", "-f", "program/p1", "main")
+
+
+def test_the_lead_reads_which_file_uses_which_and_hears_of_two_pieces_hard_to_do_apart(line):
+    _tangled_code(line)
+    line.keeper()
+    prompt = json.loads(Path(line.started[0].argv[-1]).read_text())["prompt"]
+    assert "BEGIN MAP-" in prompt and "src/a.py declares" in prompt and "uses src/b.py (which uses it too)" in prompt
+    got = line.ask("root", "start_agent", name="a", task="do a", lane="work", paths=["src/a.py"])
+    assert got["started"] == "a" and "warning" not in got
+    got = line.ask("root", "start_agent", name="b", task="do b", lane="work", paths=["src/b.py"])
+    assert got["started"] == "b" and "hard to do apart" in got["warning"] and "x1" in got["warning"] and "y1" in got["warning"]
+
+
+def test_an_agent_is_told_where_its_piece_meets_the_others_and_the_whole_is_looked_at_there(line):
+    _tangled_code(line)
+    line.keeper()
+    line.start("a", ["src/a.py"])
+    line.start("b", ["src/b.py"])
+    task = json.loads(line.k.procs["b"].env["AXOR_TASK"])["feature"]
+    assert "Where your piece meets the others'" in task and "BEGIN FACTS-" in task and "src/a.py (piece a)" in task
+    assert "y1 of your src/b.py" not in task and "x1 of your src/b.py is used in src/a.py" in task
+    line.does("a", {"src/a.py": (line.repo / "src/a.py").read_text() + "\n"})
+    assert line.at("a", "merged")
+    line.does("b", {"src/b.py": (line.repo / "src/b.py").read_text() + "\n"})
+    assert line.at("b", "merged")
+    seams = line.k._seams(line.k._head("root"))
+    assert "where pieces meet: a's src/a.py uses x1, x2, x3 of b's src/b.py" in seams
+    assert "where pieces meet: b's src/b.py uses y1, y2, y3 of a's src/a.py" in seams
+
+
+def test_a_factory_s_swarm_whose_way_was_named_has_its_checkpoints_planned_and_looked_only_where_so_set(line, monkeypatch):
+    plan = Planner([ASKED])
+    monkeypatch.setattr("axor_wrap.agents.factory_plan.Deciding", plan)
+    line.launch(plan="look", repo="acme/app")
+    line.keeper()
+    assert plan.job["ways"] == ["swarm"]
+    plan.over = 0
+    assert line.steps(lambda: line.k.state.get("route"))
+    assert line.k._route()[0]["ask"] is False and line.k._questions() == []
+
+
+def test_a_piece_that_began_before_the_checkpoints_were_planned_is_asked_their_questions_when_it_is_done(line, monkeypatch):
+    plan = Planner([ASKED, TWO])
+    monkeypatch.setattr("axor_wrap.agents.factory_plan.Deciding", plan)
+    line.launch(alone=True, repo="acme/app")
+    line.keeper()
+    line.start("a", ["src/a.py"])
+    assert probing.asks(line.node("a")["box"]) == []
+    plan.over = 0
+    assert line.steps(lambda: line.k.state.get("route"))
+    assert [q["key"] for q in probing.asks(line.node("a")["box"])] == ["one.q0", "one.q1"]
+
+
+def test_the_route_is_walked_as_its_owner_signed_it_and_a_version_another_key_signed_is_refused(line, tmp_path, monkeypatch):
+    from axor_wrap import keys as kk
+
+    line.launch(route=[ASKED, TWO])
+    line.keeper()
+    pinned = line.k.state["pinned"]
+    assert pinned["version"] == 1 and [g["id"] for g in line.k._route()] == ["one", "two"]
+    assert line.k._route()[0]["questions"][0]["sure"] is True and line.k._route()[1]["outputs"] == TWO["outputs"]
+    assert line.k._route()[1]["world"] == [{"kind": "file_exists", "args": {"path": "$out.proof"}}]
+    run = {"run_id": pinned["run_id"], "previous": pinned["hash"]}
+    assert pinned["run_id"] == f"p1/{line.job['id']}"
+    three = {"id": "three", "goal": "it is documented", "world": [{"kind": "file_exists", "args": {"path": "docs/x.md"}}],
+             "outputs": [], "questions": [{"id": "q0", "text": "Is the cache in the docs?", "schema": "yesno", "expected": "yes"}]}
+    with monkeypatch.context() as m:                  # another org's operator: its own root
+        m.setenv("HOME", str(tmp_path / "bob"))
+        other = kk.init("acme", "bob")
+    tell = lead_files.folder("p1") / lead_files.SIGNED
+    write_private(tell, {"routes": [lead_run.route_doc.sign(other, "p1", [ASKED, TWO, three], version=2, run=run)]})
+    line.now += lead_run.LAW_S
+    line.k.step()
+    assert line.k.state["route_refused"]["version"] == 2 and len(line.k._route()) == 2
+    # one over a version that is not the one in force is refused too
+    write_private(tell, {"routes": [lead_run.route_doc.sign(line.keys, "p1", [ASKED, TWO, three], version=2,
+                                                            run={**run, "previous": "0" * 64})]})
+    line.now += lead_run.LAW_S
+    line.k.step()
+    assert "names the run and the version it replaces" in line.k.state["route_refused"]["why"]
+    # one of an earlier run of the same work is not this run's: nothing to say of it
+    write_private(tell, {"routes": [lead_run.route_doc.sign(line.keys, "p1", [ASKED], version=5, run={**run, "run_id": "p1/old"})]})
+    line.now += lead_run.LAW_S
+    line.k.step()
+    assert "names the run and the version it replaces" in line.k.state["route_refused"]["why"]
+    signed = lead_run.route_doc.sign(line.keys, "p1", [ASKED, {**TWO, "attempts": 4}, three], version=2, run=run)
+    write_private(tell, {"routes": [signed]})
+    line.now += lead_run.LAW_S
+    line.k.step()
+    assert line.k.state["route_refused"] is None and line.k.state["pinned"]["version"] == 2
+    assert [g["id"] for g in line.k._route()] == ["one", "two", "three"] and line.k._route()[1]["attempts"] == 4
+    said = line.tell("root")
+    assert "signed version 2" in said and "three: it is documented" in said and "Is the cache in the docs" not in said
+    line.now += lead_run.LAW_S
+    line.k.step()                                     # the same document again changes nothing
+    assert line.k.state["pinned"]["version"] == 2 and line.k.state["route_refused"] is None
+
+
+def test_two_agents_with_the_same_point_wrong_name_what_they_both_read_and_the_others_did_not(line):
+    line.launch(route=[ASKED, TWO])
+    line.keeper()
+    line.k.look_gate = lambda head, g: {"there": False, "saw": "not yet"}
+    for name in ("a", "b", "c"):
+        line.start(name, [f"src/{name}.py"])
+    line.does("c", {"src/c.py": "c\n"}, asked={"one.q1": "no"}, read=["docs/cache.md", "src/c.py"])
+    assert line.at("c", "merged")
+    line.does("a", {"src/a.py": "a\n"}, asked={"one.q1": "yes"}, read=["docs/cache.md", "notes/old-cache.md"])
+    assert line.at("a", "merged")                     # not confirmed: it is not held
+    assert not [e for e in line.node("root")["events"] if e["what"] == "misled"]
+    line.does("b", {"src/b.py": "b\n"}, asked={"one.q1": "yes"}, read=["notes/old-cache.md", "src/b.py"])
+    assert line.at("b", "merged")
+    [misled] = [e for e in line.node("root")["events"] if e["what"] == "misled"]
+    assert "notes/old-cache.md" in misled["text"] and "docs/cache.md" not in misled["text"]
+
+
+def test_a_later_checkpoint_that_holds_already_is_reached_at_the_same_head_and_not_worked_towards(line):
+    later = {**ONE, "id": "later", "goal": "the docs say so"}
+    line.launch(route=[ONE, later])
+    line.keeper()
+    looked = []
+    line.k.look_gate = lambda head, g: looked.append((head, g["id"])) or {"there": True, "saw": "green"}
+    line.start("a", ["src/a.py"])
+    line.does("a", {"src/a.py": "x\n"})
+    assert line.steps(lambda: set(line.k.state.get("reached") or {}) == {"one", "later"})
+    assert [g for _, g in looked] == ["one", "later"] and looked[0][0] == looked[1][0]
+    assert "That was the last checkpoint" in line.tell("root")
+
+
+def test_a_checkpoint_that_could_not_be_looked_at_is_not_reached_and_is_looked_at_once_more_is_in(line):
+    line.launch(route=[ONE])
+    line.keeper()
+    tries = []
+
+    def look(head, g):
+        tries.append(head)
+        if len(tries) == 1:
+            raise OSError("no worktree")
+        return {"there": True, "saw": "green"}
+
+    line.k.look_gate = look
+    line.start("a", ["src/a.py"])
+    line.start("b", ["src/b.py"])
+    line.does("a", {"src/a.py": "x\n"})
+    assert line.at("a", "merged")
+    line.steps(lambda: len(tries) == 1)
+    for _ in range(5):
+        line.k.step()
+    assert "one" not in (line.k.state.get("reached") or {}) and len(tries) == 1     # the same head is not looked at again
+    line.does("b", {"src/b.py": "y\n"})
+    assert line.steps(lambda: "one" in (line.k.state.get("reached") or {}))
+    assert len(tries) == 2 and tries[0] != tries[1]

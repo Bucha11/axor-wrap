@@ -1,5 +1,26 @@
 # Changelog
 
+## 0.5.112 — 2026-12-29
+
+A swarm that an agent leads walks its checkpoints again as it works, and asks
+its agents about the task at each, as the swarm cut at checkpoints did before
+0.5.110 removed it. Nothing of the way lead comes back: its lead cuts the work.
+
+### Added
+
+- **A swarm's checkpoints are looked at as pieces go in, on its lead's branch** (`agents/lead_run`). After each piece the first checkpoint not yet reached is looked at by code at the new head (`tests_pass` takes the check that just ran; `test_fails_at_base` and `file_exists` look); one that holds already is reached at the same head, the next after it too. The lead hears it, every agent at work is told what code checked there, and every agent that begins after it reads it in its task. A checkpoint that names an output waits for its lead's `report_checkpoint(gate, outputs)`; what the lead said and code did not see is told back to it. `finish` is refused until all are reached.
+- **Copies of its agents are asked the checkpoints' questions, which no agent sees** (`agents/probing`, core plan C5). At a reached checkpoint every agent at work and every lead is asked, each in a copy of its own session; each piece is asked those of the checkpoints ahead when it is done. A wrong answer to a confirmed question sends the piece again, at most the checkpoint's `attempts` times (2 by default); to another, its lead is told. Codex makes no copy of a session: a Codex agent is asked in its own session once its piece is done, and its next attempt starts a new one. Two agents with the same point wrong name what they both read and the others did not (`sources.answered`), and the lead is told to have it looked at.
+- **What its lead plans with: a map of the code and where the pieces meet** (`agents/code_graph`, `program_context`). The lead's prompt has an outline of the repository, the task's own names first. `start_agent` warns when two pieces need one another. A leaf is told, of the code its piece meets, how the other pieces declare it; the review of the whole is told the seams.
+- **A swarm walks the checkpoints its owner signed, and the versions they sign as it runs** (`agents/route_doc`, core `kernel/route.py`). Its keeper pins the route for its run by hash, and a new version holds only when its owner signed it, for this run and over the version in force; what does not hold changes nothing, and why is kept. The factory signs the planner's route as it begins; a swarm with none planned has them planned and signed on this computer. `axor-wrap keys sign` shows a new version with its questions and answers before it signs it; a swarm started from the console walks the checkpoints written with its Start.
+- **A question may be answered by one of a list** (`enum`, with `choices`), as well as yes or no, a number or a path.
+- **The `route_plan` job suggests checkpoints for a task** in a repository of this computer: its lead's planner writes them and an agent of another kind reads the task again, for the console's Suggest.
+- The swarm's report says its checkpoints, what copies of its agents answered at each, and the tokens asking them took.
+
+### Changed
+
+- The factory's swarm keeps the questions of its checkpoints, and its `ask` setting holds for a swarm as for any other way.
+- Needs axor-core 0.13.17.
+
 ## Unreleased
 
 ### Added

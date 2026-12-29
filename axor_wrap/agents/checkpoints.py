@@ -46,7 +46,7 @@ from axor_wrap.windows import write_private
 log = logging.getLogger(__name__)
 ATTEMPTS = 4                      # reports of one gate
 KINDS = ("tests_pass", "test_fails_at_base", "file_exists")
-SCHEMAS = ("yesno", "number", "path")
+SCHEMAS = ("yesno", "number", "path", "enum")
 LOOK_S = 0.5
 
 
@@ -73,11 +73,15 @@ def held(route: Any) -> list[dict]:  # noqa: ANN401 - an agent's JSON
         if not world:
             return []
         asked = [{"id": f"q{i}", "text": " ".join(str(q["text"]).split())[:300], "schema": q["schema"],
-                  "expected": str(q["expected"])[:200], **({"sure": True} if q.get("sure") is True else {})}
+                  "expected": str(q["expected"])[:200], **({"sure": True} if q.get("sure") is True else {}),
+                  **({"choices": [str(c)[:100] for c in q["choices"]][:20]} if q["schema"] == "enum" else {})}
                  for i, q in enumerate(g.get("questions") or []) if isinstance(q, dict) and q.get("text")
-                 and q.get("schema") in SCHEMAS and q.get("expected") not in (None, "")][:3]
+                 and q.get("schema") in SCHEMAS and q.get("expected") not in (None, "")
+                 and (q["schema"] != "enum" or isinstance(q.get("choices"), list) and str(q["expected"]) in map(str, q["choices"]))][:3]
+        attempts = g.get("attempts")
         out.append({"id": g["id"], "goal": " ".join(str(g["goal"]).split())[:400], "world": world,
                     "outputs": [{"name": o["name"], "kind": o["kind"]} for o in named], "questions": asked,
+                    **({"attempts": attempts} if isinstance(attempts, int) and not isinstance(attempts, bool) and 1 <= attempts <= 10 else {}),
                     **({"ask": False} if g.get("ask") is False else {})})
     return out
 
@@ -394,20 +398,9 @@ class Checkpoints(threading.Thread):
 
     def _answers(self, session: str, questions: list) -> dict[str, str | None]:
         """All the gate's questions in one asking, each read by its schema."""
-        from axor_probe.expectation import read_answer
+        from axor_wrap.agents import probing
 
-        from axor_wrap.agents.recipe_draft import DraftError, json_object
-
-        form = {"yesno": "yes or no", "number": "a number", "path": "a file path, path::test for a test"}
-        text = ("Use no tools; answer from what you know now, as things are now. Answer only with JSON: "
-                '{"answers": [<one for each question, in order>]}, "" for what you do not know.\n'
-                + "\n".join(f"{i}. {q.text} ({form[q.schema]})" for i, q in enumerate(questions, 1)))
-        try:
-            said = json_object(self.ask(session, text), "answers").get("answers")
-        except DraftError:
-            return {}
-        said = said if isinstance(said, list) else []
-        return {q.id: read_answer({"text": str(a)}, q) for q, a in zip(questions, said, strict=False)}
+        return probing.ask([{"key": q.id, "text": q.text, "schema": q.schema} for q in questions], session, self.ask)
 
 
 def _some(names: list[str]) -> str:

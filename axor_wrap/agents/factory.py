@@ -890,10 +890,10 @@ class Factory:
         issue = {"number": n, "title": it["title"], "body": it["body"]}
         swarm, first = mode == "swarm", it["round"] == 1 and not it.get("pr")
         # a later round has its own reason (a red CI, a person's word): the check is its checkpoint
-        route = [] if s["checkpoints"] == "off" or not first else it.get("route") or []
-        # a swarm's are looked at by its keeper, over the whole (agents/lead_run)
-        checkpoints.keep(it["program"], {} if swarm else {
-            "work": [g if s["checkpoints"] == "ask" else {**g, "ask": False} for g in route]})
+        route = [g if s["checkpoints"] == "ask" else {**g, "ask": False}
+                 for g in ([] if s["checkpoints"] == "off" or not first else it.get("route") or [])]
+        # a swarm's are walked by its keeper, on its lead's branch (agents/lead_run)
+        checkpoints.keep(it["program"], {} if swarm else {"work": route})
         it["gates"] = {"work": [g["id"] for g in route]} if route else {}
         told = "\n\n".join(x for x in (
             f"What the owner of this repository asks of every agent here:\n{s['notes']}" if s["notes"] else "",
@@ -909,6 +909,8 @@ class Factory:
             issue["body"] = _cut(it["body"], min(len(it["body"]), MAX_TEXT - 1000) - more)
             feature = words()
         lead = self._share(e, it, feature, route) if swarm else {}
+        if swarm and first and not route and s["checkpoints"] != "off":
+            lead["plan"] = s["checkpoints"]           # a way named, so nobody planned them: its keeper does, as the lead begins
         self.start(self.call, it["program"], {
             "kind": "launch", "spec": spec(mode, s, lead.get("composition")), "checkout": e["checkout"],
             "check": e["check"], **({"item": n} if _tool(it) else {"issue": n}), "title": it["title"], "base": it["base"],
@@ -1330,6 +1332,7 @@ class Factory:
             issues.append({**_line(n, it), "stage": it["stage"], "why": str(it.get("why") or "")[:600],
                            "ci": it.get("ci") or "", "agents": (sum(x["state"] == "running" for x in tree) if tree else it.get("agents", 0)) if it["stage"] == "working" else 0,
                            **({"tree": tree, "composition": lead_files.composed(it["program"])} if tree else {}),
+                           **({"route": r} if it["mode"] == "swarm" and (r := lead_files.route_shown(it["program"])) else {}),
                            "log": it.get("log", [])[-20:],
                            "gates": [{"part": ws, "gates": gates, "said": [
                                {k: str(w.get(k) or "")[:300] for k in ("gate", "verdict", "saw")} | {"at": w.get("at")}

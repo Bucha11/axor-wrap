@@ -1137,6 +1137,8 @@ def _agent_main(workdir: str) -> int:
     if beside is not None:
         os.environ.update(AXOR_LIVE_DIR=beside.folder, AXOR_LIVE_LEAD="1" if beside.box else "", MCP_TOOL_TIMEOUT="1900000")
         beside.start()
+    # what its lead's keeper asks of it at a checkpoint, a copy of its session answers (agents/probing)
+    answerer = _answerer(beside.box, runtime, workdir) if beside is not None and beside.box else None
     reports: list[dict] = []
 
     def report(node_id: str) -> dict:
@@ -1146,6 +1148,8 @@ def _agent_main(workdir: str) -> int:
     run = asyncio.run(run_tree(spec, workdir, report=report, services=False))
     if beside is not None:
         beside.over.set()
+    if answerer is not None:
+        answerer.over.set()
     if telling is not None:
         over.set()
         telling.join(10.0)
@@ -1179,6 +1183,8 @@ def _agent_main(workdir: str) -> int:
             said["help"] = beside.help
         if not review:                       # for whoever is misled by the same (agents/sources)
             said["read"] = sources.reads([c for r in reports for c in r.get("calls") or []], workdir)
+        if done and not review and not reads and beside is not None and beside.box:
+            said.update(_asked(beside.box, runtime, workdir))
         write_private(Path(result), said)
     return 0 if done else 1
 
@@ -1275,6 +1281,43 @@ def _checkpoints(workdir: str, task: dict) -> Any:  # noqa: ANN401
                                    session=lambda: newest()[1], ask=ask, expects=expects,
                                    since=f"refs/heads/program/{program}", answered=answered,
                                    noted=lambda said: checkpoints.walked(program, ws, said))
+
+
+def live_session(workdir: str) -> str:
+    """The session of the agent at work here: the last one this process started, by its sidecar's word."""
+    from axor_wrap.agents import client
+    from axor_wrap.agents.runners import ASKED_NODE, CliAgent
+
+    root = client.workspace_root(workdir)
+    for node in reversed([n for n in list(client._TOKENS) if not n.startswith(ASKED_NODE)]):
+        with contextlib.suppress(OSError, ValueError):
+            if (got := client.node_report(root, node)).get("known") and got.get("session"):
+                return str(got["session"])
+    return CliAgent.last_session[1]
+
+
+def _answerer(box: str, runtime: str, workdir: str) -> Any:  # noqa: ANN401
+    from axor_wrap.agents import probing
+    from axor_wrap.agents.runners import Asking
+
+    got = probing.Answerer(box, session=lambda: live_session(workdir), forks=runtime == "claude-code",
+                           ask_copy=Asking(probing.ASK_S))
+    got.start()
+    return got
+
+
+def _asked(box: str, runtime: str, workdir: str) -> dict:
+    """The questions of its piece, asked once it is done: {asked: {key: answer}, asked_in}, or {}."""
+    from axor_wrap.agents import probing
+    from axor_wrap.agents.runners import Asking
+
+    questions, session = probing.asks(box), live_session(workdir)
+    if not questions or not session:
+        return {}
+    # Codex makes no copy: its own session is asked, and an attempt after this starts another
+    asking = Asking(probing.ASK_S)
+    return {"asked": probing.ask(questions, session, asking),
+            "asked_in": "copy" if runtime == "claude-code" else "session", "asked_tokens": asking.tokens}
 
 
 def _probe(asks: list[str]) -> dict:

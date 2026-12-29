@@ -80,7 +80,7 @@ AGENT_NAMES = {"claude-code": "Claude Code", "codex": "Codex", "qwen-code": "Qwe
 EVAL_AGENTS = ("claude-code", "codex")
 _INSTALL_HINT = "pip install 'axor-wrap[eval]'"
 KINDS = ("skill_eval", "tree_run", "setup_health", "skill_check", "skill_try", "skill_share",
-         "recipe_draft", "tool_check", "tool_connect", "tool_disconnect")
+         "recipe_draft", "tool_check", "tool_connect", "tool_disconnect", "route_plan")
 # the console adds and removes the person's tools (axor_wrap.tools.jobs)
 TOOL_JOBS = ("tool_connect", "tool_disconnect")
 # the kinds that run through axor-eval, and the module each needs
@@ -194,6 +194,9 @@ def agents_of(kind: str, spec: dict) -> list[str]:
     if kind in ("skill_eval", "setup_health", "skill_try", "recipe_draft"):
         agent = spec.get("agent") or "claude-code"
         return [agent] if agent in AGENT_BINARIES else []
+    if kind == "route_plan":
+        return sorted({a for a in (spec.get("agent") or "claude-code", spec.get("reader") or spec.get("agent") or "claude-code")
+                       if a in AGENT_BINARIES})
     return []
 
 
@@ -412,6 +415,29 @@ def run_recipe_draft(job: dict) -> dict:
     if agent not in AGENT_BINARIES:
         raise ValueError(f"agent is one of {', '.join(AGENT_BINARIES)}")
     return draft_recipe(str(spec.get("text") or ""), agent=agent)
+
+
+def run_route_plan(job: dict, root: Path) -> dict:
+    """Checkpoints for a swarm's task in ``root``, as its lead's planner writes
+    them and a second agent reads the task again (agents/factory_plan): {route},
+    for the console to show and its owner to change and sign. Questions it
+    planned and the second reader did not answer alike are confirmed in no
+    checkpoint (``sure``)."""
+    from axor_wrap.agents import base_branch, factory_plan
+    from axor_wrap.agents.repo import repo_identity
+
+    spec = job.get("spec") or {}
+    agent, reader = spec.get("agent") or "claude-code", spec.get("reader") or spec.get("agent") or "claude-code"
+    if agent not in AGENT_BINARIES or reader not in AGENT_BINARIES:
+        raise ValueError(f"agent is one of {', '.join(AGENT_BINARIES)}")
+    try:
+        base = base_branch.look(str(root), "")
+    except ValueError as exc:
+        raise Said(str(exc)) from exc
+    got = factory_plan.decide({"checkout": str(root), "base": base.ref, "repo": repo_identity(str(root))[1], "program": f"suggest-{job.get('id', 'x')}"[:60],
+                               "agent": agent, "text": str(spec.get("text") or ""), "ways": ["swarm"],
+                               "reader": {"runtime": reader}, "outside": False})
+    return {"route": got.get("route") or []}
 
 
 def drop_paid_fallbacks(spec: Any, plane_url: str, key: str) -> str:  # noqa: ANN401 - TreeSpec
@@ -802,6 +828,7 @@ class Worker:
                  run_health: Callable[..., str] = run_setup_health,
                  run_skill: Callable[..., dict] = run_skill_job,
                  run_draft: Callable[..., dict] = run_recipe_draft,
+                 run_route_plan: Callable[..., dict] = run_route_plan,
                  run_tool_check: Callable[..., dict] = run_tool_check,
                  run_tool_job: Callable[..., dict] = run_tool_job,
                  tools: Callable[[], list[dict]] | None = None,
@@ -821,6 +848,7 @@ class Worker:
         self.run_health = run_health
         self.run_skill = run_skill
         self.run_draft = run_draft
+        self.run_route_plan = run_route_plan
         self.run_tool_check = run_tool_check
         self.run_tool_job = run_tool_job
         self._tools = tools
@@ -1214,6 +1242,8 @@ class Worker:
                     result = self.run_skill(job, root, self.plane_url, self.key)
                 elif kind == "recipe_draft":
                     result = self.run_draft(job)
+                elif kind == "route_plan":
+                    result = self.run_route_plan(job, root)
                 elif kind == "tool_check":
                     result = self.run_tool_check(job)
                 elif kind in TOOL_JOBS:

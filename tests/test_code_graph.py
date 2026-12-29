@@ -5,7 +5,7 @@ import subprocess
 
 import pytest
 
-from axor_wrap.agents import code_graph
+from axor_wrap.agents import code_graph, program_context
 
 
 @pytest.fixture
@@ -154,3 +154,37 @@ def test_a_file_is_read_once_whatever_its_name_and_a_broken_store_costs_only_tim
     code_graph.store().write_bytes(b"not a database" * 100)
     code_graph._graph.cache_clear()
     assert made(of={"e.py": "y = 1\n"}).uses["b.py"] == first.uses["b.py"]
+
+
+def test_a_large_repository_is_mapped_within_what_an_agent_reads(made):
+    files = {f"pkg/m{i}.py": f"from pkg.m{i // 2} import work_{i // 2}\ndef work_{i}(): work_{i // 2}()\n" for i in range(1, 3000)}
+    g = made(of={"pkg/__init__.py": "", "pkg/m0.py": "def work_0(): pass\n", **files})
+    said = code_graph.outline(g, "Mend work_2741, see `pkg/m17.py`.")
+    assert len(said) < code_graph.MAP + 200 and "more files are not in this list" in said
+    lines = said.splitlines()[1:]
+    assert {x.split()[0] for x in lines[:2]} == {"pkg/m17.py", "pkg/m2741.py"}               # what it names, then what is next to it
+    assert {"pkg/m8.py", "pkg/m34.py", "pkg/m35.py", "pkg/m1370.py"} <= {x.split()[0] for x in lines[2:8]}
+
+
+TIED = {"a/x.py": "from b.y import b1, b2, b3\ndef a1(): b1()\ndef a2(): b2()\ndef a3(): b3()\n",
+        "b/y.py": "def b1():\n    from a.x import a1, a2, a3\ndef b2(): pass\ndef b3(): pass\n",
+        "c/z.py": "from a.x import a1, a2, a3\ndef c1(): pass\n", "tests/test_c.py": "from c.z import c1\n"}
+
+
+def test_two_pieces_that_need_one_another_are_named_and_one_way_is_fine(made):
+    g = made(of=TIED)
+    assert code_graph.tangled(g, {"a": ["a/**"], "b": ["b/**"]}) == "a uses b1, b2, b3 of b, and b uses a1, a2, a3 of a"
+    assert code_graph.tangled(g, {"a": ["a/**", "b/**"], "c": ["c/**", "tests/**"]}) == ""
+    assert "a/x.py declares a1, a2, a3; uses b/y.py (which uses it too)" in code_graph.outline(g, "")
+    # what two whole packages have in common is little of either
+    g = made(of={"b/more.py": "".join(f"def more_{i}(): pass\n" for i in range(40))})
+    assert code_graph.tangled(g, {"a": ["a/**"], "b": ["b/**"]}) == ""
+
+
+def test_a_neighbour_is_told_of_methods_and_arrows(made):
+    made(of={**PY, **TS})
+    pieces = {"ui": ["app/ui.py", "web/src/page.tsx"], "rest": ["app/store/**", "web/src/api.ts"]}
+    said = program_context.handed(made.repo, "HEAD", pieces, "ui")
+    assert any(x.startswith("app/store/tree.py (piece rest): in Store: async def save_all(self") for x in said)
+    assert any(x.startswith("web/src/api.ts (piece rest): export const loadOne = async") for x in said)
+    assert any("app/other.py" in x for x in program_context.handed(made.repo, "HEAD", pieces, "rest"))

@@ -776,7 +776,9 @@ def _post_launch(call: Any, keys: dict, swarm: str, r: dict,  # noqa: ANN401
     if composed and not led:
         if list(work["workstreams"].values()) != [["**"]] or work["asks"]:
             raise SystemExit("refused: a lead takes the whole work, and is asked no questions")
-        lead, r = lead_files.alone(spec, work["feature"], work["repo"]), {**r, "slots": 1}
+        lead, r = lead_files.alone(spec, work["feature"], work["repo"], route=_route_of(r.get("route"))), {**r, "slots": 1}
+    elif r.get("route") and not lead:
+        raise SystemExit("refused: checkpoints are walked by a swarm an agent leads")
     body = pg.single_swarm(keys["operator"], swarm, **work, egress=spec.get("egress") or ())
     alone = bool(composed) or (spec.get("template") or {}).get("id") in ("single", "tree")
     if alone:                                # nobody of it reviews: the factory has a swarm's whole change reviewed
@@ -844,6 +846,8 @@ def _post_launch(call: Any, keys: dict, swarm: str, r: dict,  # noqa: ANN401
              + (f"one leads: it cuts the work and says in which of the lanes below each piece is done, for {lead['hours']} hours at most; "
                 "one more plans what must be true at the end" if lead else f"{run['slots']} at once"),
              *([f"  it may give pieces to {', '.join(sorted(lead['neighbours']))}"] if lead and lead["neighbours"] else []),
+             *(["  its checkpoints, as you sign them now:", *(f"    {x}" for x in describe_route(lead["route"]))]
+               if lead and lead.get("route") else []),
              f"swarm {swarm}:", *describe_spec(old, {**spec, "swarm": swarm}, commands),
              _mark({"spec": spec, "run": {k: v for k, v in run.items() if k != "signed_at"},
                     "program": body, **({"lead": lead} if lead else {})})]
@@ -936,6 +940,57 @@ def _post_go(keys: dict, r: dict, yes: bool | Ask) -> bool:
         return False
     factory.go(e["repo"], n, wanted, keys["operator"])
     print(f"{at} goes on within a minute")
+    return True
+
+
+def _route_of(gates: Any) -> list[dict]:  # noqa: ANN401
+    """Checkpoints its owner wrote, as they hold; [] for none (its lead's planner writes them)."""
+    from axor_wrap.agents import checkpoints
+
+    if not gates:
+        return []
+    got = checkpoints.held(gates)
+    if not got or len(got) != len(gates):
+        raise SystemExit("refused: these checkpoints do not hold: each has an id, a goal and a check, and "
+                         "names only outputs of itself or one before it")
+    return got
+
+
+def describe_route(gates: list[dict]) -> list[str]:
+    """A swarm's checkpoints, as its owner signs them: the questions with their answers, which no agent sees."""
+    kinds = {"tests_pass": "the project's check passes", "test_fails_at_base": "the test {test} fails on the code it began from",
+             "file_exists": "{path} is there"}
+    out = []
+    for i, g in enumerate(gates, 1):
+        out.append(f"{i}. {g['id']}: {g['goal']}")
+        out += [f"     checked: {kinds[w['kind']].format(**{k: v.replace('$out.', 'output ') for k, v in w['args'].items()})}"
+                for w in g["world"]]
+        out += [f"     output {o['name']} ({o['kind']})" for o in g["outputs"]]
+        out += [f"     asked of the agents, who do not see it: {q['text']} => {q['expected']}"
+                + (f" (one of {', '.join(q['choices'])})" if q.get("choices") else f" ({q['schema']})")
+                + (", confirmed: a wrong answer holds the work" if q.get("sure") else "") for q in g["questions"]]
+        out.append(f"     a piece goes again at most {g.get('attempts') or 2} times for a point of it its agent had wrong"
+                   if g["questions"] and g.get("ask") is not False else "     nobody is asked")
+    return out
+
+
+def _post_route(call: Any, keys: dict, swarm: str, gates: Any, yes: bool | Ask) -> bool:  # noqa: ANN401
+    """A new version of the checkpoints of a swarm that runs here: shown against
+    the version it walks, signed over it, posted."""
+    from axor_wrap.agents import lead_files, route_doc
+
+    if not (got := _route_of(gates)):
+        raise SystemExit("refused: a route is at least one checkpoint")
+    try:
+        pinned = json.loads((lead_files.folder(swarm) / "state.json").read_text(encoding="utf-8"))["pinned"]
+    except (OSError, ValueError, KeyError, TypeError):
+        raise SystemExit(f"refused: swarm {swarm} walks no signed checkpoints on this computer") from None
+    version = int(pinned["version"]) + 1
+    if not _confirm([f"swarm {swarm}: checkpoints, version {version} over {version - 1}:", *describe_route(got)], yes):
+        return False
+    call("POST", f"/v1/swarms/{swarm}/route", route_doc.sign(
+        keys, swarm, got, version=version, run={"run_id": pinned["run_id"], "previous": pinned["hash"]}))
+    print(f"signed and posted: checkpoints of {swarm}, version {version}")
     return True
 
 
@@ -1049,6 +1104,8 @@ def sign_request(call: Any, keys: dict, swarm: str, rid: str,  # noqa: ANN401
               if r["kind"] == "finish" else
               _post_go(keys, r, yes)
               if r["kind"] == "go" else
+              _post_route(call, keys, swarm, r.get("gates"), yes)
+              if r["kind"] == "route" else
               _post_command(call, keys, swarm, str(r.get("action")),
                             r.get("selector"), r.get("params"), yes))
     except Unanswered:

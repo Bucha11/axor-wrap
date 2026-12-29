@@ -43,12 +43,14 @@ yet, because what the later parts are hangs on what the first ones find.
 there and never who does what. It comes early enough that going back is cheap. For a bug: first a test that \
 shows it, then the fix.
 For "single" one or two, for "tree" up to three: its agent stops at them while it works; the end needs none.
-For "swarm" one to three, without questions: they are looked at when its lead says that all is done. A gate:
+For "swarm" one to three: code looks at them on its lead's branch each time a piece goes in, and its questions are put \
+to copies of the agents whose files they are about before their piece goes in, and of all at work once it is reached. A gate:
 {{"id": "<short-name>", "goal": "<what must be so there>", \
 "world": [{{"kind": "tests_pass"}} | {{"kind": "test_fails_at_base", "args": {{"test": "$out.<output>"}}}} | \
 {{"kind": "file_exists", "args": {{"path": "<path>" or "$out.<output>"}}}}, ...], \
 "outputs": [{{"name": "<name>", "kind": "test" | "file"}}], \
-"questions": [{{"text": "<question>", "schema": "yesno" | "number" | "path", "expected": "<answer>"}}]}}
+"questions": [{{"text": "<question>", "schema": "yesno" | "number" | "path" | "enum", "expected": "<answer>", \
+"choices": ["<for enum only: the answers there are>", ...]}}]}}
 "world": tests_pass is the project's whole check. Two or three a gate: each may run it again. A test an agent has yet to write is an output: it names it.
 A goal keeps to the issue's own words. Where the issue leaves something open, or the code and its docs \
 say otherwise than you would guess, do not decide it in a goal: no formula, no value the issue does not give.
@@ -120,8 +122,10 @@ def read(answer: str, ways: Sequence[str] = WAYS) -> dict[str, Any]:
         raise DraftError("the agent named no way to work that is allowed here")
     route = checkpoints.held(said.get("route"))
     # a tree's copy is asked once, early, when a wrong idea is cheap to mend: it costs the whole session's
-    # tokens. Small work is looked at and nobody is asked, nor who leads a swarm: it wrote none of it
-    route = [g if i < (said["way"] == "tree") else {**g, "questions": [], "ask": False} for i, g in enumerate(route)]
+    # tokens. Small work is looked at and nobody is asked. A swarm's agents are asked at each: a wrong idea
+    # one of them has is built on by the others (agents/lead_run)
+    asked = len(route) if said["way"] == "swarm" else int(said["way"] == "tree")
+    route = [g if i < asked else {**g, "questions": [], "ask": False} for i, g in enumerate(route)]
     return {"way": said["way"], "why": " ".join(str(said.get("why") or "").split())[:300], "route": route}
 
 

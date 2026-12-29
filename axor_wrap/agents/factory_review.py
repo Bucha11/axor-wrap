@@ -33,11 +33,16 @@ def told(found: list[str]) -> int:
     return min(len(found), max(1, sum(sum(map(len, found[:i + 1])) <= WHY for i in range(len(found)))))
 
 
-def seen(job: Mapping[str, Any], work: Path) -> list[dict[str, Any]]:
-    """What code saw at each checkpoint, up to the first that is not reached: {there, saw}."""
-    route, said = job["route"], []
+def seen(job: Mapping[str, Any], work: Path, passed: Mapping[str, tuple[bool, str]] | None = None,
+         gates: list[dict] | None = None) -> list[dict[str, Any]]:
+    """What code saw at each checkpoint, up to the first that is not reached: {there, saw}.
+    ``gates``: these of the route only. ``passed``: commit -> what the project's check
+    said there, when it was run on it already (a lead's branch: each head passed it
+    as it went in); tests_pass is not run again on such a commit."""
+    route, said = job["route"] if gates is None else gates, []
     look = checkpoints.Checkpoints(route, str(work), shlex.split(job["check"]), task="", session=lambda: "",
                                    ask=lambda _s, _t: "", since=str(job["base"]))
+    look.passed.update(passed or {})
     try:
         def world(gate: dict) -> tuple[bool, str]:
             return look._world(gate, "HEAD", job.get("outputs") or {})

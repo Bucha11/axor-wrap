@@ -381,9 +381,9 @@ def test_a_test_among_many_changed_files_is_still_one_of_them(tmp_path):
     assert got["there"], got["saw"]
 
 
-def test_a_tree_s_copy_is_asked_once_and_early_and_nobody_s_of_one_agent_or_a_swarm():
+def test_a_tree_s_copy_is_asked_once_and_early_a_swarm_s_agents_at_each_and_nobody_of_one_agent():
     gate = {"goal": "g", "world": [{"kind": "tests_pass"}], "questions": [{"text": "q?", "schema": "yesno", "expected": "yes"}]}
-    for way, asked in (("swarm", [False, False]), ("tree", [True, False]), ("single", [False, False])):
+    for way, asked in (("swarm", [True, True]), ("tree", [True, False]), ("single", [False, False])):
         got = factory_plan.read(json.dumps({"way": way, "why": "w", "route": [{**gate, "id": "a"}, {**gate, "id": "b"}]}))
         assert [bool(g["questions"]) and g.get("ask") is not False for g in got["route"]] == asked
     # with one way there is nothing to choose: its checkpoints are not lost for the word
@@ -1743,6 +1743,8 @@ def test_a_lead_gets_what_is_left_to_the_issue_and_its_tree_is_on_the_page(home,
     line.f.step()
     [(program, launch)] = line.started
     said = launch["lead"]
+    # its way was named, so nobody planned its checkpoints: its keeper does
+    assert said["route"] == [] and said["plan"] == "ask"
     c = comp.parse(said["composition"])
     assert launch["slots"] == 1 and launch["spec"] == {"pools": ["laptop"], **said["composition"]}
     assert (c.agents, c.spawns_total, c.run_tokens, comp.lane_caps(c)) == (4, 24, 500_000, {"claude-code": 4, "parts": 1, "review": 1})

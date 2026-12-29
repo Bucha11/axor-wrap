@@ -124,6 +124,13 @@ LEAD_TOOLS = [
          "summary": {**_TEXT, "description": "what was made, for whoever reads the change"},
          "outputs": {"type": "object", "additionalProperties": _TEXT, "description": "the outputs a checkpoint asks for, by name"},
          "question": _TEXT}, "required": ["summary"]}},
+    {"name": "report_checkpoint",
+     "description": "Say that a checkpoint of this work is reached on your branch, naming the outputs it asks for. It is a claim: "
+                    "code looks at your branch as it is now, and collect() brings what it saw.",
+     "inputSchema": {"type": "object", "properties": {
+         "gate": {**_TEXT, "description": "the checkpoint's id"},
+         "outputs": {"type": "object", "additionalProperties": _TEXT, "description": "the outputs it asks for, by name"}},
+         "required": ["gate"], "additionalProperties": False}},
 ]
 GATE_WAIT_S = 1800.0
 ASKED = ("Your question is with the person. End your turn now, saying only that you wait "
@@ -138,6 +145,8 @@ def _lead_tools() -> list[dict]:
     first, *rest = LEAD_TOOLS
     said = first["inputSchema"]["properties"]
     lanes = [x for x in os.environ.get("AXOR_LEAD_LANES", "").split(",") if x]
+    # only who leads the whole has checkpoints to report, and only while there are some
+    rest = [t for t in rest if t["name"] != "report_checkpoint" or os.environ.get("AXOR_LEAD_ROUTE")]
     return [{**first, "inputSchema": {**first["inputSchema"], "properties": {**said, "lane": {**said["lane"], "enum": lanes}}}}, *rest]
 
 

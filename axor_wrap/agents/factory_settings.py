@@ -25,7 +25,7 @@ DEFAULTS: dict[str, Any] = {
     "draft": False,            # open them as drafts
     "ci": True,                # a red CI goes back to the agent
     "comments": True,          # so do reviews and @axor comments on the pull request
-    "checkpoints": "ask",      # ask: code and agent (of a swarm the code only); look: the code only; off
+    "checkpoints": "ask",      # ask: the code, and copies of the agents; look: the code only; off
     "at_once": 2,              # issues worked on at once
     "rounds": 4,               # for one issue by itself
     "tokens_issue": 5_000_000, # a ceiling, in tokens without cache reads; 0: none (a swarm is signed one)
@@ -270,7 +270,7 @@ def words(s: Mapping) -> list[str]:
     out = [f"the label {s['label']}, put on {who}, is the go; axor:single, axor:tree, axor:swarm name the way",
            f"way: {ways}; writes: {agent}{more}; reviews in a swarm: {other}",
            f"limits: {', '.join(limits)}",
-           "checkpoints: " + {"ask": "the code is checked and a copy of the agent is asked, in a swarm the code only", "look":
+           "checkpoints: " + {"ask": "the code is checked and copies of the agents are asked", "look":
                               "the code is checked", "off": "none"}[s["checkpoints"]],
            f"pull requests {'as drafts ' if s['draft'] else ''}to {s['base'] or 'the default branch'}; goes on by itself "
            + ("when CI is red" if s["ci"] else "") + (" and " if s["ci"] and s["comments"] else "")

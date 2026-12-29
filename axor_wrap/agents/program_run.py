@@ -799,7 +799,8 @@ class ProgramService:
                 "reviews": [{"author": r["author"], "reviewer": r["reviewer"]}
                             for r in self.reviews],
                 # who its lead started (agents/lead_run)
-                **({"tree": tree, "composition": lead_files.composed(self.pgw.program.id)} if (tree := lead_files.shown(self.pgw.program.id)) else {})}
+                **({"tree": tree, "composition": lead_files.composed(self.pgw.program.id)} if (tree := lead_files.shown(self.pgw.program.id)) else {}),
+                **({"route": r} if (r := lead_files.route_shown(self.pgw.program.id)) else {})}
 
     # ── a restart ────────────────────────────────────────────────────────────
 
