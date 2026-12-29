@@ -569,3 +569,32 @@ async def test_tree_nodes_run_with_the_context_integrity_default(workspace, monk
     await run_tree(spec(), workspace)
     assert made, "run_tree built no GovernedSession"
     assert all(s._taint_engine.integrity_default == "context" for s in made)
+
+
+# ── what its owner writes to it as it works ──────────────────────────────────
+
+def test_what_the_person_wrote_is_in_every_later_steps_prompt(tmp_path) -> None:
+    store = ContextStore(str(tmp_path / "ctx.json"), lambda _t: (False, []))
+    s = spec()
+    prompt, _ = node_prompt(s, s.node("impl"), 0, store, said=["keep it in memory", "no new dependency"])
+    assert "the person who started it wrote to its agents" in prompt
+    assert "- keep it in memory\n- no new dependency" in prompt
+    plain, _ = node_prompt(s, s.node("impl"), 0, store)
+    assert "wrote to its agents" not in plain
+
+
+async def test_a_message_while_a_stage_works_runs_that_stage_again_with_it(workspace) -> None:
+    """Written while the plan was at work: the plan goes again with it (its
+    answer taken from the run after), and the steps after start told it."""
+    calls: list[int] = []
+
+    def messages() -> list[str]:
+        calls.append(1)
+        # asked at the plan's start (nothing yet), then after it: the message
+        return ["use Redis"] if len(calls) == 2 else []
+
+    run = await run_tree(spec(), workspace, messages=messages)
+    roles = [s["role"] for s in run.spawned]
+    assert roles.count("plan") == 2 and roles.count("impl") == 1
+    assert [o["status"] for o in run.report["nodes"]["plan"]] == ["ok"]
+    assert [o["status"] for o in run.report["nodes"]["impl"]] == ["ok"]

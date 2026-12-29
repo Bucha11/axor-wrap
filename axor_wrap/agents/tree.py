@@ -365,12 +365,13 @@ _ASK = (
 
 def node_prompt(spec: TreeSpec, node: NodeSpec, index: int, store: Any,
                 failures: dict | None = None,
-                told: dict | None = None) -> tuple[str, dict]:
+                told: dict | None = None, said: list[str] | None = None) -> tuple[str, dict]:
     """(prompt, flow) for one run of ``node``: its task, the context its
     ancestors left — ranked for its part, within its budget, untrusted withheld
     — and what it must answer with. ``flow`` says what was pushed, pointed to
     and withheld, and the answers the pushed items were cut from. ``told``:
-    what the person said to change in a plan they read (by the plan's node)."""
+    what the person said to change in a plan they read (by the plan's node).
+    ``said``: what they wrote to the tree as it ran, oldest first."""
     ancestors = spec.ancestors(node.name)
     mine: list[str] = []
     if node.shard:
@@ -393,6 +394,8 @@ def node_prompt(spec: TreeSpec, node: NodeSpec, index: int, store: Any,
         if change:
             parts.append(f"The person who started this tree read {name}'s plan and asked "
                          f"for this change — where it differs from the plan, follow it:\n{change}")
+    if said:
+        parts.append(_SAID + "\n".join(f"- {m}" for m in said))
     if attempts:
         parts.append("Attempts — each ran in a git worktree of its own; its changes are "
                      "on its branch:\n" + "\n\n".join(i.text for i in attempts))
@@ -426,6 +429,18 @@ def node_prompt(spec: TreeSpec, node: NodeSpec, index: int, store: Any,
         parts.append(_FINDINGS_ASK)
     parts.append(_ASK)
     return "\n\n".join(parts), flow
+
+
+_SAID = ("While this tree ran, the person who started it wrote to its agents — where it "
+         "differs from the task or a plan above, follow it:\n")
+
+
+def with_said(prompt: str, said: list[str]) -> str:
+    """A step's prompt again, for the run after one its person wrote to as it worked."""
+    return (f"{prompt}\n\nWhile you worked on this step, the person who started this tree "
+            "wrote:\n" + "\n".join(f"- {m}" for m in said) + "\n\nGo on with the step with "
+            "that in mind; what you changed is already in the workspace. Answer as the step "
+            "asks, again in full.")
 
 
 def with_answer(prompt: str, question: str, answer: str) -> str:
@@ -477,6 +492,9 @@ class TreeExecutor(Invokable):
         self.ask: Any = None
         # what the person said to change in a plan they read, by its node
         self.told: dict[str, str] = {}
+        # what the person wrote to the tree as it ran (messages() hands over the new)
+        self.said: list[str] = []
+        self.messages: Any = None
         # (node, index) -> the prompt and flow its run was issued with: a run
         # that asked its person runs again on them, with the answer
         self._issued: dict[tuple[str, int], tuple[str, dict]] = {}
@@ -778,6 +796,41 @@ class TreeExecutor(Invokable):
                 if o.get("status") == "needs_you":
                     o["reason"] = f"asked {MAX_ASKS} times — {o['reason']}"
 
+    def _take_said(self) -> list[str]:
+        """What the person wrote since the last ask: kept for every step after."""
+        try:
+            new = [str(m) for m in (self.messages() if self.messages is not None else []) if str(m).strip()]
+        except Exception:  # noqa: BLE001 - a plane outage never stops the tree
+            new = []
+        self.said += new
+        return new
+
+    async def _tell_stage(self, k: int, stage: list[NodeSpec], said: list[str],
+                          envelope: Any) -> AsyncIterator[ExecutorEvent]:  # noqa: ANN401
+        """The person wrote while this stage worked: each of its runs that
+        answered goes again with it, its answer taken from the run after."""
+        asked: list[tuple[NodeSpec, int]] = []
+        children: list[dict] = []
+        for node in stage:
+            for out in list(self.outputs.get(node.name, [])):
+                if out.get("status") != "ok" or (node.name, out["index"]) not in self._issued:
+                    continue
+                i = out["index"]
+                self.outputs[node.name].remove(out)
+                prompt, flow = self._issued[(node.name, i)]
+                asked.append((node, i))
+                self._ask(node, i, with_said(prompt, said), flow, children)
+        if not children:
+            return
+        self._say(f"you wrote to the agents: {len(children)} run(s) of this stage go again with it")
+        self.publish()
+        tid = f"said-{k}-{len(self.said)}"
+        async for event in self._spawn(tid, children, envelope):
+            yield event
+        stopped = self._posture() == "stopped"
+        for (node, i), outcome in zip(asked, self._outcomes(tid, len(children))):
+            self._record(node, i, outcome, stopped)
+
     def _stop_rest(self, stages: list) -> None:
         """Stopped: what was not run is said so, not left looking pending."""
         for stage in stages:
@@ -858,6 +911,7 @@ class TreeExecutor(Invokable):
                 self._stop_rest(stages[k:])
                 break
             self._take_excision()
+            self._take_said()
             asked: list[tuple[NodeSpec, int]] = []
             children: list[dict] = []
             for node in stage:
@@ -865,7 +919,7 @@ class TreeExecutor(Invokable):
                     if self.git is not None and node.side_by_side else None
                 for i in range(node.count):
                     prompt, flow = node_prompt(self.spec, node, i, self.store,
-                                               self._failures(), self.told)
+                                               self._failures(), self.told, self.said)
                     if attempts:
                         a = attempts[i]
                         self._where[(node.name, i)] = str(a.workdir)
@@ -887,6 +941,11 @@ class TreeExecutor(Invokable):
                 self._record(node, i, outcome, stopped)
             if not stopped:
                 async for event in self._answer_questions(k, stage, envelope):
+                    yield event
+                stopped = self._posture() == "stopped" or self._halted
+            said = self._take_said() if not stopped else []
+            if said:
+                async for event in self._tell_stage(k, stage, said, envelope):
                     yield event
                 stopped = self._posture() == "stopped" or self._halted
             if self.git is not None:
@@ -1211,7 +1270,8 @@ async def run_tree(spec: TreeSpec, workspace: str, *, report: Any = None,
                    plane_url: str | None = None, env: dict | None = None,
                    tree_run: str | None = None, ask: Any = None,
                    on_note: Any = None, git: Any = None,
-                   account_env: Any = None, services: bool = True) -> TreeRun:
+                   account_env: Any = None, services: bool = True,
+                   messages: Any = None) -> TreeRun:
     """Run ``spec`` in ``workspace``. ``report(node_id) -> dict`` is how the
     executors learn what each node did (default: ask the workspace sidecar).
     With ``plane_url`` the tree run is a Control-Plane node of its own, named
@@ -1322,6 +1382,8 @@ async def run_tree(spec: TreeSpec, workspace: str, *, report: Any = None,
         role.executor.context_store = store_path
     executor = TreeExecutor(spec, store, plane)
     executor.ask, executor.on_note, executor.git = ask, on_note, git
+    # ``messages() -> [text]``: what its owner wrote to it since it last asked
+    executor.messages = messages
     for role in roles:
         role.executor.on_fallback = executor.note_fallback
     if start_sidecar:

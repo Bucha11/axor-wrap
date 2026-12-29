@@ -932,7 +932,7 @@ def test_a_tree_waiting_on_its_person_hears_their_words_for_that_wait_alone(
     plane = Answers([TREE_JOB])
     heard: list[tuple[str, str]] = []
 
-    def run_tree(job, root, url, key, *, on_start, ask, on_note, on_result):  # noqa: ANN001, ANN202
+    def run_tree(job, root, url, key, *, on_start, ask, on_note, on_result, **_):  # noqa: ANN001, ANN202
         on_start("tree-abc12345", 2)
 
         async def both():
@@ -951,3 +951,34 @@ def test_a_tree_waiting_on_its_person_hears_their_words_for_that_wait_alone(
     assert "plan" not in question
     assert plan["waiting"] == "plan" and plan["plan"] == "1. add a limiter" and "question" not in plan
     assert question["wait"] != plan["wait"]
+
+
+def test_what_the_owner_writes_to_a_running_tree_reaches_it_once_and_is_said_heard(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The plane hands the owner's messages back on progress; the tree takes
+    each once, and the next progress says which it took."""
+    monkeypatch.setattr(w, "ASK_POLL_S", 0)
+
+    class Said(FakePlane):
+        def __call__(self, method, path, body=None):  # noqa: ANN001, ANN204
+            if path.endswith("/progress"):
+                self.calls.append((method, path, body))
+                self.progress.append(body["progress"])
+                return {"cancel_requested": False,
+                        "messages": [{"id": "m1", "text": "use Redis"}, {"id": 7, "text": "bad id"}]}
+            return super().__call__(method, path, body)
+
+    plane = Said([TREE_JOB])
+    took: list[list[str]] = []
+
+    def run_tree(job, root, url, key, *, on_start, messages, **_):  # noqa: ANN001, ANN202
+        on_start("tree-abc12345", 2)            # a progress: the plane answers with the messages
+        took.append(messages())
+        took.append(messages())                 # taken once
+        return "tree-abc12345"
+
+    worker = _worker(plane, None, tmp_path)
+    worker.run_tree = run_tree
+    worker.loop(once=True)
+    assert took == [["use Redis"], []]
+    assert any(p.get("heard") == ["m1"] for p in plane.progress)
