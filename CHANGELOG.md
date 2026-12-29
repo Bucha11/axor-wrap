@@ -31,6 +31,11 @@ its agents about the task at each, as the swarm cut at checkpoints did before
 - **Gas Town hands work to axor, and axor guards the agents it starts.** `axor-wrap tools connect gastown` tells its Mayor and crew how to give work to axor (a few lines in the town's directives), puts axor's guard on Claude Code and Codex, also in each Claude account Gas Town uses, and says by name what would take its agents past it. The check runs two polecats in a scratch rig, removed after. Tested with Gas Town 1.2.1.
 - **Claude Squad hands work to axor, and axor guards the agents it starts.** `axor-wrap tools connect claudesquad` adds axor's work tools to the Claude and Codex programs in `~/.claude-squad/config.json`, points them at axor's shim, and installs the guard; `tools check claudesquad` runs a real task through Claude Squad itself; its sessions say "via Claude Squad".
 
+### Fixed
+
+- **A tool that keeps something is guessed a write.** `record_problem` ("record in the local state…") matched no word and was guessed "runs code", the strictest, so outside text in its arguments was refused. Record, store, mark, persist, upsert and remember now read as a write, when no other word says what the tool does: `get_record` stays a read.
+
+
 ## 0.5.111 — 2026-12-28
 
 ### Added
