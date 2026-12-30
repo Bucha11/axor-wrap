@@ -298,6 +298,7 @@ class Host:
         recent: list[tuple[terminal.Pane | None, dict[str, str]]] = []
         recs = [self._holder(rec) for rec in self._load_sessions()]
         known = {rec.get("id") for rec in recs}
+        after = _successors(recs)
         for rec in recs:
             agent = rec.get("agent") or "claude-code"
             if rec.get("resume_id") and registry.record_id(agent, rec["resume_id"]) in known:
@@ -373,6 +374,9 @@ class Host:
                 and self._clock() - float(rec.get("updated") or 0) > ENDED_LIVE_S,
                 "_calls": rec.get("calls") or [],
                 "_asked": rec.get("asked_tool", ""),
+                # it ended and its pane went on in another (/clear, /resume):
+                # the phone's chat follows it there, the list shows that one
+                **({"next": after[sid]} if sid in after else {}),
             })
         offered = folders.known((self._home(rec), float(rec.get("updated") or 0)) for rec in recs)
         with self._lock:
@@ -1948,6 +1952,30 @@ def _agent_runs(anchors: dict[str, str]) -> bool:
 
     tag = anchors.get(terminal.AGENT_ANCHOR, "")
     return bool(tag) and bool(process_running(tag))
+
+
+# how soon after a session ended a new one in its pane is the same chat going on
+NEXT_WITHIN_S = 30.0
+
+
+def _successors(recs: list[dict]) -> dict[str, str]:
+    """Each ended session whose pane started another one right after (Claude
+    Code's /clear ends one id and starts the next in the same terminal): its
+    id → the next one's. A pane is said by its anchors, all of them alike."""
+    out: dict[str, str] = {}
+    by_pane: dict[str, list[dict]] = {}
+    for rec in recs:
+        anchors = rec.get("terminal") or {}
+        if anchors and rec.get("id"):
+            by_pane.setdefault(json.dumps(anchors, sort_keys=True), []).append(rec)
+    for same in by_pane.values():
+        same.sort(key=lambda r: float(r.get("started") or 0))
+        for old, new in zip(same, same[1:]):
+            ended = float(old.get("updated") or 0)
+            if old.get("status") == "ended" and old.get("agent") == new.get("agent") \
+                    and ended - 5 <= float(new.get("started") or 0) <= ended + NEXT_WITHIN_S:
+                out[old["id"]] = new["id"]
+    return out
 
 
 def _agent_gone(anchors: dict[str, str]) -> bool:
