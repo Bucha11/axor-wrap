@@ -343,7 +343,9 @@ def parse_output(agent: str, stdout: str, last_message: str = "") -> tuple[str, 
             return stdout.strip(), usage
         u = data.get("usage") or {}
         usage = {"input_tokens": int(u.get("input_tokens", 0) or 0),
-                 "output_tokens": int(u.get("output_tokens", 0) or 0)}
+                 "output_tokens": int(u.get("output_tokens", 0) or 0),
+                 # what a resumed session writes to the cache is most of what it takes
+                 "cache_creation_input_tokens": int(u.get("cache_creation_input_tokens", 0) or 0)}
         return str(data.get("result", "")), usage
     text = last_message.strip()
     for line in stdout.splitlines():
@@ -433,7 +435,7 @@ def asked_again(question: str, session: str, within: float) -> tuple[str, int]:
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
         return "", 0
     said, usage = parse_output(agent, got.stdout)
-    return (said if got.returncode == 0 else ""), int(usage.get("input_tokens", 0)) + int(usage.get("output_tokens", 0))
+    return (said if got.returncode == 0 else ""), sum(int(usage.get(k, 0)) for k in ("input_tokens", "cache_creation_input_tokens", "output_tokens"))
 
 
 ASKED_NODE = "ask."                 # a copy's node id starts so

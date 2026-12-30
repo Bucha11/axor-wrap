@@ -71,3 +71,20 @@ def test_what_a_copy_took_is_said_with_its_answers(tmp_path, monkeypatch):
     write_private(tmp_path / "probe-two.json", {"questions": probing.public(QS)})
     assert _answered(tmp_path, "probed-two.json")["tokens"] == 70          # each its own
     a.over.set()
+
+
+def test_a_claude_copy_counts_what_it_wrote_to_the_cache(monkeypatch, tmp_path):
+    """A resumed copy reads its session from the cache and writes what is new to it:
+    its input tokens alone are a few dozen, what it took is the cache it wrote too."""
+    import subprocess
+
+    from axor_wrap.agents import client, runners
+
+    out = json.dumps({"type": "result", "result": '{"answers": ["yes"]}', "session_id": "s2",
+                      "usage": {"input_tokens": 12, "cache_creation_input_tokens": 4100,
+                                "cache_read_input_tokens": 90000, "output_tokens": 30}})
+    monkeypatch.setattr(runners.CliAgent, "last_run", ("claude-code", ["claude", "-p", "do it"], "do it", {}, str(tmp_path)))
+    monkeypatch.setattr(client, "issue_node", lambda *a, **k: None)
+    monkeypatch.setattr(runners.subprocess, "run",
+                        lambda argv, **k: subprocess.CompletedProcess(argv, 0, stdout=out, stderr=""))
+    assert runners.asked_again("q?", "s1", 30) == ('{"answers": ["yes"]}', 12 + 4100 + 30)
