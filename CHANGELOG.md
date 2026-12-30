@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.5.117 — 2026-12-30
+
+### Fixed
+
+- **A command from the phone that failed is kept in the laptop's log** as the machine said it (`spawn failed: …`). The console says it in words (CP 0.7.162), so the log is where its command line and error are read.
+
 ## 0.5.116 — 2026-12-30
 
 ### Fixed
