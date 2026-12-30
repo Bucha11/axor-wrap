@@ -61,6 +61,8 @@ NAME_MAX = 80          # a session's name, as its owner gives it
 COMMAND_LOOK_S = 120.0
 TOPIC_TTL_S = 10.0     # how long a session's topic (its pane's title, its transcript) is trusted
 TICK_S = 1.0
+CHAT_S = 0.2           # how often the open transcripts are looked at for new lines
+RETRY_MAX_S = 5.0      # the longest pause before the plane is asked again
 INBOX_WAIT_S = 20
 MAX_FRAMES = 200
 # one request to the plane, as sent (JSON): under the 1 MB nginx takes in front
@@ -185,6 +187,9 @@ class Host:
         # out again at the next tick
         self._boot: str | None = None
         self._stale = False
+        # the transcripts' readers, and their chat going out in the order read:
+        # the round and the chat thread (_chat_loop) both do it
+        self._chat_lock = threading.Lock()
         self._notes_asked = 0.0
         self._woken: dict[str, int] = {}
         # the status each session had at the last tick: a push goes out when
@@ -282,6 +287,9 @@ class Host:
 
     # ── what is running here ─────────────────────────────────────────────────
     def snapshot(self) -> list[dict[str, Any]]:
+        for b in self.backends:
+            if hasattr(b, "new_round"):
+                b.new_round()
         configured = self._load_profiles()
         accounts = self.accounts()
         out = []
@@ -290,6 +298,7 @@ class Host:
         recent: list[tuple[terminal.Pane | None, dict[str, str]]] = []
         recs = [self._holder(rec) for rec in self._load_sessions()]
         known = {rec.get("id") for rec in recs}
+        after = _successors(recs)
         for rec in recs:
             agent = rec.get("agent") or "claude-code"
             if rec.get("resume_id") and registry.record_id(agent, rec["resume_id"]) in known:
@@ -365,6 +374,9 @@ class Host:
                 and self._clock() - float(rec.get("updated") or 0) > ENDED_LIVE_S,
                 "_calls": rec.get("calls") or [],
                 "_asked": rec.get("asked_tool", ""),
+                # it ended and its pane went on in another (/clear, /resume):
+                # the phone's chat follows it there, the list shows that one
+                **({"next": after[sid]} if sid in after else {}),
             })
         offered = folders.known((self._home(rec), float(rec.get("updated") or 0)) for rec in recs)
         with self._lock:
@@ -518,13 +530,11 @@ class Host:
             # picture (devices, sessions, each chat from the top)
             self._last_snapshot = None
             self._last_devices = None
-            self.readers.clear()
+            with self._chat_lock:
+                self.readers.clear()
             self.screens.clear()
             self.prompts.clear()
         self._seen_devices = paired
-        self._notify_turns(sessions)
-        self._tell_login(sessions)
-        self._wake_for_notes(sessions)
         asked, seen = self._look_for_prompts(sessions)
         wire = [{k: v for k, v in s.items() if not k.startswith("_")} for s in sessions]
         terminals = self.terminals()
@@ -532,28 +542,10 @@ class Host:
             frames.append({"type": "sessions", "sessions": wire, "terminals": terminals,
                            "folders": self.start_folders})
             self._last_snapshot = (wire, terminals, self.start_folders)
-        live = set()
-        for s in sessions:
-            live.add(s["id"])
-            if s["profile"] is None or not s["_transcript"] or s["_quiet"]:
-                continue        # an unnamed account's content goes nowhere
-            reader = self.readers.get(s["id"])
-            first = reader is None or reader.path != s["_transcript"]
-            if first:
-                reader = self.readers[s["id"]] = Reader(s["_transcript"], s["agent"])
-            events = reader.read()
-            if events or first:
-                fit = self._signed(s["id"], _fit(events, TAIL_BYTES if first else CHAT_BYTES))
-                # cut short: the phone starts over from these, with no gap
-                frames.append({"type": "chat", "session": s["id"], "events": fit,
-                               "reset": first or len(fit) < len(events),
-                               "cursor": reader.cursor()})
-        for gone in [k for k in self.readers if k not in live]:
-            del self.readers[gone]
+        after = list(asked)
         with self._lock:
             watching = [w for w in self.watching if w in self.panes
                         and self.sessions.get(w, {}).get("profile") is not None]
-        frames += asked
         for sid in watching:
             try:
                 text = seen[sid] if sid in seen else \
@@ -562,8 +554,56 @@ class Host:
                 continue
             if text != self.screens.get(sid):
                 self.screens[sid] = text
-                frames.append({"type": "screen", "session": sid, "text": text})
-        return self.emit(frames)
+                after.append({"type": "screen", "session": sid, "text": text})
+        with self._chat_lock:
+            sent = self.emit(frames + self._new_chat(sessions) + after)
+        # what asks the plane something of its own goes last: a push used to
+        # go out first, and the chat waited for it
+        self._notify_turns(sessions)
+        self._tell_login(sessions)
+        self._wake_for_notes(sessions)
+        return sent
+
+    def _new_chat(self, sessions: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """What the sessions' transcripts gained, as chat frames; one not read
+        before starts here (under the chat lock)."""
+        frames: list[dict[str, Any]] = []
+        live = set()
+        for s in sessions:
+            if s["profile"] is None:
+                continue        # an unnamed account's content goes nowhere: no reader kept
+            live.add(s["id"])
+            if not s["_transcript"] or s["_quiet"]:
+                continue
+            reader = self.readers.get(s["id"])
+            first = reader is None or reader.path != s["_transcript"]
+            if first:
+                reader = self.readers[s["id"]] = Reader(s["_transcript"], s["agent"])
+            frames += self._chat_of(s["id"], reader, first)
+        for gone in [k for k in self.readers if k not in live]:
+            del self.readers[gone]
+        return frames
+
+    def _chat_of(self, sid: str, reader: Reader, first: bool = False) -> list[dict[str, Any]]:
+        events = reader.read()
+        if not events and not first:
+            return []
+        fit = self._signed(sid, _fit(events, TAIL_BYTES if first else CHAT_BYTES))
+        # cut short: the phone starts over from these, with no gap
+        return [{"type": "chat", "session": sid, "events": fit,
+                 "reset": first or len(fit) < len(events), "cursor": reader.cursor()}]
+
+    def send_chat(self) -> list[dict[str, Any]]:
+        """The new lines of the transcripts a round already reads, now: a
+        round looks at every terminal and took seconds, and all an agent said
+        meanwhile came at once. Nothing while a round has everything to send
+        again (the plane is away, or restarted): that starts each chat over."""
+        with self._chat_lock:
+            with self._lock:
+                if self._stale:
+                    return []
+            frames = [f for sid, r in self.readers.items() if r.grew() for f in self._chat_of(sid, r)]
+            return self.emit(frames) if frames else []
 
     # ── a dialog on a session's screen, as buttons ──────────────────────────
     def _look_for_prompts(self, sessions: list[dict[str, Any]]
@@ -885,6 +925,8 @@ class Host:
         try:
             more = self._do(command)
         except (terminal.TerminalError, ValueError, KeyError, StopIteration) as exc:
+            # the phone says it in words: what the machine itself said is kept here
+            _say(f"{str(command.get('type') or 'a command')[:32]} failed: {str(exc)[:500]}")
             return {"type": "result", "ref": seq, "ok": False, "error": str(exc)[:500]}
         return {"type": "result", "ref": seq, "ok": True, "error": None, **(more or {})}
 
@@ -1851,12 +1893,28 @@ class Host:
             _say("WARNING: plaintext mode (\"plaintext\": true in host.json) — no encryption, "
                  "and every command the plane relays is carried out with no device's rights "
                  "checked. A development mode only: never on a machine you care about.")
-        threading.Thread(target=self._inbox_loop, args=(stop,), daemon=True).start()
-        beat: float | None = None
+        # each on its own: a plane slow to answer one does not hold the others
+        for loop in (self._inbox_loop, self._chat_loop, self._beat_loop):
+            threading.Thread(target=loop, args=(stop,), daemon=True).start()
         backoff = 1.0
         while not stop.is_set():
-            took: list[tuple[str, float]] = []
             t0 = time.monotonic()
+            try:
+                self.tick()
+                if time.monotonic() - t0 >= SLOW_ROUND_S:
+                    _say(f"slow round: sessions {time.monotonic() - t0:.1f}s")
+                backoff = 1.0
+            except Exception as exc:  # noqa: BLE001 - keep running, say why
+                _say(f"plane: {exc}")
+                stop.wait(backoff)
+                backoff = min(backoff * 2, RETRY_MAX_S)
+                continue
+            stop.wait(TICK_S)
+
+    def _beat_loop(self, stop: threading.Event) -> None:
+        """The heartbeat and the MCP gates' round."""
+        beat: float | None = None
+        while not stop.is_set():
             if beat is None or self._clock() - beat >= HEARTBEAT_S:
                 try:
                     self.heartbeat()
@@ -1865,26 +1923,18 @@ class Host:
                     # (a first heartbeat refused once took the daemon down with it)
                     _say(f"heartbeat: {exc}")
                     beat = self._clock() - HEARTBEAT_S + HEARTBEAT_RETRY_S
-            took.append(("heartbeat", time.monotonic() - t0))
-            t0 = time.monotonic()
             try:
                 self.mcp_round()
             except Exception as exc:  # noqa: BLE001 - never fatal: said, tried again
                 _say(f"mcp: {exc}")
-            took.append(("mcp", time.monotonic() - t0))
-            t0 = time.monotonic()
-            try:
-                self.tick()
-                took.append(("sessions", time.monotonic() - t0))
-                if sum(t for _, t in took) >= SLOW_ROUND_S:
-                    _say("slow round: " + " · ".join(f"{name} {t:.1f}s" for name, t in took))
-                backoff = 1.0
-            except Exception as exc:  # noqa: BLE001 - keep running, say why
-                _say(f"plane: {exc}")
-                backoff = min(backoff * 2, 30.0)
-                stop.wait(backoff)
-                continue
             stop.wait(TICK_S)
+
+    def _chat_loop(self, stop: threading.Event) -> None:
+        while not stop.wait(CHAT_S):
+            try:
+                self.send_chat()
+            except Exception as exc:  # noqa: BLE001 - the next round sends it again
+                _say(f"chat: {exc}")
 
     def _inbox_loop(self, stop: threading.Event) -> None:
         backoff = 1.0
@@ -1895,7 +1945,7 @@ class Host:
             except Exception as exc:  # noqa: BLE001
                 _say(f"inbox: {exc}")
                 stop.wait(backoff)
-                backoff = min(backoff * 2, 30.0)
+                backoff = min(backoff * 2, RETRY_MAX_S)
 
 
 def _agent_runs(anchors: dict[str, str]) -> bool:
@@ -1904,6 +1954,30 @@ def _agent_runs(anchors: dict[str, str]) -> bool:
 
     tag = anchors.get(terminal.AGENT_ANCHOR, "")
     return bool(tag) and bool(process_running(tag))
+
+
+# how soon after a session ended a new one in its pane is the same chat going on
+NEXT_WITHIN_S = 30.0
+
+
+def _successors(recs: list[dict]) -> dict[str, str]:
+    """Each ended session whose pane started another one right after (Claude
+    Code's /clear ends one id and starts the next in the same terminal): its
+    id → the next one's. A pane is said by its anchors, all of them alike."""
+    out: dict[str, str] = {}
+    by_pane: dict[str, list[dict]] = {}
+    for rec in recs:
+        anchors = rec.get("terminal") or {}
+        if anchors and rec.get("id"):
+            by_pane.setdefault(json.dumps(anchors, sort_keys=True), []).append(rec)
+    for same in by_pane.values():
+        same.sort(key=lambda r: float(r.get("started") or 0))
+        for old, new in zip(same, same[1:]):
+            ended = float(old.get("updated") or 0)
+            if old.get("status") == "ended" and old.get("agent") == new.get("agent") \
+                    and ended - 5 <= float(new.get("started") or 0) <= ended + NEXT_WITHIN_S:
+                out[old["id"]] = new["id"]
+    return out
 
 
 def _agent_gone(anchors: dict[str, str]) -> bool:

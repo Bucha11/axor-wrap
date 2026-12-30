@@ -55,6 +55,7 @@ INTEROP_RETRY_S = 60.0
 # `wezterm cli` with no WezTerm running: what it prints, and what Axor says
 _WEZTERM_DOWN_SIGNS = ("failed to connect to", "no running wezterm")
 WEZTERM_DOWN = "WezTerm is not running on this computer"
+SPAWN_WAIT_S = 25
 # what a Windows program run from WSL says (or does) when interop is broken
 _INTEROP_SIGNS = ("UtilAcceptVsock", "WSL ERROR", "timed out", "Exec format error")
 
@@ -158,9 +159,16 @@ def default_runner(argv: Sequence[str], env: dict[str, str] | None = None) -> st
     # and a host with no console of its own opens no window for it
     extra: dict[str, Any] = {"encoding": "utf-8", "errors": "replace",
                              "creationflags": CREATE_NO_WINDOW} if IS_WINDOWS else {}
+    # a new tab waits longer: a busy WezTerm took over 10 s to open one, and the
+    # session was not started (under the WSL bridge's 30 s for a request taken)
+    spawn = wezterm and "spawn" in argv[2:4]
     try:
-        out = subprocess.run(list(argv), capture_output=True, text=True, timeout=10,
-                             env=full, check=False, **extra)
+        out = subprocess.run(list(argv), capture_output=True, text=True,
+                             timeout=SPAWN_WAIT_S if spawn else 10, env=full, check=False, **extra)
+    except subprocess.TimeoutExpired as exc:
+        if wezterm:
+            raise TerminalError(f"WezTerm did not answer in {exc.timeout:g} s — try again") from exc
+        raise TerminalError(f"{argv[0]}: {exc}") from exc
     except (OSError, subprocess.SubprocessError) as exc:
         raise TerminalError(f"{argv[0]}: {exc}") from exc
     if out.returncode != 0:
@@ -200,6 +208,28 @@ class WezTerm:
         # not for want of a channel): INTEROP
         self.unreachable = ""
         self._exe_down_until = 0.0
+        # the panes as this round listed them, by the WezTerm asked (new_round)
+        self._listed: dict[tuple[tuple[str, str], ...], list[dict[str, Any]]] = {}
+
+    def new_round(self) -> None:
+        """The next look at the panes is a fresh one."""
+        self._listed = {}
+
+    def _panes(self, pane: Pane) -> list[dict[str, Any]]:
+        """This round's panes: every session asked for the whole list twice,
+        a process each time (nine sessions: 18 of them, 1.7 s of a round, and
+        as many timeouts when WezTerm did not answer). Empty when it did not."""
+        import json
+
+        listed = self._listed       # a round begun meanwhile has its own
+        if pane.env not in listed:
+            try:
+                got = json.loads(self._cli(pane, "list", "--format", "json") or "[]")
+            except (TerminalError, ValueError):
+                got = []
+            listed[pane.env] = [p for p in got if isinstance(p, dict)] \
+                if isinstance(got, list) else []
+        return listed[pane.env]
 
     @property
     def opens(self) -> bool:
@@ -266,24 +296,12 @@ class WezTerm:
         return self._cli(pane, "get-text", "--pane-id", pane.ref)
 
     def alive(self, pane: Pane) -> bool:
-        import json
-
-        try:
-            panes = json.loads(self._cli(pane, "list", "--format", "json") or "[]")
-        except (TerminalError, ValueError):
-            return False
-        return any(str(p.get("pane_id")) == pane.ref for p in panes if isinstance(p, dict))
+        return any(str(p.get("pane_id")) == pane.ref for p in self._panes(pane))
 
     def title(self, pane: Pane) -> str:
         """The pane's title: Claude Code sets it to the session's topic."""
-        import json
-
-        try:
-            panes = json.loads(self._cli(pane, "list", "--format", "json") or "[]")
-        except (TerminalError, ValueError):
-            return ""
-        return next((str(p.get("title") or "") for p in panes
-                     if isinstance(p, dict) and str(p.get("pane_id")) == pane.ref), "")
+        return next((str(p.get("title") or "") for p in self._panes(pane)
+                     if str(p.get("pane_id")) == pane.ref), "")
 
     def foreground(self, pane: Pane) -> str:
         import json

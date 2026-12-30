@@ -1,11 +1,42 @@
 # Changelog
 
-## Unreleased
+## 0.5.118 — 2026-12-30
 
 ### Fixed
 
 - **A confirmed question got wrong is asked again of the piece's next attempt** (`agents/lead_run`). It was put among what the agent had been told, and those are not asked again: the next attempt went in unasked, after one try instead of the checkpoint's `attempts`. Now only a question that is not confirmed is told once and asked no more; a confirmed one is asked at each attempt until a copy has it right or the attempts are spent. Seen on a live swarm.
 - **A copy of a Claude session counts the cache it wrote** (`agents/runners`): what asking it took read 34 tokens where it took over 4,000.
+
+## 0.5.117 — 2026-12-30
+
+### Fixed
+
+- **A command from the phone that failed is kept in the laptop's log** as the machine said it (`spawn failed: …`). The console says it in words (CP 0.7.162), so the log is where its command line and error are read.
+
+## 0.5.116 — 2026-12-30
+
+### Fixed
+
+- **A new session waits 25 s for WezTerm to open its tab, not 10.** A busy WezTerm took longer, and the session was not started. A WezTerm that does not answer in time is said in words ("WezTerm did not answer in 25 s — try again"), not with the whole command line.
+
+## 0.5.115 — 2026-12-30
+
+### Fixed
+
+- **After `/clear` the phone's chat goes on in the new session.** Claude Code's `/clear` ends one session and starts the next in the same terminal; the ended one now names it (`next`), so the console opens that one in its place and lists one row, instead of an ended chat that offers Resume.
+
+## 0.5.114 — 2026-12-30
+
+### Added
+
+- **A recipe run is written to as it works, as in a chat.** The console sends what its owner writes (`POST /v1/machine-jobs/{id}/message`, CP 0.7.160); the worker hears it on the job's progress, every 10 seconds while a tree runs, and says which messages it took (`heard`). The step at work when a message came goes again with it once it ends, and its answer is taken from the run after; every step that starts later reads all of them in its task.
+
+## 0.5.113 — 2026-12-30
+
+### Changed
+
+- **A session's chat reaches the console as it is written.** It went out once a round, after every terminal was looked at, and behind the heartbeat, the MCP gates and pushes: 5-30 seconds of messages came at once. The transcripts are read every 0.2 seconds on their own now; a round lists WezTerm's panes once, not twice for every session (nine sessions: 1.6 s to 0.13 s); and the connection to the plane is kept open between requests (0.37 s to 0.07 s each).
+- **After the plane or the network was away, the laptop is back within 5 seconds of it**, not up to 30.
 
 ## 0.5.112 — 2026-12-29
 

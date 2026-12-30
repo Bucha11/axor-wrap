@@ -50,16 +50,20 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import http.client
 import importlib
+import io
 import json
 import os
 import re
+import selectors
 import shutil
 import sys
 import tempfile
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
 from collections.abc import Callable
@@ -73,7 +77,11 @@ HEARTBEAT_S = 20.0
 KEEPALIVE_S = 60.0
 # how often a tree waiting for its owner's go asks the plane
 ASK_POLL_S = 3.0
+# how often a running tree asks the plane for what its owner wrote to it
+TREE_POLL_S = 10.0
 _TIMEOUT_S = 30.0
+_CONNECT_S = 10.0        # to reach the plane at all: a network that is gone is said sooner
+_KEEP_S = 30.0           # a connection unused this long is not trusted: proxies close theirs
 AGENT_BINARIES = {"claude-code": "claude", "codex": "codex", "qwen-code": "qwen"}
 AGENT_NAMES = {"claude-code": "Claude Code", "codex": "Codex", "qwen-code": "Qwen Code"}
 # the agents axor-eval runs (skill evals, context health): not Qwen Code yet
@@ -144,25 +152,85 @@ Http = Callable[[str, str, dict | None], dict]
 
 
 def http_client(url: str, key: str) -> Http:
-    """A JSON client for the plane, on the machine's saved key."""
+    """A JSON client for the plane, on the machine's saved key. Each thread
+    keeps its connection open between calls: a new one cost 0.3 s of TLS on
+    every chat line (_Kept)."""
     base = url.rstrip("/")
+    kept = _Kept(base)
 
     def call(method: str, path: str, body: dict | None = None) -> dict:
         data = json.dumps(body).encode() if body is not None else None
         req = urllib.request.Request(base + path, data=data, method=method, headers={
             "Authorization": f"Bearer {key}", "Content-Type": "application/json"})
         try:
-            with urllib.request.urlopen(req, timeout=_TIMEOUT_S) as resp:  # noqa: S310 - the owner's plane
-                raw = resp.read()
+            raw = kept.ask(req)
         except urllib.error.HTTPError as exc:
             detail = exc.read().decode(errors="replace")[:300]
             raise WorkerError(f"{method} {path}: HTTP {exc.code} {detail}",
                               status=exc.code) from exc
-        except (urllib.error.URLError, OSError) as exc:
+        except (urllib.error.URLError, OSError, http.client.HTTPException) as exc:
             raise WorkerError(f"{method} {path}: {exc}") from exc
         return json.loads(raw) if raw else {}
 
     return call
+
+
+def _closed(conn: http.client.HTTPConnection) -> bool:
+    """An idle connection with something to read: its end, sent by the server."""
+    with selectors.DefaultSelector() as sel:
+        sel.register(conn.sock, selectors.EVENT_READ)
+        return bool(sel.select(0))
+
+
+class _Kept:
+    """One open connection to the plane a thread, reused while it is fresh.
+    Through a proxy, or for an answer that sends elsewhere, urllib asks."""
+
+    def __init__(self, base: str) -> None:
+        self._at = urllib.parse.urlsplit(base)
+        self._local = threading.local()
+
+    def _direct(self) -> bool:
+        return self._at.scheme in ("http", "https") and (
+            self._at.scheme not in urllib.request.getproxies()
+            or bool(urllib.request.proxy_bypass(self._at.hostname or "")))
+
+    def _open(self) -> http.client.HTTPConnection:
+        make = http.client.HTTPSConnection if self._at.scheme == "https" \
+            else http.client.HTTPConnection
+        conn = make(self._at.hostname or "", self._at.port, timeout=_CONNECT_S)
+        conn.connect()
+        conn.sock.settimeout(_TIMEOUT_S)
+        return conn
+
+    def ask(self, req: urllib.request.Request) -> bytes:
+        if not self._direct():
+            with urllib.request.urlopen(req, timeout=_TIMEOUT_S) as resp:  # noqa: S310 - the owner's plane
+                return resp.read()
+        conn, used = getattr(self._local, "kept", None) or (None, 0.0)
+        self._local.kept = None         # put back only after a whole answer
+        if conn is not None and (time.monotonic() - used > _KEEP_S or _closed(conn)):
+            conn.close()
+            conn = None
+        conn = conn or self._open()
+        try:
+            conn.request(req.get_method(), req.selector, req.data, dict(req.header_items()))
+            resp = conn.getresponse()
+            raw = resp.read()
+        except BaseException:
+            conn.close()
+            raise
+        if resp.will_close:
+            conn.close()
+        else:
+            self._local.kept = (conn, time.monotonic())
+        if resp.status in (301, 302, 303, 307, 308):
+            with urllib.request.urlopen(req, timeout=_TIMEOUT_S) as again:  # noqa: S310 - the owner's plane
+                return again.read()
+        if resp.status >= 400:
+            raise urllib.error.HTTPError(req.full_url, resp.status, resp.reason, resp.headers,
+                                         io.BytesIO(raw))
+        return raw
 
 
 def machine_id(root: Path) -> str:
@@ -512,7 +580,8 @@ def run_tree_job(job: dict, root: Path, plane_url: str, key: str, *,
                  on_start: Callable[[str, int], None] = lambda _id, _total: None,
                  ask: Any = None,  # noqa: ANN401 - async (dict) -> ("continue" | "stop", words)
                  on_note: Callable[[str], None] = lambda _line: None,
-                 on_result: Callable[[dict], None] = lambda _result: None) -> str:
+                 on_result: Callable[[dict], None] = lambda _result: None,
+                 messages: Callable[[], list[str]] = lambda: []) -> str:
     """Run one tree job here, as `axor-wrap tree run` would — the same plan
     check first; the tree run's id. ``on_start`` gets that id and the number of
     agent runs before the first node starts; ``ask`` is how it waits for its
@@ -558,6 +627,7 @@ def run_tree_job(job: dict, root: Path, plane_url: str, key: str, *,
     try:
         run = asyncio.run(run_tree(spec, str(git.workdir), plane_url=plane_url,
                                    tree_run=tree_run, ask=ask, on_note=on_note, git=git,
+                                   messages=messages,
                                    env={**os.environ, "AXOR_TASK_FROM": mark} if mark else None))
         outcomes = run.report["nodes"]
         stopped = any(o.get("status") == "stopped" for outs in outcomes.values() for o in outs)
@@ -1073,7 +1143,7 @@ class Worker:
             with lock:
                 progress = {"done": state["done"], "total": state["total"],
                             "solved": state["solved"]}
-                for k in ("tree_run", "waiting", "wait", "plan", "question", "notes"):
+                for k in ("tree_run", "waiting", "wait", "plan", "question", "notes", "heard"):
                     if state.get(k):
                         progress[k] = state[k]
             if current:
@@ -1090,6 +1160,14 @@ class Worker:
             if answer.get("cancel_requested"):
                 with lock:
                     state["cancel"] = True
+            if isinstance(answer.get("messages"), list):
+                # what the owner wrote to the tree as it works: kept here by id
+                # until the tree takes it in (messages())
+                with lock:
+                    held = state.setdefault("said", {})
+                    for m in answer["messages"]:
+                        if isinstance(m, dict) and isinstance(m.get("id"), str) and isinstance(m.get("text"), str):
+                            held.setdefault(m["id"], m["text"])
             return answer
 
         def on_trial(result: Any) -> None:  # noqa: ANN401 - axor_eval TrialResult
@@ -1116,8 +1194,21 @@ class Worker:
         stop = threading.Event()
 
         def keepalive() -> None:
-            while not stop.wait(KEEPALIVE_S):
+            # a tree is written to as it works: asked more often
+            while not stop.wait(TREE_POLL_S if tree else KEEPALIVE_S):
                 send()
+
+        def messages() -> list[str]:
+            """What the owner wrote to the tree since it last asked, oldest
+            first; said taken in on the next progress (``heard``)."""
+            with lock:
+                heard = state.setdefault("heard", [])
+                new = [(i, t) for i, t in state.get("said", {}).items() if i not in heard]
+                heard.extend(i for i, _ in new)
+            if new:
+                _say(f"  {len(new)} message(s) from the console for the agents")
+                threading.Thread(target=send, daemon=True).start()
+            return [t for _, t in new]
 
         beat = threading.Thread(target=keepalive, name="axor-worker-keepalive", daemon=True)
         beat.start()
@@ -1233,7 +1324,7 @@ class Worker:
             with job_environ(env, clean=runner):
                 if tree:
                     self.run_tree(job, root, self.plane_url, self.key, on_start=on_tree,
-                                  ask=ask, on_note=on_note, on_result=on_result)
+                                  ask=ask, on_note=on_note, on_result=on_result, messages=messages)
                 elif health:
                     with _trial_env():
                         eval_id = self.run_health(job, root, on_health_run, self.plane_url,
