@@ -973,3 +973,21 @@ def test_a_working_or_asking_session_is_never_woken() -> None:
                 load_profiles=lambda: None, isdir=lambda p: True)
     host.tick()
     assert plane.asked == [] and _typed(run) == []
+
+
+def test_a_failed_command_is_kept_in_the_log_as_the_machine_said_it(
+        capsys: pytest.CaptureFixture[str]) -> None:
+    """The phone says a machine's error in words; what it was is in the log."""
+    from axor_wrap.remote.host import Host
+
+    class Failing(Host):
+        def __init__(self) -> None:
+            pass
+
+        def _do(self, command: dict) -> dict:
+            raise terminal.TerminalError("wezterm.EXE: Command '[...]' timed out after 25 seconds")
+
+    got = Failing().handle({"type": "spawn", "seq": 7})
+    assert got == {"type": "result", "ref": 7, "ok": False,
+                   "error": "wezterm.EXE: Command '[...]' timed out after 25 seconds"}
+    assert "spawn failed: wezterm.EXE: Command '[...]' timed out after 25 seconds" in capsys.readouterr().err

@@ -925,6 +925,8 @@ class Host:
         try:
             more = self._do(command)
         except (terminal.TerminalError, ValueError, KeyError, StopIteration) as exc:
+            # the phone says it in words: what the machine itself said is kept here
+            _say(f"{str(command.get('type') or 'a command')[:32]} failed: {str(exc)[:500]}")
             return {"type": "result", "ref": seq, "ok": False, "error": str(exc)[:500]}
         return {"type": "result", "ref": seq, "ok": True, "error": None, **(more or {})}
 
