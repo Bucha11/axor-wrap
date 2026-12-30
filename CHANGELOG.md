@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.5.115 — 2026-12-30
+
+### Fixed
+
+- **After `/clear` the phone's chat goes on in the new session.** Claude Code's `/clear` ends one session and starts the next in the same terminal; the ended one now names it (`next`), so the console opens that one in its place and lists one row, instead of an ended chat that offers Resume.
+
 ## 0.5.114 — 2026-12-30
 
 ### Added
