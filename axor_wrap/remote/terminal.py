@@ -55,6 +55,7 @@ INTEROP_RETRY_S = 60.0
 # `wezterm cli` with no WezTerm running: what it prints, and what Axor says
 _WEZTERM_DOWN_SIGNS = ("failed to connect to", "no running wezterm")
 WEZTERM_DOWN = "WezTerm is not running on this computer"
+SPAWN_WAIT_S = 25
 # what a Windows program run from WSL says (or does) when interop is broken
 _INTEROP_SIGNS = ("UtilAcceptVsock", "WSL ERROR", "timed out", "Exec format error")
 
@@ -158,9 +159,16 @@ def default_runner(argv: Sequence[str], env: dict[str, str] | None = None) -> st
     # and a host with no console of its own opens no window for it
     extra: dict[str, Any] = {"encoding": "utf-8", "errors": "replace",
                              "creationflags": CREATE_NO_WINDOW} if IS_WINDOWS else {}
+    # a new tab waits longer: a busy WezTerm took over 10 s to open one, and the
+    # session was not started (under the WSL bridge's 30 s for a request taken)
+    spawn = wezterm and "spawn" in argv[2:4]
     try:
-        out = subprocess.run(list(argv), capture_output=True, text=True, timeout=10,
-                             env=full, check=False, **extra)
+        out = subprocess.run(list(argv), capture_output=True, text=True,
+                             timeout=SPAWN_WAIT_S if spawn else 10, env=full, check=False, **extra)
+    except subprocess.TimeoutExpired as exc:
+        if wezterm:
+            raise TerminalError(f"WezTerm did not answer in {exc.timeout:g} s — try again") from exc
+        raise TerminalError(f"{argv[0]}: {exc}") from exc
     except (OSError, subprocess.SubprocessError) as exc:
         raise TerminalError(f"{argv[0]}: {exc}") from exc
     if out.returncode != 0:

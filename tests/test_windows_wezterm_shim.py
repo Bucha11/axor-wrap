@@ -435,3 +435,24 @@ def test_the_installed_shim_passes_the_arguments_through_untouched(
     assert flag == "--settings"
     assert json.loads(Path(file).read_text(encoding="utf-8")) == {"disableAllHooks": False}
     assert (rest, got["session"]) == (args, "")
+
+
+def test_a_new_tab_is_waited_for_longer_and_a_late_wezterm_is_said_in_words(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    """A busy WezTerm took over 10 s to open a tab: the session was not started,
+    and the phone showed the whole command line."""
+    waits: list = []
+
+    def run(argv: list[str], **kw: object) -> subprocess.CompletedProcess:
+        waits.append(kw["timeout"])
+        raise subprocess.TimeoutExpired(argv, kw["timeout"])
+
+    monkeypatch.setattr(windows, "IS_WINDOWS", False)
+    monkeypatch.setattr(terminal.subprocess, "run", run)
+    with pytest.raises(terminal.TerminalError, match=r"^WezTerm did not answer in 25 s — try again$"):
+        terminal.default_runner([WEZ, "cli", "spawn", "--", "wsl.exe", "--exec", "claude"])
+    with pytest.raises(terminal.TerminalError, match=r"^WezTerm did not answer in 10 s"):
+        terminal.default_runner([WEZ, "cli", "list"])
+    with pytest.raises(terminal.TerminalError, match="tmux"):
+        terminal.default_runner(["tmux", "new-window"])
+    assert waits == [terminal.SPAWN_WAIT_S, 10, 10]

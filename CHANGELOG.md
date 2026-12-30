@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.5.116 — 2026-12-30
+
+### Fixed
+
+- **A new session waits 25 s for WezTerm to open its tab, not 10.** A busy WezTerm took longer, and the session was not started. A WezTerm that does not answer in time is said in words ("WezTerm did not answer in 25 s — try again"), not with the whole command line.
+
 ## 0.5.115 — 2026-12-30
 
 ### Fixed
